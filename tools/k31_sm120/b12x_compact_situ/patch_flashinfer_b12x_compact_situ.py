@@ -18,7 +18,8 @@ b12x's dispatcher is not touched: nothing selects activation="situ" until a call
 for it, and every existing call compiles the kernels it compiled before.
 
 NOT YET RUN ON A GPU. `--check` verifies the anchors and that the patched files are valid Python; the patched
-kernels still have to be compiled and compared with b12x's dynamic SiTU path on a card.
+launcher compiles for sm_120 without a GPU (compile_offline.py, which also reads the activation's instructions in
+the PTX). What it computes still has to be compared with b12x's dynamic SiTU path on a card.
 
     python3 patch_flashinfer_b12x_compact_situ.py [--site DIR] [--check] [--out-dir DIR]
 

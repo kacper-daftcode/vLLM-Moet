@@ -3,11 +3,15 @@ one sm_120 GPU: does it compile and run, how far is it from b12x's own (dynamic)
 the CPU expert kernel is compared with.
 
 NOT YET RUN: written against the sources of FlashInfer 0.7.3 and vLLM's b12x backend; first run = first debugging.
+Without a GPU: the kernels it launches compile for sm_120 (compile_offline.py), and b12x accepts the preparation
+and planning calls it makes (the same calls run on host tensors from ../cpu_tier/b12x_layout_probe.py and under
+b12x's offline compile target from compile_offline.py).
 
     python3 test_compact_situ.py --out <dir> [--experts 32] [--tokens 1,8] [--tp 8] [--fast-math 1] [--seed 7]
         [--device 0] [--skip-dynamic] [--unrouted-tokens 24,128]
 
-Runs in the serving image with the patch applied (a few seconds of one GPU per token count, plus kernel compiles):
+Runs in the serving image with the two SiTU patches applied (a few seconds of one GPU per token count, plus kernel
+compiles):
 
   1. E random expert slices in the checkpoint's layout (the hybrid's records, ../cpu_moe/k31_mxfp4.py: K = 3584,
      I = 384 rows at TP8, [gate; up] order, -0 canonicalized) are prepared by b12x the way vLLM's B12xExperts
@@ -24,7 +28,7 @@ Runs in the serving image with the patch applied (a few seconds of one GPU per t
   5. Last (the files above are written by then): b12x's planned path with unrouted pairs (id -1) at prefill-sized
      calls, which the hybrid's streamed prefill relies on - runs on disjoint subsets of a call's routes, each into
      a buffer that held other values, must add up to the run on all routes, and a run without any route must leave
-     zeros. With 32 experts, 24 tokens take the planned path's small tiles and 128 tokens its split path.
+     zeros. With 32 experts, 24 tokens take the dynamic kernel's 16-row tiles and 128 tokens its 64-row tiles.
 
 Then, on any host with the CPU kernel built:  python compare_compact_situ.py --dir <out>   (bit for bit).
 """
@@ -185,78 +189,6 @@ class Compact:
                     q=codes.cpu().numpy().copy(), sbytes=scales[:, : ir // 32].cpu().numpy().copy())
 
 
-def probe_tables(fast_math: bool, device) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """situ_gate(g) and situ_up(u) as the activation kernel's expression computes them, for every bf16 pattern, and
-    b12x's ue8m0 -> output scale table."""
-    import cuda.bindings.driver as cuda
-    import cutlass
-    import cutlass.cute as cute
-    from cutlass.cutlass_dsl import Int32, Uint32
-
-    from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
-    from b12x._lib.intrinsics import ue8m0_to_output_scale
-    from b12x._lib.utils import current_cuda_stream, make_ptr
-    from b12x.moe._shared.kernels.activations import SITU_DEFAULT_BETA, SITU_DEFAULT_LINEAR_BETA
-
-    class ProbeKernel:
-        def __init__(self, fast_math: bool):
-            self.fast_math = bool(fast_math)
-
-        @cute.jit
-        def __call__(self, patterns: cute.Tensor, gate_out: cute.Tensor, up_out: cute.Tensor, inv_out: cute.Tensor,
-                     stream: cuda.CUstream) -> None:
-            self.kernel(patterns, gate_out, up_out, inv_out).launch(grid=(256, 1, 1), block=[256, 1, 1], stream=stream)
-
-        @cute.kernel
-        def kernel(self, patterns: cute.Tensor, gate_out: cute.Tensor, up_out: cute.Tensor, inv_out: cute.Tensor) -> None:
-            tid, _, _ = cute.arch.thread_idx()
-            bid, _, _ = cute.arch.block_idx()
-            i = Int32(bid) * Int32(256) + Int32(tid)
-            x = patterns[i].to(cutlass.Float32)
-            # the statements of W4A8CompactMicroActivationKernel's SiTU branch, per element
-            sigmoid = cute.arch.rcp_approx(cutlass.Float32(1.0) + cute.math.exp(-x, fastmath=self.fast_math))
-            beta = cutlass.Float32(SITU_DEFAULT_BETA)
-            linear_beta = cutlass.Float32(SITU_DEFAULT_LINEAR_BETA)
-            gate_out[i] = beta * cute.math.tanh(x / beta, fastmath=self.fast_math) * sigmoid
-            up_out[i] = linear_beta * cute.math.tanh(x / linear_beta, fastmath=self.fast_math)
-            if i < Int32(256):
-                inv_out[i] = ue8m0_to_output_scale(Uint32(i))
-
-    class ProbeLaunch:
-        def __init__(self, fast_math: bool):
-            self.kernel = ProbeKernel(fast_math)
-
-        @cute.jit
-        def __call__(self, patterns_ptr: cute.Pointer, gate_ptr: cute.Pointer, up_ptr: cute.Pointer, inv_ptr: cute.Pointer,
-                     stream: cuda.CUstream):
-            patterns = cute.make_tensor(patterns_ptr, cute.make_layout((65536,)))
-            gate_out = cute.make_tensor(gate_ptr, cute.make_layout((65536,)))
-            up_out = cute.make_tensor(up_ptr, cute.make_layout((65536,)))
-            inv_out = cute.make_tensor(inv_ptr, cute.make_layout((256,)))
-            self.kernel(patterns, gate_out, up_out, inv_out, stream)
-
-    def dummy(dtype, align=16):
-        return make_ptr(dtype, align, cute.AddressSpace.gmem, assumed_align=align)
-
-    def ptr(dtype, tensor):
-        return make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-
-    compiled = b12x_compile(ProbeLaunch(fast_math), dummy(cutlass.BFloat16), dummy(cutlass.Float32), dummy(cutlass.Float32),
-                            dummy(cutlass.Float32), current_cuda_stream(),
-                            compile_spec=KernelCompileSpec.from_key("k31.situ_table_probe", 1, (bool(fast_math),)))
-    patterns = bf16_tensor(np.arange(65536, dtype=np.uint16), device)
-    gate = torch.zeros(65536, dtype=torch.float32, device=device)
-    up = torch.zeros(65536, dtype=torch.float32, device=device)
-    inv = torch.zeros(256, dtype=torch.float32, device=device)
-    compiled(ptr(cutlass.BFloat16, patterns), ptr(cutlass.Float32, gate), ptr(cutlass.Float32, up), ptr(cutlass.Float32, inv),
-             current_cuda_stream())
-    torch.cuda.synchronize()
-    g, u = gate.cpu().numpy(), up.cpu().numpy()
-    nan = np.isnan((np.arange(65536, dtype=np.uint32) << 16).view(np.float32))
-    g[nan], u[nan] = 0.0, 0.0   # the NaN patterns never reach the tables: a defined value
-    return g, u, inv.cpu().numpy()
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -320,6 +252,8 @@ def main() -> int:
             dyn_bits = bf16_bits(dyn)
         np.savez(os.path.join(args.out, f"case_m{M}.npz"), a_bits=a_bits, ids=ids_np, weights=w_np, out=bf16_bits(route),
                  compact_out=bf16_bits(compact_out), dyn_out=dyn_bits, **d)
+    from situ_table_probe import probe_tables   # DSL code: imported where FlashInfer and a GPU are present
+
     gate, up, inv = probe_tables(fast_math, device)
     gate.tofile(os.path.join(args.out, "tables", "k31_situ_gate.f32"))
     up.tofile(os.path.join(args.out, "tables", "k31_situ_up.f32"))

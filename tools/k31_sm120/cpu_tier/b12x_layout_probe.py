@@ -4,10 +4,9 @@ hands it (w4a8_mx, MXFP4 sources, SiTU, gate-first w13). Runs in the serving ima
 
     python3 b12x_layout_probe.py --out <tables dir> [--tp 8] [--device 0 | cpu] [--derive]
 
-NOT YET RUN AGAINST b12x: written against FlashInfer's public preparation calls as vLLM's B12xExperts makes them.
-Steps 1 and 2 below have run against a stand-in for those calls; step 3 needs a GPU and has not run. `--device cpu`
-prepares host tensors, for which b12x has a CPU repack path at these geometries; whether its public calls work
-without a GPU is not known.
+NOT YET RUN ON A GPU. `--device cpu` prepares host tensors through the same public calls (b12x has a CPU repack
+path at these geometries): steps 1 and 2 below have run that way, against FlashInfer 0.7.3's b12x; step 3 needs a
+GPU and has not run.
 
   1. Three sets of random expert slices (every FP4 code but -0, which vLLM turns into +0 before b12x sees the
      weights; scale bytes 100..140) are prepared by b12x; the prepared storages must equal the gather of the logical
@@ -165,6 +164,19 @@ def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: d
     return ok
 
 
+def flashinfer_version() -> str:
+    """The installed distribution's version if b12x is imported from it, else a source tree's b12x by its place."""
+    import b12x
+
+    root = os.path.dirname(os.path.abspath(b12x.__spec__.origin))
+    try:
+        dist = importlib.metadata.distribution("flashinfer-python")
+    except importlib.metadata.PackageNotFoundError:
+        return f"not installed (b12x from {root})"
+    site = os.path.abspath(str(dist.locate_file("")))
+    return dist.version if os.path.commonpath([root, site]) == site else f"a source tree (b12x from {root})"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -181,10 +193,7 @@ def main() -> int:
         where = torch.cuda.get_device_name(device)
     ir = BL.INTER // args.tp
     t0 = time.perf_counter()
-    try:
-        fi_version = importlib.metadata.version("flashinfer-python")
-    except importlib.metadata.PackageNotFoundError:
-        fi_version = "unknown"
+    fi_version = flashinfer_version()
     meta = dict(gpu=where, flashinfer=fi_version)
     formula = BL.tables(args.tp)
     rng = np.random.default_rng(1)
