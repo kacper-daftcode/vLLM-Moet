@@ -5,9 +5,9 @@ image (the DeepSeek-V4.1 hybrid's tools/dsv41_5090/cpu_tier/patch_vllm_moe_cpu_t
     python3 patch_vllm_k31_cpu_tier.py [--site DIR] [--install-dir /opt/vllm-moet/k31] [--arch znver4] [--check]
                                        [--no-ext]
 
-NOT YET RUN IN A SERVING IMAGE: `--check` verifies the anchors against the image's files and that the patched
-files are valid Python (it passes on vLLM f5d93296 with FlashInfer 0.7.3), and the install step has run in an image
-of the same family on copies of those files; the patched server has not been started.
+THE PATCHED SERVER HAS NOT BEEN STARTED. Without a GPU, in the serving image (vLLM f5d93296 with FlashInfer 0.7.3;
+../g1/preflight_no_gpu.sh): the anchors match the image's files, the install step builds the host libraries and the
+extension with the image's compilers and torch, and the patched vLLM modules and the runtime import.
 
 1. Applies the two FlashInfer patches of ../b12x_compact_situ: patch_flashinfer_b12x_compact_situ.py (SiTU in b12x's
    compact W4A8 micro path; the tier's publish and inject kernels run around the launcher, not inside it) and
