@@ -13,12 +13,14 @@ one layer at a time so that the step estimate sees every layer's misses:
 
 (a layer without a miss costs the GPU's own MoE time; one with misses waits for the CPU tier's slowest rank).
 Defaults of the time terms, and what stands behind each:
-  t_expert 50 us     measured: bench_real_records_k31.py, two CCDs of an EPYC 9555 per TP8 rank with four ranks
-                     computing at once (44-51 us per expert of one token; the step waits for the slowest rank)
-  t_extra 37 us      NOT measured in that layout: on one CCD (7 threads) a second token of the same expert added
-                     40 us to 55 us
-  handshake 25 us    an ASSUMED fixed cost of a layer with a miss (the DeepSeek-V4.1 hybrid's profile shows a layer
-                     with one miss waiting ~130 us with its kernel at 128-134 us per expert, i.e. no separate term)
+  t_expert 42 us     measured through the host tier (cpu_tier/bench_tier_pattern.py: the decode pattern over 92
+                     mailboxes, 14 pool threads on two CCDs of an EPYC 9555 per TP8 rank, four ranks at once on one
+                     socket): a layer's request takes 10-11 + 38-42 us x its missing experts; the step waits for
+                     the slowest rank. Not a quiet-host figure, and not yet with all eight ranks at once
+  t_extra 30 us      measured for one rank alone in that layout: a further token of the same expert adds 25-32 us
+  handshake 28 us    the fixed cost of a layer with a miss: 13 us MEASURED on the host (the request's fixed part
+                     and the dispatcher's poll over 92 mailboxes) + 15 us ASSUMED for the GPU side (publish, the
+                     wait kernel, the injection) - the DeepSeek-V4.1 hybrid's profile leaves about that much
   t_gpu_moe 33 us    after the DeepSeek-V4.1 hybrid's 31 us of GPU work between the router and the top-k sum; not
                      measured for Kimi-K3.1 (top-16, TP8)
   t_gpu_other 17 ms  an ASSUMPTION until a Kimi-K3.1 step is measured on the cards
@@ -137,9 +139,9 @@ def main() -> int:
     ap.add_argument("--streams", type=int, default=1, help="concurrent sequences per decode step")
     ap.add_argument("--k", type=int, default=0, help="draft tokens verified per step (0 = no speculative decoding)")
     ap.add_argument("--chunk", type=int, default=4096, help="prefill chunk (tokens) of the prefill picture")
-    ap.add_argument("--t-expert", type=float, default=50.0, help="us per CPU expert of one token (the slowest rank)")
-    ap.add_argument("--t-extra", type=float, default=37.0, help="us per further token of the same expert in a step")
-    ap.add_argument("--handshake", type=float, default=25.0, help="us of exchange per layer with a miss")
+    ap.add_argument("--t-expert", type=float, default=42.0, help="us per CPU expert of one token (the slowest rank)")
+    ap.add_argument("--t-extra", type=float, default=30.0, help="us per further token of the same expert in a step")
+    ap.add_argument("--handshake", type=float, default=28.0, help="us of exchange per layer with a miss")
     ap.add_argument("--t-gpu-moe", type=float, default=33.0, help="us of the GPU's resident-pair MoE per layer")
     ap.add_argument("--t-gpu-other", type=float, default=17.0, help="ms per step of everything on the GPU but the routed experts")
     args = ap.parse_args()
