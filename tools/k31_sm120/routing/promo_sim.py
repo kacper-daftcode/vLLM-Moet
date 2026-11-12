@@ -12,11 +12,18 @@ one layer at a time so that the step estimate sees every layer's misses:
     step = t_gpu_other + sum over layers of max(t_gpu_moe, handshake + misses x t_expert + extra tokens x t_extra)
 
 (a layer without a miss costs the GPU's own MoE time; one with misses waits for the CPU tier's slowest rank).
-Defaults of the time terms: t_expert 50 us and t_extra 37 us are bench_real_records_k31.py on two CCDs of an EPYC
-9555 per TP8 rank with four ranks computing at once; handshake 25 us and t_gpu_moe 33 us are the DeepSeek-V4.1
-hybrid's measured exchange and resident-pair time per layer; t_gpu_other (17 ms) is an assumption until a
-Kimi-K3.1 step is measured on the cards. The split of the sequences is the V4.1 tools': within each kind the even
-ones give the frequencies for the static placement, the odd ones' decode positions are the test stream.
+Defaults of the time terms, and what stands behind each:
+  t_expert 50 us     measured: bench_real_records_k31.py, two CCDs of an EPYC 9555 per TP8 rank with four ranks
+                     computing at once (44-51 us per expert of one token; the step waits for the slowest rank)
+  t_extra 37 us      NOT measured in that layout: on one CCD (7 threads) a second token of the same expert added
+                     40 us to 55 us
+  handshake 25 us    an ASSUMED fixed cost of a layer with a miss (the DeepSeek-V4.1 hybrid's profile shows a layer
+                     with one miss waiting ~130 us with its kernel at 128-134 us per expert, i.e. no separate term)
+  t_gpu_moe 33 us    after the DeepSeek-V4.1 hybrid's 31 us of GPU work between the router and the top-k sum; not
+                     measured for Kimi-K3.1 (top-16, TP8)
+  t_gpu_other 17 ms  an ASSUMPTION until a Kimi-K3.1 step is measured on the cards
+The split of the sequences is the V4.1 tools': within each kind the even ones give the frequencies for the static
+placement, the odd ones' decode positions are the test stream.
 """
 from __future__ import annotations
 
