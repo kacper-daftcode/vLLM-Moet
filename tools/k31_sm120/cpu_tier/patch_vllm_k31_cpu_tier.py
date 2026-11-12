@@ -6,7 +6,8 @@ image (the DeepSeek-V4.1 hybrid's tools/dsv41_5090/cpu_tier/patch_vllm_moe_cpu_t
                                        [--no-ext]
 
 NOT YET RUN IN A SERVING IMAGE: `--check` verifies the anchors against the image's files and that the patched
-files are valid Python (it passes on vLLM f5d93296 with FlashInfer 0.7.3); the patched server has not been started.
+files are valid Python (it passes on vLLM f5d93296 with FlashInfer 0.7.3), and the install step has run in an image
+of the same family on copies of those files; the patched server has not been started.
 
 1. Applies ../b12x_compact_situ/patch_flashinfer_b12x_compact_situ.py (SiTU in b12x's compact W4A8 micro path - the
    only change to FlashInfer; the tier's publish and inject kernels run around the launcher, not inside it).
@@ -199,12 +200,18 @@ def install(inst: Path, site: Path, arch: str, build_ext: bool) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--install-dir", default="/opt/vllm-moet/k31")
-    ap.add_argument("--site", default=str(SITE))
+    ap.add_argument("--site", default=None, help="the directory that holds the vllm and flashinfer packages (default: where this "
+                                                 "interpreter finds vllm)")
     ap.add_argument("--arch", default="znver4")
     ap.add_argument("--check", action="store_true", help="verify the anchors and the patched files' syntax; write nothing")
     ap.add_argument("--no-ext", action="store_true", help="do not build the torch extension now (it is built on first use)")
     ap.add_argument("--no-install", action="store_true", help="patch the files only (the runtime is on the path already)")
     args = ap.parse_args()
+    if args.site is None:
+        import importlib.util
+
+        spec = importlib.util.find_spec("vllm")
+        args.site = str(Path(spec.origin).resolve().parent.parent) if spec is not None and spec.origin else str(SITE)
     site = Path(args.site)
     situ = [sys.executable, str(HERE.parent / "b12x_compact_situ" / "patch_flashinfer_b12x_compact_situ.py"), "--site", str(site)]
     subprocess.run(situ + (["--check"] if args.check else []), check=True)

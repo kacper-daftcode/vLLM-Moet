@@ -13,11 +13,24 @@
 #   MODEL_DIR=<make_dummy_model.py's directory> OUT=<directory for logs> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=] [EXTRA_ARGS=...]
-#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [DOCKER=docker] [DRY=1] tools/k31_sm120/g1/first_boot.sh
+#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [DOCKER=docker] [DRY=1]
+#   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]] tools/k31_sm120/g1/first_boot.sh
 #
 # NCCL_P2P_LEVEL=SYS: peer-to-peer over PCIe also between cards NCCL would not pair by itself (other root complexes,
 # KVM guests) - what the other sm_120 launchers of this repository set; "" leaves NCCL's default. CACHE_DIR: a host
 # directory mounted at /root/.cache, so a second boot reuses the first one's compiled kernels.
+#
+# HYBRID=1 (NOT YET RUN either): the same boot with the CPU expert tier in the loop (../cpu_tier). The checkout is
+# mounted, the hybrid's patcher runs at container start (the SiTU patch, the runtime, its host libraries and extension:
+# about a minute and a half) and the server starts with RESIDENT of the dummy model's experts per layer on the cards
+# plus SPARE empty slots; the other experts are computed on the CPU from records dumped from the loaded weights (the
+# runtime's dummy mode) and promoted on their second miss. TABLES (required) = the op tests' tables directory
+# (../b12x_compact_situ/run_op_tests.sh: the SiTU tables and the weight layout). CUDA graphs are captured for at
+# most 8 tokens, as the hybrid requires; TP rank r takes cores 16 r .. 16 r + 15 (two CCDs: main thread, dispatcher,
+# 14 pool threads), which should be idle. The tier's lines of the server log go to $OUT/tier-facts.txt (pair hit
+# rate, CPU time per step, promotions). The identity check inside one boot, slow:
+#   EXTRA_ARGS=--enforce-eager EXTRA_DOCKER_ARGS="-e VLLM_MOET_K31_CPU_TIER_DEBUG_COMPACT=1"
+# (every compact call recomputed with all its routed experts on the card and compared bit for bit; SCRATCH >= 16).
 #
 # The script starts one container (NAME), never pulls an image, and stops and removes only that container - on
 # success, on failure, on a signal and when BUDGET_S seconds have passed. It refuses to start when a selected GPU
@@ -44,6 +57,12 @@ EXTRA_ARGS=${EXTRA_ARGS:-}
 EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
 NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
 CACHE_DIR=${CACHE_DIR:-}
+HYBRID=${HYBRID:-0}
+TABLES=${TABLES:-}
+RESIDENT=${RESIDENT:-20}
+SPARE=${SPARE:-4}
+SCRATCH=${SCRATCH:-16}
+TIER_ARCH=${TIER_ARCH:-znver4}
 DOCKER=${DOCKER:-docker}
 DRY=${DRY:-0}
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -64,11 +83,26 @@ RUN_ENV=(-e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ALLREDUCE_USE_FLASHINFER=1 
 [[ -n "$NCCL_P2P_LEVEL" ]] && RUN_ENV+=(-e NCCL_P2P_DISABLE=0 -e "NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL")
 MOUNTS=(-v "$MODEL_DIR:/model:ro")
 [[ -n "$CACHE_DIR" ]] && MOUNTS+=(-v "$CACHE_DIR:/root/.cache")
+ENTRY=()   # docker options that replace the image's entry point (HYBRID)
+START=()   # what the replaced entry point runs before the serve arguments
+if [[ "$HYBRID" == 1 ]]; then
+  for f in k31_situ_gate.f32 k31_situ_up.f32 b12x_ue8m0_inv.f32 b12x_layout_w13.npy; do
+    [[ -f "$TABLES/$f" ]] || { echo "HYBRID=1 needs TABLES=<the op tests' tables directory>: no $f in '$TABLES'" >&2; exit 2; }
+  done
+  ARGS+=(--max-cudagraph-capture-size 8)
+  MOUNTS+=(-v "$REPO:/repo:ro" -v "$TABLES:/tables:ro")
+  RUN_ENV+=(-e VLLM_MOET_K31_CPU_TIER=1 -e "VLLM_MOET_K31_CPU_TIER_RESIDENT=$RESIDENT" -e "VLLM_MOET_K31_CPU_TIER_SPARE=$SPARE"
+    -e "VLLM_MOET_K31_CPU_TIER_SCRATCH=$SCRATCH" -e VLLM_MOET_K31_CPU_TIER_TABLES=/tables
+    -e VLLM_MOET_K31_CPU_TIER_DUMMY_WEIGHTS=1 -e VLLM_MOET_K31_CPU_TIER_LOG=1)
+  # CAP_SYS_NICE: the tier binds its records' memory to the rank's NUMA node
+  ENTRY=(--cap-add SYS_NICE --entrypoint bash)
+  START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec vllm serve \"\$@\"" k31-hybrid)
+fi
 # shellcheck disable=SC2206
 CMD=($DOCKER run -d --name "$NAME" --restart no --gpus "\"device=$GPUS\"" --ipc host -p "127.0.0.1:${PORT}:${PORT}"
   --ulimit memlock=-1:-1 --ulimit stack=67108864 "${MOUNTS[@]}" "${RUN_ENV[@]}"
-  $EXTRA_DOCKER_ARGS "$IMAGE" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
-log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s"
+  $EXTRA_DOCKER_ARGS "${ENTRY[@]}" "$IMAGE" "${START[@]}" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
+log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s$([[ "$HYBRID" == 1 ]] && echo ", hybrid: $RESIDENT resident + $SPARE spare slots per layer")"
 echo "+ ${CMD[*]}" | tee "$OUT/docker-run.txt"
 
 missing=0
@@ -130,5 +164,9 @@ $DOCKER logs "$NAME" 2>&1 | grep -iE "moe|b12x|expert|backend|attention|kda|dsa|
 nvidia-smi --query-gpu=index,memory.used,power.draw --format=csv,noheader -i "$GPUS" > "$OUT/gpu-after-boot.txt"
 (( $(left) > 60 )) || { log "no time left for the decode probe"; exit 5; }
 BENCH_MODEL=k31-dummy timeout "$(left)" python3 "$REPO/tools/bench_tok.py" "$PORT" "$BENCH_RUNS" "$BENCH_TOKENS" 2>&1 | tee "$OUT/bench_tok.txt"
+if [[ "$HYBRID" == 1 ]]; then
+  $DOCKER logs "$NAME" 2>&1 | grep -F "[moet-k31-cpu-tier]" | cut -c1-900 > "$OUT/tier-facts.txt" || true
+  log "the tier's log lines: $OUT/tier-facts.txt ($(grep -c "pair hit rate" "$OUT/tier-facts.txt" || true) KPI lines)"
+fi
 [[ -s "$OUT/power-guard.txt" ]] && { log "the power guard fired"; exit 4; }
 log "done: $OUT/bench_tok.txt, $OUT/boot-facts.txt"

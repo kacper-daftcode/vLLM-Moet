@@ -35,10 +35,11 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   RESIDENT=<int>         resident experts per layer (default: all = a hybrid without misses); or
   PLACEMENT=<json>       {"layers": {"<model layer>": {"resident": [...]}}} (or a list indexed by the model layer)
   SPARE=<int>            empty slots per layer on top of the residents, filled by promotions (default 0)
-  TABLES=<dir>           k31_situ_gate.f32, k31_situ_up.f32, b12x_ue8m0_inv.f32 (the GPU's activation tables: without
-                         them the CPU kernel runs on its fp64 model and its rows are not the GPU's bits) and
-                         b12x_layout_{w13,w13s,w2,w2s}.npy (the prepared weight layout: without them no promotions
-                         and no streamed prefill)
+  TABLES=<dir>           k31_situ_gate.f32, k31_situ_up.f32, b12x_ue8m0_inv.f32 (the GPU's activation tables, from
+                         ../b12x_compact_situ/test_compact_situ.py: without them the CPU kernel runs on its fp64
+                         model and its rows are not the GPU's bits) and b12x_layout_{w13,w13s,w2,w2s}.npy (the
+                         prepared weight layout, from b12x_layout_probe.py on a GPU or b12x_layout.py's formulas:
+                         without them no promotions and no streamed prefill)
   STORE=<dir>, STORE_MODE=nonresident|all (which records are held in DRAM), STORE_RESIDENTS=1, STORE_DIRECT=1
                          (O_DIRECT loader), STORE_NVME=1 + STORE_DRAM_RECORDS=N + STORE_NVME_QD=8 (the store tail:
                          N records per layer in DRAM, the others read from the files on a miss)
@@ -494,6 +495,16 @@ def _fill_residents_from_store(cfg: _LayerCfg, w13, w2, w13_scale, w2_scale) -> 
     return time.perf_counter() - t0
 
 
+def _layout_origin() -> str:
+    """What the tables' own description says about where they come from (b12x_layout.py writes it)."""
+    import json
+    try:
+        with open(os.path.join(TABLES, "b12x_layout.json")) as f:
+            return str(json.load(f).get("origin", "origin not recorded"))
+    except (OSError, ValueError):
+        return "origin not recorded"
+
+
 def _create_tier_if_needed(device: torch.device) -> None:
     """Deferred until every hybrid layer is registered (the first MoE call of the first forward)."""
     if S.created:
@@ -535,8 +546,16 @@ def _create_tier_if_needed(device: torch.device) -> None:
     promotions = MAX_PROMOTIONS
     if have["b12x_layout_w13.npy"]:
         S.layout = load_layout(TABLES, device)
+        ir = S.I
+        want = dict(w13=2 * ir * HID, w13s=2 * ir * (HID // 32), w2=HID * ir, w2s=HID * (ir // 32))   # nibbles / bytes per slot
+        got = {name: int(S.layout[name].numel()) for name in NAMES}
+        if got != want or any(S.layout[name].dtype != torch.int32 for name in NAMES):
+            raise RuntimeError(f"[moet-k31-cpu-tier] the layout tables in {TABLES} hold {got} int32 elements, a TP{S.tp} slice "
+                               f"needs {want}: tables of another geometry?")
+        layout_msg = f"layout tables: {_layout_origin()}"
     else:
         S.layout = None
+        layout_msg = "NO layout tables"
         if promotions or SCRATCH_SLOTS or DEBUG_COMPACT:
             _log("NO layout tables (b12x_layout_*.npy): promotions, the streamed prefill and the debug references are off")
         promotions = 0
@@ -570,7 +589,8 @@ def _create_tier_if_needed(device: torch.device) -> None:
     _log(f"tier started: {n_layers} layers x {S.E} experts (TP{S.tp} slices, record {S.rec:,} B), slots "
          f"{[c.R for c in S.layers][:3]}..., resident {[len(c.residents) for c in S.layers][:3]}..., records {n_rec}, pool CPUs "
          f"{_ranges(layout['pool'])} ({len(layout['pool'])} threads), dispatcher {layout['dispatcher']}, {pin_msg}; {tables_msg}; "
-         f"promotions per layer and step {S.manager.policy.max_per_layer}, window {PROMOTE_WINDOW} steps; scratch {SCRATCH_SLOTS} slots")
+         f"{layout_msg}; promotions per layer and step {S.manager.policy.max_per_layer}, window {PROMOTE_WINDOW} steps; scratch "
+         f"{SCRATCH_SLOTS} slots")
 
 
 # ---------------------------------------------------------------------------------------------------------------
