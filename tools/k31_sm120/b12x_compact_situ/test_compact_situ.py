@@ -18,9 +18,11 @@ compiles):
      prepares a layer (w4a8_mx, fp4_e8m0_k32, w31, SiTU).
   2. Per token count M: b12x's planned path as vLLM runs it (plan / bind / run: the dynamic kernel for SiTU) and the
      compact path, launch_w4a8_compact_micro(..., activation="situ"), on the same prepared weights, tokens and
-     routing. Reported: cosine and the largest difference between the two layer outputs (they are not expected to
-     be identical: the compact path rounds the projections to bf16 before the activation and sums FC1's blocks
-     differently); the compact path twice = the same bits; a route with id -1 = a zero row and nothing else moves.
+     routing. Reported: each path against b12x's float oracle of these experts (its tests' bound: cosine above
+     0.998 - which of the two is off, if one is), and cosine and the largest difference between the two layer
+     outputs (not expected to be identical: the compact path rounds the projections to bf16 before the activation
+     and sums FC1's blocks differently); the compact path twice = the same bits; a route with id -1 = a zero row
+     and nothing else moves.
   3. The SiTU tables of this GPU, from a kernel with the activation kernel's expression on all 65,536 bf16
      patterns, and b12x's 256-entry MXFP8 output-scale table: <out>/tables/.
   4. <out>/case_m<M>.npz + records.npy: the compact path's quantized tokens, projections, requantized
@@ -46,6 +48,7 @@ sys.path.insert(0, os.path.join(_HERE, "..", "cpu_moe"))
 import k31_mxfp4 as K  # noqa: E402
 
 TOPK = K.TOPK
+ORACLE_COSINE = 0.998   # what b12x's tests require of its kernels against its float oracle
 
 
 def hidden_bits(T: int, rng: np.random.Generator) -> np.ndarray:
@@ -78,13 +81,28 @@ def prepare(records: np.ndarray, tp: int, device):
     w2s = torch.from_numpy(np.stack([p["w2s"] for p in parts])).to(device)
     assert w13.shape == (E, 2 * ir, K.LATENT // 2) and w2.shape == (E, K.LATENT, ir // 2)
     ones = torch.ones(E, dtype=torch.float32, device=device)
+    logical = (w13.clone(), w13s.clone(), w2.clone(), w2s.clone())   # the preparation reuses its inputs' storage
     plan = fused_moe.plan_weights(quant_modes="w4a8_mx", source_format="fp4_e8m0_k32", activation="situ",
                                   params_dtype=torch.bfloat16, num_experts=E, hidden_size=K.LATENT, intermediate_size=ir,
                                   w13_layout="w31")
     prepared = fused_moe.prepare_weights(plan=plan, w1_fp4=w13, w1_blockscale=w13s, w1_global_scale=ones, a1_gscale=ones,
                                          w2_fp4=w2, w2_blockscale=w2s, w2_global_scale=ones, a2_gscale=ones,
                                          params_dtype=torch.bfloat16)
-    return prepared, ones
+    return prepared, ones, logical
+
+
+def oracle(logical, ones, x, ids, weights, tp: int) -> torch.Tensor:
+    """b12x's float model of W4A8-MX experts with SiTU on the same slices, tokens and routing (fp32 [M, 3584]): what
+    b12x's own tests hold its kernels to (cosine above 0.998). A route with id -1 matches no expert."""
+    from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
+
+    w13, w13s, w2, w2s = logical
+    return moe_reference_w4a8_mx(x.float(), w13, w13s, None, ones, w2, w2s, None, ones, ids, weights, w13.shape[0], K.LATENT,
+                                 K.inter_r(tp), activation="situ", w13_layout="w31")
+
+
+def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float(torch.nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0))
 
 
 class Planned:
@@ -212,7 +230,7 @@ def main() -> int:
     np.save(os.path.join(args.out, "records.npy"), records)
     print(f"{E} random expert slices (TP{args.tp}: {K.inter_r(args.tp)} rows, record {records.shape[1]:,} B) on "
           f"{torch.cuda.get_device_name(device)}, capability {torch.cuda.get_device_capability(device)}, fast_math {fast_math}", flush=True)
-    prepared, ones = prepare(records, args.tp, device)
+    prepared, ones, logical = prepare(records, args.tp, device)
     ok = True
     for M in [int(x) for x in args.tokens.split(",")]:
         print(f"M = {M}:", flush=True)
@@ -240,15 +258,21 @@ def main() -> int:
         zero_ok = bool((hole[3].view(torch.int16) == 0).all()) and bool(torch.equal(hole[others].view(torch.int16), route[others].view(torch.int16)))
         print(f"    a route with id -1: a zero row and the other rows unchanged: {zero_ok}", flush=True)
         ok &= zero_ok
+        ref = oracle(logical, ones, x, ids, weights, args.tp)
+        cos_ref = cosine(compact_out, ref)
+        print(f"    compact path vs b12x's float oracle, layer output: cosine {cos_ref:.6f} (b12x's bound for its kernels: "
+              f"{ORACLE_COSINE}): {'ok' if cos_ref > ORACLE_COSINE else 'NOT ok'}", flush=True)
+        ok &= cos_ref > ORACLE_COSINE
         dyn_bits = np.zeros((M, K.LATENT), dtype=np.uint16)
         if not args.skip_dynamic:
             dyn = Planned(prepared, M, device).run(x, ids, weights)
             a, b = compact_out.float().flatten(), dyn.float().flatten()
-            cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0))
+            cos, cos_dyn = cosine(compact_out, dyn), cosine(dyn, ref)
             rel = float((a - b).norm() / b.norm())
-            print(f"    compact vs planned path, layer output: cosine {cos:.6f}, relative difference {rel:.2e}, largest element "
-                  f"difference {float((a - b).abs().max()):.4g} at output magnitude {float(b.abs().max()):.4g}", flush=True)
-            ok &= cos > 0.999
+            print(f"    planned path vs the oracle: cosine {cos_dyn:.6f}: {'ok' if cos_dyn > ORACLE_COSINE else 'NOT ok'}; compact "
+                  f"vs planned path: cosine {cos:.6f}, relative difference {rel:.2e}, largest element difference "
+                  f"{float((a - b).abs().max()):.4g} at output magnitude {float(b.abs().max()):.4g}", flush=True)
+            ok &= cos > 0.999 and cos_dyn > ORACLE_COSINE
             dyn_bits = bf16_bits(dyn)
         np.savez(os.path.join(args.out, f"case_m{M}.npz"), a_bits=a_bits, ids=ids_np, weights=w_np, out=bf16_bits(route),
                  compact_out=bf16_bits(compact_out), dyn_out=dyn_bits, **d)
