@@ -335,6 +335,14 @@ int64_t alloc_pinned(int64_t nbytes) {
     return (int64_t)(uintptr_t)p;
 }
 
+// Page-lock host memory somebody else allocated (the expert store's arena: anonymous huge pages on the rank's NUMA
+// node) where it lies, so that H2D copies from it are DMA transfers and stream-ordered; returns 0, or the CUDA error.
+int64_t host_register(int64_t ptr, int64_t nbytes) {
+    return (int64_t)cudaHostRegister((void*)(uintptr_t)ptr, (size_t)nbytes, cudaHostRegisterPortable);
+}
+
+int64_t host_unregister(int64_t ptr) { return (int64_t)cudaHostUnregister((void*)(uintptr_t)ptr); }
+
 // a CPU uint8 tensor view of host memory (the store's records as copy sources)
 torch::Tensor host_view(int64_t ptr, int64_t nbytes) {
     return torch::from_blob((void*)(uintptr_t)ptr, {nbytes}, torch::TensorOptions().dtype(torch::kUInt8));
@@ -396,6 +404,8 @@ int64_t staging_bytes() { return (int64_t)CPU_TIER_MAX_PAIRS * CPU_TIER_HID * 2;
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("alloc_mapped", &alloc_mapped);
     m.def("alloc_pinned", &alloc_pinned);
+    m.def("host_register", &host_register);
+    m.def("host_unregister", &host_unregister);
     m.def("host_view", &host_view);
     m.def("free_mapped", &free_mapped);
     m.def("device_ptr", &device_ptr);

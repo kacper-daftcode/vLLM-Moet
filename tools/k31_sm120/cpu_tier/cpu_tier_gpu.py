@@ -29,14 +29,21 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 
 @functools.lru_cache(maxsize=None)
 def cuda_ext(tp: int = 8):
-    """The torch extension for one slice geometry (TP8: 384 intermediate rows per rank, TP4: 768)."""
+    """The torch extension for one slice geometry (TP8: 384 intermediate rows per rank, TP4: 768). Built on first use
+    (about half a minute per geometry); K31_CPU_TIER_EXT_DIR names a build directory to keep the result in, so that
+    an image builds it once and its TP rank processes only load it."""
     from torch.utils.cpp_extension import load
 
     os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("MOET_CPU_TIER_ARCH", "12.0")
     inter_r = {8: 384, 4: 768}[tp]
     flags = ["-O3", "-std=c++20", f"-DMOE_INTER_R={inter_r}"]
-    return load(name=f"moet_cpu_tier_cuda_k31_tp{tp}", sources=[os.path.join(_HERE, "cpu_tier_cuda.cu")],
-                extra_include_paths=[_HERE], extra_cuda_cflags=flags, extra_cflags=flags, verbose=False)
+    name = f"moet_cpu_tier_cuda_k31_tp{tp}"
+    build_dir = os.environ.get("K31_CPU_TIER_EXT_DIR")
+    if build_dir:
+        build_dir = os.path.join(build_dir, name)
+        os.makedirs(build_dir, exist_ok=True)
+    return load(name=name, sources=[os.path.join(_HERE, "cpu_tier_cuda.cu")], extra_include_paths=[_HERE],
+                extra_cuda_cflags=flags, extra_cflags=flags, build_directory=build_dir or None, verbose=False)
 
 
 class CpuTier(TierBase):
