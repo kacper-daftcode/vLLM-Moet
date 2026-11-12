@@ -3,12 +3,21 @@
 # count (make_dummy_model.py), so the whole model sits on the cards. Answers two questions: does the model start on
 # this GPU family at all, and what is the decode step with every routed expert on the GPU (tools/bench_tok.py: greedy,
 # one stream). NOT YET RUN: the serve arguments are the B300 launcher's (docker/b300/run-k3.sh) minus what is specific
-# to that box; the first run decides which of them sm_120 accepts.
+# to that box. Read against vLLM's sources for this GPU family: every flag below exists there; fp8 KV becomes the
+# packed fp8_ds_mla layout that the sm_120 sparse-MLA backend (FLASHINFER_MLA_SPARSE_SM120) requires; the KDA layers
+# take the native fused decode and FlashKDA prefill, both built for this family; the SM100-only paths (latent-MoE tail
+# fusion, GEMM-AR, the low-latency GEMMs, the native AttnRes kernel) switch themselves off; dummy MXFP4 experts are
+# finite (random codes under a fixed scale byte). What only the run can tell: the kernels' compile times, the CUDA
+# graphs, the memory budget (the log's "Model loading took" line gives the weights per rank).
 #
 #   MODEL_DIR=<make_dummy_model.py's directory> OUT=<directory for logs> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=] [EXTRA_ARGS=...]
-#   [EXTRA_DOCKER_ARGS=...] [DOCKER=docker] [DRY=1] tools/k31_sm120/g1/first_boot.sh
+#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [DOCKER=docker] [DRY=1] tools/k31_sm120/g1/first_boot.sh
+#
+# NCCL_P2P_LEVEL=SYS: peer-to-peer over PCIe also between cards NCCL would not pair by itself (other root complexes,
+# KVM guests) - what the other sm_120 launchers of this repository set; "" leaves NCCL's default. CACHE_DIR: a host
+# directory mounted at /root/.cache, so a second boot reuses the first one's compiled kernels.
 #
 # The script starts one container (NAME), never pulls an image, and stops and removes only that container - on
 # success, on failure, on a signal and when BUDGET_S seconds have passed. It refuses to start when a selected GPU
@@ -33,6 +42,8 @@ MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 POWER_GUARD_W=${POWER_GUARD_W:-}
 EXTRA_ARGS=${EXTRA_ARGS:-}
 EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
+NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
+CACHE_DIR=${CACHE_DIR:-}
 DOCKER=${DOCKER:-docker}
 DRY=${DRY:-0}
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -48,11 +59,15 @@ ARGS=(--model /model --served-model-name k31-dummy --trust-remote-code --tensor-
   --language-model-only --gpu-memory-utilization "$GPU_MEM_UTIL" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1
   --max-num-batched-tokens 4096)
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
+RUN_ENV=(-e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ALLREDUCE_USE_FLASHINFER=1 -e VLLM_USE_V2_MODEL_RUNNER=1
+  -e VLLM_USE_RUST_FRONTEND=0)
+[[ -n "$NCCL_P2P_LEVEL" ]] && RUN_ENV+=(-e NCCL_P2P_DISABLE=0 -e "NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL")
+MOUNTS=(-v "$MODEL_DIR:/model:ro")
+[[ -n "$CACHE_DIR" ]] && MOUNTS+=(-v "$CACHE_DIR:/root/.cache")
 # shellcheck disable=SC2206
 CMD=($DOCKER run -d --name "$NAME" --restart no --gpus "\"device=$GPUS\"" --ipc host -p "127.0.0.1:${PORT}:${PORT}"
-  --ulimit memlock=-1:-1 --ulimit stack=67108864 -v "$MODEL_DIR:/model:ro"
-  -e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ALLREDUCE_USE_FLASHINFER=1 -e VLLM_USE_V2_MODEL_RUNNER=1
-  -e VLLM_USE_RUST_FRONTEND=0 $EXTRA_DOCKER_ARGS "$IMAGE" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
+  --ulimit memlock=-1:-1 --ulimit stack=67108864 "${MOUNTS[@]}" "${RUN_ENV[@]}"
+  $EXTRA_DOCKER_ARGS "$IMAGE" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
 log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s"
 echo "+ ${CMD[*]}" | tee "$OUT/docker-run.txt"
 
@@ -75,6 +90,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+[[ -z "$CACHE_DIR" ]] || mkdir -p "$CACHE_DIR"
 "${CMD[@]}" > "$OUT/container-id.txt"
 if [[ -n "$POWER_GUARD_W" ]]; then
   (
@@ -110,7 +126,7 @@ if [[ $up != 1 ]]; then
   (( $(left) > 0 )) && exit 3 || exit 5
 fi
 log "serving after $(( $(date +%s) - T0 ))s"
-$DOCKER logs "$NAME" 2>&1 | grep -iE "moe|b12x|expert|backend|attention|kda|dsa|capability|GPU KV cache|Maximum concurrency" | cut -c1-260 | tail -n 60 > "$OUT/boot-facts.txt" || true
+$DOCKER logs "$NAME" 2>&1 | grep -iE "moe|b12x|expert|backend|attention|kda|dsa|capability|GPU KV cache|Maximum concurrency|Model loading took|is disabled because|nccl|all-?reduce" | cut -c1-260 | tail -n 80 > "$OUT/boot-facts.txt" || true
 nvidia-smi --query-gpu=index,memory.used,power.draw --format=csv,noheader -i "$GPUS" > "$OUT/gpu-after-boot.txt"
 (( $(left) > 60 )) || { log "no time left for the decode probe"; exit 5; }
 BENCH_MODEL=k31-dummy timeout "$(left)" python3 "$REPO/tools/bench_tok.py" "$PORT" "$BENCH_RUNS" "$BENCH_TOKENS" 2>&1 | tee "$OUT/bench_tok.txt"
