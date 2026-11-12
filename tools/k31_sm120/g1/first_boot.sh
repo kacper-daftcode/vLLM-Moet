@@ -10,10 +10,15 @@
 # finite (random codes under a fixed scale byte). What only the run can tell: the kernels' compile times, the CUDA
 # graphs, the memory budget (the log's "Model loading took" line gives the weights per rank).
 #
+# SITU_FIX=1 (the default, with the b12x backend): b12x's dispatcher cannot build its fused dynamic kernel for SiTU
+# on MXFP4 weights - the kernel this model's experts run on - in the FlashInfer of the image; the checkout is mounted
+# and ../b12x_compact_situ/patch_flashinfer_b12x_situ_dynamic.py is applied at container start (see its header).
+# SITU_FIX=0 starts the image as it is.
+#
 #   MODEL_DIR=<make_dummy_model.py's directory> OUT=<directory for logs> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=] [EXTRA_ARGS=...]
-#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [DOCKER=docker] [DRY=1]
+#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [DOCKER=docker] [DRY=1]
 #   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]] tools/k31_sm120/g1/first_boot.sh
 #
 # NCCL_P2P_LEVEL=SYS: peer-to-peer over PCIe also between cards NCCL would not pair by itself (other root complexes,
@@ -21,7 +26,7 @@
 # directory mounted at /root/.cache, so a second boot reuses the first one's compiled kernels.
 #
 # HYBRID=1 (NOT YET RUN either): the same boot with the CPU expert tier in the loop (../cpu_tier). The checkout is
-# mounted, the hybrid's patcher runs at container start (the SiTU patch, the runtime, its host libraries and extension:
+# mounted, the hybrid's patcher runs at container start (both SiTU patches, the runtime, its host libraries and extension:
 # about a minute and a half) and the server starts with RESIDENT of the dummy model's experts per layer on the cards
 # plus SPARE empty slots; the other experts are computed on the CPU from records dumped from the loaded weights (the
 # runtime's dummy mode) and promoted on their second miss. TABLES (required) = the op tests' tables directory
@@ -57,6 +62,7 @@ EXTRA_ARGS=${EXTRA_ARGS:-}
 EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
 NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
 CACHE_DIR=${CACHE_DIR:-}
+SITU_FIX=${SITU_FIX:-1}
 HYBRID=${HYBRID:-0}
 TABLES=${TABLES:-}
 RESIDENT=${RESIDENT:-20}
@@ -83,8 +89,9 @@ RUN_ENV=(-e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ALLREDUCE_USE_FLASHINFER=1 
 [[ -n "$NCCL_P2P_LEVEL" ]] && RUN_ENV+=(-e NCCL_P2P_DISABLE=0 -e "NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL")
 MOUNTS=(-v "$MODEL_DIR:/model:ro")
 [[ -n "$CACHE_DIR" ]] && MOUNTS+=(-v "$CACHE_DIR:/root/.cache")
-ENTRY=()   # docker options that replace the image's entry point (HYBRID)
+ENTRY=()   # docker options that replace the image's entry point (HYBRID, SITU_FIX)
 START=()   # what the replaced entry point runs before the serve arguments
+PATCHED="the image as it is"
 if [[ "$HYBRID" == 1 ]]; then
   for f in k31_situ_gate.f32 k31_situ_up.f32 b12x_ue8m0_inv.f32 b12x_layout_w13.npy; do
     [[ -f "$TABLES/$f" ]] || { echo "HYBRID=1 needs TABLES=<the op tests' tables directory>: no $f in '$TABLES'" >&2; exit 2; }
@@ -97,12 +104,18 @@ if [[ "$HYBRID" == 1 ]]; then
   # CAP_SYS_NICE: the tier binds its records' memory to the rank's NUMA node
   ENTRY=(--cap-add SYS_NICE --entrypoint bash)
   START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec vllm serve \"\$@\"" k31-hybrid)
+  PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer"
+elif [[ "$SITU_FIX" == 1 && "$MOE_BACKEND" == b12x ]]; then
+  MOUNTS+=(-v "$REPO:/repo:ro")
+  ENTRY=(--entrypoint bash)
+  START=(-c "python3 -B /repo/tools/k31_sm120/b12x_compact_situ/patch_flashinfer_b12x_situ_dynamic.py && exec vllm serve \"\$@\"" k31-boot)
+  PATCHED="b12x's dynamic SiTU kernel patched"
 fi
 # shellcheck disable=SC2206
 CMD=($DOCKER run -d --name "$NAME" --restart no --gpus "\"device=$GPUS\"" --ipc host -p "127.0.0.1:${PORT}:${PORT}"
   --ulimit memlock=-1:-1 --ulimit stack=67108864 "${MOUNTS[@]}" "${RUN_ENV[@]}"
   $EXTRA_DOCKER_ARGS "${ENTRY[@]}" "$IMAGE" "${START[@]}" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
-log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s$([[ "$HYBRID" == 1 ]] && echo ", hybrid: $RESIDENT resident + $SPARE spare slots per layer")"
+log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s, $PATCHED"
 echo "+ ${CMD[*]}" | tee "$OUT/docker-run.txt"
 
 missing=0

@@ -9,8 +9,10 @@ NOT YET RUN IN A SERVING IMAGE: `--check` verifies the anchors against the image
 files are valid Python (it passes on vLLM f5d93296 with FlashInfer 0.7.3), and the install step has run in an image
 of the same family on copies of those files; the patched server has not been started.
 
-1. Applies ../b12x_compact_situ/patch_flashinfer_b12x_compact_situ.py (SiTU in b12x's compact W4A8 micro path - the
-   only change to FlashInfer; the tier's publish and inject kernels run around the launcher, not inside it).
+1. Applies the two FlashInfer patches of ../b12x_compact_situ: patch_flashinfer_b12x_compact_situ.py (SiTU in b12x's
+   compact W4A8 micro path; the tier's publish and inject kernels run around the launcher, not inside it) and
+   patch_flashinfer_b12x_situ_dynamic.py (the dynamic SiTU kernel's constructor: b12x's own path, which the calls
+   above 8 tokens take, cannot be built without it).
 2. Installs the runtime: <install-dir>/cpu_tier (vllm_moet_k31_cpu_tier.py, cpu_tier.py, cpu_tier_gpu.py,
    slot_policy.py, placement_manager.py, the extension's sources) and <install-dir>/cpu_moe (the kernel's sources and
    Python), builds libcpu_tier_k31_tp{8,4}.so with this machine's compiler and, unless --no-ext, the torch extension
@@ -213,8 +215,9 @@ def main() -> int:
         spec = importlib.util.find_spec("vllm")
         args.site = str(Path(spec.origin).resolve().parent.parent) if spec is not None and spec.origin else str(SITE)
     site = Path(args.site)
-    situ = [sys.executable, str(HERE.parent / "b12x_compact_situ" / "patch_flashinfer_b12x_compact_situ.py"), "--site", str(site)]
-    subprocess.run(situ + (["--check"] if args.check else []), check=True)
+    for patch in ("patch_flashinfer_b12x_compact_situ.py", "patch_flashinfer_b12x_situ_dynamic.py"):
+        situ = [sys.executable, str(HERE.parent / "b12x_compact_situ" / patch), "--site", str(site)]
+        subprocess.run(situ + (["--check"] if args.check else []), check=True)
     patched = {}
     for rel, pairs in TARGETS.items():
         path = site / rel
