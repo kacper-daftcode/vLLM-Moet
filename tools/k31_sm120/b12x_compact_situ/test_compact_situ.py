@@ -5,7 +5,7 @@ the CPU expert kernel is compared with.
 NOT YET RUN: written against the sources of FlashInfer 0.7.3 and vLLM's b12x backend; first run = first debugging.
 
     python3 test_compact_situ.py --out <dir> [--experts 32] [--tokens 1,8] [--tp 8] [--fast-math 1] [--seed 7]
-        [--device 0] [--skip-dynamic]
+        [--device 0] [--skip-dynamic] [--unrouted-tokens 24,128]
 
 Runs in the serving image with the patch applied (a few seconds of one GPU per token count, plus kernel compiles):
 
@@ -21,6 +21,10 @@ Runs in the serving image with the patch applied (a few seconds of one GPU per t
      patterns, and b12x's 256-entry MXFP8 output-scale table: <out>/tables/.
   4. <out>/case_m<M>.npz + records.npy: the compact path's quantized tokens, projections, requantized
      intermediate and route rows per pair, in the layouts compare_compact_situ.py reads.
+  5. Last (the files above are written by then): b12x's planned path with unrouted pairs (id -1) at prefill-sized
+     calls, which the hybrid's streamed prefill relies on - runs on disjoint subsets of a call's routes, each into
+     a buffer that held other values, must add up to the run on all routes, and a run without any route must leave
+     zeros. With 32 experts, 24 tokens take the planned path's small tiles and 128 tokens its split path.
 
 Then, on any host with the CPU kernel built:  python compare_compact_situ.py --dir <out>   (bit for bit).
 """
@@ -79,25 +83,64 @@ def prepare(records: np.ndarray, tp: int, device):
     return prepared, ones
 
 
-def run_planned(prepared, x, ids, weights) -> torch.Tensor:
-    """b12x's planned path as vLLM's B12xExperts.apply runs it: for SiTU the dynamic kernel."""
-    from b12x.moe import fused_moe
+class Planned:
+    """b12x's planned path at one token count, as vLLM's B12xExperts.apply runs it: for SiTU the dynamic kernel."""
 
-    M = x.shape[0]
-    plan = fused_moe.plan(fused_moe.Caps(max_tokens=M, num_topk=TOPK, device=x.device, weight_plan=prepared.plan,
-                                         core_token_counts=(M,), route_num_experts=0, quant_mode="w4a8_mx",
-                                         apply_router_weight_on_input=False, swiglu_limit=None, swiglu_alpha=None,
-                                         swiglu_beta=None, frozen=True))
-    specs = plan.scratch_specs()
-    assert len(specs) == 1 and specs[0].dtype == torch.uint8
-    scratch = torch.empty((int(specs[0].shape[0]),), dtype=torch.uint8, device=x.device)
-    out = torch.zeros(M, K.LATENT, dtype=torch.bfloat16, device=x.device)
-    binding = fused_moe.bind(plan, scratch=scratch, a=x, experts=prepared, topk_weights=weights, topk_ids=ids, output=out,
-                             input_scales_static=True, unit_scale_contract=False)
-    fused_moe.run(binding=binding)
-    torch.cuda.synchronize()
-    print(f"    planned path: {type(plan).__name__}, implementation {getattr(plan, 'implementation', '?')!r}", flush=True)
-    return out
+    def __init__(self, prepared, M: int, device):
+        from b12x.moe import fused_moe
+
+        self.fused_moe, self.prepared, self.M = fused_moe, prepared, M
+        self.plan = fused_moe.plan(fused_moe.Caps(max_tokens=M, num_topk=TOPK, device=device, weight_plan=prepared.plan,
+                                                  core_token_counts=(M,), route_num_experts=0, quant_mode="w4a8_mx",
+                                                  apply_router_weight_on_input=False, swiglu_limit=None, swiglu_alpha=None,
+                                                  swiglu_beta=None, frozen=True))
+        specs = self.plan.scratch_specs()
+        assert len(specs) == 1 and specs[0].dtype == torch.uint8
+        self.scratch = torch.empty((int(specs[0].shape[0]),), dtype=torch.uint8, device=device)
+        print(f"    planned path at {M} tokens: {type(self.plan).__name__}, implementation "
+              f"{getattr(self.plan, 'implementation', '?')!r}", flush=True)
+
+    def run(self, x, ids, weights, fill: float = 0.0) -> torch.Tensor:
+        """The layer output; the output buffer holds `fill` before the run (the serving path reuses its buffers)."""
+        out = torch.full((self.M, K.LATENT), fill, dtype=torch.bfloat16, device=x.device)
+        binding = self.fused_moe.bind(self.plan, scratch=self.scratch, a=x, experts=self.prepared, topk_weights=weights, topk_ids=ids,
+                                      output=out, input_scales_static=True, unit_scale_contract=False)
+        self.fused_moe.run(binding=binding)
+        torch.cuda.synchronize()
+        return out
+
+
+def unrouted_check(prepared, M: int, E: int, rng: np.random.Generator, device) -> bool:
+    """The planned path with unrouted pairs (id -1) at a prefill-sized call - what the hybrid's streamed prefill relies
+    on: the run on the resident experts and the streamed rounds are planned runs on disjoint subsets of a call's
+    routes, every other route -1, into a reused buffer, and their outputs are added. Three runs on a random 60 / 30 /
+    10 % split of the routes, each into a buffer that held other values, must add up (as bf16 sums) to the run on all
+    routes - the reference's own run-to-run difference is printed next to it - and a run with every route unrouted
+    must leave zeros."""
+    a_bits = hidden_bits(M, rng)
+    ids_np = np.stack([rng.permutation(E)[:TOPK] for _ in range(M)]).astype(np.int32)
+    weights = torch.from_numpy(rng.uniform(0.02, 0.5, (M, TOPK)).astype(np.float32)).to(device)
+    x = bf16_tensor(a_bits, device)
+    ids = torch.from_numpy(ids_np).to(device)
+    P = Planned(prepared, M, device)
+    full, again = P.run(x, ids, weights), P.run(x, ids, weights)
+    part = rng.choice(3, size=(M, TOPK), p=[0.6, 0.3, 0.1])
+    total = torch.zeros_like(full)
+    for g in range(3):
+        sub = torch.from_numpy(np.where(part == g, ids_np, -1).astype(np.int32)).to(device)
+        total.add_(P.run(x, sub, weights, fill=3.0))
+    none = P.run(x, torch.full_like(ids, -1), weights, fill=3.0)
+    f, t = full.float().flatten(), total.float().flatten()
+    cos = float(torch.nn.functional.cosine_similarity(f, t, dim=0))
+    rel = float((f - t).norm() / f.norm())
+    noise = float((f - again.float().flatten()).norm() / f.norm())
+    zeros = bool((none.float() == 0).all())
+    empty_rows = int((part != 2).all(axis=1).sum())
+    ok = bool(torch.isfinite(t).all()) and cos > 0.999 and zeros
+    print(f"    {M} tokens, {M * TOPK} routes on {E} experts: three runs on a 60 / 30 / 10 % split of the routes ({empty_rows} tokens "
+          f"without a route in the smallest) add up to the run on all routes: cosine {cos:.6f}, relative difference {rel:.2e} "
+          f"(the reference run to run: {noise:.2e}); every route unrouted leaves zeros: {zeros}: {'ok' if ok else 'NOT ok'}", flush=True)
+    return ok
 
 
 class Compact:
@@ -224,6 +267,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--device", type=int, default=0)
     ap.add_argument("--skip-dynamic", action="store_true")
+    ap.add_argument("--unrouted-tokens", default="24,128", help="token counts of the unrouted-pairs check of the planned path ('' = skip)")
     args = ap.parse_args()
     device = torch.device("cuda", args.device)
     torch.cuda.set_device(device)   # b12x launches on the current device's stream
@@ -266,7 +310,7 @@ def main() -> int:
         ok &= zero_ok
         dyn_bits = np.zeros((M, K.LATENT), dtype=np.uint16)
         if not args.skip_dynamic:
-            dyn = run_planned(prepared, x, ids, weights)
+            dyn = Planned(prepared, M, device).run(x, ids, weights)
             a, b = compact_out.float().flatten(), dyn.float().flatten()
             cos = float(torch.nn.functional.cosine_similarity(a, b, dim=0))
             rel = float((a - b).norm() / b.norm())
@@ -290,6 +334,12 @@ def main() -> int:
     inv_exact = int((inv[1:] == np.ldexp(1.0, 127 - np.arange(1, 256)).astype(np.float32)).sum())
     print(f"tables: gate max relative error against fp64 {eg.max():.2e}, up {eu.max():.2e}; output-scale entries equal to "
           f"2^(127 - byte): {inv_exact} of 255, entry 0 = {inv[0]}", flush=True)
+    # last, with the dumps and tables already written: the planned path's handling of unrouted pairs
+    unrouted = [int(x) for x in args.unrouted_tokens.split(",") if x]
+    if unrouted and not args.skip_dynamic:
+        print("planned path with unrouted pairs (id -1):", flush=True)
+        for M in unrouted:
+            ok &= unrouted_check(prepared, M, E, rng, device)
     print(f"dumps in {args.out}; next: python compare_compact_situ.py --dir {args.out}")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

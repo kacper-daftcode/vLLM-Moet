@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # The op-level tests of the Kimi-K3.1-Pro hybrid's GPU side on ONE sm_120 card, in one throw-away container of the
 # serving image: the SiTU patch applied to that container's FlashInfer, then test_compact_situ.py (the compact path
-# against b12x's dynamic path, the SiTU tables, the dumps for the CPU comparison) and ../cpu_tier/test_cpu_tier.py
-# (publish / wait + inject with the host dispatcher). NOT YET RUN.
+# against b12x's dynamic path, the SiTU tables, the dumps for the CPU comparison, the planned path with unrouted
+# pairs), ../cpu_tier/b12x_layout_probe.py (the prepared weight layout and the repack kernels against b12x's
+# preparation) and ../cpu_tier/test_cpu_tier.py (publish / wait + inject with the host dispatcher). NOT YET RUN.
 #
 #   OUT=<directory for dumps and logs> [IMAGE=vllm/vllm-openai:nightly] [GPU=0] [NAME=k31-sm120-optests]
 #   [BUDGET_S=1200] [TOKENS=1,8] [CPUS=2-15] [DISPATCHER_CPU=1] [MAIN_CPU=0] [DOCKER=docker] [DRY=1]
 #   tools/k31_sm120/b12x_compact_situ/run_op_tests.sh
 #
 # Never pulls an image; refuses when the card holds more than 4 GiB; the container is removed on exit and killed
-# after BUDGET_S seconds. The checkout is mounted read-only; everything written goes to OUT. Afterwards, without a
-# GPU:  python tools/k31_sm120/b12x_compact_situ/compare_compact_situ.py --dir $OUT/compact-situ
-# Exit: the container's (0 = both tests passed), 2 = a prerequisite is missing, 124 = the budget ran out.
+# after BUDGET_S seconds. The checkout is mounted read-only; everything written goes to OUT. $OUT/compact-situ/tables
+# then holds what the hybrid's runtime reads (the SiTU tables, the layout tables). Afterwards, without a GPU:
+#   python tools/k31_sm120/b12x_compact_situ/compare_compact_situ.py --dir $OUT/compact-situ
+# Exit: 0 = every test passed; 2 = a prerequisite is missing; 20 = the SiTU patch did not apply; 64 + the sum of
+# 1 (the compact test), 2 (the layout probe), 4 (the tier test) for the tests that failed; 124 = the budget ran out.
 set -euo pipefail
 : "${OUT:?OUT (a directory for dumps and logs) is required}"
 IMAGE=${IMAGE:-vllm/vllm-openai:nightly}
@@ -28,8 +31,10 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 T=/repo/tools/k31_sm120
 INNER="set -u; rc=0
 python3 -B $T/b12x_compact_situ/patch_flashinfer_b12x_compact_situ.py || exit 20
-python3 -B $T/b12x_compact_situ/test_compact_situ.py --out /out/compact-situ --tokens $TOKENS 2>&1 | tee /out/test_compact_situ.log; [ \${PIPESTATUS[0]} = 0 ] || rc=21
-python3 -B $T/cpu_tier/test_cpu_tier.py --build-dir /out/build --cpus $CPUS --dispatcher-cpu $DISPATCHER_CPU --main-cpu $MAIN_CPU 2>&1 | tee /out/test_cpu_tier.log; [ \${PIPESTATUS[0]} = 0 ] || rc=\$(( rc + 100 ))
+python3 -B $T/b12x_compact_situ/test_compact_situ.py --out /out/compact-situ --tokens $TOKENS 2>&1 | tee /out/test_compact_situ.log; [ \${PIPESTATUS[0]} = 0 ] || rc=\$(( rc | 1 ))
+python3 -B $T/cpu_tier/b12x_layout_probe.py --out /out/compact-situ/tables 2>&1 | tee /out/b12x_layout_probe.log; [ \${PIPESTATUS[0]} = 0 ] || rc=\$(( rc | 2 ))
+python3 -B $T/cpu_tier/test_cpu_tier.py --build-dir /out/build --cpus $CPUS --dispatcher-cpu $DISPATCHER_CPU --main-cpu $MAIN_CPU 2>&1 | tee /out/test_cpu_tier.log; [ \${PIPESTATUS[0]} = 0 ] || rc=\$(( rc | 4 ))
+[ \$rc = 0 ] || rc=\$(( 64 + rc ))
 exit \$rc"
 # shellcheck disable=SC2206
 CMD=($DOCKER run --rm --name "$NAME" --gpus "\"device=$GPU\"" --ipc host -v "$REPO:/repo:ro" -v "$OUT:/out"
@@ -47,5 +52,5 @@ if [[ "$DRY" == 1 ]]; then echo "DRY=1: nothing started (prerequisites $([[ $mis
 trap '$DOCKER rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 rc=0
 timeout --signal=TERM --kill-after=20 "$BUDGET_S" "${CMD[@]}" || rc=$?
-echo "container exit $rc (0 both tests passed; 20 the patch did not apply; 21 / 100 / 121 the compact test / the tier test / both failed; 124 budget)"
+echo "container exit $rc (0 every test passed; 20 the patch did not apply; 64 + 1 the compact test + 2 the layout probe + 4 the tier test; 124 budget)"
 exit "$rc"
