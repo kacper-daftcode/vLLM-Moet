@@ -852,11 +852,13 @@ int cpu_tier_uses(void* tier, int64_t* cursor, int32_t* out, int cap) {
 // <dir>/rank<rank>/layer<LL>.bin (build_store.py's files; LL = file_layer[layer], or the layer index when file_layer
 // is null) into arena slot k (dense, in (layer, expert) order) and write slot_of[layer * n_experts + expert] = k (-1
 // for the rest). `nthreads` readers with pread (the arena is the caller's: pinned or not); with n_cpus > 0 the
-// readers run on those CPUs, so that an arena faulted in by the reads lands on their NUMA node. Returns the number of
-// records loaded, or a negative errno-ish code.
+// readers run on those CPUs, so that an arena faulted in by the reads lands on their NUMA node. direct != 0 reads
+// with O_DIRECT (the arena 512-B aligned): no second copy of the store in the page cache while the arena fills, which
+// a store close to the host's memory needs. Returns the number of records loaded, or a negative errno-ish code.
 int64_t cpu_tier_store_load(const char* dir, int rank, int n_layers, int n_experts, const uint8_t* mask, uint8_t* arena,
                             int64_t arena_bytes, int32_t* slot_of, int nthreads, const int32_t* file_layer,
-                            int n_cpus, const int* cpu_ids) {
+                            int n_cpus, const int* cpu_ids, int direct) {
+    if (direct && ((uintptr_t)arena & 511)) return -3;
     std::vector<std::pair<int, int>> jobs;
     for (int l = 0; l < n_layers; ++l)
         for (int e = 0; e < n_experts; ++e) {
@@ -885,7 +887,7 @@ int64_t cpu_tier_store_load(const char* dir, int rank, int n_layers, int n_exper
                     if (fd >= 0) close(fd);
                     char path[1024];
                     snprintf(path, sizeof(path), "%s/rank%d/layer%02d.bin", dir, rank, file_layer ? file_layer[l] : l);
-                    fd = open(path, O_RDONLY);
+                    fd = open(path, direct ? (O_RDONLY | O_DIRECT) : O_RDONLY);
                     fd_layer = l;
                     if (fd < 0) { failed.fetch_add(1); continue; }
                 }

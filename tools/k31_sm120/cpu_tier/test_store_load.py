@@ -1,7 +1,7 @@
 """The expert store loader of the Kimi-K3.1-Pro hybrid: one rank's records into a host arena, timing and checks. No GPU.
 
     python test_store_load.py --store <store dir> [--rank 0] [--layers 1] [--tp 8] [--ccds-per-rank 2] [--threads 16]
-        [--resident-json <placement file>] [--experts 896]
+        [--resident-json <placement file>] [--experts 896] [--direct]
 
 Loads every expert of the given model layers ("1", "1-92", "1,5,9"), or only the experts a placement file does not
 keep on the GPU, into an anonymous arena through the library's pread loader, with the readers on the rank's CPUs
@@ -43,6 +43,7 @@ def main() -> int:
     ap.add_argument("--ccds-per-rank", type=int, default=2)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--resident-json", default="", help='{"layers": [{"layer": L, "resident": [ids]}]}: load only the other experts')
+    ap.add_argument("--direct", action="store_true", help="read the store files with O_DIRECT (no page cache copy)")
     args = ap.parse_args()
     from cpu_tier import Arena, ExpertStore, host_lib, rank_cpus
 
@@ -62,11 +63,12 @@ def main() -> int:
     os.sched_setaffinity(0, {cpus["main_cpu"]})
     t0 = time.perf_counter()
     store = ExpertStore(args.store, args.rank, layers, n_experts=args.experts, mask=mask, nthreads=args.threads, lib=H,
-                        cpus=cpus["pool"], numa_node=node)
+                        cpus=cpus["pool"], numa_node=node, direct=args.direct)
     t_all = time.perf_counter() - t0
     gb = store.nbytes / 1e9
+    how = "O_DIRECT" if args.direct else "through the page cache"
     print(f"rank {args.rank} (TP{args.tp}): {store.n_records} records of {len(layers)} layers = {gb:.2f} GB; load {store.load_seconds:.2f} s "
-          f"({gb / max(store.load_seconds, 1e-9):.1f} GB/s read, {args.threads} readers on CPUs {cpus['pool'][0]}-{cpus['pool'][-1]}), "
+          f"({gb / max(store.load_seconds, 1e-9):.1f} GB/s read {how}, {args.threads} readers on CPUs {cpus['pool'][0]}-{cpus['pool'][-1]}), "
           f"alloc + load {t_all:.2f} s", flush=True)
     rng = np.random.default_rng(0)
     bad = 0

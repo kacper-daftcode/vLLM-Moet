@@ -61,7 +61,7 @@ class HostLib:
             "cpu_tier_kpis": (i32, [vp, p64, i32]),
             "cpu_tier_misses": (i32, [vp, p64, p32, i32]),
             "cpu_tier_uses": (i32, [vp, p64, p32, i32]),
-            "cpu_tier_store_load": (i64, [ctypes.c_char_p, i32, i32, i32, vp, vp, i64, vp, i32, vp, i32, vp]),
+            "cpu_tier_store_load": (i64, [ctypes.c_char_p, i32, i32, i32, vp, vp, i64, vp, i32, vp, i32, vp, i32]),
             "cpu_tier_request_bytes": (i64, []),
             "cpu_tier_ack_bytes": (i64, []),
             "cpu_tier_staging_bytes": (i64, []),
@@ -187,11 +187,13 @@ class ExpertStore:
     streaming reads them into its own arena (prefill_sets x prefill_slots records). attach() wires it all.
 
     `cpus`: the loader's reader threads run there, so the arena is faulted in on their NUMA node; `numa_node` also
-    binds the arena to that node (needs CAP_SYS_NICE in a container; `arena.bound` tells)."""
+    binds the arena to that node (needs CAP_SYS_NICE in a container; `arena.bound` tells). `direct`: the loader
+    reads with O_DIRECT, so the page cache does not hold a second copy of the store while the arena fills."""
 
     def __init__(self, store_dir: str, rank: int, layers, n_experts: int = K.E_PER_LAYER, mask=None, nthreads: int = 16,
                  lib: HostLib | None = None, dram_records: int = 0, spare_slots: int = 10, warm_order=None,
-                 prefill_sets: int = 0, prefill_slots: int = 0, tail_qd: int = 8, cpus=None, numa_node: int | None = None):
+                 prefill_sets: int = 0, prefill_slots: int = 0, tail_qd: int = 8, cpus=None, numa_node: int | None = None,
+                 direct: bool = False):
         self.L = lib or host_lib()
         self.dir, self.rank, self.n_experts = store_dir, rank, n_experts
         self.layers = [int(x) for x in layers]
@@ -237,7 +239,8 @@ class ExpertStore:
             cp = None if cpus is None else np.ascontiguousarray(list(cpus), dtype=np.int32)
             rc = self.L.lib.cpu_tier_store_load(store_dir.encode(), rank, n_layers, n_experts, m.ctypes.data, self.base,
                                                 self.nbytes, self.slot_of.ctypes.data, nthreads, fl.ctypes.data,
-                                                0 if cp is None else len(cp), None if cp is None else cp.ctypes.data)
+                                                0 if cp is None else len(cp), None if cp is None else cp.ctypes.data,
+                                                1 if direct else 0)
             if rc != self.n_records:
                 raise RuntimeError(f"store load failed: rc={rc} (dir {store_dir}, rank {rank}, {self.n_records} records)")
         self.load_seconds = time.perf_counter() - t0
