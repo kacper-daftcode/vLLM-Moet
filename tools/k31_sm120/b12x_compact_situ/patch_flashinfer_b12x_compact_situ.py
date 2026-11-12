@@ -22,7 +22,7 @@ kernels still have to be compiled and compared with b12x's dynamic SiTU path on 
 
     python3 patch_flashinfer_b12x_compact_situ.py [--site DIR] [--check] [--out-dir DIR]
 
-`--site`: the directory that holds the `flashinfer` package (default: the serving image's dist-packages).
+`--site`: the directory that holds the `flashinfer` package (default: where this interpreter imports it from).
 `--out-dir`: write the patched files there instead of in place (for inspection).
 """
 from __future__ import annotations
@@ -192,10 +192,15 @@ def patch_text(src: str, pairs: list[tuple[str, str]], name: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--site", type=Path, default=SITE)
+    ap.add_argument("--site", type=Path, default=None)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--out-dir", type=Path, default=None)
     args = ap.parse_args()
+    if args.site is None:   # where this interpreter finds flashinfer, else the serving image's dist-packages
+        import importlib.util
+
+        spec = importlib.util.find_spec("flashinfer")
+        args.site = Path(spec.origin).resolve().parent.parent if spec is not None and spec.origin else SITE
     patched = {}
     for name, pairs in TARGETS.items():
         path = args.site / KERNELS / name
