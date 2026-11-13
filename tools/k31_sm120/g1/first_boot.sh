@@ -2,8 +2,9 @@
 # The first boot of Kimi-K3.1-Pro on sm_120 cards: vLLM with the b12x MoE backend, dummy weights and a reduced expert
 # count (make_dummy_model.py), so the whole model sits on the cards. Answers two questions: does the model start on
 # this GPU family at all, and what is the decode step with every routed expert on the GPU (tools/bench_tok.py: greedy,
-# one stream). NOT YET RUN: the serve arguments are the B300 launcher's (docker/b300/run-k3.sh) minus what is specific
-# to that box. Read against vLLM's sources for this GPU family: every flag below exists there; fp8 KV becomes the
+# one stream). NOT YET RUN ON A GPU (the script's own flow has run with a stand-in server, see REHEARSAL): the serve
+# arguments are the B300 launcher's (docker/b300/run-k3.sh) minus what is specific to that box.
+# Read against vLLM's sources for this GPU family: every flag below exists there; fp8 KV becomes the
 # packed fp8_ds_mla layout that the sm_120 sparse-MLA backend (FLASHINFER_MLA_SPARSE_SM120) requires; the KDA layers
 # take the native fused decode and FlashKDA prefill, both built for this family; the SM100-only paths (latent-MoE tail
 # fusion, GEMM-AR, the low-latency GEMMs, the native AttnRes kernel) switch themselves off; dummy MXFP4 experts are
@@ -15,10 +16,10 @@
 # and ../b12x_compact_situ/patch_flashinfer_b12x_situ_dynamic.py is applied at container start (see its header).
 # SITU_FIX=0 starts the image as it is.
 #
-#   MODEL_DIR=<make_dummy_model.py's directory> OUT=<directory for logs> [IMAGE=vllm/vllm-openai:nightly]
+#   MODEL_DIR=<make_dummy_model.py's directory> OUT=<a fresh directory for logs> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=] [EXTRA_ARGS=...]
-#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [DOCKER=docker] [DRY=1]
+#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
 #   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]] tools/k31_sm120/g1/first_boot.sh
 #
 # NCCL_P2P_LEVEL=SYS: peer-to-peer over PCIe also between cards NCCL would not pair by itself (other root complexes,
@@ -29,18 +30,26 @@
 # mounted, the hybrid's patcher runs at container start (both SiTU patches, the runtime, its host libraries and extension:
 # about a minute and a half) and the server starts with RESIDENT of the dummy model's experts per layer on the cards
 # plus SPARE empty slots; the other experts are computed on the CPU from records dumped from the loaded weights (the
-# runtime's dummy mode) and promoted on their second miss. TABLES (required) = the op tests' tables directory
-# (../b12x_compact_situ/run_op_tests.sh: the SiTU tables and the weight layout). CUDA graphs are captured for at
-# most 8 tokens, as the hybrid requires; TP rank r takes cores 16 r .. 16 r + 15 (two CCDs: main thread, dispatcher,
-# 14 pool threads), which should be idle. The tier's lines of the server log go to $OUT/tier-facts.txt (pair hit
-# rate, CPU time per step, promotions). The identity check inside one boot, slow:
+# runtime's dummy mode) and promoted on their second miss. TABLES (required) = a directory with the weight layout
+# tables (b12x_layout_*.npy: the op tests' tables directory, ../b12x_compact_situ/run_op_tests.sh, or the formula
+# tables of ../cpu_tier/b12x_layout.py) and, from the op tests, the SiTU tables of a GPU. Without the SiTU tables
+# the tier computes the activation from its fp64 model: the hybrid runs, but its CPU rows are not the GPU's bits.
+# CUDA graphs are captured for at most 8 tokens, as the hybrid requires; TP rank r takes cores 16 r .. 16 r + 15
+# (two CCDs: main thread, dispatcher, 14 pool threads), which should be idle. The tier's lines of the server log go
+# to $OUT/tier-facts.txt (pair hit rate, CPU time per step, promotions). The identity check inside one boot, slow:
 #   EXTRA_ARGS=--enforce-eager EXTRA_DOCKER_ARGS="-e VLLM_MOET_K31_CPU_TIER_DEBUG_COMPACT=1"
 # (every compact call recomputed with all its routed experts on the card and compared bit for bit; SCRATCH >= 16).
 #
+# REHEARSAL=<directory with an executable `vllm`> (rehearsal/ next to this script holds a stand-in): the script's
+# own flow without a GPU. The container gets the runc runtime instead of the cards and its entry point runs that
+# `vllm` in the server's place, after the same patchers; the busy-card check is skipped. Nothing it prints is a
+# measurement.
+#
 # The script starts one container (NAME), never pulls an image, and stops and removes only that container - on
 # success, on failure, on a signal and when BUDGET_S seconds have passed. It refuses to start when a selected GPU
-# holds more than 4 GiB. POWER_GUARD_W=<watts>: a sampler that stops the container when one selected GPU reads above
-# that value twice in a row (1 s apart). DRY=1 prints the docker command and checks the prerequisites only.
+# holds more than 4 GiB or OUT holds an earlier run. POWER_GUARD_W=<watts>: a sampler that stops the container when
+# one selected GPU reads above that value twice in a row (1 s apart). DRY=1 prints the docker command and checks
+# the prerequisites only.
 # Exit: 0 served and measured; 2 a prerequisite is missing; 3 the server did not come up; 4 the power guard fired;
 # 5 the time budget ran out.
 set -euo pipefail
@@ -63,6 +72,7 @@ EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
 NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
 CACHE_DIR=${CACHE_DIR:-}
 SITU_FIX=${SITU_FIX:-1}
+REHEARSAL=${REHEARSAL:-}
 HYBRID=${HYBRID:-0}
 TABLES=${TABLES:-}
 RESIDENT=${RESIDENT:-20}
@@ -92,9 +102,23 @@ MOUNTS=(-v "$MODEL_DIR:/model:ro")
 ENTRY=()   # docker options that replace the image's entry point (HYBRID, SITU_FIX)
 START=()   # what the replaced entry point runs before the serve arguments
 PATCHED="the image as it is"
+SERVE=vllm
+DEVICES=(--gpus "\"device=$GPUS\"")
+if [[ -n "$REHEARSAL" ]]; then
+  [[ -x "$REHEARSAL/vllm" ]] || { echo "REHEARSAL=$REHEARSAL holds no executable vllm" >&2; exit 2; }
+  MOUNTS+=(-v "$REHEARSAL:/rehearsal:ro")
+  SERVE=/rehearsal/vllm
+  DEVICES=(--runtime runc)
+  ENTRY=(--entrypoint bash)
+  START=(-c "exec $SERVE serve \"\$@\"" k31-boot)
+fi
 if [[ "$HYBRID" == 1 ]]; then
-  for f in k31_situ_gate.f32 k31_situ_up.f32 b12x_ue8m0_inv.f32 b12x_layout_w13.npy; do
-    [[ -f "$TABLES/$f" ]] || { echo "HYBRID=1 needs TABLES=<the op tests' tables directory>: no $f in '$TABLES'" >&2; exit 2; }
+  for f in b12x_layout_w13.npy b12x_layout_w13s.npy b12x_layout_w2.npy b12x_layout_w2s.npy; do
+    [[ -f "$TABLES/$f" ]] || { echo "HYBRID=1 needs TABLES=<a directory with the layout tables>: no $f in '$TABLES'" >&2; exit 2; }
+  done
+  SITU_TABLES="the SiTU tables of a GPU"
+  for f in k31_situ_gate.f32 k31_situ_up.f32 b12x_ue8m0_inv.f32; do
+    [[ -f "$TABLES/$f" ]] || SITU_TABLES="NO SiTU tables (the tier's fp64 model: not the GPU's bits)"
   done
   ARGS+=(--max-cudagraph-capture-size 8)
   MOUNTS+=(-v "$REPO:/repo:ro" -v "$TABLES:/tables:ro")
@@ -103,16 +127,17 @@ if [[ "$HYBRID" == 1 ]]; then
     -e VLLM_MOET_K31_CPU_TIER_DUMMY_WEIGHTS=1 -e VLLM_MOET_K31_CPU_TIER_LOG=1)
   # CAP_SYS_NICE: the tier binds its records' memory to the rank's NUMA node
   ENTRY=(--cap-add SYS_NICE --entrypoint bash)
-  START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec vllm serve \"\$@\"" k31-hybrid)
-  PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer"
+  START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec $SERVE serve \"\$@\"" k31-hybrid)
+  PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer, $SITU_TABLES"
 elif [[ "$SITU_FIX" == 1 && "$MOE_BACKEND" == b12x ]]; then
   MOUNTS+=(-v "$REPO:/repo:ro")
   ENTRY=(--entrypoint bash)
-  START=(-c "python3 -B /repo/tools/k31_sm120/b12x_compact_situ/patch_flashinfer_b12x_situ_dynamic.py && exec vllm serve \"\$@\"" k31-boot)
+  START=(-c "python3 -B /repo/tools/k31_sm120/b12x_compact_situ/patch_flashinfer_b12x_situ_dynamic.py && exec $SERVE serve \"\$@\"" k31-boot)
   PATCHED="b12x's dynamic SiTU kernel patched"
 fi
+[[ -z "$REHEARSAL" ]] || PATCHED="$PATCHED; REHEARSAL: no GPU, $SERVE in the server's place"
 # shellcheck disable=SC2206
-CMD=($DOCKER run -d --name "$NAME" --restart no --gpus "\"device=$GPUS\"" --ipc host -p "127.0.0.1:${PORT}:${PORT}"
+CMD=($DOCKER run -d --name "$NAME" --restart no "${DEVICES[@]}" --ipc host -p "127.0.0.1:${PORT}:${PORT}"
   --ulimit memlock=-1:-1 --ulimit stack=67108864 "${MOUNTS[@]}" "${RUN_ENV[@]}"
   $EXTRA_DOCKER_ARGS "${ENTRY[@]}" "$IMAGE" "${START[@]}" "${ARGS[@]}" $EXTRA_ARGS --host 0.0.0.0 --port "$PORT")
 log "TP$TP on GPUs $GPUS, image $IMAGE, model $MODEL_DIR, MoE backend ${MOE_BACKEND:-auto}, budget ${BUDGET_S}s, $PATCHED"
@@ -121,10 +146,12 @@ echo "+ ${CMD[*]}" | tee "$OUT/docker-run.txt"
 missing=0
 $DOCKER image inspect "$IMAGE" >/dev/null 2>&1 || { log "PREREQUISITE: image $IMAGE is not on this host (this script does not pull)"; missing=1; }
 busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -i "$GPUS" | awk -F', ' '$2 > 4096 {printf "%s(%s MiB) ", $1, $2}')
-[[ -z "$busy" ]] || { log "PREREQUISITE: selected GPUs in use: $busy"; missing=1; }
+[[ -z "$busy" || -n "$REHEARSAL" ]] || { log "PREREQUISITE: selected GPUs in use: $busy"; missing=1; }
 if $DOCKER ps -a --format '{{.Names}}' | grep -qx "$NAME"; then log "PREREQUISITE: a container named $NAME exists"; missing=1; fi
+[[ ! -e "$OUT/started" ]] || { log "PREREQUISITE: $OUT holds an earlier run (give a fresh directory)"; missing=1; }
 if [[ "$DRY" == 1 ]]; then log "DRY=1: nothing started (prerequisites $([[ $missing == 0 ]] && echo met || echo MISSING))"; exit $(( missing * 2 )); fi
 [[ $missing == 0 ]] || exit 2
+date -u +%FT%TZ > "$OUT/started"
 
 GUARD_PID=""
 cleanup() {
