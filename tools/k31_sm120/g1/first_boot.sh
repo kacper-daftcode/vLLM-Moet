@@ -205,7 +205,7 @@ nvidia-smi --query-gpu=index,memory.used,power.draw --format=csv,noheader -i "$G
 (( $(left) > 60 )) || { log "no time left for the decode probe"; exit 5; }
 BENCH_MODEL=k31-dummy timeout "$(left)" python3 "$REPO/tools/bench_tok.py" "$PORT" "$BENCH_RUNS" "$BENCH_TOKENS" 2>&1 | tee "$OUT/bench_tok.txt"
 if [[ "$HYBRID" == 1 ]]; then
-  $DOCKER logs "$NAME" 2>&1 | grep -F "[moet-k31-cpu-tier]" | cut -c1-900 > "$OUT/tier-facts.txt" || true
+  $DOCKER logs "$NAME" 2>&1 | grep -F "[moet-k31-cpu-tier]" | cut -c1-2400 > "$OUT/tier-facts.txt" || true
   log "the tier's log lines: $OUT/tier-facts.txt ($(grep -c "pair hit rate" "$OUT/tier-facts.txt" || true) KPI lines)"
 fi
 [[ -s "$OUT/power-guard.txt" ]] && { log "the power guard fired"; exit 4; }

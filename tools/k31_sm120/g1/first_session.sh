@@ -12,15 +12,22 @@
 #            those left no layout tables, the formula tables (../cpu_tier/b12x_layout.py, made in a container
 #            without a GPU) with whatever SiTU tables the op tests did write. Without SiTU tables the tier's
 #            activation is its fp64 model, and the step says so
+#   extras   with what card time is left, what the steps above call for:
+#              identity     after a hybrid boot that served, with the op tests' SiTU tables: the hybrid boot in eager
+#                           mode with the tier's own check - every compact call against the same call with all its
+#                           routed experts on the card, bit for bit - over a short generation
+#              hybrideager  after a hybrid boot that failed: the same boot without CUDA graphs
+#              bootauto     after a boot that failed: the boot with vLLM's own choice of MoE backend - whether the
+#                           rest of the model starts on these cards
 #   compare  no GPU, after the cards are free again: ../b12x_compact_situ/compare_compact_situ.py, the CPU kernel
 #            against the op tests' dumps bit for bit (against the fp64 model's tables when the probe left none)
 #
 #   OUT=<a fresh directory> MODEL_DIR=<make_dummy_model.py's directory> [IMAGE=vllm/vllm-openai:nightly]
-#   [GPUS=0,1,2,3,4,5,6,7] [TOTAL_BUDGET_S=4200] [STEPS=optests,boot,hybrid,compare] [OPTESTS_BUDGET_S=1200]
+#   [GPUS=0,1,2,3,4,5,6,7] [TOTAL_BUDGET_S=4200] [STEPS=optests,boot,hybrid,extras,compare] [OPTESTS_BUDGET_S=1200]
 #   [BOOT_BUDGET_S=1500] [HYBRID_BUDGET_S=1500] [MIN_STEP_S=300] [POWER_GUARD_W=] [TIER_ARCH=znver4]
 #   [DOCKER=docker] [DRY=1] [REHEARSAL=<dir>] tools/k31_sm120/g1/first_session.sh
 #
-# TOTAL_BUDGET_S bounds the time the cards are in use (the first three steps with their clean-up): a step gets what
+# TOTAL_BUDGET_S bounds the time the cards are in use (every step but compare, with its clean-up): a step gets what
 # is left, at most its own budget, and is skipped when less than MIN_STEP_S seconds are left. The number of GPUS is
 # the tensor-parallel size (8 or 4: the rank slices the kit is built for). The two boots share a kernel cache
 # (OUT/cache). INT or TERM stops the running step (its container is removed) and ends the session.
@@ -38,7 +45,7 @@ set -euo pipefail
 IMAGE=${IMAGE:-vllm/vllm-openai:nightly}
 GPUS=${GPUS:-0,1,2,3,4,5,6,7}
 TOTAL_BUDGET_S=${TOTAL_BUDGET_S:-4200}
-STEPS=${STEPS:-optests,boot,hybrid,compare}
+STEPS=${STEPS:-optests,boot,hybrid,extras,compare}
 OPTESTS_BUDGET_S=${OPTESTS_BUDGET_S:-1200}
 BOOT_BUDGET_S=${BOOT_BUDGET_S:-1500}
 HYBRID_BUDGET_S=${HYBRID_BUDGET_S:-1500}
@@ -167,6 +174,24 @@ if want hybrid; then
     run_step hybrid "$HYBRID_BUDGET_S" 1 "${BOOT[@]}" HYBRID=1 "TABLES=$TABLES" "OUT=$OUT/hybrid" "$HERE/first_boot.sh"
   fi
 fi
+if want extras; then
+  have_situ=1
+  for f in "${SITU[@]}"; do [[ -n "$TABLES" && -f "$TABLES/$f" ]] || have_situ=0; done
+  if [[ ${RC[hybrid]:-none} == 0 && $have_situ == 1 ]]; then
+    run_step identity "$HYBRID_BUDGET_S" 1 "${BOOT[@]}" HYBRID=1 "TABLES=$TABLES" "OUT=$OUT/identity" BENCH_RUNS=1 BENCH_TOKENS=96 \
+      "EXTRA_ARGS=${EXTRA_ARGS:-} --enforce-eager" \
+      "EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-} -e VLLM_MOET_K31_CPU_TIER_DEBUG_COMPACT=1 -e VLLM_MOET_K31_CPU_TIER_LOG_EVERY=25" \
+      "$HERE/first_boot.sh"
+  elif [[ ${RC[hybrid]:-none} == 0 ]]; then
+    log "identity: not run - no SiTU tables of a GPU (the tier's fp64 model cannot be bit-identical)"
+  elif [[ ${RC[hybrid]:-none} != none && ${RC[hybrid]} != skipped && -n "$TABLES" ]]; then
+    run_step hybrideager "$HYBRID_BUDGET_S" 1 "${BOOT[@]}" HYBRID=1 "TABLES=$TABLES" "OUT=$OUT/hybrideager" \
+      "EXTRA_ARGS=${EXTRA_ARGS:-} --enforce-eager" "$HERE/first_boot.sh"
+  fi
+  if [[ ${RC[boot]:-none} != none && ${RC[boot]} != 0 && ${RC[boot]} != skipped ]]; then
+    run_step bootauto "$BOOT_BUDGET_S" 1 "${BOOT[@]}" MOE_BACKEND= "OUT=$OUT/bootauto" "$HERE/first_boot.sh"
+  fi
+fi
 CARDS_S=$(( $(date +%s) - T0 ))
 log "the cards were in use for at most ${CARDS_S}s"
 if want compare; then
@@ -190,9 +215,9 @@ bad=0
   echo
   for name in "${ORDER[@]}"; do
     case ${RC[$name]} in
-      0) printf "%-8s ok (%ss)\n" "$name" "${DUR[$name]}" ;;
-      skipped) printf "%-8s SKIPPED: %s\n" "$name" "${WHY[$name]}"; bad=1 ;;
-      *) printf "%-8s FAILED, exit %s (%ss)\n" "$name" "${RC[$name]}" "${DUR[$name]}"; bad=1 ;;
+      0) printf "%-12s ok (%ss)\n" "$name" "${DUR[$name]}" ;;
+      skipped) printf "%-12s SKIPPED: %s\n" "$name" "${WHY[$name]}"; bad=1 ;;
+      *) printf "%-12s FAILED, exit %s (%ss)\n" "$name" "${RC[$name]}" "${DUR[$name]}"; bad=1 ;;
     esac
   done
   if ran optests; then
@@ -204,12 +229,36 @@ bad=0
     done
     pick "^container exit|PREREQUISITE|did not apply" "$OUT/optests.log"
   fi
-  for step in boot hybrid; do
+  for step in boot hybrid identity hybrideager bootauto; do
     ran $step || continue
-    echo; echo "== $step$([[ $step == hybrid ]] && echo " (tables: $TABLES_NOTE)")"
+    echo; echo "== $step$([[ $step == boot || $step == bootauto ]] || echo " (tables: $TABLES_NOTE)")"
     pick "TP[0-9]+ on GPUs|serving after|MEDIAN|did not come up|exited during|power guard|PREREQUISITE|no time left" "$OUT/$step.log"
     pick "Model loading took" "$OUT/$step/boot-facts.txt" | head -n 8
-    [[ $step != hybrid ]] || pick "tier started|pair hit rate" "$OUT/hybrid/tier-facts.txt" | tail -n 6
+    [[ $step == boot || $step == bootauto ]] || pick "tier started|pair hit rate|MISMATCH" "$OUT/$step/tier-facts.txt" | tail -n 6
+    if [[ $step == identity ]]; then
+      # every rank's last summary of the tier's check must report checked calls, pairs computed by the CPU among
+      # them and no mismatch; and no call may have been reported as a mismatch
+      verdict=$(awk -v want="$([[ -n "$REHEARSAL" ]] && echo 0 || echo "$TP")" '
+        /compact check: / {
+          r = "?"; if (match($0, /rank [0-9]+:/)) r = substr($0, RSTART + 5, RLENGTH - 6)
+          line = $0; sub(/.*compact check: /, "compact check: ", line); last[r] = line
+        }
+        /MISMATCH/ { mismatch++ }
+        END {
+          for (r in last) {
+            n++
+            if (last[r] ~ /^compact check: [1-9][0-9]* calls.* pairs gpu [0-9]+ cpu [1-9][0-9]*; mismatches: outputs 0, rows gpu 0 cpu 0([^0-9]|$)/) clean++
+            else odd = "rank " r ": " last[r]
+            any = last[r]
+          }
+          if (n == 0) print "NOT SHOWN: the log has no summary of the check"
+          else if (clean == n && mismatch == 0 && (want == 0 || n == want))
+            printf "bit for bit on %d rank(s), e.g. %s\n", n, any
+          else printf "NOT SHOWN: %d of %d reporting rank(s) clean (%d expected), %d call(s) flagged; %s\n", clean, n, want, mismatch, odd
+        }' "$OUT/identity/tier-facts.txt" 2>/dev/null || true)
+      echo "IDENTITY of the hybrid's compact calls with the all-on-the-card calls: ${verdict:-NOT SHOWN: no log}"
+      [[ "$verdict" == "bit for bit"* ]] || bad=1
+    fi
   done
   if ran compare; then
     echo; echo "== compare"
