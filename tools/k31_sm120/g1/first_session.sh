@@ -34,7 +34,9 @@
 #
 # The script never pulls an image, never touches a container it did not start, refuses when OUT holds an earlier
 # session, and leaves OUT/SUMMARY.txt: the steps' exit codes, the lines of their logs that carry the results, and
-# the cards' memory and this kit's containers at the end. DRY=1 runs the steps' own dry runs. REHEARSAL=<directory
+# the cards' memory and this kit's containers at the end. A boot with the CPU tier counts only if the tier's log
+# shows that it started and computed pairs: a server that came up without it is reported as such, not as a pass.
+# DRY=1 runs the steps' own dry runs. REHEARSAL=<directory
 # with a stand-in vllm> (rehearsal/): the flow without a GPU - the op tests fail where they ask for CUDA, the boots
 # run the stand-in; nothing in such a summary is a result.
 # Exit: 0 every step ran and passed; 1 a step failed or was skipped; 2 a prerequisite is missing; 130 stopped by a
@@ -234,7 +236,20 @@ bad=0
     echo; echo "== $step$([[ $step == boot || $step == bootauto ]] || echo " (tables: $TABLES_NOTE)")"
     pick "TP[0-9]+ on GPUs|serving after|MEDIAN|did not come up|exited during|power guard|PREREQUISITE|no time left" "$OUT/$step.log"
     pick "Model loading took" "$OUT/$step/boot-facts.txt" | head -n 8
-    [[ $step == boot || $step == bootauto ]] || pick "tier started|pair hit rate|MISMATCH" "$OUT/$step/tier-facts.txt" | tail -n 6
+    if [[ $step != boot && $step != bootauto ]]; then
+      pick "tier started|pair hit rate|MISMATCH" "$OUT/$step/tier-facts.txt" | tail -n 6
+      # did the hybrid run at all: the tier started, and a KPI line counts pairs computed on the CPU
+      read -r n_started n_kpi < <(awk '
+        /tier started/ { s++ }
+        /pair hit rate/ && match($0, /cpu [0-9]+\)/) { if (substr($0, RSTART + 4, RLENGTH - 5) + 0 > 0) k++ }
+        END { printf "%d %d\n", s, k }' "$OUT/$step/tier-facts.txt" 2>/dev/null || echo "0 0")
+      if (( ${n_started:-0} > 0 && ${n_kpi:-0} > 0 )); then
+        echo "CPU TIER ENGAGED: started on $n_started rank(s), $n_kpi KPI line(s) with pairs computed on the CPU"
+      else
+        echo "CPU TIER NOT ENGAGED (started on ${n_started:-0} rank(s), ${n_kpi:-0} KPI line(s) with CPU pairs): this server ran without the hybrid"
+        bad=1
+      fi
+    fi
     if [[ $step == identity ]]; then
       # every rank's last summary of the tier's check must report checked calls, pairs computed by the CPU among
       # them and no mismatch; and no call may have been reported as a mismatch

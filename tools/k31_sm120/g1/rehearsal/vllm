@@ -7,7 +7,8 @@ fixed pace). Every line it prints says that it is the stand-in; none of its numb
 Environment: REHEARSAL_BOOT_S (seconds before it listens, default 3), REHEARSAL_STEP_MS (per token, default 2),
 REHEARSAL_FAIL=boot (exit 1 before listening) | never (never listen) | b12x (exit 1 when asked for the b12x MoE
 backend without the CPU tier) | graphs (exit 1 with the CPU tier unless --enforce-eager) | identity (the tier's
-check of its compact calls reports mismatches).
+check of its compact calls reports mismatches) | noengage (serves with the CPU tier asked for, without a line of
+it).
 """
 import json
 import os
@@ -41,7 +42,7 @@ if (fail == "boot" or (fail == "b12x" and value("--moe-backend") == "b12x" and n
     sys.exit(1)
 time.sleep(float(os.environ.get("REHEARSAL_BOOT_S", "3")))
 print("[rehearsal vllm] Model loading took 0.00 GiB memory and 0.0 seconds (no model was loaded)", flush=True)
-if hybrid:
+if hybrid and fail != "noengage":
     print("[moet-k31-cpu-tier] [rehearsal vllm] tier started: nothing of the kind (a stand-in line)", flush=True)
 if fail == "never":
     print("[rehearsal vllm] REHEARSAL_FAIL=never: not listening", flush=True)
@@ -74,13 +75,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"error": "not played"}, 404)
         n = int(req.get("max_tokens", 16))
         time.sleep(n * step_ms / 1000.0)
-        if hybrid:
+        if hybrid and fail != "noengage":
             check = ""
             if checking:
                 check = (f"; compact check: {n} calls (0 skipped), pairs gpu {12 * n} cpu {4 * n}; mismatches: outputs "
                          f"{3 if fail == 'identity' else 0}, rows gpu 0 cpu 0")
-            print(f"[moet-k31-cpu-tier] [rehearsal vllm] pair hit rate 0.000 over {n} stand-in steps{check} (a stand-in line)",
-                  flush=True)
+            print(f"[moet-k31-cpu-tier] [rehearsal vllm] pair hit rate 0.750 (all {16 * n}, cpu {4 * n}) over {n} stand-in "
+                  f"steps{check} (a stand-in line)", flush=True)
         self._send({"choices": [{"text": " stand-in" * n}], "usage": {"prompt_tokens": 5, "completion_tokens": n}})
 
 
