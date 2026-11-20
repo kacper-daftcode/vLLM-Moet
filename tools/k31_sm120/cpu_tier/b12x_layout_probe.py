@@ -15,6 +15,8 @@ kernels' logic, not the GPU's code). All three steps have run that way, against 
      i) read the source index of every prepared element, two experts confirm the per-expert stride, the three random
      sets verify the result - and the measured tables are written, with a report of where they leave the formulas.
   3. Not with --no-repack: the hybrid's own repack kernels (cpu_tier_cuda.cu) with the written tables -
+     the slices as checkpoint-layout records, with -0 codes put back in half of their zero codes (a checkpoint
+     has them; the kernels must clear them as vLLM does) -
      the slices as checkpoint-layout records staged and repacked into pool slots (stage_records + repack_batch: the
      streamed prefill; promote_batch: a promotion with its slot-table entry) must equal b12x's prepared storages of
      the same slices, the other slots untouched.
@@ -139,6 +141,16 @@ def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: d
                                      logical["w13"][e, ir:].reshape(-1), logical["w13s"][e, ir:].reshape(-1),
                                      logical["w2"][e].reshape(-1), logical["w2s"][e].reshape(-1)]) for e in range(E_PROBE)])
     rec_bytes = int(recs.shape[1])   # the record: w1 | w1 scales | w3 | w3 scales | w2 | w2 scales
+    # a checkpoint's records hold -0 codes: half of the zero codes of the nibble sections become -0 (0x8)
+    rng = np.random.default_rng(2)
+    w1n, w1s, w2n = ir * (BL.HID // 2), ir * (BL.HID // 32), BL.HID * (ir // 2)
+    n_neg = 0
+    for a, b in ((0, w1n), (w1n + w1s, 2 * w1n + w1s), (2 * (w1n + w1s), 2 * (w1n + w1s) + w2n)):
+        sec = recs[:, a:b]
+        for shift in (0, 4):
+            flip = (((sec >> shift) & 0xF) == 0) & (rng.random(sec.shape) < 0.5)
+            sec[flip] |= np.uint8(0x8 << shift)
+            n_neg += int(flip.sum())
     lay = [torch.from_numpy(tab[name]).to(device) for name in BL.NAMES]
     n_slots, n_experts = 5, 16
     pool = [torch.zeros(n_slots, prepared[name].shape[1] // 4, dtype=torch.int32, device=device) for name in BL.NAMES]
@@ -160,7 +172,8 @@ def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: d
     table_ok = int(table[7]) == 4 and int((table >= 0).sum()) == 1
     ok = not any(bad.values()) and stray == 0 and table_ok
     how = "repack kernels" if device.type == "cuda" else "repack kernels, built for the host,"
-    print(f"{how} (record {rec_bytes:,} B) against b12x's preparation: bytes that differ in the three written slots "
+    print(f"{how} (record {rec_bytes:,} B, {n_neg:,} of the records' zero codes as -0) against b12x's preparation: bytes "
+          f"that differ in the three written slots "
           + ", ".join(f"{k} {v}" for k, v in bad.items()) + f"; untouched slots written: {stray}; the promotion's slot-table entry: "
           f"{'ok' if table_ok else 'WRONG'}: {'the kernels reproduce the preparation' if ok else 'MISMATCH'}", flush=True)
     return ok

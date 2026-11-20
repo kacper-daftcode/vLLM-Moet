@@ -10,6 +10,9 @@
 #   patcher-install     the hybrid's patcher for real: both FlashInfer patches, the runtime, the host libraries and
 #                       the torch extension built with the image's compilers, the vLLM patches; the patched modules
 #                       import
+#   vllm-load           ../cpu_tier/test_vllm_load_host.py: the hybrid's load-time path through vLLM's patched
+#                       methods and b12x's own weight preparation; promotions and the prefill's scratch pool
+#                       against what b12x prepares, byte for byte, both rank slices
 #   offline-compile     ../b12x_compact_situ/compile_offline.py --dynamic for both rank slices: the hybrid's kernels
 #                       and b12x's planned path compile for sm_120, the table probe computes the activation kernel's
 #                       expressions (PTX)
@@ -95,6 +98,12 @@ PY
   step layout-probe-tp4 python3 -B $TOOLS/cpu_tier/b12x_layout_probe.py --out /out/layout-tp4 --tp 4 --device cpu
   step reference python3 -B $TOOLS/b12x_compact_situ/compare_b12x_reference.py
   [[ -f /store.bin ]] && step reference-store python3 -B $TOOLS/b12x_compact_situ/compare_b12x_reference.py --store-file /store.bin --experts 32
+  for tp in 8 4; do
+    name=vllm-load$([[ $tp == 8 ]] || echo "-tp$tp")
+    step "$name" bash -c "python3 -B $TOOLS/cpu_tier/test_vllm_load_host.py --scratch /out/vllm-load --tp $tp $PINS \
+      --cpus $((CPU0 + 2))-$((CPU0 + 9)) 2>&1 | grep -v '^\[moet-k31-cpu-tier\]'; exit \${PIPESTATUS[0]}"
+    rm -rf /out/vllm-load
+  done
   step ext-on-host python3 -B $TOOLS/cpu_tier/test_cuda_host_emu.py
   step ext-on-host-tp4 python3 -B $TOOLS/cpu_tier/test_cuda_host_emu.py --tp 4
   step tier-on-host python3 -B $TOOLS/cpu_tier/test_cpu_tier.py --device cpu --layers 3 --steps 20 $PINS \

@@ -623,6 +623,9 @@ def on_process_weights(experts_impl, layer, w13: torch.Tensor, w2: torch.Tensor,
             raise RuntimeError(f"layer {cfg.name}: {w13.shape[0]} expert rows loaded, {cfg.R} slots expected (was "
                                f"Mxfp4MoEMethod.create_weights patched?)")
         _ensure_store()
+        if li >= S.store.n_layers:   # the store is sized at the first call here: vLLM constructs every layer before
+            raise RuntimeError(f"layer {cfg.name} was registered after the store was loaded for {S.store.n_layers} layers "
+                               f"(a model whose layers are not all constructed before their weights are processed?)")
         how = "from the store"
         if STORE_RESIDENTS:
             secs = _fill_residents_from_store(cfg, w13, w2, w13_scale, w2_scale)
@@ -1221,7 +1224,8 @@ _LAYOUT_NP: dict = {}
 
 def _debug_check_promotions() -> None:
     """After promotions: the touched slots' bytes against a host-side gather of the records through the same
-    permutation tables, and the slot tables against the host mirrors."""
+    permutation tables (FP4 -0 codes as +0: the repack kernel clears them, as vLLM does before b12x prepares a
+    resident expert), and the slot tables against the host mirrors."""
     import k31_mxfp4 as K
 
     S.manager.copy.synchronize()
@@ -1241,6 +1245,8 @@ def _debug_check_promotions() -> None:
             nib13 = np.stack((n13 & 0xF, n13 >> 4), axis=-1).reshape(-1)
             n2 = p["w2n"].reshape(-1)
             nib2 = np.stack((n2 & 0xF, n2 >> 4), axis=-1).reshape(-1)
+            nib13[nib13 == 8] = 0
+            nib2[nib2 == 8] = 0
             g13, g2 = nib13[_LAYOUT_NP["w13"]], nib2[_LAYOUT_NP["w2"]]
             exp = {"w13": (g13[0::2] | (g13[1::2] << 4)).astype(np.uint8), "w2": (g2[0::2] | (g2[1::2] << 4)).astype(np.uint8),
                    "w13s": np.concatenate([p["w1s"].reshape(-1), p["w3s"].reshape(-1)])[_LAYOUT_NP["w13s"]],

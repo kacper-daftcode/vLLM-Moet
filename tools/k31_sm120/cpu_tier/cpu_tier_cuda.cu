@@ -146,6 +146,9 @@ __global__ void wait_inject_kernel(const CpuTierAck* ack, const CpuTierRequest* 
 // a layout probe on the GPU). Record, with I = MOE_INTER_R and K = 3584: w1n [I][K / 2] | w1s [I][K / 32] | w3n | w3s |
 // w2n [K][I / 2] | w2s [K][I / 32] (../cpu_moe/k31_mxfp4.py).
 // The w13 input b12x saw is [w1; w3] nibbles (gate rows then up rows), its scales [w1s; w3s] bytes.
+// A record holds the checkpoint's bytes, FP4 -0 codes (0x8) included. vLLM clears the sign of every zero code
+// before b12x prepares the weights, so a resident slot never holds a -0; a repacked slot must not either - then
+// it is, byte for byte, what b12x would have prepared for that expert.
 constexpr int64_t GEO_K = CPU_TIER_HID, GEO_I = MOE_INTER_R;
 constexpr int64_t W1N_BYTES = GEO_I * (GEO_K / 2), W1S_BYTES = GEO_I * (GEO_K / 32), W2N_BYTES = GEO_K * (GEO_I / 2);
 constexpr int64_t REC_W1N = 0, REC_W1S = W1N_BYTES, REC_W3N = REC_W1S + W1S_BYTES, REC_W3S = REC_W3N + W1N_BYTES,
@@ -154,14 +157,16 @@ constexpr int64_t REC_BYTES = REC_W2S + GEO_K * (GEO_I / 32);   // 2,193,408 at 
 constexpr int64_t W13_NIB = 4 * W1N_BYTES, W13S_B = 2 * W1S_BYTES, W2_NIB = 2 * W2N_BYTES, W2S_B = GEO_K * (GEO_I / 32);
 static_assert(REC_BYTES % 512 == 0, "a record is a whole number of 512-B sectors");
 
+__device__ __forceinline__ uint8_t fp4_canonical(uint8_t code) { return code == 0x8 ? 0 : code; }   // -0 -> +0
+
 __device__ __forceinline__ uint8_t rec_nibble_w13(const uint8_t* rec, int64_t i) {  // input nibble i of [w1n; w3n]
     const int64_t byte = i >> 1;
     const uint8_t b = byte < W1N_BYTES ? rec[REC_W1N + byte] : rec[REC_W3N + byte - W1N_BYTES];
-    return (i & 1) ? (b >> 4) : (b & 0xF);
+    return fp4_canonical((i & 1) ? (b >> 4) : (b & 0xF));
 }
 __device__ __forceinline__ uint8_t rec_nibble_w2(const uint8_t* rec, int64_t i) {
     const uint8_t b = rec[REC_W2N + (i >> 1)];
-    return (i & 1) ? (b >> 4) : (b & 0xF);
+    return fp4_canonical((i & 1) ? (b >> 4) : (b & 0xF));
 }
 __device__ __forceinline__ uint8_t rec_scale_w13(const uint8_t* rec, int64_t i) {
     return i < W1S_BYTES ? rec[REC_W1S + i] : rec[REC_W3S + i - W1S_BYTES];

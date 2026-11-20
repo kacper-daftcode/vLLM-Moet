@@ -359,7 +359,8 @@ def child(args) -> int:
                 slot_table[int(e)] = int(v)
 
         def _repack(self, rec, idx, pools, slot):
-            for name, t, row in zip(("w13", "w13s", "w2", "w2s"), pools, lay.prepare(*lay.logical(rec))):
+            n13, s13, n2, s2 = lay.logical(rec)   # the kernel's rule: FP4 -0 codes become +0, as before a preparation
+            for name, t, row in zip(("w13", "w13s", "w2", "w2s"), pools, lay.prepare(canonicalize(n13), s13, canonicalize(n2), s2)):
                 assert np.array_equal(idx[name].numpy(), lay.idx[name]), f"the {name} table handed to the repack is not the {name} layout"
                 assert 0 <= slot < t.shape[0]
                 t[slot].contiguous().view(torch.uint8).numpy()[:] = row
