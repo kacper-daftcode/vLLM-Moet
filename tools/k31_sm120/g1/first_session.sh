@@ -24,7 +24,7 @@
 #
 #   OUT=<a fresh directory> MODEL_DIR=<make_dummy_model.py's directory> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [TOTAL_BUDGET_S=4200] [STEPS=optests,boot,hybrid,extras,compare] [OPTESTS_BUDGET_S=1200]
-#   [BOOT_BUDGET_S=1500] [HYBRID_BUDGET_S=1500] [MIN_STEP_S=300] [POWER_GUARD_W=] [TIER_ARCH=znver4]
+#   [BOOT_BUDGET_S=1500] [HYBRID_BUDGET_S=1500] [MIN_STEP_S=300] [POWER_GUARD_W=auto] [TIER_ARCH=znver4]
 #   [DOCKER=docker] [DRY=1] [REHEARSAL=<dir>] tools/k31_sm120/g1/first_session.sh
 #
 # TOTAL_BUDGET_S bounds the time the cards are in use (every step but compare, with its clean-up): a step gets what
@@ -52,7 +52,7 @@ OPTESTS_BUDGET_S=${OPTESTS_BUDGET_S:-1200}
 BOOT_BUDGET_S=${BOOT_BUDGET_S:-1500}
 HYBRID_BUDGET_S=${HYBRID_BUDGET_S:-1500}
 MIN_STEP_S=${MIN_STEP_S:-300}
-POWER_GUARD_W=${POWER_GUARD_W:-}
+POWER_GUARD_W=${POWER_GUARD_W-auto}   # first_boot.sh: 5 % above the cards' power limit; "" = no guard
 TIER_ARCH=${TIER_ARCH:-znver4}
 DOCKER=${DOCKER:-docker}
 DRY=${DRY:-0}
@@ -236,6 +236,9 @@ bad=0
     echo; echo "== $step$([[ $step == boot || $step == bootauto ]] || echo " (tables: $TABLES_NOTE)")"
     pick "TP[0-9]+ on GPUs|serving after|MEDIAN|did not come up|exited during|power guard|PREREQUISITE|no time left" "$OUT/$step.log"
     pick "Model loading took" "$OUT/$step/boot-facts.txt" | head -n 8
+    awk -F, 'NR > 1 { if ($3 + 0 > p) { p = $3 + 0; pg = $2 } if ($4 + 0 > t) { t = $4 + 0; tg = $2 } n++ }
+      END { if (n) printf "cards during the step: highest power %.0f W (GPU %s), highest temperature %d C (GPU %s); %d samples in cards.csv\n", p, pg, t, tg, n }' \
+      "$OUT/$step/cards.csv" 2>/dev/null || true
     if [[ $step != boot && $step != bootauto ]]; then
       pick "tier started|pair hit rate|MISMATCH" "$OUT/$step/tier-facts.txt" | tail -n 6
       # did the hybrid run at all: the tier started, and a KPI line counts pairs computed on the CPU
@@ -245,7 +248,7 @@ bad=0
         END { printf "%d %d\n", s, k }' "$OUT/$step/tier-facts.txt" 2>/dev/null || echo "0 0")
       if (( ${n_started:-0} > 0 && ${n_kpi:-0} > 0 )); then
         echo "CPU TIER ENGAGED: started on $n_started rank(s), $n_kpi KPI line(s) with pairs computed on the CPU"
-      else
+      elif [[ ${RC[$step]} == 0 ]]; then   # a step that failed says so itself
         echo "CPU TIER NOT ENGAGED (started on ${n_started:-0} rank(s), ${n_kpi:-0} KPI line(s) with CPU pairs): this server ran without the hybrid"
         bad=1
       fi

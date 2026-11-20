@@ -18,7 +18,8 @@
 #
 #   MODEL_DIR=<make_dummy_model.py's directory> OUT=<a fresh directory for logs> [IMAGE=vllm/vllm-openai:nightly]
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
-#   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=] [EXTRA_ARGS=...]
+#   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=auto|<watts>]
+#   [EXTRA_ARGS=...]
 #   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
 #   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]] tools/k31_sm120/g1/first_boot.sh
 #
@@ -47,9 +48,12 @@
 #
 # The script starts one container (NAME), never pulls an image, and stops and removes only that container - on
 # success, on failure, on a signal and when BUDGET_S seconds have passed. It refuses to start when a selected GPU
-# holds more than 4 GiB or OUT holds an earlier run. POWER_GUARD_W=<watts>: a sampler that stops the container when
-# one selected GPU reads above that value twice in a row (1 s apart). DRY=1 prints the docker command and checks
-# the prerequisites only.
+# holds more than 4 GiB or OUT holds an earlier run. While the container runs, the selected cards' power,
+# temperature and utilization are sampled once a second into OUT/cards.csv (a card that throttles explains a slow
+# step). POWER_GUARD_W: the sampler also stops the container when one selected GPU reads above that many watts twice
+# in a row; `auto` = 5 % above the highest power limit in force on the selected cards when the script starts, so
+# that it fires only when a card draws more than its limit, whatever that limit is. DRY=1 prints the docker command
+# and checks the prerequisites only.
 # Exit: 0 served and measured; 2 a prerequisite is missing; 3 the server did not come up; 4 the power guard fired;
 # 5 the time budget ran out.
 set -euo pipefail
@@ -149,6 +153,19 @@ busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -i
 [[ -z "$busy" || -n "$REHEARSAL" ]] || { log "PREREQUISITE: selected GPUs in use: $busy"; missing=1; }
 if $DOCKER ps -a --format '{{.Names}}' | grep -qx "$NAME"; then log "PREREQUISITE: a container named $NAME exists"; missing=1; fi
 [[ ! -e "$OUT/started" ]] || { log "PREREQUISITE: $OUT holds an earlier run (give a fresh directory)"; missing=1; }
+if [[ "$POWER_GUARD_W" == auto ]]; then
+  limit=$(nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits -i "$GPUS" 2>/dev/null \
+    | awk '$1 + 0 > m { m = $1 + 0 } END { printf "%d", m }' || true)
+  if (( ${limit:-0} >= 50 )); then
+    POWER_GUARD_W=$(( (limit * 105 + 50) / 100 ))
+    log "power guard: $POWER_GUARD_W W (the selected cards' highest power limit is $limit W)"
+  else
+    POWER_GUARD_W=""
+    log "power guard: OFF - the cards' power limit could not be read"
+  fi
+elif [[ -n "$POWER_GUARD_W" ]]; then
+  log "power guard: $POWER_GUARD_W W"
+fi
 if [[ "$DRY" == 1 ]]; then log "DRY=1: nothing started (prerequisites $([[ $missing == 0 ]] && echo met || echo MISSING))"; exit $(( missing * 2 )); fi
 [[ $missing == 0 ]] || exit 2
 date -u +%FT%TZ > "$OUT/started"
@@ -166,24 +183,27 @@ trap 'exit 130' INT TERM
 
 [[ -z "$CACHE_DIR" ]] || mkdir -p "$CACHE_DIR"
 "${CMD[@]}" > "$OUT/container-id.txt"
-if [[ -n "$POWER_GUARD_W" ]]; then
-  (
-    declare -A over
-    while sleep 1; do
-      while IFS=', ' read -r idx watts; do
-        if awk -v w="$watts" -v lim="$POWER_GUARD_W" 'BEGIN {exit !(w > lim)}'; then
-          over[$idx]=$(( ${over[$idx]:-0} + 1 ))
-          if (( over[$idx] >= 2 )); then
-            echo "[$(date -u +%H:%M:%S)] POWER GUARD: GPU $idx read $watts W twice above $POWER_GUARD_W W - stopping $NAME" | tee -a "$OUT/power-guard.txt"
-            $DOCKER stop -t 5 "$NAME" >/dev/null 2>&1 || true
-            exit 0
-          fi
-        else over[$idx]=0; fi
-      done < <(nvidia-smi --query-gpu=index,power.draw --format=csv,noheader,nounits -i "$GPUS")
-    done
-  ) &
-  GUARD_PID=$!
-fi
+# the cards' sampler (once a second, until the script ends) and, with POWER_GUARD_W, the power guard
+echo "utc,gpu,power_w,temperature_c,utilization_pct" > "$OUT/cards.csv"
+(
+  declare -A over
+  while sleep 1; do
+    now=$(date -u +%H:%M:%S)
+    while IFS=', ' read -r idx watts temp util; do
+      echo "$now,$idx,$watts,$temp,$util" >> "$OUT/cards.csv"
+      [[ -n "$POWER_GUARD_W" ]] || continue
+      if awk -v w="$watts" -v lim="$POWER_GUARD_W" 'BEGIN {exit !(w > lim)}'; then
+        over[$idx]=$(( ${over[$idx]:-0} + 1 ))
+        if (( over[$idx] >= 2 )); then
+          echo "[$now] POWER GUARD: GPU $idx read $watts W twice above $POWER_GUARD_W W - stopping $NAME" | tee -a "$OUT/power-guard.txt"
+          $DOCKER stop -t 5 "$NAME" >/dev/null 2>&1 || true
+          exit 0
+        fi
+      else over[$idx]=0; fi
+    done < <(nvidia-smi --query-gpu=index,power.draw,temperature.gpu,utilization.gpu --format=csv,noheader,nounits -i "$GPUS")
+  done
+) &
+GUARD_PID=$!
 
 health() { curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:${PORT}/health" 2>/dev/null || true; }
 left() { echo $(( BUDGET_S - ($(date +%s) - T0) )); }
