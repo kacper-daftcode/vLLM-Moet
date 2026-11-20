@@ -6,14 +6,19 @@ real host tier (dispatcher, kernel pool, store), while everything the GPU would 
   - b12x's compact launch, rows quant and top-k sum, vLLM's planned run, b12x's weight preparation: stand-ins with
     the real functions' signatures that compute with the CPU expert kernel (the launch on the records it recovers
     from the "prepared" storages through a made-up, non-trivial weight layout);
-  - the extension's kernels (publish, wait + inject, repack, promotions, staging): Python with the kernels' rules;
+  - the extension's kernels (publish, wait + inject, repack, promotions, staging), one of
+      --ext host    (default) cpu_tier_cuda.cu itself, built for the host (cuda_host_emu.py), under the real
+                    cpu_tier_gpu.CpuTier: the kernels' logic, their argument checks and the mailboxes they share
+                    with the dispatcher are the real ones (needs a C++20 compiler and ninja, as the GPU build does);
+      --ext python  Python with the kernels' rules on cpu_tier.HostTier, with checks of its own (the tables a
+                    repack is handed, null record pointers);
   - torch.cuda's streams and events: no-ops (the order of streams is NOT tested here).
 
 So this checks the runtime's bookkeeping and plumbing - which record, token, weight, row and slot goes where, in
 every mode - and nothing about the GPU kernels' arithmetic or the stream ordering. Needs torch (CPU is enough).
 
     python test_runtime_host.py --scratch <dir> [--cpus 2-7] [--dispatcher-cpu 1] [--main-cpu 0] [--steps 60]
-                                [--cases dummy,store,store-residents,store-tail]
+                                [--cases dummy,store,store-residents,store-tail] [--ext host|python]
 
 Per case (its own process: the runtime reads its environment at import), with 72 experts in 3 layers, 14 resident
 + 6 spare slots: every layer output of every decode step (1 and 2 tokens) == the all-resident reference bit for bit
@@ -183,6 +188,7 @@ def child(args) -> int:
     torch.cuda.stream = contextlib.contextmanager(lambda s: (yield))
     torch.cuda.synchronize = lambda *a, **k: None
     torch.cuda.is_current_stream_capturing = lambda: False
+    torch.set_num_threads(1)   # this process sits on one core: torch's own pool would only fight over it
     dev = torch.device("cpu")
 
     # ---- the kernel on the host: the stand-in for every GPU expert computation -------------------------------------
@@ -423,7 +429,11 @@ def child(args) -> int:
         def error(self): return self._err
         def clear_error(self): self._err = 0
 
-    mod("cpu_tier_gpu", CpuTier=CpuTier, cuda_ext=lambda tp=8: ext)
+    if args.ext == "python":
+        mod("cpu_tier_gpu", CpuTier=CpuTier, cuda_ext=lambda tp=8: ext, tier_ext=lambda device, tp=8: ext)
+    else:   # the real module: on a CPU device its tier_ext is the extension built for the host
+        import cpu_tier_gpu
+        assert cpu_tier_gpu.tier_ext(dev, TP).request_bytes() == H.lib.cpu_tier_request_bytes()
 
     import vllm_moet_k31_cpu_tier as RT   # reads the environment set above
     assert RT.ENABLED and RT.SPARE == SPARE and RT.SCRATCH_SLOTS == SCRATCH
@@ -630,7 +640,11 @@ def child(args) -> int:
            and sc.experts_streamed == streamed and sc.rounds == rounds_seen)
 
     # fail closed: the tier stops answering -> the error word -> the runner hook raises
-    S.tier.fail = True
+    if args.ext == "python":
+        S.tier.fail = True
+    else:   # the dispatcher stopped: the wait kernel times out (a short bound for this one call)
+        S.tier.stop()
+        timeout_ns, S.tier.timeout_ns = S.tier.timeout_ns, 300_000_000
     x = torch.from_numpy(hidden(1, rng, "realistic").view(np.int16).copy()).view(torch.bfloat16)
     RT.runner_before_step()
     os.environ[PREFIX + "_DEBUG_COMPACT"] = "0"
@@ -641,12 +655,16 @@ def child(args) -> int:
         raised = False
     except RuntimeError as ex:
         raised = "failed closed" in str(ex)
-    print(f"{case}: a tier that does not answer: the runner hook raised: {raised}", flush=True)
+    print(f"{case}: a tier that does not answer: the runner hook raised: {raised} (error word {S.tier.error()})", flush=True)
     ok &= raised
-    S.tier.fail = False
     S.tier.clear_error()
-    print(f"{case}: {'PASS' if ok else 'FAIL'}; stand-in calls: compact {calls['compact']} ({calls['compact_pairs']} pairs), planned "
-          f"{calls['planned']}", flush=True)
+    if args.ext == "python":
+        S.tier.fail = False
+    else:
+        S.tier.timeout_ns = timeout_ns
+        S.tier.restart_from_device()
+    print(f"{case} (--ext {args.ext}): {'PASS' if ok else 'FAIL'}; stand-in calls: compact {calls['compact']} "
+          f"({calls['compact_pairs']} pairs), planned {calls['planned']}", flush=True)
     return 0 if ok else 1   # the runtime's exit hook stops and closes the tier
 
 
@@ -658,6 +676,7 @@ def main() -> int:
     ap.add_argument("--main-cpu", type=int, default=0)
     ap.add_argument("--steps", type=int, default=60)
     ap.add_argument("--cases", default="dummy,store,store-residents,store-tail")
+    ap.add_argument("--ext", default="host", choices=("host", "python"), help="what plays the extension's kernels")
     ap.add_argument("--child", default="", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.child:
@@ -668,7 +687,8 @@ def main() -> int:
         scratch = os.path.join(args.scratch, case)
         os.makedirs(scratch, exist_ok=True)
         cmd = [sys.executable, "-B", os.path.abspath(__file__), "--scratch", scratch, "--cpus", args.cpus, "--dispatcher-cpu",
-               str(args.dispatcher_cpu), "--main-cpu", str(args.main_cpu), "--steps", str(args.steps), "--child", case]
+               str(args.dispatcher_cpu), "--main-cpu", str(args.main_cpu), "--steps", str(args.steps), "--ext", args.ext,
+               "--child", case]
         if subprocess.run(cmd).returncode != 0:
             failed.append(case)
     print("PASS" if not failed else f"FAIL ({', '.join(failed)})")

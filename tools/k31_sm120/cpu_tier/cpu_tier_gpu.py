@@ -2,7 +2,9 @@
 device-mapped host memory and the capturable operations of cpu_tier_cuda.cu (step counter, publish, wait + inject).
 
 NOT YET RUN ON A GPU: the extension compiles for sm_120 and imports; its kernels and this class wait for their
-op-level tests (the DeepSeek-V4.1 hybrid's test_cpu_tier.py is the model).
+op-level tests (the DeepSeek-V4.1 hybrid's test_cpu_tier.py is the model). Without a GPU the class runs on a CPU
+device with the same kernels built for the host (tier_ext, cuda_host_emu.py): their logic and this class's calls,
+not CUDA's streams, graphs or mapped memory.
 
     tier = CpuTier(host_lib(8), n_layers, n_experts, device=torch.device("cuda", 0), **rank_cpus(rank))
     store.attach(tier); tier.start()
@@ -15,6 +17,7 @@ op-level tests (the DeepSeek-V4.1 hybrid's test_cpu_tier.py is the model).
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import functools
 import os
@@ -46,17 +49,27 @@ def cuda_ext(tp: int = 8):
                 extra_cuda_cflags=flags, extra_cflags=flags, build_directory=build_dir or None, verbose=False)
 
 
+def tier_ext(device: torch.device, tp: int = 8):
+    """The extension that runs the tier's kernels for tensors on `device`: cuda_ext on a GPU; on the CPU the same
+    source built for the host (cuda_host_emu.py), for tests without a GPU."""
+    if device.type == "cuda":
+        return cuda_ext(tp)
+    from cuda_host_emu import host_ext
+
+    return host_ext(tp)
+
+
 class CpuTier(TierBase):
     def __init__(self, lib: HostLib, n_layers: int, n_experts: int, pool, dispatcher_cpu: int, device: torch.device,
                  timeout_ms: float = 500.0, vs1: float = 1.0, vs2: float = 1.0, main_cpu: int | None = None):
         super().__init__(lib, n_layers, n_experts, pool, dispatcher_cpu, vs1, vs2)
-        self.ext = cuda_ext(lib.tp)
+        self.ext = tier_ext(device, lib.tp)
         assert self.lib.cpu_tier_request_bytes() == self.ext.request_bytes(), "host library and extension disagree on the mailbox"
         assert self.lib.cpu_tier_ack_bytes() == self.ext.ack_bytes()
         assert self.lib.cpu_tier_staging_bytes() == self.ext.staging_bytes()
         self.device, self.main_cpu = device, main_cpu
         self.timeout_ns = int(timeout_ms * 1e6)
-        with torch.cuda.device(device):
+        with torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext():
             rb, ab, sb = self.ext.request_bytes(), self.ext.ack_bytes(), self.ext.staging_bytes()
             self.req = [self.ext.alloc_mapped(rb) for _ in range(n_layers)]
             self.ack = [self.ext.alloc_mapped(ab) for _ in range(n_layers)]

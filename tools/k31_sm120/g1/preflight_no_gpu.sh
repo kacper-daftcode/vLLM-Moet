@@ -13,23 +13,30 @@
 #   offline-compile     ../b12x_compact_situ/compile_offline.py --dynamic for both rank slices: the hybrid's kernels
 #                       and b12x's planned path compile for sm_120, the table probe computes the activation kernel's
 #                       expressions (PTX)
-#   layout-probe        ../cpu_tier/b12x_layout_probe.py on host tensors: the layout tables are what b12x prepares
+#   layout-probe        ../cpu_tier/b12x_layout_probe.py on host tensors, both rank slices: the layout tables are
+#                       what b12x prepares, and the extension's repack kernels, built for the host, reproduce it
 #   reference           ../b12x_compact_situ/compare_b12x_reference.py: the CPU kernel against b12x's float oracle
 #                       (also on STORE_FILE's records, if given)
-#   runtime-host        ../cpu_tier/test_runtime_host.py: the runtime's Python with stand-ins for the GPU side
+#   ext-on-host         ../cpu_tier/test_cuda_host_emu.py: the extension's source built for the host (the kernels'
+#                       logic without CUDA) refuses the calls the GPU build refuses, both rank slices
+#   tier-on-host        ../cpu_tier/test_cpu_tier.py --device cpu: publish and wait + inject, built for the host,
+#                       with the real dispatcher against the kernel's scalar reference; fail-closed
+#   runtime-host        ../cpu_tier/test_runtime_host.py: the runtime's Python on the real CpuTier and the
+#                       extension's kernels built for the host, with stand-ins for b12x's kernels
+#   runtime-host-python the same with Python stand-ins for the extension's kernels too (their own checks)
 #
-# Nothing here launches a kernel: it shows that the kit installs, compiles and is consistent with b12x in this image,
-# not what any of it computes on a card. vLLM's serve arguments cannot be checked this way (its argument parser needs
-# the CUDA driver).
+# No GPU kernel is launched: this shows that the kit installs, compiles and is consistent with b12x in this image,
+# and that the logic of the extension's kernels holds when they are compiled for the host - not what any of it
+# computes on a card. vLLM's serve arguments cannot be checked this way (its argument parser needs the CUDA driver).
 #
 #   OUT=<directory for logs> [IMAGE=vllm/vllm-openai:nightly] [CPU0=<first of 16 idle cores>, default 0]
 #   [MODEL_DIR=<a model directory, for the registry check>] [STORE_FILE=<a store file of rank 0, TP8>]
-#   [TIER_ARCH=znver4] [NAME=k31-preflight] [BUDGET_S=1200] [DOCKER=docker] [DRY=1] tools/k31_sm120/g1/preflight_no_gpu.sh
+#   [TIER_ARCH=znver4] [NAME=k31-preflight] [BUDGET_S=2400] [DOCKER=docker] [DRY=1] tools/k31_sm120/g1/preflight_no_gpu.sh
 #
 # Never pulls an image; the container is removed on exit and killed after BUDGET_S seconds; the checkout is mounted
-# read-only and the image is not changed (the patches are applied inside the container). Takes about five minutes
-# on 16 cores. Exit: 0 = every counted step passed; 1 = a step failed (the summary names it); 2 = a prerequisite is
-# missing; 124 = the budget ran out.
+# read-only and the image is not changed (the patches are applied inside the container). Takes about a quarter of
+# an hour on 16 cores. Exit: 0 = every counted step passed; 1 = a step failed (the summary names it); 2 = a
+# prerequisite is missing; 124 = the budget ran out.
 set -euo pipefail
 TOOLS=/repo/tools/k31_sm120
 
@@ -81,13 +88,27 @@ PY
   step offline-compile python3 -B $TOOLS/b12x_compact_situ/compile_offline.py --out /out/offline-tp8 --tokens 1,2,4,8 \
     --experts 24,32,280 --dynamic --dynamic-tokens 1,2,4,8,24,128,4096
   step offline-compile-tp4 python3 -B $TOOLS/b12x_compact_situ/compile_offline.py --out /out/offline-tp4 --tp 4 --dynamic
-  step layout-probe python3 -B $TOOLS/cpu_tier/b12x_layout_probe.py --out /out/layout --device cpu --no-repack
   export K31_CPU_TIER_LIB_TP8=/opt/vllm-moet/k31/cpu_tier/libcpu_tier_k31_tp8.so
   export K31_CPU_TIER_LIB_TP4=/opt/vllm-moet/k31/cpu_tier/libcpu_tier_k31_tp4.so
+  PINS="--main-cpu $CPU0 --dispatcher-cpu $((CPU0 + 1))"
+  step layout-probe python3 -B $TOOLS/cpu_tier/b12x_layout_probe.py --out /out/layout --device cpu
+  step layout-probe-tp4 python3 -B $TOOLS/cpu_tier/b12x_layout_probe.py --out /out/layout-tp4 --tp 4 --device cpu
   step reference python3 -B $TOOLS/b12x_compact_situ/compare_b12x_reference.py
   [[ -f /store.bin ]] && step reference-store python3 -B $TOOLS/b12x_compact_situ/compare_b12x_reference.py --store-file /store.bin --experts 32
-  step runtime-host bash -c "python3 -B $TOOLS/cpu_tier/test_runtime_host.py --scratch /out/runtime-host --main-cpu $CPU0 \
-    --dispatcher-cpu $((CPU0 + 1)) --cpus $((CPU0 + 2))-$((CPU0 + 9)) 2>&1 | grep -v '^\[moet-k31-cpu-tier\]'; exit \${PIPESTATUS[0]}"
+  step ext-on-host python3 -B $TOOLS/cpu_tier/test_cuda_host_emu.py
+  step ext-on-host-tp4 python3 -B $TOOLS/cpu_tier/test_cuda_host_emu.py --tp 4
+  step tier-on-host python3 -B $TOOLS/cpu_tier/test_cpu_tier.py --device cpu --layers 3 --steps 20 $PINS \
+    --cpus $((CPU0 + 2))-$((CPU0 + 15))
+  step tier-on-host-8tok python3 -B $TOOLS/cpu_tier/test_cpu_tier.py --device cpu --layers 2 --steps 10 --tokens 8 $PINS \
+    --cpus $((CPU0 + 2))-$((CPU0 + 15))
+  step tier-on-host-tp4 python3 -B $TOOLS/cpu_tier/test_cpu_tier.py --device cpu --tp 4 --layers 2 --steps 10 --tokens 2 $PINS \
+    --cpus $((CPU0 + 2))-$((CPU0 + 15))
+  for ext in host python; do
+    name=runtime-host$([[ $ext == host ]] || echo "-$ext")
+    step "$name" bash -c "python3 -B $TOOLS/cpu_tier/test_runtime_host.py --scratch /out/runtime-host --ext $ext $PINS \
+      --cpus $((CPU0 + 2))-$((CPU0 + 9)) 2>&1 | grep -v '^\[moet-k31-cpu-tier\]'; exit \${PIPESTATUS[0]}"
+    rm -rf /out/runtime-host
+  done
   echo; echo "########## summary"
   bad=0
   for name in "${ORDER[@]}"; do
@@ -110,7 +131,7 @@ MODEL_DIR=${MODEL_DIR:-}
 STORE_FILE=${STORE_FILE:-}
 TIER_ARCH=${TIER_ARCH:-znver4}
 NAME=${NAME:-k31-preflight}
-BUDGET_S=${BUDGET_S:-1200}
+BUDGET_S=${BUDGET_S:-2400}
 DOCKER=${DOCKER:-docker}
 DRY=${DRY:-0}
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"

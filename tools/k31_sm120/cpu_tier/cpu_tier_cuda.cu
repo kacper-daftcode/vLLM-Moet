@@ -1,7 +1,9 @@
 // cpu_tier_cuda.cu — the GPU side of the CPU expert tier for Kimi-K3.1-Pro as a torch extension (the kernels of
 // tools/dsv41_5090/cpu_tier/cpu_tier_cuda.cu in the K3.1 geometry: cpu_tier_abi.h for the mailbox, MOE_INTER_R for
 // the slice a record holds; one slice per rank, so the virtual-rank kernels are not here). NOT YET RUN ON A GPU: a
-// port by constants, waiting for its op-level tests. The step counter bumped in-graph, the
+// port by constants, waiting for its op-level tests; without a GPU the same source is built for the host and its
+// logic tested there (cuda_host_emu.py, which rewrites the launches and the PTX statements of this file by a fixed
+// list - a new launch or PTX statement has to be added to that list). The step counter bumped in-graph, the
 // publish kernel (split the routing against the resident slot table, hand the missing pairs and the quantized tokens
 // to the host through a mapped mailbox, system-scope release of the step id), and the wait + inject kernel (spin on
 // the host's ack with system-scope acquire loads and a bounded timeout, then copy the host's bf16 rows into

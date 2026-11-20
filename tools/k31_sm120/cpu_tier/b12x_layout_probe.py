@@ -5,8 +5,8 @@ hands it (w4a8_mx, MXFP4 sources, SiTU, gate-first w13). Runs in the serving ima
     python3 b12x_layout_probe.py --out <tables dir> [--tp 8] [--device 0 | cpu] [--derive]
 
 NOT YET RUN ON A GPU. `--device cpu` prepares host tensors through the same public calls (b12x has a CPU repack
-path at these geometries): steps 1 and 2 below have run that way, against FlashInfer 0.7.3's b12x; step 3 needs a
-GPU and has not run.
+path at these geometries) and runs step 3 with the extension's kernels built for the host (cuda_host_emu.py: the
+kernels' logic, not the GPU's code). All three steps have run that way, against FlashInfer 0.7.3's b12x.
 
   1. Three sets of random expert slices (every FP4 code but -0, which vLLM turns into +0 before b12x sees the
      weights; scale bytes 100..140) are prepared by b12x; the prepared storages must equal the gather of the logical
@@ -14,7 +14,7 @@ GPU and has not run.
   2. If they do not (or with --derive): the layout is measured instead - bit-plane inputs (nibble / byte i = bit b of
      i) read the source index of every prepared element, two experts confirm the per-expert stride, the three random
      sets verify the result - and the measured tables are written, with a report of where they leave the formulas.
-  3. On a GPU (not with --no-repack): the hybrid's own repack kernels (cpu_tier_cuda.cu) with the written tables -
+  3. Not with --no-repack: the hybrid's own repack kernels (cpu_tier_cuda.cu) with the written tables -
      the slices as checkpoint-layout records staged and repacked into pool slots (stage_records + repack_batch: the
      streamed prefill; promote_batch: a promotion with its slot-table entry) must equal b12x's prepared storages of
      the same slices, the other slots untouched.
@@ -132,9 +132,9 @@ def derive(ir: int, device, t0: float) -> dict:
 
 def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: dict) -> bool:
     """The extension's repack kernels through `tab` against b12x's prepared storages of the same slices."""
-    from cpu_tier_gpu import cuda_ext
+    from cpu_tier_gpu import tier_ext
 
-    ext = cuda_ext(tp)
+    ext = tier_ext(device, tp)
     recs = np.stack([np.concatenate([logical["w13"][e, :ir].reshape(-1), logical["w13s"][e, :ir].reshape(-1),
                                      logical["w13"][e, ir:].reshape(-1), logical["w13s"][e, ir:].reshape(-1),
                                      logical["w2"][e].reshape(-1), logical["w2s"][e].reshape(-1)]) for e in range(E_PROBE)])
@@ -149,7 +149,8 @@ def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: d
     slot_table = torch.full((n_experts,), -1, dtype=torch.int32, device=device)
     one = torch.empty(rec_bytes, dtype=torch.uint8, device=device)
     ext.promote_batch(one, *lay, *pool, slot_table, [ptrs[0]], [7], [4])   # slice 0 as expert 7 -> slot 4
-    torch.cuda.synchronize()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     bad, stray = {}, 0
     for name, p in zip(BL.NAMES, pool):
         got = p.view(torch.uint8).view(n_slots, -1).cpu().numpy()
@@ -158,7 +159,8 @@ def check_repack(tab: dict, tp: int, ir: int, device, logical: dict, prepared: d
     table = slot_table.cpu().numpy()
     table_ok = int(table[7]) == 4 and int((table >= 0).sum()) == 1
     ok = not any(bad.values()) and stray == 0 and table_ok
-    print(f"repack kernels (record {rec_bytes:,} B) against b12x's preparation: bytes that differ in the three written slots "
+    how = "repack kernels" if device.type == "cuda" else "repack kernels, built for the host,"
+    print(f"{how} (record {rec_bytes:,} B) against b12x's preparation: bytes that differ in the three written slots "
           + ", ".join(f"{k} {v}" for k, v in bad.items()) + f"; untouched slots written: {stray}; the promotion's slot-table entry: "
           f"{'ok' if table_ok else 'WRONG'}: {'the kernels reproduce the preparation' if ok else 'MISMATCH'}", flush=True)
     return ok
@@ -228,7 +230,7 @@ def main() -> int:
             note = " (the measured layout differs from b12x_layout.py's formulas: the formulas need a correction)"
     print(f"wrote {args.out}/b12x_layout_*.npy ({time.perf_counter() - t0:.0f} s)", flush=True)
     ok = True
-    if device.type == "cuda" and not args.no_repack:
+    if not args.no_repack:
         ok = check_repack(tab, args.tp, ir, device, trials[0], prepared[0])
     print(("PASS" if ok else "FAIL") + note)
     return 0 if ok else 1

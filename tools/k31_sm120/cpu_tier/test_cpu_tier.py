@@ -2,11 +2,17 @@
 the GPU's resident experts) -> wait + inject, eagerly and from one CUDA graph per step, against the CPU kernel's
 scalar reference; timings; fail-closed.
 
-NOT YET RUN: the port of the DeepSeek-V4.1 hybrid's test for cpu_tier_gpu.CpuTier; first run = first debugging.
+NOT YET RUN ON A GPU: the port of the DeepSeek-V4.1 hybrid's test for cpu_tier_gpu.CpuTier; first run = first
+debugging.
 
 In the serving image (nvcc for the extension, g++ for the host library), one sm_120 GPU:
     python3 test_cpu_tier.py [--layers 4] [--steps 200] [--experts 64] [--resident 24] [--tokens 1] [--tp 8]
         [--cpus 2-15] [--dispatcher-cpu 1] [--main-cpu 0] [--build-dir /tmp/k31-cpu-tier] [--arch znver4]
+        [--device 0 | cpu]
+
+`--device cpu`: no GPU - the same test on CPU tensors with the extension's kernels built for the host
+(cuda_host_emu.py). The kernels' logic, the mailbox layout and the protocol with the dispatcher are exercised; a
+"captured step" is then the plain call (nothing to capture) and no time printed is a GPU's.
 
 What it checks:
   1. eager steps: every missing pair's route_output row == the scalar reference (bit for bit); the rows of resident
@@ -57,7 +63,7 @@ def main() -> int:
     ap.add_argument("--cpus", default="2-15")
     ap.add_argument("--dispatcher-cpu", type=int, default=1)
     ap.add_argument("--main-cpu", type=int, default=0)
-    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--device", default="0", help="a CUDA device index, or cpu (the kernels built for the host)")
     ap.add_argument("--timeout-ms", type=float, default=500.0)
     ap.add_argument("--build-dir", default="/tmp/k31-cpu-tier")
     ap.add_argument("--arch", default="znver4")
@@ -70,8 +76,31 @@ def main() -> int:
     from test_cpu_moe_k31 import hidden, parse_cpus
 
     os.sched_setaffinity(0, {args.main_cpu})
-    dev = torch.device("cuda", args.device)
-    torch.cuda.set_device(dev)
+    on_gpu = args.device != "cpu"
+    if on_gpu:
+        dev = torch.device("cuda", int(args.device))
+        torch.cuda.set_device(dev)
+    else:
+        dev = torch.device("cpu")
+        torch.set_num_threads(1)   # this thread sits on one core: torch's own pool would only fight over it
+    sync = torch.cuda.synchronize if on_gpu else (lambda: None)
+
+    class Captured:
+        """A step as a CUDA graph - or, without a GPU, as the call itself."""
+
+        def __init__(self, fn):
+            self.fn, self.graph = fn, None
+            if on_gpu:
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph):
+                    fn()
+
+        def replay(self) -> None:
+            if self.graph is not None:
+                self.graph.replay()
+            else:
+                self.fn()
+
     H = host_lib(args.tp)
     REC, HID, TOPK = H.RECORD_BYTES, H.HID, K.TOPK
     L, E, T, R = args.layers, args.experts, args.tokens, args.resident
@@ -127,7 +156,7 @@ def main() -> int:
 
     def verify(aq, as_, i_np, w_np) -> tuple[int, int]:
         """(pairs that are wrong, missing pairs checked) over all layers of the last step."""
-        torch.cuda.synchronize()
+        sync()
         bad = n_missing = 0
         for layer in range(L):
             rows = route[layer].view(torch.int16).cpu().numpy().view(np.uint16)
@@ -160,22 +189,18 @@ def main() -> int:
     ok1 = total_bad == 0 and err == 0 and total_missing > 0
 
     # ---- 2. captured ----------------------------------------------------------------------------------------------
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-    graph_plain = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph_plain):
-        step(with_tier=False)
-    torch.cuda.synchronize()
+    sync()
+    graph = Captured(step)
+    graph_plain = Captured(lambda: step(with_tier=False))
+    sync()
     bad2 = nm2 = 0
     times, times_plain = [], []
     for it in range(args.steps):
         inp = new_inputs()
-        torch.cuda.synchronize()
+        sync()
         t0 = time.perf_counter()
         graph.replay()
-        torch.cuda.synchronize()
+        sync()
         times.append((time.perf_counter() - t0) * 1e3)
         if it % max(1, args.steps // 20) == 0:
             bad, nm = verify(*inp)
@@ -186,15 +211,16 @@ def main() -> int:
             break
     for it in range(min(50, args.steps)):
         new_inputs()
-        torch.cuda.synchronize()
+        sync()
         t0 = time.perf_counter()
         graph_plain.replay()
-        torch.cuda.synchronize()
+        sync()
         times_plain.append((time.perf_counter() - t0) * 1e3)
     kp = tier.kpis(4096)
     busy = (kp[:, 6] - kp[:, 5]) / 1e3
     with_pairs = kp[:, 2] > 0
-    print(f"2. captured step replayed {len(times)} x: GPU time per step median {np.median(times):.3f} ms (stand-in alone "
+    what = "captured step replayed" if on_gpu else "step on the host (NOT a GPU's times) repeated"
+    print(f"2. {what} {len(times)} x: time per step median {np.median(times):.3f} ms (stand-in alone "
           f"{np.median(times_plain):.3f} ms) for {L} layers; sampled steps: {nm2} missing pairs, {bad2} wrong; host busy per "
           f"layer request with pairs: median {np.median(busy[with_pairs]) if with_pairs.any() else 0:.1f} us at "
           f"{np.median(kp[with_pairs, 3]) if with_pairs.any() else 0:.0f} experts", flush=True)
@@ -205,12 +231,12 @@ def main() -> int:
     inp = new_inputs()
     t0 = time.perf_counter()
     graph.replay()
-    torch.cuda.synchronize()
+    sync()
     t_first = time.perf_counter() - t0
     err1 = tier.error()
     t0 = time.perf_counter()
     graph.replay()
-    torch.cuda.synchronize()
+    sync()
     t_second = time.perf_counter() - t0
     tier.clear_error()
     tier.restart_from_device()   # the device counters are past the two failed steps
@@ -220,7 +246,10 @@ def main() -> int:
     print(f"3. fail-closed: dispatcher stopped -> replay took {t_first * 1e3:.0f} ms (timeout {args.timeout_ms:.0f} ms), error word "
           f"{err1}; second replay {t_second * 1e3:.1f} ms (short-circuit); restarted: {nm3} missing pairs, {bad3} wrong, error word "
           f"{tier.error()}", flush=True)
-    ok3 = err1 != 0 and t_first < args.timeout_ms / 1e3 * L + 1.0 and t_second < 0.05 and bad3 == 0 and nm3 > 0 and tier.error() == 0
+    # the short-circuit: at once on a GPU; on the host a step costs what its emulation costs, so there the second
+    # replay must be faster than the first by at least half a timeout
+    short = t_second < 0.05 if on_gpu else t_first - t_second > 0.5 * args.timeout_ms / 1e3
+    ok3 = err1 != 0 and t_first < args.timeout_ms / 1e3 * L + 1.0 and short and bad3 == 0 and nm3 > 0 and tier.error() == 0
     tier.close()
     arena.close()
     passed = ok1 and ok2 and ok3

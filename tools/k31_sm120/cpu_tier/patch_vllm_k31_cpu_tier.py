@@ -43,7 +43,8 @@ MARK = "[vllm-moet] k31 cpu tier"
 MOD = "vllm_moet_k31_cpu_tier"
 
 FILES_TIER = ["vllm_moet_k31_cpu_tier.py", "cpu_tier.py", "cpu_tier_gpu.py", "slot_policy.py", "placement_manager.py",
-              "cpu_tier_cuda.cu", "cpu_tier_abi.h", "cpu_tier.cpp", "build.sh"]
+              "cpu_tier_cuda.cu", "cpu_tier_abi.h", "cpu_tier.cpp", "build.sh",
+              "cuda_host_emu.py", "cuda_host_emu.h"]   # the last two: cpu_tier_gpu's kernels on a CPU device (tests)
 FILES_MOE = ["k31_mxfp4.py", "k31_b12x.py", "cpu_moe_k31.cpp"]
 
 IMPORT_NEW = (f"# {MARK}\n"

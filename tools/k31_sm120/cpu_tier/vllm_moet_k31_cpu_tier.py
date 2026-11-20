@@ -611,7 +611,7 @@ def on_process_weights(experts_impl, layer, w13: torch.Tensor, w2: torch.Tensor,
         S.skip.add(id(layer))
         return None
     _set_geometry(tp, name)
-    from cpu_tier_gpu import cuda_ext
+    from cpu_tier_gpu import tier_ext
     from placement_manager import ResidentPool
 
     E = int(getattr(layer, "global_num_experts", 0) or w13.shape[0])
@@ -642,7 +642,7 @@ def on_process_weights(experts_impl, layer, w13: torch.Tensor, w2: torch.Tensor,
                 t[len(residents):] = 0   # spare slots: zeros until a promotion fills them
     else:
         # dummy mode: every expert's record from the loaded GPU weights into a pinned arena of this layer
-        ext = cuda_ext(S.tp)
+        ext = tier_ext(w13.device, S.tp)
         base = int(ext.alloc_pinned(E * S.rec))
         for e in range(E):
             rec = torch.cat([w13[e, :ir].reshape(-1), w13_scale[e, :ir].reshape(-1), w13[e, ir:].reshape(-1),
