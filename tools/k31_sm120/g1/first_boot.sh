@@ -21,8 +21,10 @@
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=auto|<watts>]
 #   [EXTRA_ARGS=...]
 #   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
-#   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]] tools/k31_sm120/g1/first_boot.sh
+#   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]
+#    [STORE=<dir> [PLACEMENT=<file>]]] [ROUTES=1] [AFTER_BOOT=<command>] [SERVED=<name>] tools/k31_sm120/g1/first_boot.sh
 #
+# GPUS: indices or UUIDs (nvidia-smi -L); the cards are numbered inside the container in PCI bus order.
 # NCCL_P2P_LEVEL=SYS: peer-to-peer over PCIe also between cards NCCL would not pair by itself (other root complexes,
 # KVM guests) - what the other sm_120 launchers of this repository set; "" leaves NCCL's default. CACHE_DIR: a host
 # directory mounted at /root/.cache, so a second boot reuses the first one's compiled kernels.
@@ -40,6 +42,17 @@
 # to $OUT/tier-facts.txt (pair hit rate, CPU time per step, promotions). The identity check inside one boot, slow:
 #   EXTRA_ARGS=--enforce-eager EXTRA_DOCKER_ARGS="-e VLLM_MOET_K31_CPU_TIER_DEBUG_COMPACT=1"
 # (every compact call recomputed with all its routed experts on the card and compared bit for bit; SCRATCH >= 16).
+#
+# STORE=<build_store.py's directory> (with HYBRID=1): the REAL checkpoint instead of dummy weights. MODEL_DIR is then
+# the checkpoint directory (as downloaded, or stripped by ../cpu_moe/strip_checkpoint.py: the resident slots are then
+# filled from the store too) and the experts that are not resident are read from the store into host memory, which
+# takes minutes and most of a 1.5 TiB host: the script refuses unless the host has that much memory available. The
+# defaults become RESIDENT=256 SPARE=16 (272 slots per layer: about 74 GiB of weights per card at TP8),
+# GPU_MEM_UTIL=0.93, BOOT_TIMEOUT_S=2700, BUDGET_S=3600 and the served name k31. PLACEMENT=<file> names the resident experts per layer
+# (the runtime's ..._PLACEMENT json) instead of the first RESIDENT ids. ROUTES=1 adds --enable-return-routed-experts
+# (non-streaming completions then carry the routers' expert ids: ../routing/collect_routes.py). AFTER_BOOT=<command>
+# runs after the decode probe with PORT, OUT and SERVED in its environment (its output: OUT/after_boot.txt); its
+# failure is logged and does not change this script's exit code.
 #
 # REHEARSAL=<directory with an executable `vllm`> (rehearsal/ next to this script holds a stand-in): the script's
 # own flow without a GPU. The container gets the runc runtime instead of the cards and its entry point runs that
@@ -64,11 +77,19 @@ GPUS=${GPUS:-0,1,2,3,4,5,6,7}
 PORT=${PORT:-8031}
 NAME=${NAME:-k31-sm120-boot}
 MOE_BACKEND=${MOE_BACKEND-b12x}
-BOOT_TIMEOUT_S=${BOOT_TIMEOUT_S:-900}
-BUDGET_S=${BUDGET_S:-1500}
+STORE=${STORE:-}
+PLACEMENT=${PLACEMENT:-}
+ROUTES=${ROUTES:-0}
+AFTER_BOOT=${AFTER_BOOT:-}
+if [[ -n "$STORE" ]]; then   # the real checkpoint: a long load, the cards filled with experts
+  BOOT_TIMEOUT_S=${BOOT_TIMEOUT_S:-2700}; BUDGET_S=${BUDGET_S:-3600}; RESIDENT=${RESIDENT:-256}; SPARE=${SPARE:-16}; SERVED=${SERVED:-k31}
+  GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.93}   # the weights take three quarters of a card: what is left of 0.90 for the KV cache is small
+else
+  BOOT_TIMEOUT_S=${BOOT_TIMEOUT_S:-900}; BUDGET_S=${BUDGET_S:-1500}; RESIDENT=${RESIDENT:-20}; SPARE=${SPARE:-4}; SERVED=${SERVED:-k31-dummy}
+  GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.90}
+fi
 BENCH_RUNS=${BENCH_RUNS:-3}
 BENCH_TOKENS=${BENCH_TOKENS:-256}
-GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.90}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 POWER_GUARD_W=${POWER_GUARD_W:-}
 EXTRA_ARGS=${EXTRA_ARGS:-}
@@ -79,8 +100,6 @@ SITU_FIX=${SITU_FIX:-1}
 REHEARSAL=${REHEARSAL:-}
 HYBRID=${HYBRID:-0}
 TABLES=${TABLES:-}
-RESIDENT=${RESIDENT:-20}
-SPARE=${SPARE:-4}
 SCRATCH=${SCRATCH:-16}
 TIER_ARCH=${TIER_ARCH:-znver4}
 DOCKER=${DOCKER:-docker}
@@ -93,13 +112,16 @@ log() { echo "[$(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s] $*"; }
 
 [[ -f "$MODEL_DIR/config.json" ]] || { echo "no config.json in MODEL_DIR=$MODEL_DIR" >&2; exit 2; }
 mkdir -p "$OUT"
-ARGS=(--model /model --served-model-name k31-dummy --trust-remote-code --tensor-parallel-size "$TP" --load-format dummy
+ARGS=(--model /model --served-model-name "$SERVED" --trust-remote-code --tensor-parallel-size "$TP"
   --no-enable-flashinfer-autotune --kv-cache-dtype fp8 --enable-prefix-caching --reasoning-parser kimi_k3
   --language-model-only --gpu-memory-utilization "$GPU_MEM_UTIL" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1
   --max-num-batched-tokens 4096)
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
+[[ -z "$STORE" ]] && ARGS+=(--load-format dummy)
+[[ "$ROUTES" == 1 ]] && ARGS+=(--enable-return-routed-experts)
+if [[ -n "$STORE" && "$HYBRID" != 1 ]]; then echo "STORE needs HYBRID=1: the real checkpoint's experts do not fit on the cards" >&2; exit 2; fi
 RUN_ENV=(-e VLLM_ENGINE_READY_TIMEOUT_S=3600 -e VLLM_ALLREDUCE_USE_FLASHINFER=1 -e VLLM_USE_V2_MODEL_RUNNER=1
-  -e VLLM_USE_RUST_FRONTEND=0)
+  -e VLLM_USE_RUST_FRONTEND=0 -e CUDA_DEVICE_ORDER=PCI_BUS_ID)
 [[ -n "$NCCL_P2P_LEVEL" ]] && RUN_ENV+=(-e NCCL_P2P_DISABLE=0 -e "NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL")
 MOUNTS=(-v "$MODEL_DIR:/model:ro")
 [[ -n "$CACHE_DIR" ]] && MOUNTS+=(-v "$CACHE_DIR:/root/.cache")
@@ -127,12 +149,31 @@ if [[ "$HYBRID" == 1 ]]; then
   ARGS+=(--max-cudagraph-capture-size 8)
   MOUNTS+=(-v "$REPO:/repo:ro" -v "$TABLES:/tables:ro")
   RUN_ENV+=(-e VLLM_MOET_K31_CPU_TIER=1 -e "VLLM_MOET_K31_CPU_TIER_RESIDENT=$RESIDENT" -e "VLLM_MOET_K31_CPU_TIER_SPARE=$SPARE"
-    -e "VLLM_MOET_K31_CPU_TIER_SCRATCH=$SCRATCH" -e VLLM_MOET_K31_CPU_TIER_TABLES=/tables
-    -e VLLM_MOET_K31_CPU_TIER_DUMMY_WEIGHTS=1 -e VLLM_MOET_K31_CPU_TIER_LOG=1)
+    -e "VLLM_MOET_K31_CPU_TIER_SCRATCH=$SCRATCH" -e VLLM_MOET_K31_CPU_TIER_TABLES=/tables -e VLLM_MOET_K31_CPU_TIER_LOG=1)
+  WEIGHTS="dummy weights"
+  NEED_GIB=0
+  if [[ -n "$STORE" ]]; then
+    [[ -f "$STORE/manifest.json" && -d "$STORE/rank$(( TP - 1 ))" ]] || { echo "STORE=$STORE is not a store of $TP ranks (manifest.json, rank0..rank$(( TP - 1 )))" >&2; exit 2; }
+    from_store=0; [[ -f "$MODEL_DIR/STRIPPED.json" ]] && from_store=1
+    MOUNTS+=(-v "$STORE:/store:ro")
+    RUN_ENV+=(-e VLLM_MOET_K31_CPU_TIER_STORE=/store -e VLLM_MOET_K31_CPU_TIER_STORE_DIRECT=1 -e "VLLM_MOET_K31_CPU_TIER_STORE_RESIDENTS=$from_store")
+    if [[ -n "$PLACEMENT" ]]; then
+      [[ -f "$PLACEMENT" ]] || { echo "no placement file $PLACEMENT" >&2; exit 2; }
+      MOUNTS+=(-v "$PLACEMENT:/placement.json:ro"); RUN_ENV+=(-e VLLM_MOET_K31_CPU_TIER_PLACEMENT=/placement.json)
+    fi
+    # host memory of the records that are not resident: (896 - RESIDENT) experts x 92 layers x one expert's bytes, all ranks
+    NEED_GIB=$(( (896 - RESIDENT) * 92 * 17547264 / 1073741824 ))
+    WEIGHTS="the checkpoint, experts from the store"
+    (( from_store == 0 )) || WEIGHTS+=" (the resident slots too)"
+    [[ -z "$PLACEMENT" ]] || WEIGHTS+=", residents by $PLACEMENT"
+    WEIGHTS+=", $NEED_GIB GiB of records in host memory"
+  else
+    RUN_ENV+=(-e VLLM_MOET_K31_CPU_TIER_DUMMY_WEIGHTS=1)
+  fi
   # CAP_SYS_NICE: the tier binds its records' memory to the rank's NUMA node
   ENTRY=(--cap-add SYS_NICE --entrypoint bash)
   START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec $SERVE serve \"\$@\"" k31-hybrid)
-  PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer, $SITU_TABLES"
+  PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer, $SITU_TABLES; $WEIGHTS"
 elif [[ "$SITU_FIX" == 1 && "$MOE_BACKEND" == b12x ]]; then
   MOUNTS+=(-v "$REPO:/repo:ro")
   ENTRY=(--entrypoint bash)
@@ -153,6 +194,13 @@ busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits -i
 [[ -z "$busy" || -n "$REHEARSAL" ]] || { log "PREREQUISITE: selected GPUs in use: $busy"; missing=1; }
 if $DOCKER ps -a --format '{{.Names}}' | grep -qx "$NAME"; then log "PREREQUISITE: a container named $NAME exists"; missing=1; fi
 [[ ! -e "$OUT/started" ]] || { log "PREREQUISITE: $OUT holds an earlier run (give a fresh directory)"; missing=1; }
+if [[ "$HYBRID" == 1 && ${NEED_GIB:-0} -gt 0 && -z "$REHEARSAL" ]]; then
+  avail_gib=$(awk '/^MemAvailable:/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
+  # the records, the checkpoint's other weights passing through the page cache, the rank processes
+  if (( avail_gib < NEED_GIB + 150 )); then
+    log "PREREQUISITE: the host has $avail_gib GiB of memory available; the store's records need $NEED_GIB GiB and 150 GiB beside them"; missing=1
+  fi
+fi
 if [[ "$POWER_GUARD_W" == auto ]]; then
   limit=$(nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits -i "$GPUS" 2>/dev/null \
     | awk '$1 + 0 > m { m = $1 + 0 } END { printf "%d", m }' || true)
@@ -223,7 +271,13 @@ log "serving after $(( $(date +%s) - T0 ))s"
 $DOCKER logs "$NAME" 2>&1 | grep -iE "moe|b12x|expert|backend|attention|kda|dsa|capability|GPU KV cache|Maximum concurrency|Model loading took|is disabled because|nccl|all-?reduce" | cut -c1-260 | tail -n 80 > "$OUT/boot-facts.txt" || true
 nvidia-smi --query-gpu=index,memory.used,power.draw --format=csv,noheader -i "$GPUS" > "$OUT/gpu-after-boot.txt"
 (( $(left) > 60 )) || { log "no time left for the decode probe"; exit 5; }
-BENCH_MODEL=k31-dummy timeout "$(left)" python3 "$REPO/tools/bench_tok.py" "$PORT" "$BENCH_RUNS" "$BENCH_TOKENS" 2>&1 | tee "$OUT/bench_tok.txt"
+BENCH_MODEL=$SERVED timeout "$(left)" python3 "$REPO/tools/bench_tok.py" "$PORT" "$BENCH_RUNS" "$BENCH_TOKENS" 2>&1 | tee "$OUT/bench_tok.txt"
+if [[ -n "$AFTER_BOOT" ]] && (( $(left) > 30 )); then
+  log "after the probe: $AFTER_BOOT"
+  # shellcheck disable=SC2086
+  PORT=$PORT OUT=$OUT SERVED=$SERVED timeout "$(left)" $AFTER_BOOT > "$OUT/after_boot.txt" 2>&1 || log "the after-boot command ended with exit $?"
+  tail -n 12 "$OUT/after_boot.txt" | cut -c1-300
+fi
 if [[ "$HYBRID" == 1 ]]; then
   $DOCKER logs "$NAME" 2>&1 | grep -F "[moet-k31-cpu-tier]" | cut -c1-2400 > "$OUT/tier-facts.txt" || true
   log "the tier's log lines: $OUT/tier-facts.txt ($(grep -c "pair hit rate" "$OUT/tier-facts.txt" || true) KPI lines)"

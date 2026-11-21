@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """A stand-in for `vllm serve` in rehearsals of the scripts of this directory (first_boot.sh REHEARSAL=<this
 directory>): no model, no GPU. It takes the server's arguments, prints a few lines in the shape the scripts look
-for in a server log, and answers /health, /v1/models and /v1/completions (as many "tokens" as asked for, at a
-fixed pace). Every line it prints says that it is the stand-in; none of its numbers means anything.
+for in a server log, and answers /health, /v1/models, /v1/completions and /v1/chat/completions (as many "tokens" as
+asked for, at a fixed pace; with --enable-return-routed-experts a non-streaming answer carries made-up expert ids
+in vLLM's form). Every line it prints says that it is the stand-in; none of its numbers means anything.
 
 Environment: REHEARSAL_BOOT_S (seconds before it listens, default 3), REHEARSAL_STEP_MS (per token, default 2),
 REHEARSAL_FAIL=boot (exit 1 before listening) | never (never listen) | b12x (exit 1 when asked for the b12x MoE
 backend without the CPU tier) | graphs (exit 1 with the CPU tier unless --enforce-eager) | identity (the tier's
 check of its compact calls reports mismatches) | noengage (serves with the CPU tier asked for, without a line of
-it).
+it) | chat (chat completions answer 500) | noroutes (no expert ids in the answers) | routes (exit 1 before
+listening when asked to return the routed experts).
 """
+import base64
+import io
 import json
 import os
 import signal
@@ -31,13 +35,16 @@ port = int(value("--port", "8000"))
 name = value("--served-model-name", "rehearsal")
 tp = value("--tensor-parallel-size", "1")
 hybrid = os.environ.get("VLLM_MOET_K31_CPU_TIER") == "1"
+routes = "--enable-return-routed-experts" in args
+store = os.environ.get("VLLM_MOET_K31_CPU_TIER_STORE", "")
 step_ms = float(os.environ.get("REHEARSAL_STEP_MS", "2"))
 print(f"[rehearsal vllm] NOT A SERVER: playing vllm serve for {name!r}, TP{tp}, port {port}, {len(args)} arguments", flush=True)
-print(f"[rehearsal vllm] MoE backend {value('--moe-backend', 'auto')}; kv cache dtype {value('--kv-cache-dtype', 'auto')}", flush=True)
+print(f"[rehearsal vllm] MoE backend {value('--moe-backend', 'auto')}; kv cache dtype {value('--kv-cache-dtype', 'auto')}; load format "
+      f"{value('--load-format', 'the checkpoint')}; store {store or 'none'}; routed experts returned: {routes}", flush=True)
 fail = os.environ.get("REHEARSAL_FAIL", "")
 checking = hybrid and os.environ.get("VLLM_MOET_K31_CPU_TIER_DEBUG_COMPACT") == "1"
 if (fail == "boot" or (fail == "b12x" and value("--moe-backend") == "b12x" and not hybrid)
-        or (fail == "graphs" and hybrid and "--enforce-eager" not in args)):
+        or (fail == "graphs" and hybrid and "--enforce-eager" not in args) or (fail == "routes" and routes)):
     print(f"[rehearsal vllm] REHEARSAL_FAIL={fail}: exiting before listening", flush=True)
     sys.exit(1)
 time.sleep(float(os.environ.get("REHEARSAL_BOOT_S", "3")))
@@ -71,8 +78,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
-        if self.path != "/v1/completions":
+        if self.path not in ("/v1/completions", "/v1/chat/completions"):
             return self._send({"error": "not played"}, 404)
+        chat = self.path.endswith("/chat/completions")
+        if chat and fail == "chat":
+            return self._send({"error": "REHEARSAL_FAIL=chat"}, 500)
         n = int(req.get("max_tokens", 16))
         time.sleep(n * step_ms / 1000.0)
         if hybrid and fail != "noengage":
@@ -82,7 +92,15 @@ class Handler(BaseHTTPRequestHandler):
                          f"{3 if fail == 'identity' else 0}, rows gpu 0 cpu 0")
             print(f"[moet-k31-cpu-tier] [rehearsal vllm] pair hit rate 0.750 (all {16 * n}, cpu {4 * n}) over {n} stand-in "
                   f"steps{check} (a stand-in line)", flush=True)
-        self._send({"choices": [{"text": " stand-in" * n}], "usage": {"prompt_tokens": 5, "completion_tokens": n}})
+        choice = {"message": {"role": "assistant", "content": " stand-in" * n}} if chat else {"text": " stand-in" * n}
+        choice["finish_reason"] = "length"
+        if routes and fail != "noroutes":   # vLLM's form: a base64 .npy, one row of [layers, top-k] ids per position but the last
+            import numpy as np
+            ids = np.random.default_rng(n).integers(0, 896, (5 + n - 1, 92, 16)).astype(np.int16)
+            buf = io.BytesIO()
+            np.save(buf, ids)
+            choice["routed_experts"] = base64.b64encode(buf.getvalue()).decode()
+        self._send({"choices": [choice], "usage": {"prompt_tokens": 5, "completion_tokens": n}})
 
 
 print(f"[rehearsal vllm] listening on {port}", flush=True)
