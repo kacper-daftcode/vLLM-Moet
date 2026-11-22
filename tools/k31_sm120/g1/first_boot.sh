@@ -54,6 +54,12 @@
 # runs after the decode probe with PORT, OUT and SERVED in its environment (its output: OUT/after_boot.txt); its
 # failure is logged and does not change this script's exit code.
 #
+# HEADS12=1 (with HYBRID=1): ../g2/patch_flashinfer_heads12.py runs at container start as well - the sparse-MLA
+# prefill kernel of this GPU family is then instantiated for 12 heads per rank (96 heads at TP8) and prompts go to
+# the model in chunks of --max-num-batched-tokens (4096 here) instead of failing above 64 tokens; without it the
+# hybrid serves only with EXTRA_ARGS="--max-num-batched-tokens 8" (or up to 64). The module is rebuilt from its
+# sources once (about a minute; kept in CACHE_DIR).
+#
 # REHEARSAL=<directory with an executable `vllm`> (rehearsal/ next to this script holds a stand-in): the script's
 # own flow without a GPU. The container gets the runc runtime instead of the cards and its entry point runs that
 # `vllm` in the server's place, after the same patchers; the busy-card check is skipped. Nothing it prints is a
@@ -97,6 +103,7 @@ EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
 NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
 CACHE_DIR=${CACHE_DIR:-}
 SITU_FIX=${SITU_FIX:-1}
+HEADS12=${HEADS12:-0}
 REHEARSAL=${REHEARSAL:-}
 HYBRID=${HYBRID:-0}
 TABLES=${TABLES:-}
@@ -172,8 +179,13 @@ if [[ "$HYBRID" == 1 ]]; then
   fi
   # CAP_SYS_NICE: the tier binds its records' memory to the rank's NUMA node
   ENTRY=(--cap-add SYS_NICE --entrypoint bash)
-  START=(-c "python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH && exec $SERVE serve \"\$@\"" k31-hybrid)
+  PRE="python3 -B /repo/tools/k31_sm120/cpu_tier/patch_vllm_k31_cpu_tier.py --arch $TIER_ARCH"
   PATCHED="hybrid: $RESIDENT resident + $SPARE spare slots per layer, $SITU_TABLES; $WEIGHTS"
+  if [[ "$HEADS12" == 1 ]]; then
+    PRE+=" && python3 -B /repo/tools/k31_sm120/g2/patch_flashinfer_heads12.py --build"
+    PATCHED+="; sparse-MLA prefill instantiated for 12 heads"
+  fi
+  START=(-c "$PRE && exec $SERVE serve \"\$@\"" k31-hybrid)
 elif [[ "$SITU_FIX" == 1 && "$MOE_BACKEND" == b12x ]]; then
   MOUNTS+=(-v "$REPO:/repo:ro")
   ENTRY=(--entrypoint bash)

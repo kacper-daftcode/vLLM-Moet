@@ -11,9 +11,10 @@ instantiated head counts stops at {8, 16} for the inline-scale record family (DS
 and, because the installed package may carry a prebuilt library of the unpatched sources that would be loaded
 instead, moves that library aside so the module is rebuilt from the sources on its next use (about a minute).
 
-    python3 patch_flashinfer_heads12.py [--check] [--keep-prebuilt]
+    python3 patch_flashinfer_heads12.py [--check] [--keep-prebuilt] [--build]
 
---check: only report whether the anchor is there / the patch is applied. Idempotent. Exit 0 = patched (or, with
+--check: only report whether the anchor is there / the patch is applied. --build: build the module at once (needs a
+visible GPU or FLASHINFER_CUDA_ARCH_LIST) instead of on its first use. Idempotent. Exit 0 = patched (or, with
 --check, patchable or patched); 1 = the anchor was not found.
 """
 from __future__ import annotations
@@ -31,6 +32,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--keep-prebuilt", action="store_true")
+    ap.add_argument("--build", action="store_true", help="build the module from the patched sources right away")
     args = ap.parse_args()
     from flashinfer.jit import env as jit_env
 
@@ -63,6 +65,10 @@ def main() -> int:
                 moved += 1
                 print(f"moved aside the prebuilt {path}")
         print(f"prebuilt libraries moved aside: {moved}; the module builds from the sources on first use")
+        if args.build:   # now, in this process, so that a server's workers find it built
+            spec = gen_sparse_mla_sm120_module()
+            spec.build_and_load()
+            print(f"built: {spec.jit_library_path}")
     return 0
 
 

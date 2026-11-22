@@ -62,7 +62,7 @@ PY
       return $?
     fi
     local rc=0
-    (cd /out/tkv && python3 -B -m unittest tests.test_vs_cuda -v) || rc=1
+    (cd /out/tkv && python3 -B -m unittest discover -s tests -p "test_vs_cuda.py" -v) || rc=1
     (cd /out/tkv && python3 -B cuda/bench.py --L 12 --tiles 16384,65536,262144) || rc=1
     python3 -B "$TOOLS/kv_trellis/k31_kv_t4_torch.py" --trellis-kv /out/tkv --build /out/kv-build --pack-check --gpu-check || rc=1
     return $rc
