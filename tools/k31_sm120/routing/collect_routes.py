@@ -2,8 +2,9 @@
 tools/dsv41_5090/routing (what placement and promotion policies are simulated on: promo_sim.py in this directory).
 
 The server is a stock vLLM that serves Kimi-K3.1-Pro with `--enable-return-routed-experts`: every non-streaming
-completion then carries `choices[0].routed_experts`, a base64 .npy of shape (prompt + output tokens - 1, 92, 16)
-with the expert ids every MoE layer's router chose at every position. vLLM refuses that flag together with decode
+completion then carries `choices[0].routed_experts`, a base64 .npy of shape (prompt + output tokens - 1, 93, 16)
+with the expert ids every layer's router chose at every position (one row per model layer; the dense layer 0 gives
+zeros and is dropped here: the rows kept are [positions, 92, 16]). vLLM refuses that flag together with decode
 context parallelism above 1, pipeline parallelism, adaptive speculative verification and some KV connectors, and
 needs prefix caching on, so the trace server is a restart of the served configuration without those.
 
@@ -136,6 +137,9 @@ def send(args) -> int:
             raise RuntimeError(f"{s['id']}: the response carries no routed_experts - is the server started with "
                                f"--enable-return-routed-experts?")
         ids = np.load(io.BytesIO(base64.b64decode(blob)))
+        # the server returns one row per model layer (93): layer 0 is dense and its row is zeros
+        if ids.ndim == 3 and ids.shape[1] == N_LAYERS + 1 and not ids[:, 0, :].any():
+            ids = ids[:, 1:, :]
         P, C = int(d["usage"]["prompt_tokens"]), int(d["usage"]["completion_tokens"])
         # one row per position but the last sampled token (vLLM's documented shape); a server that also returns that
         # row is accepted - the decode mask only needs the prompt length

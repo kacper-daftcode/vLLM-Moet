@@ -4,8 +4,8 @@
     python make_placement.py --routes <dir> --resident 256 --out placement.json [--decode-only]
 
 <dir> holds seq_<i>.json (raw chat completions of a server started with --enable-return-routed-experts, as
-../g1/real_client.py keeps them: choices[0].routed_experts is a base64 .npy of [positions, 92, 16] expert ids) and /
-or collect_routes.py's seq_<i>.npy. Writes the runtime's ..._PLACEMENT file,
+../g1/real_client.py keeps them: choices[0].routed_experts is a base64 .npy of [positions, 93, 16] expert ids, one
+row per model layer, zeros for the dense layer 0) and / or collect_routes.py's seq_<i>.npy ([positions, 92, 16]). Writes the runtime's ..._PLACEMENT file,
 
     {"layers": {"<model layer 1..92>": {"resident": [expert ids, the most frequent first]}}}
 
@@ -50,6 +50,9 @@ def load(routes: str, decode_only: bool) -> list:
     out = []
     for i in sorted(seqs):
         ids = np.asarray(seqs[i])
+        # the server returns one row per model layer: layer 0 is dense and its row is zeros
+        if ids.ndim == 3 and ids.shape[1] == L + 1 and not ids[:, 0, :].any():
+            ids = ids[:, 1:, :]
         if ids.ndim != 3 or ids.shape[1:] != (L, K) or ids.size == 0 or int(ids.max()) >= E or int(ids.min()) < 0:
             print(f"seq_{i}: shape {ids.shape} is not [positions, {L}, {K}] of ids below {E}: left out")
             continue
