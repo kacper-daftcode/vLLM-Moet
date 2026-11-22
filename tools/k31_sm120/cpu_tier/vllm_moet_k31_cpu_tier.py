@@ -65,6 +65,9 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   PROFILE=1              a line per step that had a MoE call above 8 tokens: the step's time by module class and by the
                          tier's own parts (k31_step_profile.py; every module call then synchronises the device, so the
                          session's speeds are not the server's); PROFILE_LOG_RANKS=0,1 the ranks that print it
+  PROFILE=2              as 1, and the decode steps too (they must run eagerly: --enforce-eager): one line per
+                         PROFILE_DECODE_EVERY=50 steps with their mean time by frame; the tier's parts of a decode
+                         call are frames of their own (the wait for the CPU tier among them)
   DEBUG_COMPACT=1        eager runs only (--enforce-eager; needs SCRATCH >= the routed experts of a call): every
                          compact call recomputed with all its routed experts in the scratch pool, without the tier -
                          the all-resident reference of this boot; route rows and layer output compared bit for bit
@@ -117,7 +120,8 @@ SCRATCH_SLOTS = int(_env("SCRATCH", "0"))
 FAST_MATH = _env("FAST_MATH", "1") == "1"
 MAX_PROMOTIONS = int(_env("MAX_PROMOTIONS", "4"))
 PROMOTE_WINDOW = int(_env("PROMOTE_WINDOW", "12"))
-PROFILE = _env("PROFILE", "0") == "1"
+PROFILE = _env("PROFILE", "0") in ("1", "2")
+PROFILE_DECODE_EVERY = int(_env("PROFILE_DECODE_EVERY", "50")) if _env("PROFILE", "0") == "2" else 0
 PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",") if r}
 HID, INTER, TOPK = 3584, 3072, 16
 COMPACT_MAX_TOKENS = 8      # b12x's compact micro path takes one to eight tokens; the mailbox holds 8 x 16 pairs
@@ -796,9 +800,21 @@ def apply_compact(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Ten
         C.quantize_rows(a, values, scale_rows, scale_mma, expected_m=T)
         S.tier.publish(li, topk_ids, topk_weights, P.slot_table, values, scale_rows, T, remapped)
 
+    prof = S.prof if S.prof is not None and S.prof.on else None
+    if prof is not None:
+        prof.note_tokens(T)
+        prof.enter("k31: decode quant + publish + resident kernel")
     route = C.launch(T, hidden_states, remapped, topk_weights, W, quantize_and_publish)
+    if prof is not None:
+        prof.exit()
+        prof.enter("k31: decode wait for the CPU tier + inject")
     S.tier.wait_inject(li, route)
+    if prof is not None:
+        prof.exit()
+        prof.enter("k31: decode top-k sum")
     C.reduce(route, output, T, topk_ids)
+    if prof is not None:
+        prof.exit()
     if (DEBUG_COMPACT or DUMP_DIR) and not torch.cuda.is_current_stream_capturing():
         if DUMP_DIR:
             _dump_call(li, hidden_states, topk_ids, topk_weights, output)
@@ -1185,7 +1201,7 @@ def _profile():
             if _rank() in PROFILE_LOG_RANKS:
                 _log(msg)
 
-        S.prof = StepProfile(log, min_tokens=COMPACT_MAX_TOKENS + 1)
+        S.prof = StepProfile(log, min_tokens=COMPACT_MAX_TOKENS + 1, decode_every=PROFILE_DECODE_EVERY)
         S.prof.install()
     return S.prof
 
