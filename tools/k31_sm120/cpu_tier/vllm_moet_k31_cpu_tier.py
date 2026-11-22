@@ -55,6 +55,9 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
                          dispatcher, the rest for the kernel pool; the other threads go to the SMT siblings of the
                          first two. The RANK_* lists give every rank's values.
   LOG=1, LOG_EVERY=100   KPI lines
+  PROFILE=1              a line per step that had a MoE call above 8 tokens: the step's time by module class and by the
+                         tier's own parts (k31_step_profile.py; every module call then synchronises the device, so the
+                         session's speeds are not the server's); PROFILE_LOG_RANKS=0,1 the ranks that print it
   DEBUG_COMPACT=1        eager runs only (--enforce-eager; needs SCRATCH >= the routed experts of a call): every
                          compact call recomputed with all its routed experts in the scratch pool, without the tier -
                          the all-resident reference of this boot; route rows and layer output compared bit for bit
@@ -106,6 +109,8 @@ SCRATCH_SLOTS = int(_env("SCRATCH", "0"))
 FAST_MATH = _env("FAST_MATH", "1") == "1"
 MAX_PROMOTIONS = int(_env("MAX_PROMOTIONS", "4"))
 PROMOTE_WINDOW = int(_env("PROMOTE_WINDOW", "12"))
+PROFILE = _env("PROFILE", "0") == "1"
+PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",") if r}
 HID, INTER, TOPK = 3584, 3072, 16
 COMPACT_MAX_TOKENS = 8      # b12x's compact micro path takes one to eight tokens; the mailbox holds 8 x 16 pairs
 NAMES = ("w13", "w13s", "w2", "w2s")
@@ -161,6 +166,7 @@ class _State:
         self.weights: dict = {}                     # li -> _Weights (attached at the layer's first compact call)
         self.compact = None                         # _Compact
         self.scratch = None                         # _Scratch (prefill streaming, debug references)
+        self.prof = None                            # StepProfile (PROFILE=1)
         self.layout = None                          # the layout probe's permutations on the device, or None
         self.layer_modules: dict = {}
         self.impls: dict = {}
@@ -831,6 +837,9 @@ def on_apply(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Tensor, 
         _log(f"{T}-token MoE call: b12x's planned path; missing experts "
              f"{'streamed through the scratch pool' if SCRATCH_SLOTS and S.layout is not None else 'NOT computed (no scratch pool)'}")
     S.ctx.prefill = (li, topk_ids)
+    if S.prof is not None:
+        S.prof.note_tokens(T)
+        S.prof.enter("k31: planned run on the resident experts")
     table = S.pools[li].slot_table
     return torch.where(topk_ids >= 0, table[topk_ids.clamp(min=0).long()], topk_ids.new_full((), -1)).contiguous()
 
@@ -960,6 +969,8 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
     slots (every other pair -1), the result added to the output. Eager path: host syncs allowed."""
     pf = getattr(S.ctx, "prefill", None)
     S.ctx.prefill = None
+    if pf is not None and S.prof is not None:
+        S.prof.exit()
     if pf is None or not S.created:
         return
     li, ids = pf
@@ -981,13 +992,21 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
     ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     ev0.record()
     rounds = [missing[r0:r0 + sc.n] for r0 in range(0, len(missing), sc.n)]
+    prof = S.prof
     for rnd in rounds:
+        if prof is not None:
+            prof.enter("k31: stage + repack of streamed experts")
         _stage_and_repack(sc, _round_ptrs(sc, li, rnd))
+        if prof is not None:
+            prof.exit()
+            prof.enter("k31: extra run on streamed experts")
         sc.table.fill_(-1)
         sc.table[torch.tensor(rnd, dtype=torch.long, device=ids.device)] = torch.arange(len(rnd), dtype=torch.int32, device=ids.device)
         run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights,
                  topk_ids=_scratch_ids(sc, ids, valid), output=tmp, unit_scale_contract=False)
         output.add_(tmp)
+        if prof is not None:
+            prof.exit()
     sc.rounds += len(rounds)
     sc.experts_streamed += len(missing)
     ev1.record()
@@ -1146,6 +1165,20 @@ def _debug_prefill_reference(sc, li, ids, valid, weights, hidden_states, output,
 # ---------------------------------------------------------------------------------------------------------------
 # called around the model runner's execute_model (every live forward: eager or a graph replay)
 # ---------------------------------------------------------------------------------------------------------------
+def _profile():
+    """The step profile (PROFILE=1), installed at the first step it is asked for."""
+    if S.prof is None:
+        from k31_step_profile import StepProfile
+
+        def log(msg: str) -> None:
+            if _rank() in PROFILE_LOG_RANKS:
+                _log(msg)
+
+        S.prof = StepProfile(log, min_tokens=COMPACT_MAX_TOKENS + 1)
+        S.prof.install()
+    return S.prof
+
+
 def runner_before_step() -> None:
     if not S.created or torch.cuda.is_current_stream_capturing():
         return
@@ -1155,11 +1188,15 @@ def runner_before_step() -> None:
         S.tier.prefill_release(*sc.tail_last)
         sc.tail_last = None
     S.manager.before_launch()
+    if PROFILE:
+        _profile().begin()
 
 
 def runner_after_step() -> None:
     if not S.created or torch.cuda.is_current_stream_capturing():
         return
+    if S.prof is not None:
+        S.prof.end()
     t_hook = time.perf_counter()
     S.step += 1
     err = S.tier.error()

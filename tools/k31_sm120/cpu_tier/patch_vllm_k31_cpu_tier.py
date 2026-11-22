@@ -14,7 +14,7 @@ extension with the image's compilers and torch, and the patched vLLM modules and
    patch_flashinfer_b12x_situ_dynamic.py (the dynamic SiTU kernel's constructor: b12x's own path, which the calls
    above 8 tokens take, cannot be built without it).
 2. Installs the runtime: <install-dir>/cpu_tier (vllm_moet_k31_cpu_tier.py, cpu_tier.py, cpu_tier_gpu.py,
-   slot_policy.py, placement_manager.py, the extension's sources) and <install-dir>/cpu_moe (the kernel's sources and
+   slot_policy.py, placement_manager.py, k31_step_profile.py, the extension's sources) and <install-dir>/cpu_moe (the kernel's sources and
    Python), builds libcpu_tier_k31_tp{8,4}.so with this machine's compiler and, unless --no-ext, the torch extension
    for both geometries (so that the TP rank processes only load it); a .pth file makes the runtime importable.
 3. Patches, with markers:
@@ -43,6 +43,7 @@ MARK = "[vllm-moet] k31 cpu tier"
 MOD = "vllm_moet_k31_cpu_tier"
 
 FILES_TIER = ["vllm_moet_k31_cpu_tier.py", "cpu_tier.py", "cpu_tier_gpu.py", "slot_policy.py", "placement_manager.py",
+              "k31_step_profile.py",
               "cpu_tier_cuda.cu", "cpu_tier_abi.h", "cpu_tier.cpp", "build.sh",
               "cuda_host_emu.py", "cuda_host_emu.h"]   # the last two: cpu_tier_gpu's kernels on a CPU device (tests)
 FILES_MOE = ["k31_mxfp4.py", "k31_b12x.py", "cpu_moe_k31.cpp"]
