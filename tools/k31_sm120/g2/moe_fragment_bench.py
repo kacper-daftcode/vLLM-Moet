@@ -116,8 +116,9 @@ def main() -> int:
             tables = tables.to(device)
             for rnd in [int(r) for r in args.rounds.split(",")]:
                 pool = Side(recipe, codebook, bits, hadamard, rnd, n, T, device, seed=13)
-                host13 = torch.empty(pool.w13.shape, dtype=pool.w13.dtype, pin_memory=True).random_(-30000, 30000)
-                host2 = torch.empty(pool.w2.shape, dtype=pool.w2.dtype, pin_memory=True).random_(-30000, 30000)
+                flat13, flat2 = pool.w13.view(-1), pool.w2.view(-1)
+                host13 = torch.empty(flat13.shape, dtype=flat13.dtype, pin_memory=True).copy_(flat13)
+                host2 = torch.empty(flat2.shape, dtype=flat2.dtype, pin_memory=True).copy_(flat2)
                 pool_table = torch.empty((B.ROUTER_IDS,), dtype=torch.int32, device=device)
                 stats = []
                 for win in windows:
@@ -136,10 +137,11 @@ def main() -> int:
                             for r0 in range(0, len(miss), rnd):
                                 chunk = miss[r0:r0 + rnd]
                                 k = len(chunk)
-                                # three contiguous pieces per round: gate, up and down of its k experts
-                                pool.w13[0, :k].copy_(host13[0, :k], non_blocking=True)
-                                pool.w13[1, :k].copy_(host13[1, :k], non_blocking=True)
-                                pool.w2[:k].copy_(host2[:k], non_blocking=True)
+                                # the bytes of k experts, two contiguous pieces per round (the payloads are
+                                # random: which bytes of the pool they land in does not change the kernel's time)
+                                n13, n2 = flat13.numel() * k // rnd, flat2.numel() * k // rnd
+                                flat13[:n13].copy_(host13[:n13], non_blocking=True)
+                                flat2[:n2].copy_(host2[:n2], non_blocking=True)
                                 copied += k
                                 pool_table.fill_(-1)
                                 pool_table[torch.from_numpy(chunk.astype(np.int64)).to(device)] = torch.arange(k, dtype=torch.int32, device=device)
@@ -159,7 +161,7 @@ def main() -> int:
                       f"{100 * np.mean([s[1] for s in stats]):4.1f} %; streamed per layer {np.mean([s[2] for s in stats]):5.1f} experts in "
                       f"{np.mean([s[4] for s in stats]):.1f} rounds; copied {np.mean([s[3] for s in stats]):5.1f} GB per fragment "
                       f"({pool.bytes_per_expert / 2**20:.3f} MiB per expert); finite {all(s[5] for s in stats)}", flush=True)
-                del pool, host13, host2
+                del pool, host13, host2, flat13, flat2
                 torch.cuda.empty_cache()
             del resident
             torch.cuda.empty_cache()
