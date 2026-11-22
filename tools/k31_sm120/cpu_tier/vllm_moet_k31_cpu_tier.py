@@ -40,6 +40,11 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
                          model and its rows are not the GPU's bits) and b12x_layout_{w13,w13s,w2,w2s}.npy (the
                          prepared weight layout, from b12x_layout_probe.py on a GPU or b12x_layout.py's formulas:
                          without them no promotions and no streamed prefill)
+  STORE_PINNED=<int>     with STORE_MODE=nonresident: only the first <int> residents of a layer's placement list are
+                         without a record (they never leave the GPU); the other residents have one, so a promotion
+                         may evict them - the slots that follow the text being served. Default: every resident is
+                         pinned (promotions then only fill SPARE slots). Each resident with a record costs one
+                         record of host memory per layer and rank.
   STORE=<dir>, STORE_MODE=nonresident|all (which records are held in DRAM), STORE_RESIDENTS=1, STORE_DIRECT=1
                          (O_DIRECT loader), STORE_NVME=1 + STORE_DRAM_RECORDS=N + STORE_NVME_QD=8 (the store tail:
                          N records per layer in DRAM, the others read from the files on a miss)
@@ -49,6 +54,8 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   SCRATCH=<int>          slots of the prefill scratch pool (0 = the missing experts of calls above 8 tokens are NOT
                          computed: decode-only serving)
   FAST_MATH=1            the compact kernels' fast-math flag (the tables must be probed with the same value)
+  POOL_SMT=1             the kernel pool also takes the SMT siblings of its cores (twice the threads; the kernel
+                         waits on host memory more than it computes)
   CCDS_PER_RANK=2, POOL_THREADS, RANK_CPUS="a-b;c-d;..", RANK_DISPATCHERS="x,y,..", RANK_MAIN_CPUS, RANK_OTHER_CPUS,
   PIN=1                  the CPU layout: by default rank r takes CCDS_PER_RANK CCDs of 8 cores from core
                          8 * CCDS_PER_RANK * r on - the first core for this process's main thread, the second for the
@@ -96,6 +103,7 @@ DUMP_DIR = _env("DUMP_DIR")
 DUMP_MAX = int(_env("DUMP_MAX", "400"))
 STORE = _env("STORE")
 STORE_MODE = _env("STORE_MODE", "nonresident")
+STORE_PINNED = _env("STORE_PINNED")
 STORE_RESIDENTS = _env("STORE_RESIDENTS", "0") == "1"
 STORE_DIRECT = _env("STORE_DIRECT", "0") == "1"
 STORE_NVME = _env("STORE_NVME", "0") == "1"
@@ -241,6 +249,8 @@ def _cpu_layout() -> dict:
     v = _per_rank("RANK_CPUS", ";")
     if v:
         pool = _parse_cpu_list(v)
+    if _env("POOL_SMT", "0") == "1":
+        pool = pool + [s for c in pool for s in _siblings(c) if s not in pool]
     v = _per_rank("RANK_DISPATCHERS", ",")
     if v:
         disp = int(v)
@@ -403,7 +413,7 @@ def _ensure_store() -> None:
     mask = np.ones((len(layers), S.E), dtype=np.uint8)
     if STORE_MODE != "all":
         for c in S.layers:
-            mask[c.li, c.residents] = 0
+            mask[c.li, c.residents if STORE_PINNED == "" else c.residents[:int(STORE_PINNED)]] = 0
     cpus = _cpu_layout()["pool"]
     node = int(S.lib.lib.cpu_tier_node_of_cpu(cpus[0]))
     tail = {}
@@ -418,7 +428,8 @@ def _ensure_store() -> None:
     t0 = time.perf_counter()
     S.store = ExpertStore(STORE, _rank(), layers, n_experts=S.E, mask=mask, nthreads=16, lib=S.lib, cpus=cpus,
                           numa_node=node if node >= 0 else None, direct=STORE_DIRECT, **tail)
-    _log(f"store {STORE} ({STORE_MODE}): {S.store.n_records} records = {S.store.nbytes / 1e9:.1f} GB on NUMA node {node}, read "
+    _log(f"store {STORE} ({STORE_MODE}{'' if STORE_PINNED == '' or STORE_MODE == 'all' else f', the first {int(STORE_PINNED)} residents of a layer pinned'}): "
+         f"{S.store.n_records} records = {S.store.nbytes / 1e9:.1f} GB on NUMA node {node}, read "
          f"{S.store.load_seconds:.1f} s, alloc + read {time.perf_counter() - t0:.1f} s"
          + (f"; store tail: {STORE_DRAM_RECORDS} records per layer in DRAM, {S.store.n_cold} cold on NVMe, arena "
             f"{S.store.n_slots} slots, prefill arena {S.store.prefill_sets} x {S.store.prefill_slots} records" if tail else ""))

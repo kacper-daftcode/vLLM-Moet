@@ -422,6 +422,14 @@ static inline void split_rows(int total, int nthreads, int tid, int& r0, int& r1
 // every build anyway).
 static int g_prefetch = 0;        // rows / row-groups ahead (0 = off)
 static int g_prefetch_hint = 0;   // MOE_B12X_PREFETCH_HINT: 0 = T0 (L1), 1 = T1 (L2), 2 = NTA
+// MOE_B12X_PREFETCH_NEXT=1 (default 0 = off): while a worker computes a row (FC1) / row-group (FC2) of one expert it
+// prefetches the same row / row-group of the NEXT expert of the job - its own share of the record it will read one
+// expert later, a whole expert's compute ahead of the use instead of a few rows. A decode request's records are
+// cold (each is read once per step from 2 MB of host memory, 150-180 KB per worker: streams too short for the
+// hardware prefetchers), and with 14 workers on a 2.2 MB slice a worker's share is gone before a prefetch D rows
+// ahead in the same record has arrived. Takes precedence over MOE_B12X_PREFETCH; the first expert of a job is not
+// covered. Reads only: the bits cannot move.
+static int g_prefetch_next = 0;
 
 static inline void prefetch_line(const uint8_t* p) {
     switch (g_prefetch_hint) {
@@ -435,17 +443,21 @@ static inline void prefetch_lines(const uint8_t* p, int bytes) {
 }
 
 static void fc1_rows(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* proj, float vs1,
-                     const Consts& C) {
+                     const Consts& C, const uint8_t* rec_next) {
     for (int r = r0; r < r1; ++r) {
         const bool up = r >= INTER_R;
         const int n = up ? r - INTER_R : r;
         const uint8_t* nib = rec + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
         const uint8_t* sc = rec + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1;
-        // the prefetch target: row r + D's nibbles, issued 256 B per group below (4 lines per ~150 cycles of compute,
-        // never a burst that overflows the L1 miss buffers), its scales (3 lines) with the first group
+        // the prefetch target: row r + D's nibbles (or the next expert's row r), issued 256 B per group below (4 lines
+        // per ~150 cycles of compute, never a burst that overflows the L1 miss buffers), its scales (3 lines) with
+        // the first group
         const uint8_t* pf_nib = nullptr;
         const uint8_t* pf_sc = nullptr;
-        if (g_prefetch > 0) {
+        if (rec_next) {
+            pf_nib = rec_next + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
+            pf_sc = rec_next + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1;
+        } else if (g_prefetch > 0) {
             const int rp = r + g_prefetch;
             if (rp < N13) {   // the next rows of this thread's range (or of the next thread's: harmless)
                 const bool upp = rp >= INTER_R;
@@ -639,15 +651,19 @@ static inline __m128 fc2_step4(__m128 acc4, const Fc2Block* W, const uint8_t* co
 
 // rows in groups of eight: two independent four-row chains per token, the blocks of all eight rows decoded once
 static void fc2_rows(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, int m, const float* scales,
-                     uint16_t* const* out_rows, const Consts& C, Pool::Stats& st) {
+                     uint16_t* const* out_rows, const Consts& C, Pool::Stats& st, const uint8_t* rec_next) {
     constexpr int RG = 8;
     st.fc2_blocks += (int64_t)(r1 - r0) * m * B2;
     for (int n0 = r0; n0 < r1; n0 += RG) {
         const int R = std::min(RG, r1 - n0);
-        // the prefetch target: the row-group D groups ahead (8 rows x K2 / 2 bytes of nibbles = 2 lines per K32 block,
-        // 8 x B2 bytes of scales), issued 2 lines per block b below + the scales up front
+        // the prefetch target: the row-group D groups ahead (or the next expert's row-group n0): 8 rows x K2 / 2 bytes
+        // of nibbles = 2 lines per K32 block, 8 x B2 bytes of scales, issued 2 lines per block b below + the scales
+        // up front
         const uint8_t* pf_nib = nullptr;
-        if (g_prefetch > 0) {
+        if (rec_next) {
+            pf_nib = rec_next + OFF_W2N + (int64_t)n0 * (K2 / 2);
+            prefetch_lines(rec_next + OFF_W2S + (int64_t)n0 * B2, RG * B2);
+        } else if (g_prefetch > 0) {
             const int np = n0 + RG * g_prefetch;
             if (np + RG <= N2) {
                 pf_nib = rec + OFF_W2N + (int64_t)np * (K2 / 2);
@@ -702,6 +718,7 @@ static void run_job(Pool& P, int tid) {
     uint16_t* orow[MAX_M];
     for (int e = 0; e < J.n_experts; ++e) {
         const uint8_t* rec = J.records[e];
+        const uint8_t* rec_next = g_prefetch_next && e + 1 < J.n_experts ? J.records[e + 1] : nullptr;
         const int m = J.m_per_expert[e];
         const int p0 = J.tok_off[e];
         for (int i = 0; i < m; ++i) xptr[i] = &P.X[J.token_idx[p0 + i]];
@@ -710,7 +727,7 @@ static void run_job(Pool& P, int tid) {
         int r0, r1;
         split_rows(N13, n, tid, r0, r1);
         t0 = rdtsc_now();
-        fc1_rows(rec, r0, r1, xptr, m, proj, J.vs1, P.C);
+        fc1_rows(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
         barrier(P);
         t1 = rdtsc_now();
         st.cyc[1] += t1 - t0;
@@ -732,7 +749,7 @@ static void run_job(Pool& P, int tid) {
             orow[i] = J.out + (int64_t)J.out_row[p0 + i] * J.out_stride;
         }
         split_rows(N2, n, tid, r0, r1);
-        fc2_rows(rec, r0, r1, yptr, m, scales, orow, P.C, st);
+        fc2_rows(rec, r0, r1, yptr, m, scales, orow, P.C, st, rec_next);
         st.cyc[3] += rdtsc_now() - t0;
         // the next expert's FC1 writes the other proj buffer; its activation the other Y buffer: no barrier needed
         // here beyond the FC1 barrier that follows (all workers pass it before anyone activates)
@@ -998,6 +1015,7 @@ void* moe_b12x_pool_create(int nthreads, const int* cpu_ids) {
     if (const char* s = getenv("MOE_B12X_POOL_SPIN_HOT")) { P->spin_hot_mode = atoi(s); P->spin_hot = P->spin_hot_mode != 0; }
     if (const char* s = getenv("MOE_B12X_PREFETCH")) g_prefetch = std::max(0, std::min(8, atoi(s)));
     if (const char* s = getenv("MOE_B12X_PREFETCH_HINT")) g_prefetch_hint = std::max(0, std::min(2, atoi(s)));
+    if (const char* s = getenv("MOE_B12X_PREFETCH_NEXT")) g_prefetch_next = atoi(s) != 0;
     P->x_cap = 256;
     P->X = (XPrep*)big_alloc((int64_t)P->x_cap * sizeof(XPrep));
     for (int b = 0; b < 2; ++b) {

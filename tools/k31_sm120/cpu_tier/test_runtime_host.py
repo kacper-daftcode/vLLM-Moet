@@ -582,8 +582,11 @@ def child(args) -> int:
     mirrors_ok = all(np.array_equal(P.slot_table.numpy(), P.slot_of_expert) for P in S.pools)
     # a static resident stays where the CPU tier has no record of it (the store without the residents); where it
     # has one (dummy mode, a store of all experts) the resident is evictable like any other
+    # (with the runtime's STORE_PINNED only the first residents of a layer are without a record: those must stay)
+    pinned = int(RT.STORE_PINNED) if RT.STORE_PINNED != "" else RESIDENT
     static = sum(P.mapped(e) == i for li, P in enumerate(S.pools) for i, e in enumerate(residents[layers[li].ml]))
-    static_ok = static == RESIDENT * len(layers) if case == "store" else True
+    stayed = sum(P.mapped(e) == i for li, P in enumerate(S.pools) for i, e in enumerate(residents[layers[li].ml][:pinned]))
+    static_ok = stayed == pinned * len(layers) if case == "store" else True
     k = S.kpi
     RT.DEBUG_COMPACT = False
     dc_ok = (k.get("dc_calls", 0) == n_debug > 0 and k.get("dc_bad_out", 1) == 0 and k.get("dc_bad_rows_gpu", 1) == 0
@@ -592,7 +595,7 @@ def child(args) -> int:
     print(f"{case}: {args.steps} decode steps x {len(layers)} layers in {time.perf_counter() - t0:.0f} s: {n_calls} layer outputs against the "
           f"all-resident reference, {bad} differ; {cpu_pairs} pairs computed by the CPU tier, {promos} promotions "
           f"({S.manager.stats}); slot tables == mirrors: {mirrors_ok}, static residents still in their slots: {static} of "
-          f"{RESIDENT * len(layers)}{'' if static_ok else ' (all must stay: they have no record)'}; the runtime's own compact check: "
+          f"{RESIDENT * len(layers)}{'' if static_ok else f' (the {pinned} without a record per layer must stay)'}; the runtime's own compact check: "
           f"{k.get('dc_calls', 0)} calls, mismatches outputs {k.get('dc_bad_out')}, rows gpu {k.get('dc_bad_rows_gpu')} cpu "
           f"{k.get('dc_bad_rows_cpu')}", flush=True)
     ok = bad == 0 and mirrors_ok and static_ok and dc_ok and promos > 0 and cpu_pairs > 0
