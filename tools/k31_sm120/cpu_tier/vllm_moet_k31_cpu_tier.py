@@ -56,6 +56,11 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   FAST_MATH=1            the compact kernels' fast-math flag (the tables must be probed with the same value)
   POOL_SMT=1             the kernel pool also takes the SMT siblings of its cores (twice the threads; the kernel
                          waits on host memory more than it computes)
+  PCIE_IPC_REBIND=1      with vLLM's VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 (FlashInfer's all-reduce for small
+                         tensors between PCIe-only cards): vLLM sets that workspace up on the worker's default stream
+                         and then runs the model on the runner's own stream, which the workspace refuses. With this
+                         switch a call from another stream, outside a capture, synchronises the device and moves
+                         the binding (what FlashInfer's rebind_stream is for) instead of failing.
   CCDS_PER_RANK=2, POOL_THREADS, RANK_CPUS="a-b;c-d;..", RANK_DISPATCHERS="x,y,..", RANK_MAIN_CPUS, RANK_OTHER_CPUS,
   PIN=1                  the CPU layout: by default rank r takes CCDS_PER_RANK CCDs of 8 cores from core
                          8 * CCDS_PER_RANK * r on - the first core for this process's main thread, the second for the
@@ -823,9 +828,46 @@ def apply_compact(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Ten
     return True
 
 
+_PCIE_IPC_PATCHED = False
+
+
+def _patch_pcie_ipc_rebind() -> None:
+    """PCIE_IPC_REBIND=1: FlashInferPcieIpcAllReduce.all_reduce moves the workspace's stream binding, after a device
+    synchronisation, when the call comes from another stream than the one it is bound to (never inside a capture)."""
+    global _PCIE_IPC_PATCHED
+    if _PCIE_IPC_PATCHED or _env("PCIE_IPC_REBIND", "0") != "1":
+        return
+    _PCIE_IPC_PATCHED = True
+    try:
+        from vllm.distributed.device_communicators import flashinfer_pcie_ipc_all_reduce as M
+    except Exception as ex:  # noqa: BLE001 - the backend is optional
+        _log(f"PCIE_IPC_REBIND: vLLM's PCIe IPC all-reduce wrapper cannot be imported ({type(ex).__name__}: {ex}); nothing patched")
+        return
+    original = M.FlashInferPcieIpcAllReduce.all_reduce
+    state = {"rebinds": 0}
+
+    def all_reduce(self, inp):
+        try:
+            return original(self, inp)
+        except RuntimeError as ex:
+            if "already bound" not in str(ex) or torch.cuda.is_current_stream_capturing():
+                raise
+            torch.cuda.synchronize(self.device)
+            self.workspace.rebind_stream()
+            state["rebinds"] += 1
+            if state["rebinds"] <= 4:
+                _log(f"PCIe IPC all-reduce: the workspace's stream binding moved to the calling stream after a device "
+                     f"synchronisation (rebind {state['rebinds']})")
+            return original(self, inp)
+
+    M.FlashInferPcieIpcAllReduce.all_reduce = all_reduce
+    _log("PCIE_IPC_REBIND: vLLM's PCIe IPC all-reduce rebinds its workspace to the calling stream")
+
+
 def on_warmup(experts_impl, layer, token_counts) -> None:
     """From B12xExperts.warmup_launches: compile the compact SiTU kernels for the decode token counts b12x warms up,
     on this layer's prepared weights, before any capture."""
+    _patch_pcie_ipc_rebind()
     li = getattr(experts_impl, "_moet_k31_layer", None)
     if li is None:
         return
