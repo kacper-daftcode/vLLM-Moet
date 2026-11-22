@@ -9,7 +9,8 @@ For each size a prompt of about that many tokens is cut from the text (a directo
 order, concatenated) at a different offset and with a different first line, so that no prompt is a prefix-cache hit
 of an earlier one. The request is a streaming /v1/completions call (temperature 0): the prompt's token count comes
 from the usage record, the prefill time is the time to the first streamed token, and the decode rate is taken from
-the tokens after it. One line per prompt and a JSON record in OUT/prefill_probe.jsonl. Requests go one at a time.
+the tokens after it (a server that does not stream gives the whole request's time as the prefill time). One line
+per prompt and a JSON record in OUT/prefill_probe.jsonl. Requests go one at a time.
 Standard library only. Exit 0 = every request sent got an answer.
 """
 import argparse
@@ -32,11 +33,12 @@ def stream(port: str, body: dict, timeout: float):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     t0 = time.time()
-    first, chunks, usage = None, 0, None
+    first, chunks, usage, plain = None, 0, None, []
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
+                plain.append(line)
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
@@ -44,11 +46,15 @@ def stream(port: str, body: dict, timeout: float):
             d = json.loads(data)
             if d.get("usage"):
                 usage = d["usage"]
-            if d.get("choices") and (d["choices"][0].get("text") or d["choices"][0].get("finish_reason") is None):
+            if d.get("choices"):
                 chunks += 1
                 if first is None:
                     first = time.time() - t0
-    return first, time.time() - t0, chunks, usage
+    total = time.time() - t0
+    if first is None and "".join(plain).strip():   # a server that answered without streaming: one JSON body
+        d = json.loads("".join(plain))
+        usage, first, chunks = d.get("usage"), total, 1
+    return first, total, chunks, usage
 
 
 def main() -> int:
