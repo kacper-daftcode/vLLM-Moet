@@ -56,6 +56,15 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   FAST_MATH=1            the compact kernels' fast-math flag (the tables must be probed with the same value)
   POOL_SMT=1             the kernel pool also takes the SMT siblings of its cores (twice the threads; the kernel
                          waits on host memory more than it computes)
+  PCIE_IPC_WIDTHS=3584   (with PCIE_IPC_REBIND=1) further tensor widths the PCIe IPC all-reduce takes besides the
+                         model's hidden size: vLLM's wrapper prepares and admits only [tokens, hidden size], so the
+                         latent MoE's all-reduce of the routed experts' output (3584 wide) stays on NCCL. The
+                         workspace is tuned and prepared for these widths too (one workspace: its layout depends on
+                         the largest tensor only) and the wrapper admits them.
+  TAIL_TIER2=1           the latent MoE's tail always takes vLLM's column-parallel tier (each rank up-projects its
+                         own 1/8 of the hidden rows from the replicated weight, the result rides in the final
+                         all-reduce) instead of the tier that multiplies by the whole replicated up-projection on
+                         every rank for small token counts; the shared experts stay on their stream
   PCIE_IPC_REBIND=1      with vLLM's VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 (FlashInfer's all-reduce for small
                          tensors between PCIe-only cards): vLLM sets that workspace up on the worker's default stream
                          and then runs the model on the runner's own stream, which the workspace refuses. With this
@@ -73,6 +82,8 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   KERNEL_WINDOW_STEPS=<n>  once, after KERNEL_WINDOW_AFTER=300 steps: n steps under torch.profiler on the ranks of
                          PROFILE_LOG_RANKS, then a table of the device's kernels by name (launches per step, mean
                          duration, device time per step) - the kernels of a replayed CUDA graph included
+  KERNEL_WINDOW_FILE=<path>  a window of KERNEL_WINDOW_STEPS (default 40) steps starts 20 steps after this file
+                         appears or its modification time changes (touch it, then send a request): as often as wanted
   PROFILE=2              as 1, and the decode steps too (they must run eagerly: --enforce-eager): one line per
                          PROFILE_DECODE_EVERY=50 steps with their mean time by frame; the tier's parts of a decode
                          call are frames of their own (the wait for the CPU tier among them)
@@ -133,6 +144,7 @@ PROFILE_DECODE_EVERY = int(_env("PROFILE_DECODE_EVERY", "50")) if _env("PROFILE"
 PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",") if r}
 KERNEL_WINDOW_STEPS = int(_env("KERNEL_WINDOW_STEPS", "0"))
 KERNEL_WINDOW_AFTER = int(_env("KERNEL_WINDOW_AFTER", "300"))
+KERNEL_WINDOW_FILE = _env("KERNEL_WINDOW_FILE")
 HID, INTER, TOPK = 3584, 3072, 16
 COMPACT_MAX_TOKENS = 8      # b12x's compact micro path takes one to eight tokens; the mailbox holds 8 x 16 pairs
 NAMES = ("w13", "w13s", "w2", "w2s")
@@ -189,7 +201,8 @@ class _State:
         self.compact = None                         # _Compact
         self.scratch = None                         # _Scratch (prefill streaming, debug references)
         self.prof = None                            # StepProfile (PROFILE=1)
-        self.kernel_window = None                   # KernelWindow (KERNEL_WINDOW_STEPS)
+        self.kernel_window = None                   # KernelWindow (KERNEL_WINDOW_STEPS, KERNEL_WINDOW_FILE)
+        self.kernel_window_mtime = 0
         self.layout = None                          # the layout probe's permutations on the device, or None
         self.layer_modules: dict = {}
         self.impls: dict = {}
@@ -868,12 +881,77 @@ def _patch_pcie_ipc_rebind() -> None:
 
     M.FlashInferPcieIpcAllReduce.all_reduce = all_reduce
     _log("PCIE_IPC_REBIND: vLLM's PCIe IPC all-reduce rebinds its workspace to the calling stream")
+    widths = sorted({int(w) for w in _env("PCIE_IPC_WIDTHS").split(",") if w.strip()})
+    if not widths:
+        return
+    original_setup = M.FlashInferPcieIpcAllReduce.setup
+
+    def setup(self, *, hidden_dim, dtype, capture_sizes, tune_cache):
+        fresh = self.workspace is None
+        original_setup(self, hidden_dim=hidden_dim, dtype=dtype, capture_sizes=capture_sizes, tune_cache=tune_cache)
+        ws = self.workspace
+        if not fresh or ws is None or self.disabled:
+            return
+        batches = tuple(sorted({int(b) for b in capture_sizes if b > 0}))
+        extra = [w for w in widths if w != int(hidden_dim) and w <= int(hidden_dim)]   # the workspace's max_numel is batches[-1] * hidden_dim
+        if not extra:
+            return
+        torch.cuda.synchronize(self.device)
+        ws.rebind_stream()
+        ws.tune(extra, dtype=dtype, tune_group=self.tune_group)          # clears the prepared shapes: prepare all again
+        ws.prepare([(b, h) for h in [int(hidden_dim)] + extra for b in batches], dtype=dtype)
+        torch.cuda.synchronize(self.device)
+        ws.rebind_stream()
+        self._moet_k31_widths = frozenset([int(hidden_dim)] + extra)
+        self._moet_k31_max_rows = batches[-1]
+        _log(f"PCIe IPC all-reduce: also tuned and prepared for widths {extra} ({len(batches)} token counts up to {batches[-1]})")
+
+    def should_use(self, inp):
+        ws = self.workspace
+        allowed = getattr(self, "_moet_k31_widths", None)
+        if allowed is None:
+            return original_should_use(self, inp)
+        return bool(not self.disabled and ws is not None and inp.is_cuda and inp.is_contiguous() and inp.dim() == 2
+                    and int(inp.shape[1]) in allowed and int(inp.shape[0]) <= self._moet_k31_max_rows
+                    and inp.dtype == self.dtype and ws.supports(inp))
+
+    original_should_use = M.FlashInferPcieIpcAllReduce.should_use
+    M.FlashInferPcieIpcAllReduce.setup = setup
+    M.FlashInferPcieIpcAllReduce.should_use = should_use
+    _log(f"PCIE_IPC_WIDTHS: vLLM's PCIe IPC all-reduce will also take widths {widths}")
+
+
+_TAIL_PATCHED = False
+
+
+def _patch_tail_tier2() -> None:
+    """TAIL_TIER2=1: LatentMoERunner._select_tail_tier returns the column-parallel tier wherever it would return the
+    tier that up-projects from the whole replicated weight (the fused tail of SM100 devices is left alone)."""
+    global _TAIL_PATCHED
+    if _TAIL_PATCHED or _env("TAIL_TIER2", "0") != "1":
+        return
+    _TAIL_PATCHED = True
+    try:
+        from vllm.models.kimi_k3.nvidia import latent_moe_runner as R
+        tier1, tier2 = R.LatentTailTier.ALLREDUCE_OVERLAP, R.LatentTailTier.COLUMN_PARALLEL
+        original = R.LatentMoERunner._select_tail_tier
+    except Exception as ex:  # noqa: BLE001 - another model family or another vLLM: nothing to patch
+        _log(f"TAIL_TIER2: the latent MoE runner cannot be patched ({type(ex).__name__}: {ex}); nothing changed")
+        return
+
+    def _select_tail_tier(self, fused_output, shared_output):
+        tier = original(self, fused_output, shared_output)
+        return tier2 if tier is tier1 else tier
+
+    R.LatentMoERunner._select_tail_tier = _select_tail_tier
+    _log("TAIL_TIER2: the latent MoE tail takes the column-parallel tier at every token count")
 
 
 def on_warmup(experts_impl, layer, token_counts) -> None:
     """From B12xExperts.warmup_launches: compile the compact SiTU kernels for the decode token counts b12x warms up,
     on this layer's prepared weights, before any capture."""
     _patch_pcie_ipc_rebind()
+    _patch_tail_tier2()
     li = getattr(experts_impl, "_moet_k31_layer", None)
     if li is None:
         return
@@ -1265,11 +1343,20 @@ def runner_before_step() -> None:
     S.manager.before_launch()
     if PROFILE:
         _profile().begin()
-    if KERNEL_WINDOW_STEPS > 0 and _rank() in PROFILE_LOG_RANKS:
-        if S.kernel_window is None:
-            from k31_step_profile import KernelWindow
+    if (KERNEL_WINDOW_STEPS > 0 or KERNEL_WINDOW_FILE) and _rank() in PROFILE_LOG_RANKS:
+        from k31_step_profile import KernelWindow
+        if KERNEL_WINDOW_FILE:
+            try:
+                mtime = os.stat(KERNEL_WINDOW_FILE).st_mtime_ns
+            except OSError:
+                mtime = 0
+            if mtime and mtime != S.kernel_window_mtime:
+                S.kernel_window_mtime = mtime
+                S.kernel_window = KernelWindow(_log, 20, KERNEL_WINDOW_STEPS or 40)
+        elif S.kernel_window is None:
             S.kernel_window = KernelWindow(_log, KERNEL_WINDOW_AFTER, KERNEL_WINDOW_STEPS)
-        S.kernel_window.before_step()
+        if S.kernel_window is not None:
+            S.kernel_window.before_step()
 
 
 def runner_after_step() -> None:
