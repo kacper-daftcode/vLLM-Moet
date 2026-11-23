@@ -53,6 +53,12 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   MAX_PROMOTIONS=4       per layer per step (0 = static placement only); PROMOTE_WINDOW=12 steps (0 = every miss)
   SCRATCH=<int>          slots of the prefill scratch pool (0 = the missing experts of calls above 8 tokens are NOT
                          computed: decode-only serving)
+  PREFILL_FP32=1|2       how the streamed rounds of a call above 8 tokens are added to the resident run's output.
+                         Default (0): each round's bf16 partial sum is added to the bf16 output - every addition
+                         rounds the running sum to bf16, and the result depends on which experts are resident.
+                         1: the partial sums are added in fp32 and the total is rounded to bf16 once. 2: as 1, and
+                         the rounds' partial sums are taken from b12x as fp32 when it writes them (checked on the
+                         first round against the bf16 run of the same round; else as 1).
   FAST_MATH=1            the compact kernels' fast-math flag (the tables must be probed with the same value)
   POOL_SMT=1             the kernel pool also takes the SMT siblings of its cores (twice the threads; the kernel
                          waits on host memory more than it computes)
@@ -136,6 +142,7 @@ TABLES = _env("TABLES")
 LOG = _env("LOG", "0") == "1"
 LOG_EVERY = int(_env("LOG_EVERY", "100"))
 SCRATCH_SLOTS = int(_env("SCRATCH", "0"))
+PREFILL_FP32 = int(_env("PREFILL_FP32", "0"))
 FAST_MATH = _env("FAST_MATH", "1") == "1"
 MAX_PROMOTIONS = int(_env("MAX_PROMOTIONS", "4"))
 PROMOTE_WINDOW = int(_env("PROMOTE_WINDOW", "12"))
@@ -1026,6 +1033,9 @@ class _Scratch:
         self.plans: dict = {}
         self.buf = None            # one b12x scratch for every token count (sized for the largest seen)
         self.out = None            # one output buffer [T_max, HID]
+        self.acc = None            # PREFILL_FP32: the fp32 running sum [T_max, HID]
+        self.out32 = None          # PREFILL_FP32=2: an fp32 output buffer [T_max, HID] for the rounds
+        self.fp32_rounds = None    # PREFILL_FP32=2: None = not tried yet, True / False = b12x writes fp32 partial sums or not
         self.impl, self.activation = experts_impl, layer.activation
         self.rounds = self.experts_streamed = self.calls = 0
         self.pending: list = []    # (ev0, ev1, T, missing) of calls whose events may not have completed yet
@@ -1115,6 +1125,37 @@ def _scratch_ids(sc: _Scratch, ids: torch.Tensor, valid: torch.Tensor) -> torch.
     return torch.where(valid, sc.table[ids.clamp(min=0).long()], ids.new_full((), -1)).contiguous()
 
 
+def _round_fp32(sc: _Scratch, run_plan, plan, buf, hidden_states, weights, rids, tmp, T: int):
+    """One streamed round with the partial sum written by b12x as fp32, if it does that: -> the fp32 partial sum, or
+    `tmp` (bf16) after an ordinary run. The first fp32 round is checked against the bf16 run of the same round: every
+    element must be the bf16 value's neighbour (a host sync, once)."""
+    if sc.out32 is None or sc.out32.shape[0] < T:
+        sc.out32 = None
+        sc.out32 = torch.empty(T, HID, dtype=torch.float32, device=tmp.device)
+    o32 = sc.out32[:T]
+    kw = dict(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights, topk_ids=rids,
+              unit_scale_contract=False)
+    try:
+        run_plan(output=o32, **kw)
+    except (RuntimeError, ValueError, TypeError, AssertionError) as ex:
+        sc.fp32_rounds = False
+        _log(f"PREFILL_FP32=2: b12x does not write an fp32 partial sum here ({type(ex).__name__}: {str(ex)[:160]}); the rounds' "
+             f"bf16 partial sums are added in fp32")
+        run_plan(output=tmp, **kw)
+        return tmp
+    if sc.fp32_rounds is None:
+        run_plan(output=tmp, **kw)
+        t32 = tmp.to(torch.float32)
+        scale = float(t32.abs().max())
+        worst = float((o32 - t32).abs().max())
+        sc.fp32_rounds = bool(torch.isfinite(o32).all()) and worst <= scale * 2.0 ** -8
+        _log(f"PREFILL_FP32=2: b12x's fp32 partial sum against its bf16 one on the first round: largest difference {worst:.3e} at "
+             f"magnitude {scale:.3e} -> {'used' if sc.fp32_rounds else 'NOT used (the bf16 partial sums are added in fp32)'}")
+        if not sc.fp32_rounds:
+            return tmp
+    return o32
+
+
 def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.Tensor, output: torch.Tensor,
                  run_plan, scratch_nbytes) -> None:
     """After the planned b12x run of a call above 8 tokens: its missing experts in rounds of SCRATCH slots - records
@@ -1146,6 +1187,13 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
     ev0.record()
     rounds = [missing[r0:r0 + sc.n] for r0 in range(0, len(missing), sc.n)]
     prof = S.prof
+    acc = None
+    if PREFILL_FP32:
+        if sc.acc is None or sc.acc.shape[0] < T:
+            sc.acc = None
+            sc.acc = torch.empty(T, HID, dtype=torch.float32, device=output.device)
+        acc = sc.acc[:T]
+        acc.copy_(output)
     for rnd in rounds:
         if prof is not None:
             prof.enter("k31: stage + repack of streamed experts")
@@ -1155,11 +1203,21 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
             prof.enter("k31: extra run on streamed experts")
         sc.table.fill_(-1)
         sc.table[torch.tensor(rnd, dtype=torch.long, device=ids.device)] = torch.arange(len(rnd), dtype=torch.int32, device=ids.device)
-        run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights,
-                 topk_ids=_scratch_ids(sc, ids, valid), output=tmp, unit_scale_contract=False)
-        output.add_(tmp)
+        rids = _scratch_ids(sc, ids, valid)
+        part = tmp
+        if PREFILL_FP32 >= 2 and sc.fp32_rounds is not False:
+            part = _round_fp32(sc, run_plan, plan, buf, hidden_states, weights, rids, tmp, T)
+        else:
+            run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights,
+                     topk_ids=rids, output=tmp, unit_scale_contract=False)
+        if acc is None:
+            output.add_(tmp)
+        else:
+            acc.add_(part)
         if prof is not None:
             prof.exit()
+    if acc is not None:
+        output.copy_(acc)
     sc.rounds += len(rounds)
     sc.experts_streamed += len(missing)
     ev1.record()

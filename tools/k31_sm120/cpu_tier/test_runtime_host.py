@@ -613,8 +613,14 @@ def child(args) -> int:
         missing = sorted(set(int(e) for e in i if slot_table[e] < 0))
         total = to_bf16(sum_rows(rows, np.where(slot_table[i] >= 0, i, -1), T))
         rounds = [missing[r0:r0 + SCRATCH] for r0 in range(0, len(missing), SCRATCH)]
-        for rnd in rounds:
-            total.add_(to_bf16(sum_rows(rows, np.where(np.isin(i, rnd), i, -1), T)))
+        if RT.PREFILL_FP32 and rounds:   # the partial sums added in fp32, one rounding to bf16 at the end
+            acc = total.to(torch.float32)
+            for rnd in rounds:
+                acc.add_(to_bf16(sum_rows(rows, np.where(np.isin(i, rnd), i, -1), T)).to(torch.float32))
+            total = acc.to(torch.bfloat16)
+        else:
+            for rnd in rounds:
+                total.add_(to_bf16(sum_rows(rows, np.where(np.isin(i, rnd), i, -1), T)))
         return bits_of(total), len(missing), len(rounds)
 
     bad_pf = n_pf = streamed = rounds_seen = 0
