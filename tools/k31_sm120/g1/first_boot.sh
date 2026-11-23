@@ -20,7 +20,8 @@
 #   [GPUS=0,1,2,3,4,5,6,7] [PORT=8031] [NAME=k31-sm120-boot] [MOE_BACKEND=b12x] [BOOT_TIMEOUT_S=900] [BUDGET_S=1500]
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=auto|<watts>]
 #   [EXTRA_ARGS=...]
-#   [EXTRA_DOCKER_ARGS=...] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=] [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
+#   [EXTRA_DOCKER_ARGS=...] [ARGS_FILE=<file: one further server argument per line>] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=]
+#   [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
 #   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]
 #    [STORE=<dir> [PLACEMENT=<file>]]] [ROUTES=1] [AFTER_BOOT=<command>] [SERVED=<name>] tools/k31_sm120/g1/first_boot.sh
 #
@@ -99,6 +100,7 @@ BENCH_TOKENS=${BENCH_TOKENS:-256}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 POWER_GUARD_W=${POWER_GUARD_W:-}
 EXTRA_ARGS=${EXTRA_ARGS:-}
+ARGS_FILE=${ARGS_FILE:-}
 EXTRA_DOCKER_ARGS=${EXTRA_DOCKER_ARGS:-}
 NCCL_P2P_LEVEL=${NCCL_P2P_LEVEL-SYS}
 CACHE_DIR=${CACHE_DIR:-}
@@ -124,6 +126,10 @@ ARGS=(--model /model --served-model-name "$SERVED" --trust-remote-code --tensor-
   --language-model-only --gpu-memory-utilization "$GPU_MEM_UTIL" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 1
   --max-num-batched-tokens 4096)
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
+if [[ -n "$ARGS_FILE" ]]; then   # one server argument per line: values with quotes, braces or blanks survive as they are
+  mapfile -t FILE_ARGS < "$ARGS_FILE"
+  ARGS+=("${FILE_ARGS[@]}")
+fi
 [[ -z "$STORE" ]] && ARGS+=(--load-format dummy)
 [[ "$ROUTES" == 1 ]] && ARGS+=(--enable-return-routed-experts)
 if [[ -n "$STORE" && "$HYBRID" != 1 ]]; then echo "STORE needs HYBRID=1: the real checkpoint's experts do not fit on the cards" >&2; exit 2; fi
