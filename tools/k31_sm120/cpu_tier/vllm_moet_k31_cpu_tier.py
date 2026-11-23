@@ -70,6 +70,9 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   PROFILE=1              a line per step that had a MoE call above 8 tokens: the step's time by module class and by the
                          tier's own parts (k31_step_profile.py; every module call then synchronises the device, so the
                          session's speeds are not the server's); PROFILE_LOG_RANKS=0,1 the ranks that print it
+  KERNEL_WINDOW_STEPS=<n>  once, after KERNEL_WINDOW_AFTER=300 steps: n steps under torch.profiler on the ranks of
+                         PROFILE_LOG_RANKS, then a table of the device's kernels by name (launches per step, mean
+                         duration, device time per step) - the kernels of a replayed CUDA graph included
   PROFILE=2              as 1, and the decode steps too (they must run eagerly: --enforce-eager): one line per
                          PROFILE_DECODE_EVERY=50 steps with their mean time by frame; the tier's parts of a decode
                          call are frames of their own (the wait for the CPU tier among them)
@@ -128,6 +131,8 @@ PROMOTE_WINDOW = int(_env("PROMOTE_WINDOW", "12"))
 PROFILE = _env("PROFILE", "0") in ("1", "2")
 PROFILE_DECODE_EVERY = int(_env("PROFILE_DECODE_EVERY", "50")) if _env("PROFILE", "0") == "2" else 0
 PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",") if r}
+KERNEL_WINDOW_STEPS = int(_env("KERNEL_WINDOW_STEPS", "0"))
+KERNEL_WINDOW_AFTER = int(_env("KERNEL_WINDOW_AFTER", "300"))
 HID, INTER, TOPK = 3584, 3072, 16
 COMPACT_MAX_TOKENS = 8      # b12x's compact micro path takes one to eight tokens; the mailbox holds 8 x 16 pairs
 NAMES = ("w13", "w13s", "w2", "w2s")
@@ -184,6 +189,7 @@ class _State:
         self.compact = None                         # _Compact
         self.scratch = None                         # _Scratch (prefill streaming, debug references)
         self.prof = None                            # StepProfile (PROFILE=1)
+        self.kernel_window = None                   # KernelWindow (KERNEL_WINDOW_STEPS)
         self.layout = None                          # the layout probe's permutations on the device, or None
         self.layer_modules: dict = {}
         self.impls: dict = {}
@@ -1259,6 +1265,11 @@ def runner_before_step() -> None:
     S.manager.before_launch()
     if PROFILE:
         _profile().begin()
+    if KERNEL_WINDOW_STEPS > 0 and _rank() in PROFILE_LOG_RANKS:
+        if S.kernel_window is None:
+            from k31_step_profile import KernelWindow
+            S.kernel_window = KernelWindow(_log, KERNEL_WINDOW_AFTER, KERNEL_WINDOW_STEPS)
+        S.kernel_window.before_step()
 
 
 def runner_after_step() -> None:
@@ -1266,6 +1277,8 @@ def runner_after_step() -> None:
         return
     if S.prof is not None:
         S.prof.end()
+    if S.kernel_window is not None:
+        S.kernel_window.after_step()
     t_hook = time.perf_counter()
     S.step += 1
     err = S.tier.error()

@@ -137,3 +137,68 @@ class StepProfile:
         GroupCoordinator.all_reduce = all_reduce
         self.log("profile: module calls and all_reduce are timed with a device synchronisation each (speeds of this session are "
                  "not the server's speeds)")
+
+
+class KernelWindow:
+    """One window of serving steps under torch.profiler: the device's kernels by name, also those a replayed CUDA
+    graph launches (which the frames above cannot see). `after` steps pass first, then `steps` steps are recorded and
+    one table is logged: per kernel name the launches per step, the mean duration and the device time per step.
+    The device time is what the kernels ran, not the step's wall time: gaps between kernels (launch latency, the
+    wait for the host tier is a kernel of its own) are the difference to the step time, which is logged with it."""
+
+    def __init__(self, log, after: int, steps: int, top: int = 70):
+        self.log, self.after, self.steps, self.top = log, after, steps, top
+        self.seen = 0
+        self.prof = None
+        self.t0 = 0.0
+        self.done = False
+
+    def before_step(self) -> None:
+        if self.done or self.prof is not None:
+            return
+        self.seen += 1
+        if self.seen <= self.after:
+            return
+        import torch.profiler as TP
+
+        torch.cuda.synchronize()
+        try:
+            self.prof = TP.profile(activities=[TP.ProfilerActivity.CPU, TP.ProfilerActivity.CUDA])
+            self.prof.start()
+        except Exception as ex:  # noqa: BLE001 - a profiler that cannot start must not take the server down
+            self.log(f"kernel window: torch.profiler did not start ({type(ex).__name__}: {ex})")
+            self.prof, self.done = None, True
+            return
+        self.t0 = time.perf_counter()
+        self.left = self.steps
+
+    def after_step(self) -> None:
+        if self.prof is None:
+            return
+        self.left -= 1
+        if self.left > 0:
+            return
+        torch.cuda.synchronize()
+        wall = time.perf_counter() - self.t0
+        prof, self.prof, self.done = self.prof, None, True
+        try:
+            prof.stop()
+            self.report(prof.key_averages(), wall)
+        except Exception as ex:  # noqa: BLE001
+            self.log(f"kernel window: no table ({type(ex).__name__}: {ex})")
+
+    def report(self, averages, wall: float) -> None:
+        rows = []
+        for e in averages:
+            dev = getattr(e, "self_device_time_total", None)
+            if dev is None:
+                dev = getattr(e, "self_cuda_time_total", 0)
+            if dev and "cuda" in str(getattr(e, "device_type", "")).lower():
+                rows.append((str(e.key), int(e.count), float(dev)))
+        rows.sort(key=lambda r: -r[2])
+        total = sum(r[2] for r in rows)
+        n = self.steps
+        self.log(f"kernel window: {n} steps, {1e3 * wall / n:.2f} ms per step; device kernels {total / n / 1e3:.2f} ms per step in "
+                 f"{sum(r[1] for r in rows) / n:.0f} launches per step, {len(rows)} kernel names; the {min(self.top, len(rows))} largest:")
+        for name, count, dev in rows[:self.top]:
+            self.log(f"kernel window:   {dev / n / 1e3:7.3f} ms per step  {count / n:7.1f} launches per step  {dev / count:8.1f} us each  {name[:150]}")
