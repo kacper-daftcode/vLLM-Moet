@@ -88,6 +88,12 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   KERNEL_WINDOW_STEPS=<n>  once, after KERNEL_WINDOW_AFTER=300 steps: n steps under torch.profiler on the ranks of
                          PROFILE_LOG_RANKS, then a table of the device's kernels by name (launches per step, mean
                          duration, device time per step) - the kernels of a replayed CUDA graph included
+  HASH_FILE=<path>       diagnostics of repeatability: every decode call of a hybrid layer adds, in-graph, a checksum
+                         of its input and of its output to a device table; after each step the tables go into a host
+                         ring of the last 600 steps (one device read per step), and when <path> appears or its
+                         modification time changes the ring is written to <path>.rank<r>.json (ranks of
+                         PROFILE_LOG_RANKS). Two identical requests can then be compared step by step and layer by
+                         layer, and one rank against another.
   KERNEL_WINDOW_FILE=<path>  a window of KERNEL_WINDOW_STEPS (default 40) steps starts 20 steps after this file
                          appears or its modification time changes (touch it, then send a request): as often as wanted
   PROFILE=2              as 1, and the decode steps too (they must run eagerly: --enforce-eager): one line per
@@ -152,6 +158,7 @@ PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",")
 KERNEL_WINDOW_STEPS = int(_env("KERNEL_WINDOW_STEPS", "0"))
 KERNEL_WINDOW_AFTER = int(_env("KERNEL_WINDOW_AFTER", "300"))
 KERNEL_WINDOW_FILE = _env("KERNEL_WINDOW_FILE")
+HASH_FILE = _env("HASH_FILE")
 HID, INTER, TOPK = 3584, 3072, 16
 COMPACT_MAX_TOKENS = 8      # b12x's compact micro path takes one to eight tokens; the mailbox holds 8 x 16 pairs
 NAMES = ("w13", "w13s", "w2", "w2s")
@@ -210,6 +217,10 @@ class _State:
         self.prof = None                            # StepProfile (PROFILE=1)
         self.kernel_window = None                   # KernelWindow (KERNEL_WINDOW_STEPS, KERNEL_WINDOW_FILE)
         self.kernel_window_mtime = 0
+        self.hash = None                            # HASH_FILE: int64 [2, layers] device table (input, output checksums)
+        self.hash_ring: list = []                   # (step, tokens of the last compact call, [in], [out]) of the last steps
+        self.hash_mtime = 0
+        self.hash_tokens = 0
         self.layout = None                          # the layout probe's permutations on the device, or None
         self.layer_modules: dict = {}
         self.impls: dict = {}
@@ -835,6 +846,11 @@ def apply_compact(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Ten
     if prof is not None:
         prof.note_tokens(T)
         prof.enter("k31: decode quant + publish + resident kernel")
+    if HASH_FILE:
+        if S.hash is None:
+            S.hash = torch.zeros((2, len(S.layers)), dtype=torch.int64, device=hidden_states.device)
+        S.hash_tokens = T
+        S.hash[0, li] = hidden_states.view(torch.int16).to(torch.int64).sum()
     route = C.launch(T, hidden_states, remapped, topk_weights, W, quantize_and_publish)
     if prof is not None:
         prof.exit()
@@ -844,6 +860,8 @@ def apply_compact(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Ten
         prof.exit()
         prof.enter("k31: decode top-k sum")
     C.reduce(route, output, T, topk_ids)
+    if HASH_FILE:
+        S.hash[1, li] = output.view(torch.int16).to(torch.int64).sum()
     if prof is not None:
         prof.exit()
     if (DEBUG_COMPACT or DUMP_DIR) and not torch.cuda.is_current_stream_capturing():
@@ -1417,6 +1435,25 @@ def runner_before_step() -> None:
             S.kernel_window.before_step()
 
 
+def _hash_step() -> None:
+    """HASH_FILE: this step's checksum tables into the ring; the ring to the file when the trigger changed."""
+    h = S.hash.cpu().tolist()
+    S.hash_ring.append((S.step, S.hash_tokens, h[0], h[1]))
+    if len(S.hash_ring) > 600:
+        del S.hash_ring[:len(S.hash_ring) - 600]
+    try:
+        mtime = os.stat(HASH_FILE).st_mtime_ns
+    except OSError:
+        return
+    if mtime != S.hash_mtime:
+        S.hash_mtime = mtime
+        import json
+        path = f"{HASH_FILE}.rank{_rank()}.json"
+        with open(path, "w") as f:
+            json.dump(dict(rank=_rank(), steps=S.hash_ring), f)
+        _log(f"HASH_FILE: {len(S.hash_ring)} steps written to {path}")
+
+
 def runner_after_step() -> None:
     if not S.created or torch.cuda.is_current_stream_capturing():
         return
@@ -1424,6 +1461,8 @@ def runner_after_step() -> None:
         S.prof.end()
     if S.kernel_window is not None:
         S.kernel_window.after_step()
+    if HASH_FILE and S.hash is not None and _rank() in PROFILE_LOG_RANKS:
+        _hash_step()
     t_hook = time.perf_counter()
     S.step += 1
     err = S.tier.error()
