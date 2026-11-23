@@ -186,6 +186,11 @@ class KernelWindow:
             self.report(prof.key_averages(), wall)
         except Exception as ex:  # noqa: BLE001
             self.log(f"kernel window: no table ({type(ex).__name__}: {ex})")
+            return
+        try:
+            self.report_streams(prof.events(), wall)
+        except Exception as ex:  # noqa: BLE001
+            self.log(f"kernel window: no per-stream table ({type(ex).__name__}: {ex})")
 
     def report(self, averages, wall: float) -> None:
         rows = []
@@ -202,3 +207,42 @@ class KernelWindow:
                  f"{sum(r[1] for r in rows) / n:.0f} launches per step, {len(rows)} kernel names; the {min(self.top, len(rows))} largest:")
         for name, count, dev in rows[:self.top]:
             self.log(f"kernel window:   {dev / n / 1e3:7.3f} ms per step  {count / n:7.1f} launches per step  {dev / count:8.1f} us each  {name[:150]}")
+
+    def report_streams(self, events, wall: float) -> None:
+        """Per device stream of the window: the kernels' time, and the idle time between consecutive kernels split by
+        the length of the gap - short gaps are launch latency (a replayed graph launches the next node when the
+        previous one ends), long ones are a stream waiting for another stream or for the host."""
+        streams: dict = {}
+        for e in events:
+            if "cuda" not in str(getattr(e, "device_type", "")).lower():
+                continue
+            tr = getattr(e, "time_range", None)
+            if tr is None or tr.end <= tr.start:
+                continue
+            streams.setdefault(getattr(e, "device_resource_id", None), []).append((float(tr.start), float(tr.end), str(e.name)))
+        n = self.steps
+        edges = (2.0, 5.0, 20.0, 100.0)
+        for sid, ev in sorted(streams.items(), key=lambda kv: -len(kv[1])):
+            ev.sort()
+            busy = sum(b - a for a, b, _ in ev)
+            bins = [[0, 0.0] for _ in range(len(edges) + 1)]
+            end, after = ev[0][1], {}
+            for (a, b, _), (_, _, prev) in zip(ev[1:], ev[:-1]):
+                gap = a - end
+                if gap > 0:
+                    i = sum(gap >= x for x in edges)
+                    bins[i][0] += 1
+                    bins[i][1] += gap
+                    if gap < edges[2]:
+                        k = after.setdefault(prev[:60], [0, 0.0])
+                        k[0] += 1
+                        k[1] += gap
+                end = max(end, b)
+            labels = [f"< {edges[0]:g} us"] + [f"{lo:g}-{hi:g} us" for lo, hi in zip(edges, edges[1:])] + [f">= {edges[-1]:g} us"]
+            gaps = "; ".join(f"{lab}: {c / n:.0f} gaps, {t / n / 1e3:.3f} ms" for lab, (c, t) in zip(labels, bins))
+            self.log(f"kernel window: stream {sid}: {len(ev) / n:.0f} kernels per step, {busy / n / 1e3:.2f} ms of kernels per step, "
+                     f"span {(ev[-1][1] - ev[0][0]) / n / 1e3:.2f} ms per step; idle between kernels per step by gap length: {gaps}")
+            worst = sorted(after.items(), key=lambda kv: -kv[1][1])[:6]
+            if worst:
+                self.log("kernel window: stream " + str(sid) + ": short gaps (< 20 us) by the kernel before them: "
+                         + "; ".join(f"{name}: {c / n:.0f} x {t / c:.1f} us" for name, (c, t) in worst))
