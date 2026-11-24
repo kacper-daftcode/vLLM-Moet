@@ -27,6 +27,9 @@
 #   runtime-host        ../cpu_tier/test_runtime_host.py: the runtime's Python on the real CpuTier and the
 #                       extension's kernels built for the host, with stand-ins for b12x's kernels
 #   runtime-host-python the same with Python stand-ins for the extension's kernels too (their own checks)
+#   capture             ../cpu_tier/test_capture.py: the calibration capture's sums, kept rows and routes on made-up
+#                       calls; then the first case of runtime-host-python once more with the capture switched on -
+#                       the capture inside the runtime's real prefill calls leaves consistent files and no error
 #
 # No GPU kernel is launched: this shows that the kit installs, compiles and is consistent with b12x in this image,
 # and that the logic of the extension's kernels holds when they are compiled for the host - not what any of it
@@ -118,6 +121,20 @@ PY
       --cpus $((CPU0 + 2))-$((CPU0 + 9)) 2>&1 | grep -v '^\[moet-k31-cpu-tier\]'; exit \${PIPESTATUS[0]}"
     rm -rf /out/runtime-host
   done
+  capture() {
+    python3 -B $TOOLS/cpu_tier/test_capture.py 2>&1 | grep -v '^\[moet-k31-cpu-tier\]'
+    [[ ${PIPESTATUS[0]} == 0 ]] || return 1
+    rm -rf /out/capture; mkdir -p /out/capture; touch /out/capture/begin
+    VLLM_MOET_K31_CPU_TIER_CAPTURE_DIR=/out/capture VLLM_MOET_K31_CPU_TIER_CAPTURE_TOKENS=1 \
+      VLLM_MOET_K31_CPU_TIER_CAPTURE_STRIDE=3 VLLM_MOET_K31_CPU_TIER_CAPTURE_ROWS=64 \
+      python3 -B $TOOLS/cpu_tier/test_runtime_host.py --scratch /out/runtime-host --ext python --cases dummy $PINS \
+      --cpus $((CPU0 + 2))-$((CPU0 + 9)) 2>&1 | grep -v '^\[moet-k31-cpu-tier\]' | tail -n 3
+    local rc=${PIPESTATUS[0]}
+    rm -rf /out/runtime-host
+    [[ $rc == 0 ]] || return 1
+    python3 -B $TOOLS/cpu_tier/test_capture.py --check-dir /out/capture
+  }
+  step capture capture
   echo; echo "########## summary"
   bad=0
   for name in "${ORDER[@]}"; do
