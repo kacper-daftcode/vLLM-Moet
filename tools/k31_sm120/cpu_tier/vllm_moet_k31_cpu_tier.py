@@ -116,7 +116,10 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
                          "m2" (sum w^2 x and sum w^2 x^2 over its tokens, [experts, width] fp32: the mean and the
                          diagonal of the Hessian an expert really sees); "energy" = trace(H); "big" = the first
                          256 rows whose squared norm is above CAPTURE_BIG=16 times the median of their call (fp32),
-                         "big_count" and "big_energy" of all such rows (they can be taken out of H afterwards).
+                         "big_count" and "big_energy" of all such rows (they can be taken out of H afterwards);
+                         "s1" = sum x over all tokens. CAPTURE_FULL=<model layers, comma separated>: of these
+                         layers EVERY row is kept with its route (2 x width bytes per token and layer, on the host
+                         until the layer is written), for studies of what single experts see.
                          An error inside the capture switches it off and leaves <dir>/error; the engine goes on.
                          Costs one fp32 copy of the call's input, one product of the input width squared and two
                          of experts x tokens x width per call.
@@ -158,6 +161,7 @@ CAPTURE_ROWS = int(_env("CAPTURE_ROWS", "8192"))
 CAPTURE_STRIDE = max(1, int(_env("CAPTURE_STRIDE", "64")))
 CAPTURE_TOKENS = int(_env("CAPTURE_TOKENS", "0"))
 CAPTURE_BIG = float(_env("CAPTURE_BIG", "16"))
+CAPTURE_FULL = frozenset(int(v) for v in _env("CAPTURE_FULL", "").split(",") if v.strip())
 CAPTURE_BIG_ROWS = 256
 STORE = _env("STORE")
 STORE_MODE = _env("STORE_MODE", "nonresident")
@@ -1316,7 +1320,7 @@ def _capture_write(li: int) -> None:
         files.append((f"r_layer{nn:02d}.pt", dict(
             ids=torch.cat(r["ids"]) if r["ids"] else torch.zeros(0, k, dtype=torch.int16),
             w=torch.cat(r["w"]) if r["w"] else torch.zeros(0, k, dtype=torch.float16),
-            tokens=r["tokens"].clone(), w2=r["w2"].clone(), m1=r["m1"].clone(), m2=r["m2"].clone(),
+            tokens=r["tokens"].clone(), w2=r["w2"].clone(), m1=r["m1"].clone(), m2=r["m2"].clone(), s1=r["s1"].clone(),
             big=torch.cat(r["big"]) if r["big"] else torch.zeros(0, width, dtype=torch.float32),
             big_count=int(r["big_count"]), big_energy=float(r["big_energy"]), energy=float(r["energy"]),
             big_factor=CAPTURE_BIG, count=int(c["count"]))))
@@ -1342,7 +1346,8 @@ def _capture(li: int, x: torch.Tensor, ids: torch.Tensor | None = None, weights:
             return
         S.capture_on = True
         _log(f"capture: begins with a call of {T} tokens (width {width}); every {CAPTURE_STRIDE}th row kept, at most "
-             f"{CAPTURE_ROWS} per layer" + (f"; routes over {experts} experts" if ids is not None else ""))
+             f"{CAPTURE_ROWS} per layer" + (f"; routes over {experts} experts" if ids is not None else "")
+             + (f"; every row of model layers {sorted(CAPTURE_FULL)}" if CAPTURE_FULL else ""))
     flush = os.path.join(CAPTURE_DIR, "flush")
     if li == 0 and S.capture and os.path.exists(flush):     # before this call is added: every layer has seen the same calls
         for l in sorted(S.capture):
@@ -1350,17 +1355,19 @@ def _capture(li: int, x: torch.Tensor, ids: torch.Tensor | None = None, weights:
         os.replace(flush, os.path.join(CAPTURE_DIR, "flushed"))
     c = S.capture.get(li)
     if c is None:
+        full = (S.layers[li].model_layer if li < len(S.layers) else li + 1) in CAPTURE_FULL
         c = S.capture[li] = dict(H=torch.zeros(width, width, dtype=torch.float64), count=0, rows=[], kept=0, phase=0,
-                                 written=0, r=None)
+                                 written=0, r=None, stride=1 if full else CAPTURE_STRIDE, cap=1 << 62 if full else CAPTURE_ROWS)
         if ids is not None:
             c["r"] = dict(k=int(ids.shape[1]), ids=[], w=[], tokens=torch.zeros(experts, dtype=torch.int64),
                           w2=torch.zeros(experts, dtype=torch.float64), m1=torch.zeros(experts, width),
-                          m2=torch.zeros(experts, width), big=[], big_kept=0, big_count=0, big_energy=0.0, energy=0.0)
+                          m2=torch.zeros(experts, width), s1=torch.zeros(width, dtype=torch.float64), big=[], big_kept=0,
+                          big_count=0, big_energy=0.0, energy=0.0)
     xf = x.detach().float()
     c["H"] += (xf.T @ xf).cpu().double()
     idx = None
-    if c["kept"] < CAPTURE_ROWS:
-        idx = torch.arange(c["phase"], T, CAPTURE_STRIDE, device=x.device)[:CAPTURE_ROWS - c["kept"]]
+    if c["kept"] < c["cap"]:
+        idx = torch.arange(c["phase"], T, c["stride"], device=x.device)[:c["cap"] - c["kept"]]
         if idx.numel():
             c["rows"].append(x.detach()[idx].to(torch.float16).cpu())
             c["kept"] += int(idx.numel())
@@ -1379,6 +1386,7 @@ def _capture(li: int, x: torch.Tensor, ids: torch.Tensor | None = None, weights:
         r["w2"] += w2.sum(0).double().cpu()
         r["m1"] += (w2.T @ xf).cpu()
         r["m2"] += (w2.T @ x2).cpu()
+        r["s1"] += xf.sum(0).double().cpu()
         n2 = x2.sum(1)
         big = n2 > CAPTURE_BIG * n2.median()
         r["energy"] += float(n2.double().sum())
@@ -1390,7 +1398,7 @@ def _capture(li: int, x: torch.Tensor, ids: torch.Tensor | None = None, weights:
                 take = xf[big][:CAPTURE_BIG_ROWS - r["big_kept"]].cpu()
                 r["big"].append(take)
                 r["big_kept"] += int(take.shape[0])
-    c["phase"] = (c["phase"] - T) % CAPTURE_STRIDE      # the stride runs on across calls
+    c["phase"] = (c["phase"] - T) % c["stride"]         # the stride runs on across calls
     c["count"] += T
     if CAPTURE_TOKENS and c["count"] >= CAPTURE_TOKENS and not c["written"]:
         _capture_write(li)

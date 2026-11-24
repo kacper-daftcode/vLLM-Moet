@@ -16,7 +16,8 @@ the flush file appears. Checked here on host tensors:
   5. with the router's ids and weights: the routes of the kept rows, and per expert the routed tokens, the sum of
      squared weights and the weighted first and second moments equal a pair-by-pair sum (a pair without a route,
      id -1, counts nowhere); rows far above their call's median norm are counted, their energy summed, the first
-     ones kept;
+     ones kept; the sum of the rows;
+  6. a layer named in CAPTURE_FULL keeps every row and its route;
   0. nothing is recorded before the begin file exists.
 """
 from __future__ import annotations
@@ -51,7 +52,7 @@ def check_dir(d: str) -> int:
                 and abs(r["energy"] - float(H["H"].double().diagonal().sum())) <= 1e-4 * r["energy"]
                 and tuple(r["m1"].shape) == (r["tokens"].numel(), width) == tuple(r["m2"].shape)
                 and bool(torch.isfinite(r["m1"]).all()) and bool(torch.isfinite(r["m2"]).all()) and bool((r["m2"] >= 0).all())
-                and bool(((r["tokens"] > 0) == (r["w2"] > 0)).all()))
+                and bool(((r["tokens"] > 0) == (r["w2"] > 0)).all()) and tuple(r["s1"].shape) == (width,))
         ok &= bool(good)
         print(f"layer file {nn}: {H['count']} tokens, {x.shape[0]} rows, {r['tokens'].numel()} experts, top-{k}, {pairs} routed "
               f"pairs, {r['big_count']} big rows: {'OK' if good else 'BAD'}")
@@ -69,6 +70,7 @@ os.environ["VLLM_MOET_K31_CPU_TIER_CAPTURE_DIR"] = _DIR
 os.environ["VLLM_MOET_K31_CPU_TIER_CAPTURE_ROWS"] = "40"
 os.environ["VLLM_MOET_K31_CPU_TIER_CAPTURE_STRIDE"] = "7"
 os.environ["VLLM_MOET_K31_CPU_TIER_CAPTURE_TOKENS"] = "250"
+os.environ["VLLM_MOET_K31_CPU_TIER_CAPTURE_FULL"] = "4,9"
 import vllm_moet_k31_cpu_tier as R  # noqa: E402
 
 
@@ -160,11 +162,21 @@ def main() -> int:
            and r["big_count"] == 3 == big_rows.shape[0] and bool(torch.equal(r["big"], big_rows))
            and abs(r["big_energy"] - float((big_rows.double() ** 2).sum())) < 1e-3 * r["big_energy"]
            and abs(r["energy"] - float(n2.sum())) < 1e-5 * r["energy"] and r["count"] == X.shape[0]
-           and int(tokens.sum()) == X.shape[0] * K - 2)
+           and int(tokens.sum()) == X.shape[0] * K - 2
+           and float((r["s1"] - X.sum(0)).abs().max()) < 1e-4 * float(X.sum(0).abs().max()))
     print(f"5. routes: {int(tokens.sum())} routed pairs of {X.shape[0]} tokens over {E} experts (2 pairs without a route); "
           f"tokens, w2, m1 (rel {rel1:.1e}), m2 (rel {rel2:.1e}), the kept rows' ids / weights, {r['big_count']} big rows "
           f"({100 * r['big_energy'] / r['energy']:.1f} % of the energy): {ok5}")
-    passed = bool(ok0 and ok and ok1 and ok2 and ok4 and ok5)
+    # ---- CAPTURE_FULL: hybrid layer 3 is model layer 4 here; every row and route of its calls ----
+    for x, i, w in zip(rc, ri, rw):
+        R._capture(3, x, i, w, E)
+    R._capture_write(3)
+    xf3 = torch.load(os.path.join(_DIR, "x_layer03.pt"), weights_only=False)
+    rf3 = torch.load(os.path.join(_DIR, "r_layer03.pt"), weights_only=False)
+    ok6 = (bool(torch.equal(xf3, torch.cat(rc).to(torch.float16))) and bool(torch.equal(rf3["ids"], I.to(torch.int16)))
+           and bool(torch.equal(rf3["w"], (W * (I >= 0)).to(torch.float16))) and bool(torch.equal(rf3["tokens"], tokens)))
+    print(f"6. a layer of CAPTURE_FULL keeps every row with its route ({tuple(xf3.shape)} of {X.shape[0]} tokens): {ok6}")
+    passed = bool(ok0 and ok and ok1 and ok2 and ok4 and ok5 and ok6)
     print("PASS" if passed else "FAIL")
     return 0 if passed else 1
 
