@@ -21,7 +21,7 @@
 #   [BENCH_RUNS=3] [BENCH_TOKENS=256] [GPU_MEM_UTIL=0.90] [MAX_MODEL_LEN=32768] [POWER_GUARD_W=auto|<watts>]
 #   [EXTRA_ARGS=...]
 #   [EXTRA_DOCKER_ARGS=...] [ARGS_FILE=<file: one further server argument per line>] [NCCL_P2P_LEVEL=SYS] [CACHE_DIR=]
-#   [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1]
+#   [SITU_FIX=1] [REHEARSAL=<dir>] [DOCKER=docker] [DRY=1] [STOP_GRACE_S=120]
 #   [HYBRID=1 TABLES=<dir> [RESIDENT=20] [SPARE=4] [SCRATCH=16] [TIER_ARCH=znver4]
 #    [STORE=<dir> [PLACEMENT=<file>]]] [ROUTES=1] [AFTER_BOOT=<command>] [SERVED=<name>] tools/k31_sm120/g1/first_boot.sh
 #
@@ -240,7 +240,9 @@ GUARD_PID=""
 cleanup() {
   [[ -n "$GUARD_PID" ]] && kill "$GUARD_PID" 2>/dev/null || true
   $DOCKER logs "$NAME" > "$OUT/server.log" 2>&1 || true
-  $DOCKER stop -t 30 "$NAME" >/dev/null 2>&1 || true
+  # a graceful stop first, with time for a prefill batch in flight to end: an engine removed while it serves can
+  # leave the cards busy with no process
+  $DOCKER stop -t "${STOP_GRACE_S:-120}" "$NAME" >/dev/null 2>&1 || true
   $DOCKER rm -f "$NAME" >/dev/null 2>&1 || true
   log "container $NAME stopped and removed; server log: $OUT/server.log"
 }
