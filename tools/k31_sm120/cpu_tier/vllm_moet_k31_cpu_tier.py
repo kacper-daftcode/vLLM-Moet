@@ -105,9 +105,11 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
   CAPTURE_DIR=<dir>      calibration capture for a conversion of the routed experts (rank 0 only, calls above 8
                          tokens): per hybrid layer the Hessian of the experts' input, H = sum x x^T (the product on
                          the device, the sum in fp64 on the host), and every CAPTURE_STRIDE=64-th input row (fp16, at
-                         most CAPTURE_ROWS=8192 per layer). A layer is written - H_layer<NN>.pt {"H" fp32, "count"}
-                         and x_layer<NN>.pt, NN = the model layer minus one - once it has seen CAPTURE_TOKENS tokens,
-                         and every layer is written when <dir>/flush appears (the file is then renamed to flushed).
+                         most CAPTURE_ROWS=8192 per layer). Nothing is recorded before <dir>/begin exists (looked
+                         for when a call reaches the first hybrid layer): the server's own start-up runs with made-up
+                         inputs stay out. A layer is written - H_layer<NN>.pt {"H" fp32, "count"} and
+                         x_layer<NN>.pt, NN = the model layer minus one - once it has seen CAPTURE_TOKENS tokens, and
+                         every layer is written when <dir>/flush appears (the file is then renamed to flushed).
                          Costs one fp32 copy of the call's input and one product of the input width squared per call.
   DEBUG_PREFILL=1, DEBUG=1, DUMP_DIR, DUMP_MAX
 """
@@ -243,6 +245,7 @@ class _State:
         self.noncompact_reported: set = set()
         self.kpi = dict(pairs_all=0, pairs_cpu=0, busy_ns=0, tier_steps=0, promotions=0, last_log_t=time.time())
         self.capture: dict = {}                     # CAPTURE_DIR: li -> dict(H, count, rows, kept, phase, written)
+        self.capture_on = False                     # CAPTURE_DIR/begin has been seen
 
 
 S = _State()
@@ -1297,6 +1300,12 @@ def _capture_write(li: int) -> None:
 def _capture(li: int, x: torch.Tensor) -> None:
     """CAPTURE_DIR: the Hessian of the experts' input of one call above 8 tokens and a strided sample of its rows."""
     T, width = int(x.shape[0]), int(x.shape[1])
+    if not S.capture_on:
+        if li != 0 or not os.path.exists(os.path.join(CAPTURE_DIR, "begin")):
+            return
+        S.capture_on = True
+        _log(f"capture: begins with a call of {T} tokens (width {width}); every {CAPTURE_STRIDE}th row kept, at most "
+             f"{CAPTURE_ROWS} per layer")
     flush = os.path.join(CAPTURE_DIR, "flush")
     if li == 0 and S.capture and os.path.exists(flush):     # before this call is added: every layer has seen the same calls
         for l in sorted(S.capture):

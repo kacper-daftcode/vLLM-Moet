@@ -9,7 +9,8 @@ the flush file appears. Checked here on host tensors:
   1. H of the written file equals the sum of x^T x over the calls it has seen, the count equals their rows;
   2. the kept rows are every CAPTURE_STRIDE-th row of the calls put end to end, capped at CAPTURE_ROWS;
   3. the file of a layer appears when its count reaches CAPTURE_TOKENS, not before;
-  4. the flush file writes every layer with the calls seen before the flushing call and is renamed.
+  4. the flush file writes every layer with the calls seen before the flushing call and is renamed;
+  0. nothing is recorded before the begin file exists.
 """
 from __future__ import annotations
 
@@ -34,6 +35,12 @@ def main() -> int:
     g = torch.Generator().manual_seed(5)
     calls = [(torch.randn(n, width, generator=g) * 3).to(torch.bfloat16) for n in sizes]
     ok = True
+    # ---- before the begin file: calls leave no trace ----
+    for li in (0, 1):
+        R._capture(li, torch.ones(300, width))
+    ok0 = not R.S.capture and not os.listdir(_DIR)
+    print(f"0. calls before the begin file are not recorded: {ok0}")
+    open(os.path.join(_DIR, "begin"), "w").close()
     # ---- layers 0 and 1 see the same calls; the files appear at the call that reaches 250 tokens ----
     seen = 0
     for i, x in enumerate(calls):
@@ -72,7 +79,7 @@ def main() -> int:
            and os.path.exists(os.path.join(_DIR, "flushed")) and not os.path.exists(os.path.join(_DIR, "flush")))
     print(f"4. flush: both layers written with the {len(calls)} calls before the flushing one ({cap0['count']} tokens), "
           f"file renamed: {ok4}")
-    passed = bool(ok and ok1 and ok2 and ok4)
+    passed = bool(ok0 and ok and ok1 and ok2 and ok4)
     print("PASS" if passed else "FAIL")
     return 0 if passed else 1
 

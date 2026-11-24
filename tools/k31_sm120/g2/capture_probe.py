@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Calibration traffic for the runtime's capture (VLLM_MOET_K31_CPU_TIER_CAPTURE_DIR), sent from outside: long
 prompts of real text, one request at a time, one generated token each, until a token budget is reached; then the
-flush file is created and one short request makes the runtime write every layer.
+flush file is created and one short request makes the runtime write every layer. The probe creates the begin file
+first: the runtime records nothing before it exists.
 
     PORT=8031 SERVED=k31 capture_probe.py --text DIR --capture DIR [--tokens 524288] [--prompt-tokens 15000]
 
@@ -57,6 +58,8 @@ def main() -> int:
     wsum = sum(s["weight"] for s in src)
     print(f"{len(src)} files, {sum(len(s['text']) for s in src):,} characters; budget {args.tokens:,} tokens in prompts of "
           f"about {args.prompt_tokens:,}; model {model!r} on port {port}", flush=True)
+    # the runtime records nothing before this file exists (the server's start-up runs stay out of the capture)
+    open(os.path.join(args.capture, "begin"), "w").close()
     t_all, total, n = time.time(), 0, 0
     while total < args.tokens and time.time() - t_all < args.budget_s:
         # the file that is furthest below its share and still has text left
