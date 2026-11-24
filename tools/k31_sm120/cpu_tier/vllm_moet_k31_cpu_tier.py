@@ -110,6 +110,7 @@ Environment (prefix VLLM_MOET_K31_CPU_TIER_):
                          inputs stay out. A layer is written - H_layer<NN>.pt {"H" fp32, "count"} and
                          x_layer<NN>.pt, NN = the model layer minus one - once it has seen CAPTURE_TOKENS tokens, and
                          every layer is written when <dir>/flush appears (the file is then renamed to flushed).
+                         An error inside the capture switches it off and leaves <dir>/error; the engine goes on.
                          Costs one fp32 copy of the call's input and one product of the input width squared per call.
   DEBUG_PREFILL=1, DEBUG=1, DUMP_DIR, DUMP_MAX
 """
@@ -246,6 +247,7 @@ class _State:
         self.kpi = dict(pairs_all=0, pairs_cpu=0, busy_ns=0, tier_steps=0, promotions=0, last_log_t=time.time())
         self.capture: dict = {}                     # CAPTURE_DIR: li -> dict(H, count, rows, kept, phase, written)
         self.capture_on = False                     # CAPTURE_DIR/begin has been seen
+        self.capture_failed = False                 # an exception in the capture: it is off for good
 
 
 S = _State()
@@ -1203,8 +1205,17 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
     li, ids = pf
     if DUMP_DIR:
         _dump_call(li, hidden_states, ids, topk_weights, output)
-    if CAPTURE_DIR and _rank() == 0:
-        _capture(li, hidden_states)
+    if CAPTURE_DIR and _rank() == 0 and not S.capture_failed:
+        try:
+            _capture(li, hidden_states)
+        except Exception as e:   # the capture must never take the engine down: it stops and says so
+            S.capture_failed = True
+            _log(f"capture: FAILED at hybrid layer {li} ({type(e).__name__}: {e}); nothing more is recorded")
+            try:
+                with open(os.path.join(CAPTURE_DIR, "error"), "w") as f:
+                    f.write(f"hybrid layer {li}: {type(e).__name__}: {e}\n")
+            except OSError:
+                pass
     if not SCRATCH_SLOTS or S.layout is None:
         return
     T, K = ids.shape

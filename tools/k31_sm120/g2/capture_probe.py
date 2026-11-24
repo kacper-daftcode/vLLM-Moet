@@ -79,6 +79,9 @@ def main() -> int:
         if p <= 0:
             print(f"request {n}: the server reported no prompt tokens: {usage}", flush=True)
             return 1
+        if os.path.exists(os.path.join(args.capture, "error")):
+            print(f"the runtime reports a capture error: {open(os.path.join(args.capture, 'error')).read().strip()}", flush=True)
+            return 1
         s["pos"] += len(span)
         s["cpt"] = len(span) / p
         s["tokens"] += p
