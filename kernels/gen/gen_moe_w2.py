@@ -78,18 +78,28 @@ AFRAG = int(os.environ.get("MOEW2_AFRAG", "0"))
 assert AFRAG in (0, 1)
 if AFRAG:
     assert MC == 4, "AFRAG requires MC=4 (full m16 fragment)"
-# Opt-in SM120 L2 streaming weight policy + software L2 prefetch (default off = byte-identical):
+# Opt-in SM120 direct-SASS L2 eviction & software prefetch (default OFF -> existing pinned .sass byte-identical):
+#   MOEW2_L2_OPT=0|ef|na|na_pf2 (unified preset):
+#     0        : disabled (default; falls back to MOEW2_L2_HINT / MOEW2_PF2 if set)
+#     ef       : LDG.E.EF.64 on 2-bit weights + LDG.E.CONSTANT.NA.U8 on scales (MC=1) + STG.E.EF on output
+#     na       : LDG.E.CONSTANT.NA.64 on 2-bit weights (scales kept L1-cached -> optimal for MC=4 AFRAG)
+#     na_pf2   : na + strictly in-bounds CCTL.E.PF2 (+2 k64 tiles ahead) on weight plane
 #   MOEW2_L2_HINT=""|"ef"|"na"  -> LDG.E.64 | LDG.E.EF.64 | LDG.E.NA.64.CONSTANT on 2-bit weight plane R8
 #   MOEW2_PF2=0|N               -> emit CCTL.E.PF2 [R8.64+(j+N)*0x100] when j+N < KSLICE//64
-# Measured on RTX PRO 6000 (sm_120, 64 regs unchanged, bit-identical):
-#   GLM K=6144 MC1: ef+pf2 -> -14.91% kernel (137.18 -> 116.74 us, 1455 GB/s), -55.9% 48 MB KV latency;
-#   Kimi K=3584 MC1: ef+pf2 -> -17.24% kernel (118.78 -> 98.30 us, 1512 GB/s), -54.3% 48 MB KV latency;
-#   Kimi K=3584 MC4 AFRAG: na+pf2 -> -11.29% kernel (126.98 -> 112.64 us), -55.4% 48 MB KV latency.
+L2_OPT = os.environ.get("MOEW2_L2_OPT", "0").strip()
+assert L2_OPT in ("0", "ef", "na", "na_pf2"), f"unknown MOEW2_L2_OPT={L2_OPT!r}"
 L2_HINT = os.environ.get("MOEW2_L2_HINT", "").strip().lower()
 assert L2_HINT in ("", "ef", "na"), f"MOEW2_L2_HINT must be '', 'ef', or 'na' (got {L2_HINT!r})"
 PF2_DIST = int(os.environ.get("MOEW2_PF2", "0"))
 assert PF2_DIST >= 0
-_W_LDG64 = {"": "LDG.E.64", "ef": "LDG.E.EF.64", "na": "LDG.E.NA.64.CONSTANT"}[L2_HINT]
+if L2_OPT != "0":
+    _W_LDG64 = "LDG.E.EF.64" if L2_OPT == "ef" else "LDG.E.CONSTANT.NA.64"
+    _SC_LDG8 = "LDG.E.CONSTANT.NA.U8" if (L2_OPT == "ef" and not AFRAG) else "LDG.E.U8"
+    _PF2_DIST = PF2_DIST if PF2_DIST > 0 else (2 if L2_OPT == "na_pf2" else 0)
+else:
+    _W_LDG64 = {"": "LDG.E.64", "ef": "LDG.E.EF.64", "na": "LDG.E.NA.64.CONSTANT"}[L2_HINT]
+    _SC_LDG8 = "LDG.E.U8"
+    _PF2_DIST = PF2_DIST
 KSLICE = K // NWARP
 assert KSLICE % 128 == 0
 NTHR = NWARP * 32
@@ -222,12 +232,12 @@ def emit_k64(j):
     # 2-bit fragment chunk: R24 = bytes [t0a_lo, t0a_hi, t0b_lo, t0b_hi],
     #                       R25 = tile1 likewise
     L(f"    {_W_LDG64} R24, desc[UR4][R8.64+{hex(plane_off)}] ;     // codes 8B")
-    if PF2_DIST > 0 and j + PF2_DIST < KSLICE // 64:
-        L(f"    CCTL.E.PF2 [R8.64+{hex(0x100 * (j + PF2_DIST))}] ;")
-    L(f"    LDG.E.U8 R26, desc[UR4][R74.64+{hex(soff)}] ;         // S[g, k32a]")
-    L(f"    LDG.E.U8 R29, desc[UR4][R74.64+{hex(soff + 0x8)}] ;   // S[8+g, k32a]")
-    L(f"    LDG.E.U8 R56, desc[UR4][R74.64+{hex(soff + 0x10)}] ;  // S[g, k32b]")
-    L(f"    LDG.E.U8 R57, desc[UR4][R74.64+{hex(soff + 0x18)}] ;  // S[8+g, k32b]")
+    if _PF2_DIST > 0 and j + _PF2_DIST < (KSLICE // 64):
+        L(f"    CCTL.E.PF2 [R8.64+{hex(0x100 * (j + _PF2_DIST))}] ;             // L2 prefetch +{_PF2_DIST} k64 tiles (in-bounds)")
+    L(f"    {_SC_LDG8} R26, desc[UR4][R74.64+{hex(soff)}] ;         // S[g, k32a]")
+    L(f"    {_SC_LDG8} R29, desc[UR4][R74.64+{hex(soff + 0x8)}] ;   // S[8+g, k32a]")
+    L(f"    {_SC_LDG8} R56, desc[UR4][R74.64+{hex(soff + 0x10)}] ;  // S[g, k32b]")
+    L(f"    {_SC_LDG8} R57, desc[UR4][R74.64+{hex(soff + 0x18)}] ;  // S[8+g, k32b]")
     if AFRAG:
         # fragment-major A: the lane's whole m16k32 A-fragment (4 words = rows
         # g/g+8 x 2 K-quads) is contiguous -> 1 LDG.128 per k32 (no per-row pred;
@@ -385,7 +395,8 @@ def emit_reduce_store(slot_base, row_off=0):
     L("    IMAD R14, R26, 0x2, R14 ;")
     L("    MOV R15, RZ ;")
     L("    IADD.64 R16, R14, R76 ;")
-    L("    @P1 STG.E desc[UR4][R16.64], R31 ;")
+    _stg_op = "STG.E.EF" if L2_OPT == "ef" else "STG.E"
+    L(f"    @P1 {_stg_op} desc[UR4][R16.64], R31 ;")
 
 
 for base in range(0, 256, min(NTHR, 256)):
