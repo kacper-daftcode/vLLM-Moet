@@ -51,6 +51,16 @@ the release tag that points at it.
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
 ### In the tree after `-r33` (in no released image)
+- Bit-exact SM120 decode optimizations (steps 50–56, all runtime switches off by default) plus
+  `sparse_mla_prefill_v44.cubin` (step 46f) and SM120 occupancy/yield probes (`tools/dsv41_sm120/occ_probes/`):
+  TP4 persistent 1-launch transposed sharded Markov (`sharded_markov/`), vocab-sharded greedy target verify
+  (`VLLM_MOET_SHARDED_VERIFY`), XOR-rotated P2P AR/AG + multi-CTA `wait_gather` + decode P2P sites (vocab embed AR,
+  Engram `wkv` + `embed` AG, drafter final AR), fused `prepare_pos_seq_lens_and_combine` + fused `RejectionSampler`,
+  batched target/drafter SWA & compressor ring metadata (`swa_batched/`), bounded DSA candidate masking, drafter
+  WKV-only fused MXFP8 GEMV, parallel DFlash input padding, and optional Server-Edition GEMV `R` table. End-to-end
+  on 4× RTX PRO 6000 SE (Fraser 40 warm reps): 105.4 → **111.9 steps/s** (+6.17 %, −551 µs/step), 4/4 greedy
+  bit-exact identical; `sparse_mla_prefill_v44.cubin` −2.5…−3.15 % vs `v43c` on 8/8 synthetic cases
+  ([record](docs/benchmarks/dsv41-sm120-max2-2026-12-03.md)).
 - Twins of the served FC1 / FC2 kernels of the prefill MoE, and a build step for pinned texts
   (`VLLM_MOET_B12X_MOE_PREFILL_FAST_FC_TEXT`, runtime key `B12X_MOE_PREFILL_FAST_FC_TEXT`; both 0 by default, in no
   released image): four kernels — FC1 and FC2 of the served modes, without and with the m-tile loops — are instantiated
