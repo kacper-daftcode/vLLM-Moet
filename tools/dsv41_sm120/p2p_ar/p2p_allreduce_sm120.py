@@ -54,6 +54,34 @@ def max_rows() -> int:
     return min(int(os.environ.get("VLLM_MOET_P2P_AR_MAX_ROWS", "64")), M_MAX)
 
 
+def xor_enabled() -> int:
+    """Use 1-to-1 XOR peer rotation (rank ^ (p+1)) to eliminate 3-to-1 PCIe fan-in (default 0)."""
+    return 1 if os.environ.get("VLLM_MOET_P2P_XOR", "0") == "1" else 0
+
+
+def ar_ctas() -> int:
+    return int(os.environ.get("VLLM_MOET_P2P_AR_CTAS", "64"))
+
+
+def ag_ctas() -> int:
+    return int(os.environ.get("VLLM_MOET_P2P_AG_CTAS", "64"))
+
+
+def ag_multi_cta_enabled() -> bool:
+    return os.environ.get("VLLM_MOET_P2P_AG_MULTI_CTA", "0") == "1"
+
+
+def topksum_push_enabled() -> bool:
+    return os.environ.get("VLLM_MOET_P2P_TOPKSUM_PUSH", "0") == "1"
+
+
+def _gather_cpr(m: int, row_chunks: int) -> int:
+    if not ag_multi_cta_enabled():
+        return 1
+    cpr = max(1, (row_chunks + 255) // 256)
+    return max(1, min(16, cpr, 128 // max(1, m)))
+
+
 def _build():
     from torch.utils.cpp_extension import load
 
@@ -150,7 +178,7 @@ def _init() -> dict | None:
         _state = dict(ext=ext, rank=rank, data=data, flags=flags, peers_data=peers_data, peers_flags=peers_flags,
                       ctrl=ctrl, timeout=timeout, handles=handles, gdata=gdata, gflags=gflags, gpeers_data=gpeers_data,
                       gpeers_flags=gpeers_flags, gctrl=gctrl, data2=data2, flags2=flags2, peers_data2=peers_data2,
-                      peers_flags2=peers_flags2, ctrl2=ctrl2, orders={})
+                      peers_flags2=peers_flags2, ctrl2=ctrl2, orders={}, pre_pushed=None)
         _state["orders"] = _measure_orders(tp, rank)
         kept = sorted(_state["orders"])
         span = ("none" if not kept else f"{kept[0]}-{kept[-1]}" if len(kept) == kept[-1] - kept[0] + 1 else str(kept))
@@ -170,7 +198,7 @@ def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str) -> torch.Tens
     out = torch.empty_like(x)
     ext = st["ext"]
     if how == "oneshot":
-        ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], 64)
+        ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled())
         ext.wait_reduce(x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"], order, out, None, None, None, 0.0,
                         st["timeout"])
     else:
@@ -223,11 +251,60 @@ def applicable(x: torch.Tensor) -> bool:
     return mode(x) != "nccl"
 
 
+def topksum_push(
+    route_output: torch.Tensor,
+    route_ids: torch.Tensor,
+    shared: torch.Tensor,
+    output: torch.Tensor,
+    m: int,
+    num_topk: int,
+    k: int,
+) -> bool:
+    """Fused MoE topk-sum + shared add + Phase-0 P2P push (non-collective: requires _state initialized)."""
+    st = _state
+    if st is None or not enabled() or not topksum_push_enabled():
+        return False
+    if st["pre_pushed"] is not None:
+        return False
+    max_m = min(max(oneshot_max_rows(), fused_max_rows()), M_MAX)
+    if (
+        k != H
+        or not (0 < m <= max_m)
+        or m not in st["orders"]
+        or not (1 <= num_topk <= 8)
+        or (shared.stride(0) % 8) != 0
+        or (shared.data_ptr() % 16) != 0
+        or (output.data_ptr() % 16) != 0
+        or (route_output.data_ptr() % 16) != 0
+    ):
+        return False
+    st["ext"].topksum_push(
+        route_output, route_ids, shared, output, num_topk,
+        M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(),
+    )
+    st["pre_pushed"] = (output.data_ptr(), m)
+    return True
+
+
 def all_reduce(x: torch.Tensor) -> torch.Tensor:
     """TP all-reduce of x: the P2P fast path when applicable, otherwise the TP group's all-reduce."""
     from vllm.distributed.parallel_state import get_tp_group
 
     st = _init() if enabled() else None
+    if st is not None and st["pre_pushed"] is not None:
+        pp_ptr, pp_m = st["pre_pushed"]
+        if pp_ptr != x.data_ptr() or pp_m != x.shape[0]:
+            st["pre_pushed"] = None
+            raise RuntimeError(
+                f"p2p_allreduce_sm120: unconsumed topksum_push ({pp_ptr:#x}, m={pp_m}) before all_reduce({x.data_ptr():#x}, shape={tuple(x.shape)})"
+            )
+        st["pre_pushed"] = None
+        out = torch.empty_like(x)
+        st["ext"].wait_reduce(
+            x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"],
+            st["orders"][pp_m], out, None, None, None, 0.0, st["timeout"],
+        )
+        return out
     how = mode(x) if st is not None else "nccl"
     if how == "nccl":
         return get_tp_group().all_reduce(x)
@@ -244,11 +321,25 @@ def push_for_fused(x: torch.Tensor) -> dict | None:
     """Issue the one-shot push of x (this rank's partial) for a consumer fused into the next kernel; returns the
     buffers that consumer needs (data, flags, ctrl, rank, m_max, order) or None when the fused path does not apply."""
     st = _init() if enabled() else None
-    if st is None or not (x.dim() == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_cuda
-                          and 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]):
+    if st is None:
+        return None
+    if st["pre_pushed"] is not None:
+        pp_ptr, pp_m = st["pre_pushed"]
+        if pp_ptr != x.data_ptr() or pp_m != x.shape[0]:
+            st["pre_pushed"] = None
+            raise RuntimeError(
+                f"p2p_allreduce_sm120: unconsumed topksum_push ({pp_ptr:#x}, m={pp_m}) before push_for_fused({x.data_ptr():#x}, shape={tuple(x.shape)})"
+            )
+        if 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]:
+            st["pre_pushed"] = None
+            return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,
+                        order=st["orders"][x.shape[0]], x=x)
+        return None
+    if not (x.dim() == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_cuda
+            and 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]):
         return None
     x = x.contiguous()
-    st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], 64)
+    st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled())
     return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,
                 order=st["orders"][x.shape[0]], x=x)
 
@@ -270,8 +361,10 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     x = x.contiguous()
     out = torch.empty((x.shape[0], 4 * x.shape[1]), dtype=x.dtype, device=x.device)
     ext = st["ext"]
-    ext.gather_push(x, st["rank"], st["gpeers_data"], st["gpeers_flags"], st["gctrl"], 64)
-    ext.wait_gather(x, st["rank"], st["gdata"], st["gflags"], st["gctrl"], out, st["timeout"])
+    row_chunks = (x.shape[1] * x.element_size()) // 16
+    ext.gather_push(x, st["rank"], st["gpeers_data"], st["gpeers_flags"], st["gctrl"], ag_ctas(), xor_enabled())
+    ext.wait_gather(x, st["rank"], st["gdata"], st["gflags"], st["gctrl"], out, st["timeout"],
+                    _gather_cpr(x.shape[0], row_chunks))
     return out
 
 

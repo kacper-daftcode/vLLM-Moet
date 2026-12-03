@@ -1366,8 +1366,12 @@ static void launch_v3_pdl(const LaunchMode& m, const dim3& grid, const GemvArgs&
 static int v3_units_per_round_for(int N, int K) {
   const int forced = v3_units_per_round();
   if (forced > 0) return forced;
-  (void)N;
-  (void)K;
+  // Optional per-shape R table for higher-clock GDDR7 cards (off by default; bit-exact: unit->warp mapping unchanged).
+  static const int srv = env_int("VLLM_MOET_GEMV_V3_SERVER_TABLE", 0);
+  if (srv) {
+    if (N == 8192 && K == 1280) return 2;
+    if (N == 1792 && K == 5120) return 2;
+  }
   return 1;
 }
 

@@ -487,6 +487,56 @@ RUN if [ "$VLLM_MOET_GC_IDLE_FREEZE_PATCH" = "1" ]; then \
     && grep -q "moet_gc_idle_freeze" /usr/local/lib/python3.12/dist-packages/vllm/utils/gc_utils.py \
     && python3 -c "from vllm.utils import moet_gc_idle_freeze as m; assert callable(m.after_startup_freeze) and not m.enabled(); print('gc idle freeze module importable, switch off by default')"; fi
 
+# 50. TP4 vocab-sharded persistent Markov sampling in DSpark (VLLM_MOET_SHARDED_MARKOV=1, default off) and
+#     vocab-sharded greedy target verification (VLLM_MOET_SHARDED_VERIFY=1, default off).
+ARG VLLM_MOET_SHARDED_MARKOV_PATCH=1
+RUN if [ "$VLLM_MOET_SHARDED_MARKOV_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sharded_markov_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sharded_markov_sm120.py --check \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sharded_markov'); import sharded_markov_sm120 as sm; e = sm._build(); assert hasattr(e, 'run_persistent_markov') and hasattr(e, 'sharded_greedy_verify'); print('sharded_markov extension built')"; fi
+
+# 51. Decode P2P AR/AG sites (vocab embedding AR, Engram wkv + embed AG, drafter final AR, mHC fallback AR)
+#     and fused MoE topk-sum + Phase-0 P2P push (VLLM_MOET_EMBED_P2P_AR, VLLM_MOET_ENGRAM_P2P_AG,
+#     VLLM_MOET_P2P_TOPKSUM_PUSH; all default off).
+ARG VLLM_MOET_P2P_DECODE_SITES_PATCH=1
+RUN if [ "$VLLM_MOET_P2P_DECODE_SITES_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_p2p_decode_sites_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_p2p_decode_sites_sm120.py --check; fi
+
+# 52. Fused prepare_pos_seq_lens_and_combine (VLLM_MOET_FUSED_PREP=1, default off) and fused rejection_sampler
+#     with UVA->device param staging (VLLM_MOET_FUSED_REJECT=1, default off).
+ARG VLLM_MOET_FUSED_PREP_REJECT_PATCH=1
+RUN if [ "$VLLM_MOET_FUSED_PREP_REJECT_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_fused_prep_reject_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_fused_prep_reject_sm120.py --check; fi
+
+# 53. Batched metadata-build launches: 8x target SWA decode (VLLM_MOET_SWA_DECODE_BATCHED=1), 3x drafter SWA +
+#     FlashInfer decode lens (VLLM_MOET_SWA_DRAFT_BATCHED=1), and 3x compressor ring slot mapping + fused
+#     uniform decode tail-zero & compress_ratio (VLLM_MOET_EAGER_PREP_BATCHED=1; all default off).
+ARG VLLM_MOET_SWA_BATCHED_PATCH=1
+RUN if [ "$VLLM_MOET_SWA_BATCHED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_swa_batched_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_swa_batched_sm120.py --check; fi
+
+# 54. Bounded DSA candidate-block masking in candidate_blocks.py (VLLM_MOET_CANDIDATE_MASK_BOUNDED=1, default off).
+ARG VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH=1
+RUN if [ "$VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_candidate_mask_bounded_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_candidate_mask_bounded_sm120.py --check; fi
+
+# 55. Drafter precompute_and_store_context_kv WKV-only fused MXFP8 GEMV (VLLM_MOET_DRAFTER_WKV_FUSED=1, default off).
+ARG VLLM_MOET_DRAFTER_WKV_FUSED_PATCH=1
+RUN if [ "$VLLM_MOET_DRAFTER_WKV_FUSED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_drafter_wkv_fused_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_drafter_wkv_fused_sm120.py --check; fi
+
+# 56. Parallel padding (PAD_BLOCK=1024) in _moet_prepare_dflash_inputs_groups_kernel
+#     (VLLM_MOET_DFLASH_PREP_PAR_PAD=1, default off).
+ARG VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH=1
+RUN if [ "$VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py --check; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -530,6 +580,13 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.prefill-pipe="${VLLM_MOET_PREFILL_PIPE_PATCH}" \
       com.vllm-moet.kv-swap-async="${VLLM_MOET_KV_SWAP_ASYNC_PATCH}" \
       com.vllm-moet.gc-idle-freeze="${VLLM_MOET_GC_IDLE_FREEZE_PATCH}" \
+      com.vllm-moet.sharded-markov="${VLLM_MOET_SHARDED_MARKOV_PATCH}" \
+      com.vllm-moet.p2p-decode-sites="${VLLM_MOET_P2P_DECODE_SITES_PATCH}" \
+      com.vllm-moet.fused-prep-reject="${VLLM_MOET_FUSED_PREP_REJECT_PATCH}" \
+      com.vllm-moet.swa-batched="${VLLM_MOET_SWA_BATCHED_PATCH}" \
+      com.vllm-moet.candidate-mask-bounded="${VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH}" \
+      com.vllm-moet.drafter-wkv-fused="${VLLM_MOET_DRAFTER_WKV_FUSED_PATCH}" \
+      com.vllm-moet.dflash-prep-par-pad="${VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"
