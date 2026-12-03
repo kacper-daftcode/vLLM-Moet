@@ -53,7 +53,10 @@ MXFP4_BLOCK_SIZE = 32
 # [floor(M r / W), floor(M (r+1) / W)) of the group's M rows - with the image's own two kernel calls, on contiguous
 # row ranges inside the builder's pieces and a W-th of their size - and ONE all-gather on the TP group's PyNccl
 # communicator (the one that carries the all-reduces) brings every rank's top-k rows into every rank's buffer.
-# Never: the decode branch, a call while the stream is captured into a CUDA graph, DCP > 1, FP4 keys, TP size 1.
+# Never: the decode branch, a call while the stream is captured into a CUDA graph, FP4 keys, TP size 1,
+# or DCP >= TP (no replica pair to split). When 1 < DCP < TP with contiguous DCP groups inside TP
+# (e.g. TP=4, DCP=2: replicas [0,1] and [2,3]), each replica scores 1/(TP/DCP) of the rows, runs
+# _merge_dcp_topk_global inside its DCP group, and one TP all-gather brings all final rows together.
 #   VLLM_TQ_INDEXER_TP_SPLIT_CHECK=<N>  for the first N forward passes with a split group (per model) every rank
 #                                       also scores the group the image's way and logs one line of the comparison;
 #                                       <N>+ = N passes again each time the context has doubled (D..2D, 2D..4D, ...).
@@ -124,10 +127,29 @@ _tq_idxsplit_layers: dict[int, list[str]] = {}
 class _TqIdxSplit:
     """what the TP split is in this process; it exists only where the split is ON"""
 
-    def __init__(self, depth, check, bands, tp, pynccl):
+    def __init__(
+        self,
+        depth,
+        check,
+        bands,
+        tp,
+        pynccl,
+        dcp_world=1,
+        dcp_rank=0,
+        replica_id=None,
+        n_replicas=None,
+    ):
         self.depth = depth  # a chunk group is split from this many tokens of context per request
         self.world = int(tp.world_size)
         self.rank = int(tp.rank_in_group)
+        self.dcp_world = int(dcp_world)
+        self.dcp_rank = int(dcp_rank)
+        self.n_replicas = int(
+            n_replicas if n_replicas is not None else self.world // self.dcp_world
+        )
+        self.replica_id = int(
+            replica_id if replica_id is not None else self.rank // self.dcp_world
+        )
         self.tp = tp
         self.pynccl = pynccl  # None on CPU: torch.distributed's group carries the gather
         self.check = check  # forward passes to self-check, per model (0 = no self-check)
@@ -182,26 +204,52 @@ def _tq_idxsplit_register(op) -> None:
             return
         tp = _tq_get_tp_group()
         world = int(tp.world_size)
+        rank = int(tp.rank_in_group)
+        dcp_world = int(op.dcp_world_size)
+        dcp_rank = int(op.dcp_rank)
+        n_replicas = world // dcp_world if dcp_world >= 1 and world % dcp_world == 0 else 0
+        replica_id = rank // dcp_world if dcp_world >= 1 else 0
         pynccl = getattr(getattr(tp, "device_communicator", None), "pynccl_comm", None)
         carrier = "torch.distributed, CPU"
         why = None
         if world < 2:
             why = "tensor-parallel size %d" % world
-        elif op.dcp_world_size != 1:
+        elif dcp_world < 1 or world % dcp_world != 0:
+            why = "TP size %d is not divisible by DCP size %d" % (world, dcp_world)
+        elif n_replicas < 2:
             why = (
-                "decode-context-parallel size %d: its merge needs every rank's "
-                "own scores" % op.dcp_world_size
+                "decode-context-parallel size %d already spans all %d TP ranks "
+                "(no replica pair to split)" % (dcp_world, world)
             )
-        elif op.use_fp4_cache:
-            why = "FP4 keys"
-        elif current_platform.is_cuda():
-            if pynccl is None or getattr(pynccl, "disabled", True):
-                why = "the TP group has no PyNccl communicator"
-            carrier = "NCCL, the communicator of the TP all-reduces"
-        elif current_platform.is_xpu() or current_platform.is_rocm():
-            why = "not a CUDA platform"
-        else:
-            pynccl = None  # no accelerator (the CPU proofs)
+        elif dcp_world > 1:
+            dcp_grp = get_dcp_group()
+            tp_ranks = list(getattr(tp, "ranks", ()))
+            dcp_ranks = list(getattr(dcp_grp, "ranks", ()))
+            if (
+                int(dcp_grp.world_size) != dcp_world
+                or int(dcp_grp.rank_in_group) != dcp_rank
+                or (
+                    tp_ranks
+                    and dcp_ranks
+                    and tp_ranks[replica_id * dcp_world : (replica_id + 1) * dcp_world]
+                    != dcp_ranks
+                )
+            ):
+                why = (
+                    "non-contiguous DCP rank layout within TP group "
+                    "(tp=%s dcp=%s)" % (tp_ranks, dcp_ranks)
+                )
+        if why is None:
+            if op.use_fp4_cache:
+                why = "FP4 keys"
+            elif current_platform.is_cuda():
+                if pynccl is None or getattr(pynccl, "disabled", True):
+                    why = "the TP group has no PyNccl communicator"
+                carrier = "NCCL, the communicator of the TP all-reduces"
+            elif current_platform.is_xpu() or current_platform.is_rocm():
+                why = "not a CUDA platform"
+            else:
+                pynccl = None  # no accelerator (the CPU proofs)
         if why is not None:
             logger.info(
                 "TQ_IDXSPLIT: %s=%d: OFF in this worker (%s): the indexer runs as "
@@ -217,20 +265,27 @@ def _tq_idxsplit_register(op) -> None:
             _TQ_IDXSPLIT_CHECK_BANDS,
             tp,
             pynccl,
+            dcp_world=dcp_world,
+            dcp_rank=dcp_rank,
+            replica_id=replica_id,
+            n_replicas=n_replicas,
         )
         logger.info(
-            "TQ_IDXSPLIT: %s=%d: ON, TP rank %d of %d: a prefill chunk group with at "
-            "least %d tokens of context per request is scored by this rank on its "
-            "share of the rows only (share %d of %d, contiguous) and the top-%d rows "
-            "come back by one all-gather per group and indexer layer (%s); "
+            "TQ_IDXSPLIT: %s=%d: ON, TP rank %d of %d (DCP %d/%d, replica %d of %d): "
+            "a prefill chunk group with at least %d tokens of context per request is "
+            "scored on replica %d's share of the rows only and the top-%d rows come "
+            "back by one all-gather per group and indexer layer (%s); "
             "self-check of the first %d forward passes%s (%s)",
             _TQ_IDXSPLIT_VAR,
             state.depth,
             state.rank,
             state.world,
+            state.dcp_rank,
+            state.dcp_world,
+            state.replica_id,
+            state.n_replicas,
             state.depth,
-            state.rank,
-            state.world,
+            state.replica_id,
             op.topk_tokens,
             carrier,
             state.check,
@@ -462,12 +517,13 @@ def _tq_idxsplit_prefill(
     topk_tokens,
     use_fp4_cache,
     dcp_world_size,
+    dcp_rank=0,
+    cp_kv_cache_interleave_size=1,
 ):
-    """Scores the chunk groups of this step that the split takes - this rank its share of each group's rows - and
-    brings every rank's rows into topk_indices_buffer by one all-gather per group. Returns the ids of the chunks it
-    has done (the image's loop skips them) or None when it has done none. What decides is the same on every rank
-    of the TP group: the step's row and context counts, the environment, the capture state."""
-    if dcp_world_size != 1 or use_fp4_cache or q_scale is not None:
+    """Scores the chunk groups of this step that the split takes - this rank's replica group scores its 1/n_replicas
+    share of the rows (with DCP merge inside each replica when dcp_world_size > 1) and brings every rank's rows into
+    topk_indices_buffer by one TP all-gather per group. Returns the ids of the chunks it has done or None."""
+    if dcp_world_size != state.dcp_world or use_fp4_cache or q_scale is not None:
         return None
     if (
         len(_tq_idxsplit_layers.get(int(topk_indices_buffer.data_ptr()), ())) <= 1
@@ -493,16 +549,30 @@ def _tq_idxsplit_prefill(
         context = head.total_seq_lens
         if (
             context < state.depth * max(1, head.num_reqs)
-            or head.local_total_seq_lens != context
-            or head.max_local_total_seq_lens != context
             or chunks[end - 1].token_end <= head.token_start
         ):
+            continue
+        if dcp_world_size == 1:
+            if (
+                head.local_total_seq_lens != context
+                or head.max_local_total_seq_lens != context
+            ):
+                continue
+        elif head.max_local_total_seq_lens <= 0:
             continue
         whole = True
         for i in range(first + 1, end):
             if (
                 chunks[i].token_start != chunks[i - 1].token_end
                 or chunks[i].total_seq_lens != context
+                or (
+                    dcp_world_size > 1
+                    and (
+                        chunks[i].max_local_total_seq_lens
+                        != head.max_local_total_seq_lens
+                        or chunks[i].local_total_seq_lens != head.local_total_seq_lens
+                    )
+                )
             ):
                 whole = False
                 break
@@ -513,9 +583,10 @@ def _tq_idxsplit_prefill(
     if q_quant.is_cuda and torch.cuda.is_current_stream_capturing():
         return None  # never inside a CUDA graph capture: the image's lines
     world, rank = state.world, state.rank
+    n_rep, rep_id = state.n_replicas, state.replica_id
     max_logits_elems = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
     acc = None
-    if state.check:
+    if state.check and dcp_world_size == 1:
         acc = _tq_idxsplit_check_begin(
             state,
             topk_indices_buffer,
@@ -526,44 +597,73 @@ def _tq_idxsplit_prefill(
     for first, end in todo:
         head = chunks[first]
         context = head.total_seq_lens
+        k_len = head.max_local_total_seq_lens if dcp_world_size > 1 else context
         group0 = head.token_start
         num_rows = chunks[end - 1].token_end - group0
-        k_quant = k_quant_full[:context]
-        k_scale = k_scale_full[:context]
-        ops.cp_gather_indexer_k_quant_cache(
-            kv_cache,
-            k_quant,
-            k_scale,
-            head.block_table,
-            head.local_cu_seq_lens,
-        )
-        # this rank's rows of the group, and the rows of one kernel call: a world-th of the builder's piece
-        # (max_logits_elems // context rows), in whole row blocks of the scoring kernel (4)
+        k_quant = k_quant_full[:k_len]
+        k_scale = k_scale_full[:k_len]
+        if head.local_total_seq_lens > 0:
+            ops.cp_gather_indexer_k_quant_cache(
+                kv_cache,
+                k_quant,
+                k_scale,
+                head.block_table,
+                head.local_cu_seq_lens,
+            )
+        # Replica row range [rep0, rep1) (equal across all dcp_world ranks in this replica),
+        # and this TP rank's contiguous TP-gather sub-slice [mine0, mine1) inside [rep0, rep1).
+        rep0 = group0 + (num_rows * rep_id) // n_rep
+        rep1 = group0 + (num_rows * (rep_id + 1)) // n_rep
         mine0 = group0 + (num_rows * rank) // world
         mine1 = group0 + (num_rows * (rank + 1)) // world
         per = -(-num_rows // world)
-        step = -(-max(1, max_logits_elems // context) // world)
+        # Size logits step from k_len (identical across all DCP ranks in this replica) so every
+        # DCP rank executes the exact same sequence of _merge_dcp_topk_global collectives.
+        step = -(-max(1, max_logits_elems // max(1, k_len)) // n_rep)
         step = -(-step // 4) * 4
         send = topk_indices_buffer.new_full((per, topk_tokens), -1)
+        if dcp_world_size == 1:
+            rep_out = send
+        else:
+            rep_out = topk_indices_buffer.new_full((rep1 - rep0, topk_tokens), -1)
         for i in range(first, end):
             chunk = chunks[i]
-            row = max(mine0, chunk.token_start)
-            stop = min(mine1, chunk.token_end)
+            row = max(rep0, chunk.token_start)
+            stop = min(rep1, chunk.token_end)
             while row < stop:
                 nxt = min(row + step, stop)
-                _tq_idxsplit_score(
-                    chunk,
-                    row,
-                    nxt,
-                    q_quant,
-                    weights,
-                    k_quant,
-                    k_scale,
-                    send[row - mine0 : nxt - mine0],
-                    topk_tokens,
-                )
+                sub_out = rep_out[row - rep0 : nxt - rep0]
+                if head.local_total_seq_lens == 0:
+                    lo, hi = row - chunk.token_start, nxt - chunk.token_start
+                    logits = q_quant.new_empty((nxt - row, 0), dtype=torch.float32)
+                    cu_ks = chunk.cu_seqlen_ks[lo:hi]
+                    sub_out.fill_(-1)
+                else:
+                    logits, cu_ks = _tq_idxsplit_score(
+                        chunk,
+                        row,
+                        nxt,
+                        q_quant,
+                        weights,
+                        k_quant,
+                        k_scale,
+                        sub_out,
+                        topk_tokens,
+                    )
+                if dcp_world_size > 1:
+                    _merge_dcp_topk_global(
+                        logits,
+                        sub_out,
+                        topk_tokens,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_kv_cache_interleave_size,
+                        row_starts=cu_ks,
+                    )
                 row = nxt
             done.add(id(chunk))
+        if dcp_world_size > 1 and mine1 > mine0:
+            send[: mine1 - mine0] = rep_out[mine0 - rep0 : mine1 - rep0]
         dest = topk_indices_buffer[group0 : group0 + num_rows, :topk_tokens]
         direct = num_rows % world == 0 and dest.is_contiguous()
         recv = (
@@ -997,6 +1097,8 @@ def sparse_attn_indexer(
                 topk_tokens,
                 use_fp4_cache,
                 dcp_world_size,
+                dcp_rank=dcp_rank,
+                cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             )
         for chunk in prefill_metadata.chunks:
             if _tq_idxsplit_done is not None and id(chunk) in _tq_idxsplit_done:

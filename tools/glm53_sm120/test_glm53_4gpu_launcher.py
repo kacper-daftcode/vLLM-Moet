@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""CPU-only unit tests for docker/sm120/run-glm53-exl3.sh (4-GPU lean profiles,
+RAM auto-sizing for 64/128/256/512/751 GiB hosts, dual-instance 2x4 GPU isolation,
+prompt_logprobs-safe preset, 8-GPU profile, and fail-closed input validation).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LAUNCHER = os.path.join(REPO_ROOT, "docker", "sm120", "run-glm53-exl3.sh")
+
+
+def run_dry(extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "MODEL_DIR": "/srv/models/glm53-base",
+            "EXL3_CKPT_DIR": "/srv/models/glm53-exl3-3.24",
+            "EXL3_BUNDLE_DIR": "/srv/bundles/glm53-exl3",
+            "DRY": "1",
+        }
+    )
+    env.update(extra_env)
+    return subprocess.run(["bash", LAUNCHER], env=env, text=True, capture_output=True)
+
+
+class TestGlm53Launcher(unittest.TestCase):
+    def test_4gpu_lean_128gib_ram(self):
+        r = run_dry({"GPUS": "0,1,2,3", "MEM_AVAIL_GB_OVERRIDE": "112", "X4C_FAST_SO": "/srv/libexl3_x4c_fast.so"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn("--tensor-parallel-size 4", out)
+        self.assertIn("--pipeline-parallel-size 1", out)
+        self.assertIn("--decode-context-parallel-size 2", out)
+        self.assertIn("--max-model-len 524288", out)
+        self.assertIn("--gpu-memory-utilization 0.96", out)
+        self.assertIn("--max-num-batched-tokens 4096", out)
+        self.assertIn("VLLM_TQ_EXL3_X4C_CHUNK=128", out)
+        self.assertIn("VLLM_TQ_INDEXER_TP_SPLIT=32768", out)
+        self.assertIn("VLLM_TQ_FAIR_PREFILL_SHARE=0.5", out)
+        self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=512", out)
+        self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", out)
+        self.assertIn("uk3_m16x4cf_k6144_n512.cubin", out)
+        self.assertIn("gpu_worker_single_mmap.py", out)
+        self.assertIn("kv_offload=72GiB", out)  # 112 - 40 spare = 72 GiB (~1.2M tok at 60 KiB/tok)
+        self.assertIn("--ipc private", out)
+
+    def test_4gpu_ram_tiers(self):
+        # 64 GiB host (~55 GiB avail) -> offload auto-disabled cleanly
+        r64 = run_dry({"GPUS": "0,1,2,3", "MEM_AVAIL_GB_OVERRIDE": "55"})
+        self.assertEqual(r64.returncode, 0, r64.stderr)
+        self.assertIn("kv_offload=0GiB", r64.stdout)
+        self.assertNotIn("--kv-transfer-config", r64.stdout)
+
+        # 256 GiB host (~235 GiB avail) -> 235 - 64 = 171 GiB
+        r256 = run_dry({"GPUS": "0,1,2,3", "MEM_AVAIL_GB_OVERRIDE": "235"})
+        self.assertEqual(r256.returncode, 0, r256.stderr)
+        self.assertIn("kv_offload=171GiB", r256.stdout)
+
+        # 512 GiB host (~480 GiB avail) -> 480 - 64 = 416 GiB
+        r512 = run_dry({"GPUS": "0,1,2,3", "MEM_AVAIL_GB_OVERRIDE": "480"})
+        self.assertEqual(r512.returncode, 0, r512.stderr)
+        self.assertIn("kv_offload=416GiB", r512.stdout)
+
+        # 751 GiB host (~700 GiB avail) -> capped at 540 GiB
+        r751 = run_dry({"GPUS": "0,1,2,3", "MEM_AVAIL_GB_OVERRIDE": "700"})
+        self.assertEqual(r751.returncode, 0, r751.stderr)
+        self.assertIn("kv_offload=540GiB", r751.stdout)
+
+    def test_4gpu_prompt_logprobs_safe(self):
+        r = run_dry({"GPUS": "0,1,2,3", "PROMPT_LOGPROBS_SAFE": "1", "MEM_AVAIL_GB_OVERRIDE": "235"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--max-num-batched-tokens 2048", r.stdout)
+        self.assertIn("VLLM_TQ_EXL3_X4C_CHUNK=96", r.stdout)
+
+    def test_2x4gpu_dual_instance_isolation(self):
+        r = run_dry(
+            {
+                "GPUS": "4,5,6,7",
+                "NAME": "glm53-4c-b",
+                "PORT": "8001",
+                "KV_OFFLOAD_GB": "270",
+                "CPUS": "64-127",
+                "CPUSET_MEMS": "1",
+                "MEM_AVAIL_GB_OVERRIDE": "700",
+            }
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--name glm53-4c-b", r.stdout)
+        self.assertIn("--port 8001", r.stdout)
+        self.assertIn("--ipc private", r.stdout)
+        self.assertIn("--cpuset-cpus 64-127", r.stdout)
+        self.assertIn("--cpuset-mems 1", r.stdout)
+        self.assertIn("kv_offload=270GiB", r.stdout)
+
+    def test_8gpu_full_preset(self):
+        r = run_dry({"GPUS": "0,1,2,3,4,5,7,8", "MEM_AVAIL_GB_OVERRIDE": "700"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        import shlex
+        argv = shlex.split(r.stdout.splitlines()[1])
+        self.assertIn('"device=0,1,2,3,4,5,7,8"', argv)
+        self.assertIn("VLLM_PP_LAYER_PARTITION=41,37", argv)
+        self.assertIn("--pipeline-parallel-size", argv)
+        self.assertEqual(argv[argv.index("--pipeline-parallel-size") + 1], "2")
+        self.assertEqual(argv[argv.index("--decode-context-parallel-size") + 1], "1")
+        self.assertEqual(argv[argv.index("--max-model-len") + 1], "1048576")
+        self.assertIn("VLLM_TQ_EXL3_X4C_CHUNK=188", argv)
+        self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=1024", argv)
+        self.assertEqual(argv[argv.index("--ipc") + 1], "host")
+
+    def test_fail_closed_inputs(self):
+        self.assertNotEqual(run_dry({"GPUS": "all"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MAX_SEQS": "64"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "FAIR_SHARE": "1.5"}).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

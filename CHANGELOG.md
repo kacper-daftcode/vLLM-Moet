@@ -4,7 +4,20 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
-## GLM-5.3 (EXL3 3.24 bpw) on 8× RTX PRO 6000
+## GLM-5.3 (EXL3 3.24 bpw) on 4× or 8× RTX PRO 6000
+
+### 2026-12-03 — 4-GPU lean profile (`TP4×PP1, DCP=2`, 512K) + `DCP=2` replica-pair indexer split
+- Generalized `tools/glm53_sm120/sparse_attn_indexer_l78.py` to support `DCP > 1` with contiguous
+  DCP rank blocks inside TP (`TP=4, DCP=2`: replica pairs `[0, 1]` and `[2, 3]` each score half of
+  the prefill rows against their local half-context shard, run `_merge_dcp_topk_global` on half as
+  many rows, and gather all final rows in one TP `all_gather` while keeping the L78 draft guard).
+  Verified bit-exact on 4 CPU `torch.distributed` (gloo) ranks (`tools/glm53_sm120/test_idxsplit_dcp2.py`:
+  aligned, odd/asymmetric, zero-shard, L78 guard, fail-closed topology, `DCP=1` regression).
+- Added unified 4-card / 8-card launcher `docker/sm120/run-glm53-exl3.sh` with lean 4-card defaults
+  (`TP=4, PP=1, DCP=2, 512K, util=0.96, BATCHED=4096, X4C_CHUNK=128, FAIR_SHARE=0.5, FAIR_CHUNK=512`,
+  `PROMPT_LOGPROBS_SAFE=1`, `IPC=private` for dual 2×4-card DP=2 replicas, automatic `KV_OFFLOAD_GB=auto`
+  sizing across 64/128/256/512/751 GiB RAM at 60 KiB/token) and CPU unit tests
+  (`tools/glm53_sm120/test_glm53_4gpu_launcher.py`).
 
 ### 2026-12-03 — `x4c-ws8-v3` warp-specialized prefill, deterministic `x4c_out`, single-mmap 540 GiB offload, L78 indexer guard
 - Warp-specialized SM120 EXL3 MUL1 prefill cubins (`kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`,
