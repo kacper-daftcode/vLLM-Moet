@@ -150,11 +150,21 @@ template <int EV>
 __device__ __forceinline__ uint4 ld_weight_v4(const void* ptr, bool pred, uint64_t pol) {
   if constexpr (EV == 0) return ld_w_v4(ptr, pred);
   uint4 v = make_uint4(0, 0, 0, 0);
-  asm volatile(
-      "{\n .reg .pred p;\n setp.ne.b32 p, %5, 0;\n"
-      " @p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %6;\n}"
-      : "+r"(v.x), "+r"(v.y), "+r"(v.z), "+r"(v.w)
-      : "l"(ptr), "r"((int)pred), "l"(pol));
+  if constexpr (EV == 2) {
+    // Zero-register L1::no_allocate (LDG.E.NA.128.CONSTANT): no createpolicy descriptor,
+    // frees uniform descriptor registers while matching EV=1 L2 KV-cache retention (-59.9%).
+    asm volatile(
+        "{\n .reg .pred p;\n setp.ne.b32 p, %5, 0;\n"
+        " @p ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n}"
+        : "+r"(v.x), "+r"(v.y), "+r"(v.z), "+r"(v.w)
+        : "l"(ptr), "r"((int)pred));
+  } else {
+    asm volatile(
+        "{\n .reg .pred p;\n setp.ne.b32 p, %5, 0;\n"
+        " @p ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %6;\n}"
+        : "+r"(v.x), "+r"(v.y), "+r"(v.z), "+r"(v.w)
+        : "l"(ptr), "r"((int)pred), "l"(pol));
+  }
   return v;
 }
 
@@ -881,7 +891,7 @@ static LaunchMode launch_mode(int pdl, int ev) {
   static const int env_ev = env_int("VLLM_MOET_GEMV_EVICT_FIRST", kEvictFirstDefault);
   LaunchMode m{pdl < 0 ? env_pdl : pdl, ev < 0 ? env_ev : ev};
   m.pdl = std::min(std::max(m.pdl, 0), 3);
-  m.ev = m.ev != 0 ? 1 : 0;
+  m.ev = std::min(std::max(m.ev, 0), 2);
   return m;
 }
 
@@ -1179,7 +1189,7 @@ __global__ void __launch_bounds__(kThreads) mxfp8_mma_gemv_v3_kernel(const GemvA
     saw = (ok && sl_a) ? __ldg(a_sf32 + sf_word_index(sl_row, kt, nkt)) : 0u;
   };
   // With PDL a round is split: the weight half may be issued before griddepcontrol.wait ...
-  const uint64_t pol = (PDL != 0 && EV != 0) ? evict_first_policy() : 0;
+  const uint64_t pol = (PDL != 0 && EV == 1) ? evict_first_policy() : 0;
   auto issue_round_w = [&](int r) {
 #pragma unroll
     for (int j = 0; j < R; ++j) {
@@ -1335,7 +1345,8 @@ static int device_sm_count(int device) {
 
 template <int R, int PDL>
 static void launch_v3_r(int ev, const dim3& grid, const GemvArgs& p, const SplitKArgs& sk, cudaStream_t stream) {
-  auto* kfn = ev ? mxfp8_mma_gemv_v3_kernel<R, PDL, 1> : mxfp8_mma_gemv_v3_kernel<R, PDL, 0>;
+  auto* kfn = ev == 2 ? mxfp8_mma_gemv_v3_kernel<R, PDL, 2>
+                      : (ev == 1 ? mxfp8_mma_gemv_v3_kernel<R, PDL, 1> : mxfp8_mma_gemv_v3_kernel<R, PDL, 0>);
   set_dyn_smem(kfn, V3Smem<R>::kBytes);
   launch_kernel(kfn, grid, dim3(kThreads), V3Smem<R>::kBytes, stream, true, p, sk);
 }

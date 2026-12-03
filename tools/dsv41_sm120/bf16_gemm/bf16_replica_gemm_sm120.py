@@ -100,10 +100,13 @@ def _ext():
 
     os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("VLLM_MOET_BF16_GEMM_ARCH", "12.0")
     cuda_flags = ["-O3", "-std=c++20"]  # no fast-math: the reduction adds must keep denormals
+    weight_cs = os.environ.get("VLLM_MOET_BF16_GEMM_WEIGHT_CS", "0") == "1"
+    if weight_cs:
+        cuda_flags += ["-DVLLM_MOET_BF16_WEIGHT_CS=1"]
     if os.environ.get("VLLM_MOET_BF16_GEMM_PTXAS", "0") == "1":
         cuda_flags += ["-Xptxas", "-v"]
     return load(
-        name="vllm_moet_bf16_replica_gemm_sm120",
+        name="vllm_moet_bf16_replica_gemm_sm120_cs" if weight_cs else "vllm_moet_bf16_replica_gemm_sm120",
         sources=[str(_HERE / "bf16_replica_gemm_sm120.cu")],
         extra_cuda_cflags=cuda_flags,
         extra_cflags=["-O3", "-std=c++20"],

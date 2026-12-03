@@ -9,7 +9,8 @@ The first import compiles the extension with torch.utils.cpp_extension.load
 Launch switches (read once per process, bit-identical either way; test_gemv_pdl_sm120.py):
 VLLM_MOET_GEMV_PDL=1 (default; 0 = plain launches, 2 / 3 = later launch_dependents) launches the
 v3 / v1 / grouped kernels with programmatic dependent launch; VLLM_MOET_GEMV_EVICT_FIRST=1
-(default) gives v3's weight loads an L2 evict-first policy under PDL.
+(default) gives v3's weight loads an L2 evict-first policy under PDL, and =2 selects the
+opt-in zero-register LDG.E.NA.128.CONSTANT (ld.global.nc.L1::no_allocate, no createpolicy).
 """
 
 from __future__ import annotations

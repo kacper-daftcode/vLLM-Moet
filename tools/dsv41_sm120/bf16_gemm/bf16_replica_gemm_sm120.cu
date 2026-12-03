@@ -41,10 +41,14 @@ __device__ __forceinline__ void mma_16816(float (&c)[4], uint32_t a0, uint32_t a
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// weights are streamed once: no L1 allocation
+// weights are streamed once: no L1 allocation (default) or streaming evict-first (VLLM_MOET_BF16_GEMM_WEIGHT_CS=1)
 __device__ __forceinline__ uint2 ldg64_stream(const __nv_bfloat16* p) {
   uint2 v;
+#ifdef VLLM_MOET_BF16_WEIGHT_CS
+  asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+#else
   asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+#endif
   return v;
 }
 // activations are read by every CTA (L2-resident)
