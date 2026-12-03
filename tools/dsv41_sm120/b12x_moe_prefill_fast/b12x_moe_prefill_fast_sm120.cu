@@ -699,6 +699,7 @@ struct Fc1Args {
   int K, topk, igs_per_expert, dynamic_schedule;
   float limit;
   int rows;                  // T (the host's kernel selection only)
+  int w1_evict_first;        // 1: W13 copies carry L2::evict_first hint (VLLM_MOET_B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST)
 };
 
 // STRIDED: a_values / a_scales are row-strided views (lda / lds; the rows' scale offsets staged in s_aoff_sf); the contiguous
@@ -2005,6 +2006,8 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
     } else {
       const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a.a_values);
       const int proj = role - 2;
+      const bool w1_hint = (role >= 2) && (a.w1_evict_first != 0);
+      const uint64_t w1_pol = w1_hint ? l2_policy_evict_first() : 0ull;
       while (true) {
         // producer 8 has written meta[k & 1] (its arrive at d == 6 of item k - 1): bar_meta[s] serves the items k = s, s + 2, ... with
         // k >= 1, i.e. its phase for item k is ((k - 1) >> 1) & 1 (a fresh barrier returns at once on the other parity: K-4's v9j hang)
@@ -2034,19 +2037,37 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
             const bool on = off != 0xFFFFFFFFu;
             cp_async4_zfill(sb + kF1B + kF1A + (32 + lane) * 4, a.a_scales + ((on ? off : 0u) >> 5) + (t >> 1) * 4, on ? 4 : 0);
           } else if (wide) {  // B projection `proj`: 4 KB contiguous per stage + its 512 B of column scales per K128
+            if (w1_hint) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-              const uint32_t o = (lane + 32 * i) * 16;
-              cp_async16(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o);
+              for (int i = 0; i < 8; ++i) {
+                const uint32_t o = (lane + 32 * i) * 16;
+                cp_async16_hint(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o, w1_pol);
+              }
+              cp_async16_hint(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16, w1_pol);
+            } else {
+#pragma unroll
+              for (int i = 0; i < 8; ++i) {
+                const uint32_t o = (lane + 32 * i) * 16;
+                cp_async16(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o);
+              }
+              cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16);
             }
-            cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16);
           } else {  // the 64-column tile: 2 x 1 KB per projection per stage, 256 B of column scales
+            if (w1_hint) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-              const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
-              cp_async16(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16);
+              for (int i = 0; i < 4; ++i) {
+                const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
+                cp_async16_hint(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16, w1_pol);
+              }
+              if (lane < 16) cp_async16_hint(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16, w1_pol);
+            } else {
+#pragma unroll
+              for (int i = 0; i < 4; ++i) {
+                const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
+                cp_async16(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16);
+              }
+              if (lane < 16) cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16);
             }
-            if (lane < 16) cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16);
           }
           cp_async_mbar_arrive_noinc(full);
           pos.advance<STAGES>();
@@ -3554,9 +3575,53 @@ static int ws2_mode() { static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_
 // calls changes no bits). Other modes are not affected. FC2's specialised kernel is built for two CTAs per SM (launch bounds): with
 // the bounds of one it takes 100 registers per thread, four more than two CTAs of nine warps get.
 static int g_rt_mt_loops = -1;
+static int g_rt_l2_persist = -1;
+static int g_rt_w1_evict_first = -1;
+static size_t g_l2_persist_limit_set = 0;
 static int mt_loops_mode() {
   static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_MT_LOOPS") >= 1 ? 1 : 0;
   return g_rt_mt_loops >= 0 ? g_rt_mt_loops : m;
+}
+// Hardware L2 persisting window for FC1 (a_values) / FC2 (inter):
+//   0 = off (default), 1 = pin a_values during FC1 + inter during FC2,
+//   2 = pin a_values during FC1 only, 3 = pin inter during FC2 only (measured -2.1% / -33.8 us at 4096 rows MT_LOOPS=1).
+static int l2_persist_mode() {
+  static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_L2_PERSIST");
+  return g_rt_l2_persist >= 0 ? g_rt_l2_persist : m;
+}
+static int l2_persist_mb_env() {
+  const char* v = std::getenv("VLLM_MOET_B12X_MOE_PREFILL_FAST_L2_PERSIST_MB");
+  static const int mb = v ? std::max(0, std::atoi(v)) : 32;
+  return mb;
+}
+static int w1_evict_first_mode() {
+  static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST") >= 1 ? 1 : 0;
+  return g_rt_w1_evict_first >= 0 ? g_rt_w1_evict_first : m;
+}
+static void ensure_l2_persist_limit(int device, size_t target_bytes) {
+  int max_b = 0;
+  cudaDeviceGetAttribute(&max_b, cudaDevAttrMaxPersistingL2CacheSize, device);
+  const size_t clamped = max_b > 0 ? std::min<size_t>(target_bytes, (size_t)max_b) : 0;
+  if (clamped != g_l2_persist_limit_set) {
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, clamped);
+    g_l2_persist_limit_set = clamped;
+  }
+}
+static void set_l2_persist_window(cudaStream_t stream, int device, void* base, size_t nbytes, size_t max_bytes) {
+  cudaStreamAttrValue attr{};
+  if (base != nullptr && nbytes > 0 && max_bytes > 0) {
+    int max_win = 0;
+    cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, device);
+    const size_t cap = max_win > 0 ? std::min<size_t>(max_bytes, (size_t)max_win) : max_bytes;
+    attr.accessPolicyWindow.base_ptr = base;
+    attr.accessPolicyWindow.num_bytes = std::min<size_t>(nbytes, cap);
+    attr.accessPolicyWindow.hitRatio = 1.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+  } else {
+    attr.accessPolicyWindow.num_bytes = 0;
+  }
+  cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
 }
 // the activation counters of the m-tile loops: [FC1 calls, rows, FC2 calls, rows] launched with the specialised kernels
 static unsigned long long g_cnt_mt[4] = {0, 0, 0, 0};
@@ -4138,6 +4203,7 @@ std::vector<torch::Tensor> moe_prefill_fast(c10::optional<torch::Tensor> hidden_
   f1.dynamic_schedule = (int)dynamic_schedule;
   f1.limit = (float)limit;
   f1.rows = T;
+  f1.w1_evict_first = w1_evict_first_mode();
 
   Fc2Args f2;
   f2.inter = f1.inter;
@@ -4219,10 +4285,31 @@ std::vector<torch::Tensor> moe_prefill_fast(c10::optional<torch::Tensor> hidden_
     if (grid2_cap > 0) g2 = std::min<int>(g2, (int)grid2_cap);
     g1 = std::min(g1, fa.f1_cap);
     g2 = std::min(g2, fa.f2_cap);
+    const int pmode = l2_persist_mode();
+    const size_t pbytes = (size_t)l2_persist_mb_env() << 20;
+    const int dev_id = ids.get_device();
+    if (pmode >= 1 && pmode <= 3 && pbytes > 0) {
+      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+      cudaStreamIsCapturing(stream, &cap_st);
+      if (cap_st == cudaStreamCaptureStatusNone) ensure_l2_persist_limit(dev_id, pbytes);
+      if (pmode == 1 || pmode == 2) {
+        set_l2_persist_window(stream, dev_id, const_cast<uint32_t*>(f1.a_values), (size_t)T * (size_t)f1.lda, pbytes);
+      }
+    }
     LL::fc1(f1, g1, stream);
     TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    if (pmode >= 1 && pmode <= 3 && pbytes > 0) {
+      if (pmode == 1 || pmode == 3) {
+        set_l2_persist_window(stream, dev_id, const_cast<uint32_t*>(f2.inter), (size_t)pairs * (size_t)kInterBytes, pbytes);
+      } else {
+        set_l2_persist_window(stream, dev_id, nullptr, 0, 0);
+      }
+    }
     LL::fc2(f2, g2, stream);
     TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    if (pmode >= 1 && pmode <= 3 && pbytes > 0) {
+      set_l2_persist_window(stream, dev_id, nullptr, 0, 0);
+    }
   };
   const int sel = (int)cfg1 * 2 + (int)cfg2;
   switch (sel) {
@@ -4284,6 +4371,18 @@ void set_mt_loops(int64_t v) {
   g_rt_mt_loops = (int)v;
 }
 int64_t get_mt_loops() { return mt_loops_mode(); }
+void set_l2_switches(int64_t l2_persist, int64_t w1_evict_first) {
+  TORCH_CHECK(l2_persist >= -1 && l2_persist <= 3 && w1_evict_first >= -1 && w1_evict_first <= 1,
+              "set_l2_switches: l2_persist in [-1, 3], w1_evict_first in [-1, 1]");
+  g_rt_l2_persist = (int)l2_persist;
+  g_rt_w1_evict_first = (int)w1_evict_first;
+  if (l2_persist_mode() == 0 && g_l2_persist_limit_set > 0) {
+    cudaCtxResetPersistingL2Cache();
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+    g_l2_persist_limit_set = 0;
+  }
+}
+std::vector<int64_t> get_l2_switches() { return {l2_persist_mode(), w1_evict_first_mode()}; }
 std::vector<int64_t> moe_prefill_fast_mt_counters(bool clear) {
   std::vector<int64_t> r(g_cnt_mt, g_cnt_mt + 4);
   if (clear) for (auto& c : g_cnt_mt) c = 0;
@@ -4393,6 +4492,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("get_runtime_switches", &get_runtime_switches);
   m.def("set_mt_loops", &set_mt_loops);
   m.def("get_mt_loops", &get_mt_loops);
+  m.def("set_l2_switches", &set_l2_switches);
+  m.def("get_l2_switches", &get_l2_switches);
   m.def("moe_prefill_fast_mt_counters", &moe_prefill_fast_mt_counters);
   m.def("set_first_claim", &set_first_claim);
   m.def("get_first_claim", &get_first_claim);
