@@ -111,6 +111,7 @@ DETACH="${DETACH:-1}"
 DRY="${DRY:-0}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
+DOCKER="${DOCKER:-docker}"
 MEM_AVAIL_GB_OVERRIDE="${MEM_AVAIL_GB_OVERRIDE:-}"
 
 for v in PORT MAX_MODEL_LEN MAX_SEQS BATCHED X4C_CHUNK IDX_FACTOR LONG_PREFILL GPU_BUSY_MIB MAX_OFFLOAD_GB; do
@@ -192,8 +193,10 @@ if [[ "$DRY" != "1" ]]; then
 fi
 
 # Build docker run command
+# shellcheck disable=SC2206
+DOCKER_ARR=($DOCKER)
 DOCKER_CMD=(
-  docker run --name "$NAME" --runtime nvidia --gpus "\"device=$GPUS\""
+  "${DOCKER_ARR[@]}" run --name "$NAME" --runtime nvidia --gpus "\"device=$GPUS\""
   --network host --ipc "$IPC" --shm-size "$SHM_SIZE"
   --ulimit memlock=-1:-1 --ulimit core=0
   --restart "$RESTART_POLICY"
