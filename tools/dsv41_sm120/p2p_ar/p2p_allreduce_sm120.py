@@ -44,6 +44,23 @@ def enabled() -> bool:
     return os.environ.get("VLLM_MOET_P2P_AR", "0") == "1"
 
 
+def stream_memops_caps(device: int = 0) -> dict[str, bool]:
+    """Query CUDA StreamMemOPs v1 (attr 92, unlocked by NVreg_EnableStreamMemOPs=1) and
+    v2 (attr 122, available on stock 610.43.02). Note: p2p_ar replays inside captured decode
+    CUDA graphs with advancing device seq counters, so in-kernel spin remains its default;
+    v2 zero-SM cuStreamWaitValue32_v2 is wired opt-in in p2p_rs (eager prefill)."""
+    import ctypes
+
+    cu = ctypes.CDLL("libcuda.so.1")
+    cu.cuInit(0)
+    out = {}
+    for k, aid in (("v1", 92), ("v2", 122)):
+        val = ctypes.c_int(0)
+        rc = cu.cuDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(aid), ctypes.c_int(device))
+        out[k] = (rc == 0 and val.value == 1)
+    return out
+
+
 def oneshot_max_rows() -> int:
     """Rows up to which the one-shot push is used (default 0: measured neutral against NCCL at C1, so NCCL keeps the bits)."""
     return int(os.environ.get("VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS", "0"))
