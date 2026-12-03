@@ -4,6 +4,37 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
+## GLM-5.3 (EXL3 3.24 bpw) on 8× RTX PRO 6000
+
+### 2026-12-03 — `x4c-ws8-v3` warp-specialized prefill, deterministic `x4c_out`, single-mmap 540 GiB offload, L78 indexer guard
+- Warp-specialized SM120 EXL3 MUL1 prefill cubins (`kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`,
+  `kernels/cubins-sm120/exl3-ws8-v3/`): 8 MMA warps (32×32 tiles, `Y=1` on `HMMA`) + 8 DECODE warps
+  (symmetric 8-warp `LDGSTS`, cross-round 2-bank `LDG` prefetch, `LDG.E.EF` on `dk` / `LDG.E.LTC128B`
+  on `uk`, FP16-SMEM `F2FP.F16.F32.PACK_AB` + 2× `LDS.128`/`STG.E.128` epilogue; 769–808 insns vs
+  11 219 baseline). Steady-state 375 W single-GPU gains vs `m16x4cf`: `uk3` −4.91 %, `dk3` −8.18 %,
+  `uk4` −4.64 %, `dk4` −8.52 %, bit-exact vs `ws8-v2`.
+- Standalone deterministic `x4c_out` library (`tools/glm53_sm120/exl3_x4c_fast.cu`, `exl3_tier.py`):
+  replaces `atomicAdd` scatter with per-chunk sorted token-major gather (`MAX_K=16`, zero `atomicAdd`,
+  skips `y.zero_()`) + streaming-store `stage_in` (`st.global.cs.v4.u32`). Cuts `x4c_out` by −47.6 %
+  (1.146 → 0.600 ms, 1.56 TB/s) and adds −9.2…−9.4 % on full `x4c` layers on top of `ws8-v3`
+  (combined −13.9 % vs `m16x4cf` baseline), `rel 6.41e-8`, bitwise deterministic.
+- Single-mmap pinned CPU KV offload (`tools/glm53_sm120/gpu_worker_single_mmap.py`): one 4 KiB-aligned
+  anonymous `mmap` + one `cudaHostRegister` per worker, eliminating PyTorch's ~50 % power-of-2 pinned
+  rounding and unlocking 540.00 GiB exact CPU KV (4.53M tokens, +61.6 % over 334 GiB) on 751 GiB RAM;
+  verified 525.6 GB `GPU_to_CPU` (22.1 GB/s) and 58.88 GB `CPU_to_GPU` reload (479K tokens in 1.55 s
+  wall, 20.7 GB/s per-worker).
+- Indexer TP-split single-layer draft guard (`tools/glm53_sm120/sparse_attn_indexer_l78.py`): skips
+  split on 1-layer MTP draft buffer (L78); 56/56 self-checks at 32K–500K report `max_diff = 0`.
+- SM120 quadrant & EXL3 ALU probes (`tools/glm53_sm120/probe_t3_quadrant_sm120.py`,
+  `probe_clockbench_exl3_sm120.py`, `docs/sm120-alu-subunits.md`): confirms `wid % 4` quadrant
+  isolation (`S/W = 2.000` cross-quadrant vs `1.775` same-quadrant) and `Y=1` on `HMMA` collapsing
+  intra-quadrant skew from 26 % to 0.02 %.
+- End-to-end 8× RTX PRO 6000 (375 W, TP4×PP2 MTP3, `BATCHED=4096`, `X4C_CHUNK=188`, `IDX_SPLIT=32768`,
+  `FAIR_SHARE=0.5`): cold prefill 6 023 tok/s @ 131K (+25.5 % vs prior EXL3, +11 % vs NVFP4),
+  5 630–5 722 @ 262K (+33 % / +22 %), 5 261 @ 500K; decode 152.4 tok/s @ C=1, 444.8 @ C=8; decode
+  beside 131K prefill 57.3 tok/s (`o=1`, +112 %) and 33.5 tok/s/stream (`o=4`, +30 %) with 0.09–0.13 s
+  TTFT; `lp_probe` top-1 0.969–0.990, 3/3 needle @ 228.7K ([record](docs/benchmarks/glm53-exl3-sm120-2026-12-03.md)).
+
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
 ### In the tree after `-r33` (in no released image)
