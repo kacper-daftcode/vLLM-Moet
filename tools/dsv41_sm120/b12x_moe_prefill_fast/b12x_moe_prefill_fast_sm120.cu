@@ -3602,10 +3602,13 @@ static void ensure_l2_persist_limit(int device, size_t target_bytes) {
   int max_b = 0;
   cudaDeviceGetAttribute(&max_b, cudaDevAttrMaxPersistingL2CacheSize, device);
   const size_t clamped = max_b > 0 ? std::min<size_t>(target_bytes, (size_t)max_b) : 0;
-  if (clamped != g_l2_persist_limit_set) {
-    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, clamped);
-    g_l2_persist_limit_set = clamped;
+  size_t cur = 0;
+  cudaDeviceGetLimit(&cur, cudaLimitPersistingL2CacheSize);
+  const size_t want = std::max(cur, clamped);
+  if (want != cur) {
+    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, want);
   }
+  g_l2_persist_limit_set = want;
 }
 static void set_l2_persist_window(cudaStream_t stream, int device, void* base, size_t nbytes, size_t max_bytes) {
   cudaStreamAttrValue attr{};
@@ -4378,7 +4381,9 @@ void set_l2_switches(int64_t l2_persist, int64_t w1_evict_first) {
   g_rt_w1_evict_first = (int)w1_evict_first;
   if (l2_persist_mode() == 0 && g_l2_persist_limit_set > 0) {
     cudaCtxResetPersistingL2Cache();
-    cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+    // Only reset if no other module (e.g. VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB) holds persisting L2
+    if (!std::getenv("VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB") && !std::getenv("VLLM_MOET_L2_PERSIST_MB"))
+      cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
     g_l2_persist_limit_set = 0;
   }
 }

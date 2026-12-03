@@ -63,9 +63,23 @@ def _ext():
     )
 
 
+def _configured_l2_persist_mb() -> int:
+    for var in ("VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB", "VLLM_MOET_L2_PERSIST_MB"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            try:
+                return max(0, int(v))
+            except ValueError:
+                pass
+    return 0
+
+
 def supported(plan_facts: dict, q: torch.Tensor, extra, extra_indices) -> bool:
     """The served configuration: the mixed-cache (fp8 SWA + fp4 compressed) decode plan, 16 heads x 512 bf16 queries,
     1-16 splits, int32 indices."""
+    mb = _configured_l2_persist_mb()
+    if mb > 0 and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+        _l2_persist_mod().ensure_persisting_l2_limit(mb << 20)
     try:
         return (
             extra is not None
@@ -107,12 +121,7 @@ def decode(plan_facts: dict, q, cache, indices, mid, mlse, output, lse, scale, l
         # (ld.global.nc.L1::no_allocate) on compressed FP4 KV gather rows (default off).
         extra_na = os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_EXTRA_NA", "0") == "1"
     if l2_persist_mb is None:
-        # Opt-in: VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB=<int> pins the SWA/extra KV cache window
-        # in the hardware persisting L2 partition (CUDA-graph capturable; default 0 = off).
-        try:
-            l2_persist_mb = max(0, int(os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB", "0")))
-        except ValueError:
-            l2_persist_mb = 0
+        l2_persist_mb = _configured_l2_persist_mb()
     ext = _ext()
     if l2_persist_mb > 0 and cache is not None:
         lp = _l2_persist_mod()

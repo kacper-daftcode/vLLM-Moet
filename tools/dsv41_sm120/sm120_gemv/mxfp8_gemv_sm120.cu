@@ -888,7 +888,7 @@ constexpr int kEvictFirstDefault = 1;
 
 static LaunchMode launch_mode(int pdl, int ev) {
   static const int env_pdl = env_int("VLLM_MOET_GEMV_PDL", kPdlDefault);
-  static const int env_ev = env_int("VLLM_MOET_GEMV_EVICT_FIRST", kEvictFirstDefault);
+  const int env_ev = env_int("VLLM_MOET_GEMV_EVICT_FIRST", kEvictFirstDefault);
   LaunchMode m{pdl < 0 ? env_pdl : pdl, ev < 0 ? env_ev : ev};
   m.pdl = std::min(std::max(m.pdl, 0), 3);
   m.ev = std::min(std::max(m.ev, 0), 2);

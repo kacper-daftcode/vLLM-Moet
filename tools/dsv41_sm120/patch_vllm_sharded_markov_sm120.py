@@ -40,12 +40,19 @@ def _moet_mxfp8_lm_head_shard(model, hidden_states: torch.Tensor) -> torch.Tenso
     \"\"\"[vllm-moet] step 50: local TP4 vocab shard of drafter lm_head MXFP8 GEMV (no AllGather).\"\"\"
     import os
     if (
-        os.environ.get("VLLM_MOET_DRAFTER_LM_HEAD_MXFP8", "1") != "1"
-        or hidden_states.dim() != 2
-        or hidden_states.shape[0] > 16
+        hidden_states.dim() != 2
         or hidden_states.dtype != torch.bfloat16
         or model.lm_head.tp_size != 4
     ):
+        return None
+    if hidden_states.shape[0] > 16:
+        if (
+            os.environ.get("VLLM_MOET_SHARDED_MARKOV_LARGE_M", "0") == "1"
+            and hidden_states.shape[0] <= 64
+        ):
+            return model.logits_processor(model.lm_head, hidden_states, skip_gather=True)
+        return None
+    if os.environ.get("VLLM_MOET_DRAFTER_LM_HEAD_MXFP8", "1") != "1":
         return None
     if getattr(model, "_moet_lm_head_mxfp8", None) is None:
         if torch.cuda.is_current_stream_capturing():

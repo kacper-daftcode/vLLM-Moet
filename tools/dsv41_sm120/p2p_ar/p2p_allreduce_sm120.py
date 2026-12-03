@@ -92,6 +92,15 @@ def topksum_push_enabled() -> bool:
     return os.environ.get("VLLM_MOET_P2P_TOPKSUM_PUSH", "0") == "1"
 
 
+def pdl_enabled() -> bool:
+    return os.environ.get("VLLM_MOET_P2P_AR_PDL", "0") == "1"
+
+
+def push_ctas() -> int:
+    v = os.environ.get("VLLM_MOET_P2P_PUSH_CTAS", "")
+    return int(v) if v else ar_ctas()
+
+
 def _gather_cpr(m: int, row_chunks: int) -> int:
     if not ag_multi_cta_enabled():
         return 1
@@ -215,7 +224,7 @@ def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str) -> torch.Tens
     out = torch.empty_like(x)
     ext = st["ext"]
     if how == "oneshot":
-        ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled())
+        ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
         ext.wait_reduce(x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"], order, out, None, None, None, 0.0,
                         st["timeout"])
     else:
@@ -297,7 +306,7 @@ def topksum_push(
         return False
     st["ext"].topksum_push(
         route_output, route_ids, shared, output, num_topk,
-        M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(),
+        M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(), pdl_enabled(),
     )
     st["pre_pushed"] = (output.data_ptr(), m)
     return True
@@ -356,7 +365,7 @@ def push_for_fused(x: torch.Tensor) -> dict | None:
             and 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]):
         return None
     x = x.contiguous()
-    st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled())
+    st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
     return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,
                 order=st["orders"][x.shape[0]], x=x)
 
