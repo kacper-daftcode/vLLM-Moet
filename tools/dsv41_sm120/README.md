@@ -58,6 +58,11 @@ switch: [`docs/dsv41-sm120.md`](../../docs/dsv41-sm120.md); the reasoning and me
 | 55 | `patch_vllm_drafter_wkv_fused_sm120.py` (`VLLM_MOET_DRAFTER_WKV_FUSED=1`, default off) | step 3's GEMV | `swa_batched/test_swa_batched_sm120.py` |
 | 56 | `patch_vllm_dflash_prep_par_pad_sm120.py` (`VLLM_MOET_DFLASH_PREP_PAR_PAD=1`, default off) | Triton | `swa_batched/test_swa_batched_sm120.py` |
 
+Additional SM120 tools & cubins in the tree: `kernels/cubins-sm120/sparse_mla_prefill_v44.cubin` (step 46f, opt-in
+`cubit`-rescheduled `v43c`, −2.5…−3.15 % on 8/8 synthetic cases) and `occ_probes/` (`t3_qmma_quadrant_sm120.cu`,
+`run_t3.py`, `run_t4_t5_bench.py`: SM120 `QMMA`/`QMMA.SF` quadrant co-residence and `fc1_mt`/`fc2_mt` A/B harness;
+[record](../../docs/benchmarks/dsv41-sm120-max2-2026-12-03.md)).
+
 In the tree, not yet a Dockerfile step (off by default): `patch_vllm_prefill_device_comm_sm120.py` +
 `sp_pipeline/moet_device_comm.py` / `moet_device_comm_sm120.cu` (`VLLM_MOET_PREFILL_PIPE_DEVICE_COMM=0|1|verify`: the
 pipelined step's reduce-scatters / all-gathers from the device over PCIe P2P in NCCL's summation order —
