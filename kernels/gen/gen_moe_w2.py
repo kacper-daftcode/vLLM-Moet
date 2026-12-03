@@ -78,6 +78,18 @@ AFRAG = int(os.environ.get("MOEW2_AFRAG", "0"))
 assert AFRAG in (0, 1)
 if AFRAG:
     assert MC == 4, "AFRAG requires MC=4 (full m16 fragment)"
+# Opt-in SM120 L2 streaming weight policy + software L2 prefetch (default off = byte-identical):
+#   MOEW2_L2_HINT=""|"ef"|"na"  -> LDG.E.64 | LDG.E.EF.64 | LDG.E.NA.64.CONSTANT on 2-bit weight plane R8
+#   MOEW2_PF2=0|N               -> emit CCTL.E.PF2 [R8.64+(j+N)*0x100] when j+N < KSLICE//64
+# Measured on RTX PRO 6000 (sm_120, 64 regs unchanged, bit-identical):
+#   GLM K=6144 MC1: ef+pf2 -> -14.91% kernel (137.18 -> 116.74 us, 1455 GB/s), -55.9% 48 MB KV latency;
+#   Kimi K=3584 MC1: ef+pf2 -> -17.24% kernel (118.78 -> 98.30 us, 1512 GB/s), -54.3% 48 MB KV latency;
+#   Kimi K=3584 MC4 AFRAG: na+pf2 -> -11.29% kernel (126.98 -> 112.64 us), -55.4% 48 MB KV latency.
+L2_HINT = os.environ.get("MOEW2_L2_HINT", "").strip().lower()
+assert L2_HINT in ("", "ef", "na"), f"MOEW2_L2_HINT must be '', 'ef', or 'na' (got {L2_HINT!r})"
+PF2_DIST = int(os.environ.get("MOEW2_PF2", "0"))
+assert PF2_DIST >= 0
+_W_LDG64 = {"": "LDG.E.64", "ef": "LDG.E.EF.64", "na": "LDG.E.NA.64.CONSTANT"}[L2_HINT]
 KSLICE = K // NWARP
 assert KSLICE % 128 == 0
 NTHR = NWARP * 32
@@ -209,7 +221,9 @@ def emit_k64(j):
         L(f"    @P5 LDG.E R11, desc[UR4][R66.64+{hex(as_off + 4 + as_ck)}] ;  // As[g+8, k32b]")
     # 2-bit fragment chunk: R24 = bytes [t0a_lo, t0a_hi, t0b_lo, t0b_hi],
     #                       R25 = tile1 likewise
-    L(f"    LDG.E.64 R24, desc[UR4][R8.64+{hex(plane_off)}] ;     // codes 8B")
+    L(f"    {_W_LDG64} R24, desc[UR4][R8.64+{hex(plane_off)}] ;     // codes 8B")
+    if PF2_DIST > 0 and j + PF2_DIST < KSLICE // 64:
+        L(f"    CCTL.E.PF2 [R8.64+{hex(0x100 * (j + PF2_DIST))}] ;")
     L(f"    LDG.E.U8 R26, desc[UR4][R74.64+{hex(soff)}] ;         // S[g, k32a]")
     L(f"    LDG.E.U8 R29, desc[UR4][R74.64+{hex(soff + 0x8)}] ;   // S[8+g, k32a]")
     L(f"    LDG.E.U8 R56, desc[UR4][R74.64+{hex(soff + 0x10)}] ;  // S[g, k32b]")

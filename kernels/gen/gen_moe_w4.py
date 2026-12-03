@@ -53,6 +53,17 @@ assert KSLICE % 128 == 0
 NTHR = NWARP * 32
 SMEM = NWARP * 1024 + (2048 if NTHR > 256 else 0)
 ACC0, ACC1 = 48, 52
+# Opt-in SM120 L2 streaming weight policy + software L2 prefetch (default off = byte-identical):
+#   MOEW4_L2_HINT=""|"ef"|"na"  -> LDG.E.128 | LDG.E.EF.128 | LDG.E.NA.128.CONSTANT on FP4 weight plane R8
+#   MOEW4_PF2=0|N               -> emit CCTL.E.PF2 [R8.64+(j+N)*0x200] when j+N < KSLICE//64
+# Measured on RTX PRO 6000 (sm_120, 104 regs unchanged, bit-identical):
+#   Kimi K=3584 N=3072: ef+pf2 -> -19.30% kernel (116.70 -> 94.18 us, 1491 GB/s), -58.4% 48 MB KV latency;
+#   GLM  K=6144 N=4096: ef     -> -16.95% kernel (120.83 -> 100.35 us, 1599 GB/s), -58.2% 48 MB KV latency.
+L2_HINT = os.environ.get("MOEW4_L2_HINT", "").strip().lower()
+assert L2_HINT in ("", "ef", "na"), f"MOEW4_L2_HINT must be '', 'ef', or 'na' (got {L2_HINT!r})"
+PF2_DIST = int(os.environ.get("MOEW4_PF2", "0"))
+assert PF2_DIST >= 0
+_W_LDG128 = {"": "LDG.E.128", "ef": "LDG.E.EF.128", "na": "LDG.E.NA.128.CONSTANT"}[L2_HINT]
 
 OUT = []
 
@@ -161,7 +172,9 @@ def emit_k64(j):
     L(f"    // ---- k64 {j} ----")
     L(f"    @P2 LDG.E R30, desc[UR4][R66.64+{hex(as_off)}] ;      // As[g, k32a]")
     L(f"    @P2 LDG.E R31, desc[UR4][R66.64+{hex(as_off + 4)}] ;  // As[g, k32b]")
-    L(f"    LDG.E.128 R12, desc[UR4][R8.64+{hex(plane_off)}] ;    // nibbles 16B")
+    L(f"    {_W_LDG128} R12, desc[UR4][R8.64+{hex(plane_off)}] ;    // nibbles 16B")
+    if PF2_DIST > 0 and j + PF2_DIST < KSLICE // 64:
+        L(f"    CCTL.E.PF2 [R8.64+{hex(0x200 * (j + PF2_DIST))}] ;")
     L(f"    LDG.E.U8 R26, desc[UR4][R74.64+{hex(soff)}] ;         // S[g, k32a]")
     L(f"    LDG.E.U8 R29, desc[UR4][R74.64+{hex(soff + 0x8)}] ;   // S[8+g, k32a]")
     L(f"    LDG.E.U8 R56, desc[UR4][R74.64+{hex(soff + 0x10)}] ;  // S[g, k32b]")

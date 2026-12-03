@@ -61,6 +61,14 @@ assert KSLICE % 128 == 0
 NTHR = NWARP * 32
 SMEM = NWARP * 1024 + (2048 if NTHR > 256 else 0)
 ACC0, ACC1 = 48, 52
+# Opt-in SM120 L2 streaming weight policy (default off = byte-identical):
+#   MOEW4Q_L2_HINT=""|"ef"|"na" -> LDG.E.64/U16 | LDG.E.EF.64/U16 | LDG.E.NA.64.CONSTANT on base + quintal planes
+# Measured on RTX PRO 6000 (sm_120, 104 regs unchanged, bit-identical):
+#   GLM K=4096 N=4096: ef -> -9.98% kernel (122.85 -> 110.59 us, 1441 GB/s), -55.7% 48 MB KV latency.
+L2_HINT = os.environ.get("MOEW4Q_L2_HINT", "").strip().lower()
+assert L2_HINT in ("", "ef", "na"), f"MOEW4Q_L2_HINT must be '', 'ef', or 'na' (got {L2_HINT!r})"
+_W_LDG64 = {"": "LDG.E.64", "ef": "LDG.E.EF.64", "na": "LDG.E.NA.64.CONSTANT"}[L2_HINT]
+_W_LDGU16 = {"": "LDG.E.U16", "ef": "LDG.E.EF.U16", "na": "LDG.E.U16"}[L2_HINT]
 
 OUT = []
 
@@ -249,9 +257,9 @@ def emit_k64(j):
     L(f"    // ---- k64 {j} ----")
     L(f"    @P2 LDG.E R30, desc[UR4][R66.64+{hex(as_off)}] ;      // As[g, k32a]")
     L(f"    @P2 LDG.E R31, desc[UR4][R66.64+{hex(as_off + 4)}] ;  // As[g, k32b]")
-    L(f"    LDG.E.64 R24, desc[UR4][R8.64+{hex(base_off)}] ;      // base codes 8B")
-    L(f"    LDG.E.64 R12, desc[UR4][R70.64+{hex(ref_off)}] ;      // record 0-64")
-    L(f"    LDG.E.U16 R16, desc[UR4][R72.64+{hex(ref_off)}] ;     // record 64-80")
+    L(f"    {_W_LDG64} R24, desc[UR4][R8.64+{hex(base_off)}] ;      // base codes 8B")
+    L(f"    {_W_LDG64} R12, desc[UR4][R70.64+{hex(ref_off)}] ;      // record 0-64")
+    L(f"    {_W_LDGU16} R16, desc[UR4][R72.64+{hex(ref_off)}] ;     // record 64-80")
     L(f"    LDG.E.U8 R26, desc[UR4][R74.64+{hex(soff)}] ;         // S[g, k32a]")
     L(f"    LDG.E.U8 R29, desc[UR4][R74.64+{hex(soff + 0x8)}] ;   // S[8+g, k32a]")
     L(f"    LDG.E.U8 R56, desc[UR4][R74.64+{hex(soff + 0x10)}] ;  // S[g, k32b]")
