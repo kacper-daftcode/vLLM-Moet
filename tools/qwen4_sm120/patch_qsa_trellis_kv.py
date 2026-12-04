@@ -276,6 +276,15 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
                 '    def get_attn_backend(self) -> type[AttentionBackend]:\n'
                 '        return self.attn_backend',
                 '    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:\n'
+                '        try:\n'
+                '            import os, sys\n'
+                '            _d = os.environ.get("VLLM_MOET_QWEN4_DIR", "/opt/vllm-moet/qwen4_sm120")\n'
+                '            if _d and _d not in sys.path:\n'
+                '                sys.path.insert(0, _d)\n'
+                '            from exl3_vllm.exl3_ckpt_qwen4 import release_all_checkpoint_mmaps\n'
+                '            release_all_checkpoint_mmaps()\n'
+                '        except Exception:\n'
+                '            pass\n'
                 '        if (\n'
                 '            self.impl.is_trellis\n'
                 '            and kv_cache.numel() > 0\n'
@@ -384,7 +393,48 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
         dry_run=dry_run,
     )
 
-    # 6. vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py — skip BF16/FP8 Triton QSA warmup for trellis
+    # 6. vllm/models/qwen4_exp/common/ngram_embedding.py — exact NUMA-local pinned mmap for BF16 PLE
+    #    Avoids PyTorch CachingHostAllocator power-of-two rounding (38.15 GiB -> 64.00 GiB, saving 25.85 GiB!)
+    results["models/qwen4_exp/common/ngram_embedding.py"] = _patch_file(
+        vllm_root / "models" / "qwen4_exp" / "common" / "ngram_embedding.py",
+        [
+            (
+                '        return torch.empty(\n'
+                '            num_embeddings,\n'
+                '            embedding_dim,\n'
+                '            dtype=dtype,\n'
+                '            device="cpu",\n'
+                '            pin_memory=True,\n'
+                '        )\n',
+                f'        import os, sys  {MARKER}\n'
+                '        nbytes = num_embeddings * embedding_dim * dtype.itemsize\n'
+                '        if os.environ.get("VLLM_QWEN4_PLE_EXACT_MMAP", "1") != "0" and nbytes >= (64 << 20):\n'
+                '            try:\n'
+                '                d = os.environ.get("VLLM_MOET_QWEN4_DIR", "/opt/vllm-moet/qwen4_sm120")\n'
+                '                if d and d not in sys.path:\n'
+                '                    sys.path.insert(0, d)\n'
+                '                import trellis_kv_qsa as _tkv\n'
+                '                return _tkv.allocate_pinned_numa_tensor(\n'
+                '                    (num_embeddings, embedding_dim), dtype, tag="PLE_EXACT_MMAP"\n'
+                '                )\n'
+                '            except Exception as _exc:\n'
+                '                logger.warning(\n'
+                '                    "PLE_EXACT_MMAP failed (%s); falling back to torch.empty(pin_memory=True)",\n'
+                '                    _exc,\n'
+                '                )\n'
+                '        return torch.empty(\n'
+                '            num_embeddings,\n'
+                '            embedding_dim,\n'
+                '            dtype=dtype,\n'
+                '            device="cpu",\n'
+                '            pin_memory=True,\n'
+                '        )\n',
+            ),
+        ],
+        dry_run=dry_run,
+    )
+
+    # 7. vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py — skip BF16/FP8 Triton QSA warmup for trellis
     results["model_executor/warmup/qwen4_exp_qsa_warmup.py"] = _patch_file(
         vllm_root / "model_executor" / "warmup" / "qwen4_exp_qsa_warmup.py",
         [

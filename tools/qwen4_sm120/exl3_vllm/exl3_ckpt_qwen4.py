@@ -50,12 +50,24 @@ class Exl3LinearPayload:
     mcg: bool
 
 
+_ACTIVE_CKPTS: list["Exl3Qwen4Checkpoint"] = []
+
+
+def release_all_checkpoint_mmaps() -> int:
+    """Close open safetensors mmaps and advise the kernel to drop dead page cache after GPU load."""
+    n = 0
+    for ckpt in list(_ACTIVE_CKPTS):
+        n += ckpt.close_mmaps()
+    return n
+
+
 class Exl3Qwen4Checkpoint:
     """Thread-safe header index + mmap reader for a Qwen4-35B-A3B exllamav3 checkpoint."""
 
     def __init__(self, ckpt_dir: str, num_trunk_layers: int = 40):
         self.dir = os.path.abspath(ckpt_dir)
         self.num_trunk_layers = num_trunk_layers
+        _ACTIVE_CKPTS.append(self)
         idx_path = os.path.join(self.dir, "model.safetensors.index.json")
         if os.path.isfile(idx_path):
             wm = json.load(open(idx_path, encoding="utf-8"))["weight_map"]
@@ -118,12 +130,29 @@ class Exl3Qwen4Checkpoint:
                 self._maps[shard] = (fd, mm)
             return self._maps[shard][1]
 
-    def close_mmaps(self) -> None:
+    def close_mmaps(self) -> int:
         with self._lock:
+            n = len(self._maps)
             for fd, mm in self._maps.values():
-                mm.close()
-                os.close(fd)
+                try:
+                    mm.madvise(getattr(mmap, "MADV_DONTNEED", 4))
+                except OSError:
+                    pass
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+                try:
+                    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self._maps.clear()
+            return n
 
     def tensor_info(self, name: str) -> tuple[str, int, int, str, tuple[int, ...]]:
         shard = self._wm[name]

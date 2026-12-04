@@ -57,6 +57,16 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-auto}"
 MAX_SEQS="${MAX_SEQS:-16}"
 BATCHED="${BATCHED:-2048}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-}"
+if [[ "$TRELLIS_CPU_RAM" == "1" && -z "$KV_CACHE_MEMORY" ]]; then
+  host_ram_gib="$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 128)"
+  if [[ "$host_ram_gib" -le 96 ]]; then
+    # 64 GiB workstation preset: ~38.15 GiB exact-mmap BF16 PLE + ~13.6 GiB trellis-kv (~55 GiB total, 1.17M pool)
+    KV_CACHE_MEMORY="900M"
+  else
+    # High-RAM server preset: ~38.15 GiB PLE + ~45.5 GiB trellis-kv (~88 GiB total, 3.93M pool, C=8 @ 268K)
+    KV_CACHE_MEMORY="3000M"
+  fi
+fi
 MTP_TOKENS="${MTP_TOKENS:-3}"
 TEXT_ONLY="${TEXT_ONLY:-0}"
 RUST_FRONTEND="${RUST_FRONTEND:-1}"

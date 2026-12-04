@@ -17,7 +17,10 @@ MTP3) and serves it on a single 32 GB RTX 5090 with:
   **1M+ Cold-RAM NUMA-local UVA mode** (`VLLM_QWEN4_TRELLIS_CPU_RAM=1`) using 2-stage physical-block
   deduplication + `uint4` burst-gather into L2-hot VRAM scratch (`3.93M` token pool, native
   `max_model_len=1,048,576`, and `C=8 @ 256K` concurrent on a single 32 GB RTX 5090)
-- **Lossless BF16 PLE n-gram table** (41 GB) pinned in host RAM via UVA (`VLLM_PLE_CPU_OFFLOAD=1`).
+- **Lossless BF16 PLE n-gram table** (38.15 GiB) pinned in host RAM via an exact NUMA-local anonymous
+  `mmap` + `cudaHostRegister` (`VLLM_PLE_CPU_OFFLOAD=1`, `VLLM_QWEN4_PLE_EXACT_MMAP=1` — eliminates
+  PyTorch `CachingHostAllocator`'s 64 GiB power-of-two rounding to save 25.85 GiB and enables running
+  on 64 GB workstations, even at native 1M context).
 
 ## Components
 
@@ -71,7 +74,8 @@ cache groups, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`) preserves **bitwise-ident
 
 | metric (`5.75-d7` + `TRELLIS_CPU_RAM=1` + `KV_CACHE_MEMORY=3000M`) | measured on 1× RTX 5090 (PCIe Gen5 x16) |
 |---|---:|
-| **KV pool (`max_model_len=1,048,576`)** | **`3,930,095 tok`** (`3.75×` @ 1M), `31,450 MiB` VRAM + `45.5 GiB` NUMA-local RAM |
+| **KV pool (`max_model_len=1,048,576`, high-RAM `3000M`)** | **`3,930,095 tok`** (`3.75×` @ 1M), `31,398 MiB` VRAM + **`88.6 GiB`** total Host RAM (`38.15G` PLE + `45.5G` KV, 99.5% NUMA-local) |
+| **64 GB workstation 1M profile (`KV_CACHE_MEMORY=900M`, auto on `≤96 GiB`)** | **`1,172,423 tok`** (`1.12×` @ 1M), `29,578 MiB` VRAM + **`56.65 GiB`** total Host RAM (`38.15G` PLE + `13.57G` KV, `352.9 tok/s` C=1) |
 | **C=1 decode (code / thinking, 512 tok, MTP3)** | **`360.5 tok/s`** (`345.0` e2e) / **`354.1 tok/s`** |
 | **C=2 / C=4 / C=8 concurrent (code, 512 tok, MTP3)** | **`570.5`** / **`885.8–900.1`** / **`1,152.1–1,173.5 tok/s`** |
 | **272K cached decode (`C=1`)** | **`242.8 tok/s`** (272,559 tok, exact needle PASS) |
@@ -92,12 +96,12 @@ Vision (`6-bpw` EXL3 ViT) and tool calling (`qwen4` parser): **PASS**.
    ```bash
    python3 tools/qwen4_sm120/make_hybrid_base.py --bf16-dir /path/to/Qwen4-35B-A3B --out-dir /path/to/Qwen4-35B-A3B-hybrid-base --skip-dense
    docker build -f Dockerfile.sm120-qwen4 -t vllm-moet-sm120:qwen4-exl3-tkv .
-   # Standard in-VRAM mode (323K pool, 262K max_model_len):
+   # Standard in-VRAM mode (323K pool, 262K max_model_len, ~43 GiB Host RAM — fits 64 GB PCs):
    GPUS=0 MODEL_DIR=/path/to/Qwen4-35B-A3B-hybrid-base EXL3_CKPT_DIR=/path/to/Qwen4-35B-A3B-exl3-5.75-d7 \
      EXL3_REPO=/path/to/exllamav3-py314 KV_CACHE_MEMORY=2500M MAX_MODEL_LEN=262144 \
      docker/sm120/run-qwen4-5090.sh
-   # 1M+ Cold-RAM mode (3.93M pool, native 1,048,576 max_model_len, C=8 @ 256K):
+   # 1M+ Cold-RAM mode (auto-selects 900M / 56.7 GiB RAM on <=96 GiB hosts, or 3000M / 3.93M pool on servers):
    GPUS=0 MODEL_DIR=/path/to/Qwen4-35B-A3B-hybrid-base EXL3_CKPT_DIR=/path/to/Qwen4-35B-A3B-exl3-5.75-d7 \
-     EXL3_REPO=/path/to/exllamav3-py314 TRELLIS_CPU_RAM=1 KV_CACHE_MEMORY=3000M MAX_MODEL_LEN=1048576 \
+     EXL3_REPO=/path/to/exllamav3-py314 TRELLIS_CPU_RAM=1 MAX_MODEL_LEN=1048576 \
      docker/sm120/run-qwen4-5090.sh
    ```

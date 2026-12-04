@@ -36,6 +36,7 @@ _COLD_RAM_POOLS: list["_TrellisColdRamPool"] = []
 _SHARED_COLD_POOL_KEY: tuple[int, int, int, int] | None = None
 _SHARED_COLD_POOL: "_TrellisColdRamPool | None" = None
 _COLD_LAYER_VIEWS: dict[str, torch.Tensor] = {}
+_EXACT_PINNED_ALLOCS: list[tuple[_mmap.mmap, np.ndarray, int]] = []
 
 
 def trellis_kv_cache_full_dim(head_size: int = TRELLIS_HEAD_DIM) -> int:
@@ -260,7 +261,107 @@ def _cleanup_cold_ram_pools() -> None:
     _SHARED_COLD_POOL_KEY = None
 
 
+def _cleanup_exact_pinned_allocs() -> None:
+    for mm, _owner, ptr in _EXACT_PINNED_ALLOCS:
+        try:
+            torch.cuda.cudart().cudaHostUnregister(ptr)
+        except Exception:
+            pass
+        try:
+            mm.close()
+        except Exception:
+            pass
+    _EXACT_PINNED_ALLOCS.clear()
+
+
 atexit.register(_cleanup_cold_ram_pools)
+atexit.register(_cleanup_exact_pinned_allocs)
+
+
+def allocate_pinned_numa_tensor(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    tag: str = "PINNED_MMAP",
+) -> torch.Tensor:
+    """Allocate an exact page-aligned, NUMA-local anonymous mmap tensor registered with
+    cudaHostRegister (avoiding PyTorch CachingHostAllocator power-of-two rounding, e.g.
+    38.15 GiB BF16 PLE stays 38.15 GiB instead of rounding up to 64.00 GiB)."""
+    n_elems = 1
+    for d in shape:
+        n_elems *= int(d)
+    nbytes = n_elems * dtype.itemsize
+    if nbytes == 0:
+        return torch.empty(shape, dtype=dtype, device="cpu")
+
+    ps = _mmap.PAGESIZE
+    alloc_bytes = ((nbytes + ps - 1) // ps) * ps
+    t0 = time.monotonic()
+
+    numa_bind = os.environ.get("VLLM_QWEN4_TRELLIS_NUMA_BIND", "1") != "0"
+    target_node = _gpu_numa_node(device) if numa_bind else None
+    target_cpus = _numa_node_cpus(target_node) if target_node is not None else None
+    orig_aff: set[int] | None = None
+    bound_node: int | None = None
+    if target_cpus is not None:
+        try:
+            orig_aff = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, target_cpus)
+            bound_node = target_node
+        except OSError:
+            orig_aff = None
+
+    mm: _mmap.mmap | None = None
+    try:
+        mm = _mmap.mmap(
+            -1,
+            alloc_bytes,
+            flags=_mmap.MAP_PRIVATE | _mmap.MAP_ANONYMOUS,
+            prot=_mmap.PROT_READ | _mmap.PROT_WRITE,
+        )
+        try:
+            mm.madvise(getattr(_mmap, "MADV_POPULATE_WRITE", 23), 0, alloc_bytes)
+        except OSError:
+            mv = memoryview(mm)
+            mv[::ps] = b"\x00" * (alloc_bytes // ps)
+            mv.release()
+        owner = np.frombuffer(mm, dtype=np.uint8)
+        ptr = int(owner.ctypes.data)
+        res = torch.cuda.cudart().cudaHostRegister(ptr, alloc_bytes, 0)
+        code = getattr(res, "value", res)
+        if code != 0:
+            raise RuntimeError(
+                f"{tag}: cudaHostRegister failed for {alloc_bytes / (1024**3):.2f} GiB (code={code})"
+            )
+        raw_t = torch.from_numpy(owner)
+        if not raw_t.is_pinned():
+            torch.cuda.cudart().cudaHostUnregister(ptr)
+            raise RuntimeError(f"{tag}: cudaHostRegister did not mark tensor as pinned")
+        _EXACT_PINNED_ALLOCS.append((mm, owner, ptr))
+        out = raw_t[:nbytes].view(dtype).view(*shape)
+    except Exception:
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        raise
+    finally:
+        if orig_aff is not None:
+            try:
+                os.sched_setaffinity(0, orig_aff)
+            except OSError:
+                pass
+
+    dt = time.monotonic() - t0
+    msg = (
+        f"{tag}: allocated exact NUMA-local pinned mmap "
+        f"{alloc_bytes / (1024**3):.2f} GiB (shape={tuple(shape)}, dtype={dtype}, "
+        f"pinned={out.is_pinned()}, numa_node={bound_node}) in {dt:.2f}s"
+    )
+    logger.info(msg)
+    print(msg, flush=True)
+    return out
 
 
 def register_cold_ram_layer(layer_name: str) -> None:
@@ -522,6 +623,7 @@ __all__ = [
     "TRELLIS_CACHE_BYTES",
     "TRELLIS_HEAD_DIM",
     "TRELLIS_L",
+    "allocate_pinned_numa_tensor",
     "bind_cold_ram_layer",
     "build_engine_table_np",
     "decode_trellis_rows",
