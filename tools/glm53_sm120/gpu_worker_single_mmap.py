@@ -467,12 +467,60 @@ class SingleDirectionOffloadingHandler:
             self._mmap_region = None
 
 
+def _tq_parse_cpulist(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _tq_gpu_numa_node() -> int | None:
+    """Return the PCIe NUMA node of the current CUDA device, or None if unavailable."""
+    try:
+        if not current_platform.is_cuda_alike() or not torch.cuda.is_available():
+            return None
+        dev = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(dev)
+        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+        p = f"/sys/bus/pci/devices/{bdf}/numa_node"
+        if _tq_os.path.exists(p):
+            with open(p) as f:
+                nn = int(f.read().strip())
+            return nn if nn >= 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def _tq_numa_node_cpus(node: int) -> set[int] | None:
+    try:
+        p = f"/sys/devices/system/node/node{node}/cpulist"
+        if not _tq_os.path.exists(p):
+            return None
+        with open(p) as f:
+            node_cpus = _tq_parse_cpulist(f.read())
+        avail = _tq_os.sched_getaffinity(0)
+        target = node_cpus & avail
+        return target if target else None
+    except Exception:
+        return None
+
+
 class _TqSingleMmapOffloadRegion:
     """Single anonymous page-aligned mmap buffer per worker for CPUOffloadingWorker.
 
     Eliminates PyTorch CachingHostAllocator power-of-two rounding across 48-53 per-layer
     pinned tensors (~230 GiB wasted at 480 GiB on a 751 GiB host). Uses anonymous private
-    mmap (zero /dev/shm usage, NUMA-local per worker) + one cudaHostRegister call.
+    mmap (zero /dev/shm usage) faulted on the GPU's local PCIe NUMA node via temporary
+    thread CPU affinity (works under default Docker seccomp where mbind is blocked) plus
+    one cudaHostRegister call.
     """
 
     def __init__(self, page_sizes: list[int], num_cpu_blocks: int, pin_memory: bool):
@@ -487,46 +535,69 @@ class _TqSingleMmapOffloadRegion:
             cur += ((nbytes + ps - 1) // ps) * ps
         self.total_size_bytes = cur
         self.is_pinned = False
+        self.numa_node: int | None = None
         self._views: list[torch.Tensor] = []
         self._base: torch.Tensor | None = None
         self._mm: _tq_mmap.mmap | None = None
         if cur == 0:
             return
         t0 = time.monotonic()
-        self._mm = _tq_mmap.mmap(
-            -1,
-            cur,
-            flags=_tq_mmap.MAP_PRIVATE | _tq_mmap.MAP_ANONYMOUS,
-            prot=_tq_mmap.PROT_READ | _tq_mmap.PROT_WRITE,
-        )
-        # Pre-fault pages on this worker's local NUMA node before host registration.
+
+        numa_bind = _tq_os.environ.get("VLLM_TQ_OFFLOAD_NUMA_BIND", "1") != "0"
+        target_node = _tq_gpu_numa_node() if numa_bind else None
+        target_cpus = _tq_numa_node_cpus(target_node) if target_node is not None else None
+        orig_affinity: set[int] | None = None
+        if target_cpus is not None:
+            try:
+                orig_affinity = _tq_os.sched_getaffinity(0)
+                _tq_os.sched_setaffinity(0, target_cpus)
+                self.numa_node = target_node
+            except OSError:
+                orig_affinity = None
+
         try:
-            self._mm.madvise(getattr(_tq_mmap, "MADV_POPULATE_WRITE", 23), 0, cur)
-        except OSError:
-            pass
-        self._base = torch.frombuffer(memoryview(self._mm), dtype=torch.int8)
-        if pin_memory and current_platform.is_cuda_alike():
-            base_ptr = self._base.data_ptr()
-            res = torch.cuda.cudart().cudaHostRegister(base_ptr, cur, 0)
-            code = getattr(res, "value", res)
-            if code != 0:
-                logger.warning(
-                    "TQ_OFFLOAD: cudaHostRegister failed for %.2f GiB single buffer (code=%s); "
-                    "continuing unpinned",
-                    cur / (1024**3),
-                    code,
-                )
-            else:
-                self.is_pinned = True
+            self._mm = _tq_mmap.mmap(
+                -1,
+                cur,
+                flags=_tq_mmap.MAP_PRIVATE | _tq_mmap.MAP_ANONYMOUS,
+                prot=_tq_mmap.PROT_READ | _tq_mmap.PROT_WRITE,
+            )
+            # Pre-fault pages on this GPU's local NUMA node before host registration.
+            try:
+                self._mm.madvise(getattr(_tq_mmap, "MADV_POPULATE_WRITE", 23), 0, cur)
+            except OSError:
+                pass
+            self._base = torch.frombuffer(memoryview(self._mm), dtype=torch.int8)
+            if pin_memory and current_platform.is_cuda_alike():
+                base_ptr = self._base.data_ptr()
+                res = torch.cuda.cudart().cudaHostRegister(base_ptr, cur, 0)
+                code = getattr(res, "value", res)
+                if code != 0:
+                    logger.warning(
+                        "TQ_OFFLOAD: cudaHostRegister failed for %.2f GiB single buffer (code=%s); "
+                        "continuing unpinned",
+                        cur / (1024**3),
+                        code,
+                    )
+                else:
+                    self.is_pinned = True
+        finally:
+            if orig_affinity is not None:
+                try:
+                    _tq_os.sched_setaffinity(0, orig_affinity)
+                except OSError:
+                    pass
+
         for off, nbytes, pbytes in offsets:
             v = self._base[off : off + nbytes].view(num_cpu_blocks, pbytes)
             self._views.append(v)
         logger.info(
-            "TQ_OFFLOAD: single anonymous mmap buffer %.2f GiB (%d tensors, %d blocks, pinned=%s) in %.2f s",
+            "TQ_OFFLOAD: single anonymous mmap buffer %.2f GiB (%d tensors, %d blocks, pinned=%s, numa_node=%s) in %.2f s",
             cur / (1024**3),
             len(self._views),
             num_cpu_blocks,
             self.is_pinned,
+            self.numa_node,
             time.monotonic() - t0,
         )
 
