@@ -50,7 +50,27 @@ the release tag that points at it.
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
-### In the tree after `-r33` (in no released image)
+### 2026-12-04 — `-r35` (`00ff2b4`, served on reference host)
+- Profiler-driven bit-exact decode & prefill squeeze (Dockerfile step 57 + `docker/sm120/run-dsv41.sh` `SERVED=1`
+  defaults, all runtime switches opt-in):
+  - **Decode:** PDL on `p2p_ar` `push_phased` (`VLLM_MOET_P2P_PUSH_CTAS=16`) and re-enabled fused
+    `VLLM_MOET_P2P_TOPKSUM_PUSH=1` (`AR_CTAS=20`, `VLLM_MOET_P2P_AR_PDL=1`), `VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8`,
+    Zero-Quant Decode MoE (`VLLM_MOET_MHC_MXFP8_RM=1`, writing row-major `q_scale_rm` inside `mhc_post_norm_kernel`
+    to delete all 40 `MXFP8RowsQuantLaunch` calls), `VLLM_MOET_MHC_PROJ_EF=1` (`L2::evict_first` on cold `fn` +
+    hoisted `pm`/`cm`), `VLLM_MOET_BF16_GEMM_WEIGHT_CS=1`, `VLLM_MOET_GEMV_EVICT_FIRST=2`, and
+    `VLLM_MOET_SHARDED_MARKOV_LARGE_M=1` unlocking persistent transposed `sharded_markov` for `16 < M <= 64`.
+  - **Prefill (`PREFILL_PIPE=2`):** `VLLM_MOET_B12X_MOE_PREFILL_FAST_GRID2=128` (eliminating 10× `deep_gemm` SM
+    starvation on `comm_stream`, cutting exposed comm wait −40.9 %), `VLLM_MOET_WOA_DEQUANT_FUSED=1` (opt-in `=2`
+    cached BF16), `sparse_mla_prefill_v44.cubin` primary, and spliced `cubit` direct-SASS `fc1_BrP_w1_ur4_ef.text` +
+    `fc2_Nl2r.text` twins (`VLLM_MOET_B12X_MOE_PREFILL_FAST_FC_TEXT=1`).
+- **Measured:** reference host (4× RTX PRO 6000 Workstation, 425 W, Fraser 20 reps): **794.3 tok/s best-of-20**,
+  **761.6 tok/s median** (heat-soaked series 2; 740.2 series 1) at **140.4–141.4 steps/s** (`7.07–7.12 ms/step`,
+  TTFT 121–122 ms), fresh prefill 171K in 5.19 s (33.0K tok/s) / 20K in 0.60 s (33.4K tok/s), **4/4 greedy prompts
+  bit-identical vs `-r34`**, 0 Xids; controlled same-server ABAB on 4× Server Edition 400 W: C=1 **−185.7 µs/step
+  (+2.14 %, 20/20 wins)**, C=8 **−890 µs/step (+2.95 %)**, 155K prefill **−214.0 ms (−4.58 %)**
+  ([record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)).
+
+### 2026-12-03 — `-r34` (`ddc8102`)
 - Bit-exact SM120 decode optimizations (steps 50–56, all runtime switches off by default) plus
   `sparse_mla_prefill_v44.cubin` (step 46f) and SM120 occupancy/yield probes (`tools/dsv41_sm120/occ_probes/`):
   TP4 persistent 1-launch transposed sharded Markov (`sharded_markov/`), vocab-sharded greedy target verify

@@ -21,18 +21,17 @@ behind a runtime switch.
 
 ### 4× RTX PRO 6000: DeepSeek-V4.1-Flash native
 
-DeepSeek-V4.1-Flash, 4× RTX PRO 6000 at 400 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r33`
-(TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk; the Fraser
-series is of `-r32`):
+DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r35`
+(TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk;
+[full `-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
 
 | | vLLM-Moet | official vLLM image on the same cards |
 |---|---|---|
-| decode, 1 stream | prose ~293 tok/s, code ~802 tok/s (129 steps/s); Fraser bench 671.5 tok/s median, 724.5 best at 128.4 steps/s over 40 reps | 60 steps/s with only the fixes it needs to start |
-| decode, 8 streams | prose ~721, code ~2,258 tok/s aggregate | — |
-| fresh prefill | 163K tokens in 5.12 s (31.8K tok/s), 19K in 0.64 s as the reference host serves — `v43c`, the m-tile loops and FC2 on 256 CTAs set by their runtime keys (medians of runs with no other request in flight; the pipelined sequence-parallel prefill, bit-identical to `-r26b`'s 5.6–5.8 s, `-r25`'s 6.6 s, `-r24`'s 6.8 s and `-r23`'s 7.1 s); BRRR aggregate +11…+28 % over the recipe's stock vLLM at 2K–65K | 163K in ~15.5 s |
-| fresh prefill as `SERVED=1` starts | 163K in 5.44 s, 19K in 0.66 s on the shipped attention cubin: `-r32`'s series, the same kernels bit for bit | — |
-| KV cache | 6.14M tokens on the GPUs (11.7× concurrency at 512K; 9.62M with the one-group prefill) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
-| quality | GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass; a request repeated while no other request is in flight returns identical logits (checked at 12 and 128 rows and on prompts of 3K–13K tokens); a request that shares its steps with another request can return other logprobs ([record](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
+| decode, 1 stream | **Fraser bench (best of 20): 794.3 tok/s best, 761.6 median** (740.2 series 1) at **140.4–141.4 steps/s** (`7.07–7.12 ms/step`, TTFT 121–122 ms; `-r34`: 757.0 / 719.0 @ 133.2, `-r32`: 724.5 / 671.5 @ 128.4); same-server ABAB (4× SE 400 W): **+2.14 % (`−185.7 µs/step`, 20/20 wins)** at C=1, **+2.95 %** at C=8 | 60 steps/s with only the fixes it needs to start |
+| decode, 8 streams | prose ~721, code ~2,258 tok/s aggregate (`-r33`; `-r35` unlocks persistent `sharded_markov` for `16 < M <= 64`, `−890 µs/step` at C=8) | — |
+| fresh prefill | **171K in 5.19 s (33.0K tok/s, best 5.15 s / 33.3K), 20K in 0.60 s (33.4K tok/s)** (`v44`, `GRID2=128`, `WOA_DEQUANT_FUSED=1`, `MT_LOOPS=1`, spliced `fc1_BrP_w1_ur4_ef + fc2_Nl2r`); same-server ABAB (4× SE 400 W): **−4.58 % (`−214 ms` @ 155K)** and **−40.9 % comm wait** vs `-r34` (`-r33`: 163K in 5.12 s / 31.8K tok/s) | 163K in ~15.5 s |
+| KV cache | **6.25M tokens on the GPUs** (11.92× concurrency at 512K; 9.62M with the one-group prefill) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
+| quality | **4/4 greedy prompts bit-identical (`-r35` == `-r34` == `-r33`)**, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass; isolated repeats return identical logits, batch-shared steps can differ ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
 
 ### 4× RTX PRO 6000: Ripple-65B Preview
 
