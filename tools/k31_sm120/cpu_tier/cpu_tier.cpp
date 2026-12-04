@@ -27,7 +27,9 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <cerrno>
 #include <time.h>
 #include <unistd.h>
 
@@ -166,6 +168,33 @@ static void pin_to_cpu(int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
+
+// [vllm-moet] k31 r9 core (Patch C): best-effort nice priority on cpu_tier dispatcher thread (Linux PRIO_PROCESS,0 = calling TID)
+static int parse_target_nice() {
+    const char* s = getenv("VLLM_MOET_K31_CPU_TIER_NICE");
+    if (!s || !s[0]) return -15;
+    char* end = nullptr;
+    long v = strtol(s, &end, 10);
+    if (end == s) return -15;
+    if (v == 0) return 0;
+    if (v < -20) v = -20;
+    if (v > 19) v = 19;
+    return (int)v;
+}
+
+static void apply_dispatcher_nice(int cpu) {
+    const int target = parse_target_nice();
+    if (target == 0) return;
+    const long tid = (long)syscall(SYS_gettid);
+    errno = 0;
+    if (setpriority(PRIO_PROCESS, 0, target) == 0) {
+        fprintf(stderr, "[cpu_tier] dispatcher tid=%ld (cpu %d): setpriority nice=%d OK\n", tid, cpu, target);
+    } else {
+        const int err = errno;
+        fprintf(stderr, "[cpu_tier] dispatcher tid=%ld (cpu %d): setpriority nice=%d fell back (%s; need CAP_SYS_NICE)\n",
+                tid, cpu, target, strerror(err));
+    }
 }
 
 // ---- the store tail's LRU (callers hold T.tail.mu) --------------------------------------------------------------
@@ -430,6 +459,7 @@ static void serve(Tier& T, int layer, uint32_t step) {
 // (decoder replay) included.
 static void dispatcher_main(Tier* T) {
     pin_to_cpu(T->dispatcher_cpu);
+    apply_dispatcher_nice(T->dispatcher_cpu);
     int layer = 0;
     while (!T->stop.load(std::memory_order_acquire)) {
         CpuTierRequest* req = T->layers[layer].req;

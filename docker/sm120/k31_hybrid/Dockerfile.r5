@@ -1,0 +1,6 @@
+# Build with /opt/moet/k31_sm120_fast as the context.
+FROM vllm-moet-sm120:k31-hybrid-r4
+COPY patch_flashinfer_k31_swapab_scale.py /opt/vllm-moet/k31_fast_sm120/
+RUN python3 -B /opt/vllm-moet/k31_fast_sm120/patch_flashinfer_k31_swapab_scale.py \
+ && python3 -B /opt/vllm-moet/k31_fast_sm120/patch_flashinfer_k31_swapab_scale.py --check
+LABEL com.vllm-moet.k31.hybrid="5" com.vllm-moet.k31.sm120-swapab-pvscale="1"

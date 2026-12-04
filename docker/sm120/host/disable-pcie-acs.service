@@ -1,0 +1,13 @@
+[Unit]
+Description=Disable PCIe ACS on bridges/switches for direct GPU P2P
+DefaultDependencies=no
+After=systemd-udevd.service local-fs.target
+Before=nvidia-persistenced.service docker.service multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/moet/disable-pcie-acs.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

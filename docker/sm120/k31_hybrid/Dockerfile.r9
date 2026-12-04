@@ -1,0 +1,66 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r8:
+#   1. r9 Core Speed & Runtime (patch_r9_core.py):
+#      - Patch A: FUSED_MOE=1 unlocked for bucketed slots (kMaxExpertIds 352 -> 1024 via Phase-0
+#        smem aliasing; shrinks static smem by -3,456 B/CTA, preserves 3 CTAs/SM on sm_120a, 0 spills)
+#      - Patch B: Startup pre-warm of all (E, tile_m) b12x dynamic MoE buckets (WARM_ALL_TILES=1)
+#      - Patch C: Best-effort per-thread nice -n -15 on cpu_tier dispatcher + worker pool (znver4)
+#      - Patch D: Async prefill H2D overlap (zero-spill prefill_remap_and_count + scratch_remap CUDA
+#        kernels; eliminates post-resident-MoE bincount().cpu() sync & 742x pageable H2D copies)
+#      - Patch E: b12x tile_m=32 deterministic plain store_bf16x2 + skip Phase-0 route_output zero-clear
+#   2. Prefill pos=257 (t=256) & T in [9,512] Determinism Fix (patch_pos257_det.py):
+#      - Replaces CTA atomic_add output scatter in StableTopKFrom{Gathered,PingPong}CandidatesKernel
+#        with deterministic block_scan_inclusive_i32 + fast total_valid<=topk path (0 output atomics)
+#      - Canonical local prefill top-k sort past 16K context
+#      - Routes deterministic w4a8_mx dynamic MoE to tile_m in {32,64} (eliminates tile_m=16 BF16 drift)
+#   3. DSpark KV Compaction (patch_dspark_kv_compact.py):
+#      - Opt-in VLLM_MOET_K31_DRAFT_KV_BLOCK_SIZE=auto|4096 (512 -> 128 draft blocks/524K, -4.20 GiB/GPU)
+#   4. Tiered KV Cache Offload (patch_kv_offload_phase0.py + k31_compact_kv_offload.py):
+#      - Fixes mixed {8192,1024/4096} alignment_tokens=None 0%-hit bug, cold-RAM/warm-NVMe partial-tail
+#        deferral, multi-full-attention intermediate chunks, compact BLHNC slicing, & FS LRU quota
+#      - Installs K31CompactTieringSpec (1x DSpark dedup, 100% NUMA-1 RAM, O_DIRECT NVMe LRU, version hash)
+FROM vllm-moet-sm120:k31-hybrid-r8
+
+COPY patch_r9_core.py \
+     patch_pos257_det.py \
+     patch_dspark_kv_compact.py \
+     patch_kv_offload_phase0.py \
+     k31_compact_kv_offload.py \
+     /opt/vllm-moet/k31_fast_sm120/
+
+# 1. Core r9 patches + rebuild SM120 fused MoE, cpu_tier CUDA kernels, and znver4 C++ tier libraries
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/k31_fast_sm120/patch_r9_core.py --arch znver4 --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/k31_fast_sm120/patch_r9_core.py --check
+
+# 2. Prefill pos=257 (DCP top-k block_scan) + tile_m=16->32 determinism patch
+RUN python3 -B /opt/vllm-moet/k31_fast_sm120/patch_pos257_det.py \
+ && python3 -B /opt/vllm-moet/k31_fast_sm120/patch_pos257_det.py --check
+
+# 3. Opt-in DSpark KV compaction + Phase 0/1 KV offload core patches & K31CompactTieringSpec plugin
+RUN python3 -B /opt/vllm-moet/k31_fast_sm120/patch_dspark_kv_compact.py \
+ && python3 -B /opt/vllm-moet/k31_fast_sm120/patch_kv_offload_phase0.py \
+ && ln -sf /opt/vllm-moet/k31_fast_sm120/k31_compact_kv_offload.py \
+           /usr/local/lib/python3.14/dist-packages/k31_compact_kv_offload.py \
+ && python3 -m py_compile \
+      /opt/vllm-moet/k31_fast_sm120/k31_fast_sm120.py \
+      /opt/vllm-moet/k31_fast_sm120/k31_compact_kv_offload.py \
+      /opt/vllm-moet/k31/cpu_tier/vllm_moet_k31_cpu_tier.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/model_executor/kernels/attention/dsa/dcp_indexer_cutedsl.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/model_executor/kernels/attention/dsa/dcp_topk_pingpong_cutedsl.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py \
+      /usr/local/lib/python3.14/dist-packages/flashinfer/experimental/b12x/moe/fused_moe/_impl.py \
+      /usr/local/lib/python3.14/dist-packages/flashinfer/experimental/b12x/moe/_shared/kernels/dynamic.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/model_runner.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/state.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/v1/kv_offload/tiering/fs/manager.py
+
+LABEL com.vllm-moet.k31.hybrid="9" \
+      com.vllm-moet.k31.fused_moe_max_experts="1024" \
+      com.vllm-moet.k31.cpu_tier_nice="-15" \
+      com.vllm-moet.k31.warm_all_tiles="1" \
+      com.vllm-moet.k31.prefill_fast_plan="1" \
+      com.vllm-moet.k31.pos257_dcp_topk_det="1" \
+      com.vllm-moet.k31.dspark_kv_compact="1" \
+      com.vllm-moet.k31.kv_offload_compact="1"

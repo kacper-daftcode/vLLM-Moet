@@ -789,6 +789,97 @@ void wait_inject(int64_t ack_dev_ptr, int64_t req_dev_ptr, int64_t staging_dev_p
     TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 
+
+// ---- [vllm-moet] k31 r9 core (Patch D): Fused prefill resident remap + histogram + async D2H, and zero-H2D scratch remap ----
+__global__ void prefill_remap_and_count_kernel(const int32_t* __restrict__ topk_ids,
+                                               const int32_t* __restrict__ slot_table,
+                                               int32_t* __restrict__ remapped,
+                                               int32_t* __restrict__ signed_counts,
+                                               int n_pairs, int E) {
+    extern __shared__ int32_t s_cnt[];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < E; e += blockDim.x) s_cnt[e] = 0;
+    __syncthreads();
+    for (int p = tid; p < n_pairs; p += blockDim.x) {
+        const int e = topk_ids[p];
+        if (e >= 0 && e < E) {
+            remapped[p] = slot_table[e];
+            atomicAdd(&s_cnt[e], 1);
+        } else {
+            remapped[p] = -1;
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < E; e += blockDim.x) {
+        const int c = s_cnt[e];
+        signed_counts[e] = (c > 0 && slot_table[e] < 0) ? -c : c;
+    }
+}
+
+void prefill_remap_and_count(torch::Tensor topk_ids, torch::Tensor slot_table, torch::Tensor remapped,
+                             torch::Tensor signed_counts, torch::Tensor counts_host) {
+    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32 && topk_ids.is_cuda() && topk_ids.is_contiguous());
+    TORCH_CHECK(slot_table.scalar_type() == torch::kInt32 && slot_table.is_cuda() && slot_table.is_contiguous());
+    TORCH_CHECK(remapped.scalar_type() == torch::kInt32 && remapped.is_cuda() && remapped.is_contiguous());
+    TORCH_CHECK(signed_counts.scalar_type() == torch::kInt32 && signed_counts.is_cuda() && signed_counts.is_contiguous());
+    TORCH_CHECK(counts_host.scalar_type() == torch::kInt32 && counts_host.is_cpu() && counts_host.is_contiguous());
+    const int E = (int)slot_table.numel();
+    TORCH_CHECK(E > 0 && E <= 8192 && signed_counts.numel() >= E && counts_host.numel() >= E);
+    const int n_pairs = (int)topk_ids.numel();
+    TORCH_CHECK(remapped.numel() >= n_pairs);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    const int threads = 512;
+    const size_t smem = (size_t)E * sizeof(int32_t);
+    prefill_remap_and_count_kernel<<<1, threads, smem, stream>>>(
+        topk_ids.data_ptr<int32_t>(), slot_table.data_ptr<int32_t>(),
+        remapped.data_ptr<int32_t>(), signed_counts.data_ptr<int32_t>(), n_pairs, E);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    TORCH_CHECK(cudaMemcpyAsync(counts_host.data_ptr<int32_t>(), signed_counts.data_ptr<int32_t>(),
+                                (size_t)E * sizeof(int32_t), cudaMemcpyDeviceToHost, stream) == cudaSuccess,
+                "prefill_remap_and_count D2H failed");
+}
+
+struct ScratchRoundArgs {
+    int n;
+    int experts[256];
+};
+
+__global__ void scratch_remap_kernel(const int32_t* __restrict__ topk_ids, int32_t* __restrict__ rids_out,
+                                     int n_pairs, int E, ScratchRoundArgs args) {
+    extern __shared__ int32_t s_tbl[];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < E; e += blockDim.x) s_tbl[e] = -1;
+    __syncthreads();
+    if (tid < args.n) {
+        const int e = args.experts[tid];
+        if (e >= 0 && e < E) s_tbl[e] = tid;
+    }
+    __syncthreads();
+    const int stride = gridDim.x * blockDim.x;
+    for (int p = blockIdx.x * blockDim.x + tid; p < n_pairs; p += stride) {
+        const int e = topk_ids[p];
+        rids_out[p] = (e >= 0 && e < E) ? s_tbl[e] : -1;
+    }
+}
+
+void scratch_remap(torch::Tensor topk_ids, torch::Tensor rids_out, int64_t E, std::vector<int64_t> round_experts) {
+    TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32 && topk_ids.is_cuda() && topk_ids.is_contiguous());
+    TORCH_CHECK(rids_out.scalar_type() == torch::kInt32 && rids_out.is_cuda() && rids_out.is_contiguous());
+    TORCH_CHECK(E > 0 && E <= 8192 && round_experts.size() <= 256);
+    const int n_pairs = (int)topk_ids.numel();
+    TORCH_CHECK(rids_out.numel() >= n_pairs);
+    if (n_pairs == 0) return;
+    ScratchRoundArgs args;
+    args.n = (int)round_experts.size();
+    for (int i = 0; i < args.n; ++i) args.experts[i] = (int)round_experts[i];
+    const int threads = 256;
+    const int blocks = std::min(64, std::max(1, (n_pairs + threads - 1) / threads));
+    const size_t smem = (size_t)E * sizeof(int32_t);
+    scratch_remap_kernel<<<blocks, threads, smem, c10::cuda::getCurrentCUDAStream()>>>(
+        topk_ids.data_ptr<int32_t>(), rids_out.data_ptr<int32_t>(), n_pairs, (int)E, args);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
 int64_t request_bytes() { return (int64_t)sizeof(CpuTierRequest); }
 int64_t ack_bytes() { return (int64_t)sizeof(CpuTierAck); }
 int64_t staging_bytes() { return (int64_t)CPU_TIER_MAX_PAIRS * CPU_TIER_HID * 2; }
@@ -823,4 +914,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("request_bytes", &request_bytes);
     m.def("ack_bytes", &ack_bytes);
     m.def("staging_bytes", &staging_bytes);
+    m.def("prefill_remap_and_count", &prefill_remap_and_count);
+    m.def("scratch_remap", &scratch_remap);
 }

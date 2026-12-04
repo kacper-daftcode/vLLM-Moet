@@ -19,7 +19,8 @@ constexpr int kThreads = 128;
 constexpr int kMaxRows = 8;        // max tokens per expert (decode T <= 8)
 constexpr int kMaxPairs = 128;     // 8 tokens x top-16
 constexpr int kMaxExperts = 128;   // unique experts of a launch (<= pairs)
-constexpr int kMaxExpertIds = 352; // resident + spare slots per layer (<= 352)
+// [vllm-moet] k31 r9 core (Patch A): alias Phase-0 init scratch into dynamic smem[] so kMaxExpertIds=1024 preserves 3 CTAs/SM
+constexpr int kMaxExpertIds = 1024; // resident + spare slots per layer (<= 1024; covers 512/560 buckets & full E=896)
 
 // K3.1 TP8 exact geometry
 constexpr int kHidden = 3584;
@@ -45,6 +46,8 @@ constexpr int kF2Buf = kF2BItem + kF2SfbItem;         // 13,056 B
 constexpr int kF2Smem = 2 * kF2Buf;                   // 26,112 B
 
 constexpr int kSmem = kF1Smem > kF2Smem ? kF1Smem : kF2Smem;  // 26,112 B -> 3 CTAs/SM!
+static_assert(kMaxExpertIds * (sizeof(int) + sizeof(int) + sizeof(int16_t)) <= kSmem,
+              "Phase-0 init scratch (first + cnt + slot_of) must fit inside dynamic smem");
 
 // Control block (int32)
 constexpr int kCtrlNext = 0, kCtrlFinished = 1, kCtrlNReady = 2;
@@ -217,9 +220,6 @@ struct Tables {
   uint8_t tok[kMaxExperts][kMaxRows];
   uint8_t nrows[kMaxExperts];
   uint8_t pad[kMaxPairs];
-  int16_t slot_of[kMaxExpertIds];
-  int first[kMaxExpertIds];
-  int cnt[kMaxExpertIds];
   int16_t ids[kMaxPairs];
   int w_leaders[4];
   int w_pads[4];
@@ -494,22 +494,27 @@ __global__ void __launch_bounds__(kThreads, 3) moe_fused_k31_kernel(Args a) {
   __shared__ Tables T;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
+  // Phase 0 init scratch aliased into dynamic smem[] (strictly dead after the __syncthreads() before FC1/FC2).
+  int* first = reinterpret_cast<int*>(smem);
+  int* cnt = first + kMaxExpertIds;
+  int16_t* slot_of = reinterpret_cast<int16_t*>(cnt + kMaxExpertIds);
+
   T.ids[tid] = (int16_t)(tid < a.num_pairs ? __ldg(a.ids + tid) : -1);
-  for (int i = tid; i < kMaxExpertIds; i += kThreads) {
-    T.first[i] = 0x7fff;
-    T.cnt[i] = 0;
+  for (int i = tid; i < a.num_experts; i += kThreads) {
+    first[i] = 0x7fff;
+    cnt[i] = 0;
   }
   __syncthreads();
   const int my_id = T.ids[tid];
   const bool valid = my_id >= 0 && my_id < a.num_experts;
   int rank = 0;
   if (valid) {
-    atomicMin(&T.first[my_id], tid);
-    rank = atomicAdd(&T.cnt[my_id], 1);
+    atomicMin(&first[my_id], tid);
+    rank = atomicAdd(&cnt[my_id], 1);
   }
   __syncthreads();
-  const bool leader = valid && T.first[my_id] == tid;
-  const int cnt = valid ? T.cnt[my_id] : 0;
+  const bool leader = valid && first[my_id] == tid;
+  const int my_cnt = valid ? cnt[my_id] : 0;
   const unsigned lm = __ballot_sync(0xffffffffu, leader);
   const unsigned pm = __ballot_sync(0xffffffffu, tid < a.num_pairs && !valid);
   if (lane == 0) {
@@ -526,8 +531,8 @@ __global__ void __launch_bounds__(kThreads, 3) moe_fused_k31_kernel(Args a) {
   const int my_pad = base_p + __popc(pm & ((1u << lane) - 1u));
   if (leader) {
     T.expert[my_slot] = (int16_t)my_id;
-    T.nrows[my_slot] = (uint8_t)min(cnt, kMaxRows);
-    T.slot_of[my_id] = (int16_t)my_slot;
+    T.nrows[my_slot] = (uint8_t)min(my_cnt, kMaxRows);
+    slot_of[my_id] = (int16_t)my_slot;
   }
   if (tid < a.num_pairs && !valid) T.pad[my_pad] = (uint8_t)tid;
   if (tid == 0) {
@@ -538,8 +543,8 @@ __global__ void __launch_bounds__(kThreads, 3) moe_fused_k31_kernel(Args a) {
   }
   __syncthreads();
   if (valid && rank < kMaxRows) {
-    T.rows[T.slot_of[my_id]][rank] = (uint8_t)tid;
-    T.tok[T.slot_of[my_id]][rank] = (uint8_t)(tid / a.topk);
+    T.rows[slot_of[my_id]][rank] = (uint8_t)tid;
+    T.tok[slot_of[my_id]][rank] = (uint8_t)(tid / a.topk);
   }
   __syncthreads();
 
@@ -710,6 +715,7 @@ void ctrl_init(torch::Tensor ctrl) {
 }
 
 int64_t ctrl_ints() { return b12x_moe_fused_k31::kCtrlInts; }
+int64_t max_expert_ids() { return b12x_moe_fused_k31::kMaxExpertIds; }
 int64_t max_ctas_per_sm() {
   int n = 0;
   cudaFuncSetAttribute(b12x_moe_fused_k31::moe_fused_k31_kernel,
@@ -723,5 +729,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_fused_k31", &moe_fused_k31);
   m.def("ctrl_init", &ctrl_init);
   m.def("ctrl_ints", &ctrl_ints);
+  m.def("max_expert_ids", &max_expert_ids);
   m.def("max_ctas_per_sm", &max_ctas_per_sm);
 }

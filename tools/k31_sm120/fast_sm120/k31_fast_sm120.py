@@ -272,6 +272,8 @@ class FusedMoeK31Runner:
         self.ext = fused_moe_ext()
         self.ctrl = torch.empty(self.ext.ctrl_ints(), dtype=torch.int32, device=device)
         self.ext.ctrl_init(self.ctrl)
+        # [vllm-moet] k31 r9 core (Patch A)
+        self.max_experts = int(self.ext.max_expert_ids()) if hasattr(self.ext, "max_expert_ids") else 352
         self.ctas_per_sm = int(os.environ.get("VLLM_MOET_K31_FUSED_MOE_CTAS", "2"))
         self.pf_depth = int(os.environ.get("VLLM_MOET_K31_FUSED_MOE_PF", "0"))
 

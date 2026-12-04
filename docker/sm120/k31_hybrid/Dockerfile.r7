@@ -1,0 +1,17 @@
+# Build with /opt/vLLM-Moet/tools/k31_sm120/cpu_tier as the context.
+# Layered on current k31-hybrid-r6 (preserves EXL3 6bpw, Draft Trellis KV, SwapAB PV scale, Trellis KV, DCP8, FP4 indexer, DSpark, lockstep EWMA, prefill D2D warm).
+FROM vllm-moet-sm120:k31-hybrid-r6
+
+COPY cpu_tier_cuda.cu placement_manager.py vllm_moet_k31_cpu_tier.py test_r6_slot_opt.py \
+     /opt/vllm-moet/k31/cpu_tier/
+
+RUN rm -rf /opt/vllm-moet/k31/cpu_tier/torch_ext \
+ && mkdir -p /opt/vllm-moet/k31/cpu_tier/torch_ext \
+ && K31_CPU_TIER_EXT_DIR=/opt/vllm-moet/k31/cpu_tier/torch_ext python3 -B -c "import sys; sys.path.insert(0, '/opt/vllm-moet/k31/cpu_tier'); from cpu_tier_gpu import cuda_ext; [print('built TP', tp, cuda_ext(tp).request_bytes(), hasattr(cuda_ext(tp), 'try_device_ptr')) for tp in (8, 4)]" \
+ && python3 -m py_compile \
+      /opt/vllm-moet/k31/cpu_tier/placement_manager.py \
+      /opt/vllm-moet/k31/cpu_tier/vllm_moet_k31_cpu_tier.py \
+      /opt/vllm-moet/k31/cpu_tier/test_r6_slot_opt.py
+
+LABEL com.vllm-moet.k31.hybrid="7" \
+      com.vllm-moet.k31.promo_gpu_copy="1"

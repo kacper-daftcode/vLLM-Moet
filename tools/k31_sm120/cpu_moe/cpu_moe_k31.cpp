@@ -39,7 +39,9 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
+#include <cerrno>
 #include <time.h>
 #include <unistd.h>
 
@@ -1057,6 +1059,39 @@ static void pin_to_cpu(int cpu) {
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
+// [vllm-moet] k31 r9 core (Patch C): best-effort nice priority on every cpu_tier worker thread (Linux PRIO_PROCESS,0 = calling TID)
+static int parse_worker_target_nice() {
+    const char* s = getenv("VLLM_MOET_K31_CPU_TIER_NICE");
+    if (!s || !s[0]) return -15;
+    char* end = nullptr;
+    long v = strtol(s, &end, 10);
+    if (end == s) return -15;
+    if (v == 0) return 0;
+    if (v < -20) v = -20;
+    if (v > 19) v = 19;
+    return (int)v;
+}
+
+static void apply_worker_nice(int worker_idx, int cpu, int nthreads) {
+    const int target = parse_worker_target_nice();
+    if (target == 0) return;
+    const long tid = (long)syscall(SYS_gettid);
+    errno = 0;
+    if (setpriority(PRIO_PROCESS, 0, target) == 0) {
+        if (worker_idx == 0) {
+            fprintf(stderr, "[cpu_tier] worker pool (%d threads): setpriority nice=%d OK (tid0=%ld cpu=%d)\n",
+                    nthreads, target, tid, cpu);
+        }
+    } else {
+        const int err = errno;
+        static std::atomic<bool> logged_fail{false};
+        if (!logged_fail.exchange(true, std::memory_order_relaxed)) {
+            fprintf(stderr, "[cpu_tier] worker[%d] tid=%ld (cpu %d): setpriority nice=%d fell back (%s; need CAP_SYS_NICE)\n",
+                    worker_idx, tid, cpu, target, strerror(err));
+        }
+    }
+}
+
 static inline int64_t mono_ns() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1080,6 +1115,7 @@ static inline void pool_kick(Pool& P) {
 
 static void worker_main(Pool* P, int tid) {
     pin_to_cpu(P->cpus[tid]);
+    apply_worker_nice(tid, P->cpus[tid], P->nthreads);
     uint64_t seen = 0;
     volatile uint64_t sink = 0;
     // mode 2's traffic shape (10-29 bisection on CCD 1, real records, 250 us gaps, bench_l3_vs_dram): the after-a-gap
