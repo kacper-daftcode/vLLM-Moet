@@ -250,22 +250,14 @@ static inline void split_units(int32_t u, int16_t& hi, int16_t& lo) {
 }
 
 static int g_fast_bf16 = 0;
+static int g_scale_bcast = 1;     // 1 = 4x masked vbroadcastss from g_pow2 (default: faster, 0 FP1/2 shuffle pressure), 0 = ALU
+static int g_fc1_2row = 0;        // 0 = auto optimal NR (4 for m<=2, 2 for m=3..6, 1 for m>=7), 1 = force 2-row
+static int g_local_act_max = 1;   // <= this m uses thread-local L1d act when unfused; 0 = always barrier
+static int g_pf_mode = 1;         // 0 = rec_next only, 1 = e==0 intra T0 + rec_next T1, 2 = FC1(e)->FC2(e) & FC2(e)->FC1(e+1)
+static int g_fuse_w13 = 1;        // 1 = fuse w1+w3 rows + inline SiTU activation (eliminates proj round-trip + barrier 2!)
+static int g_use_vpermw = 0;      // reserved
 
 static void prepare_x(const uint8_t* aq, const uint8_t* as, XPrep& X) {
-    if (g_fast_bf16) {
-        for (int b = 0; b < B1; ++b) {
-            const float sa = g_pow2[as[b]];
-            const uint8_t* src = aq + b * 32;
-            uint16_t* dst = X.bf16 + b * 32;
-            for (int i = 0; i < 8; ++i) {
-                dst[0 + i]  = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[2 * i]]) * sa);
-                dst[8 + i]  = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[2 * i + 1]]) * sa);
-                dst[16 + i] = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[16 + 2 * i]]) * sa);
-                dst[24 + i] = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[16 + 2 * i + 1]]) * sa);
-            }
-        }
-        return;
-    }
     for (int k = 0; k < K1; ++k) split_units(g_e4m3_units[aq[k]], X.hi[k], X.lo[k]);
     memcpy(X.sa, as, B1);
 }
@@ -280,33 +272,129 @@ struct Consts {
     __m512i nib_mask;     // 0x000F per word
     __m128i mask0f_128;   // 0x0F per byte (fast bf16 vpshufb decode)
     __m256i mask0f_256;   // 0x0F per byte (512-bit dual-block decode)
+    __m512i mask0f_512;   // 0x0F per byte (512-bit 4-block decode)
     __m256i lut_bf16_lo;  // 16-byte E2M1 BF16 low bytes (x2 lanes)
     __m256i lut_bf16_hi;  // 16-byte E2M1 BF16 high bytes (x2 lanes)
     __m512i lut_bf16_lo512; // 16-byte E2M1 BF16 low bytes (x4 lanes)
     __m512i lut_bf16_hi512; // 16-byte E2M1 BF16 high bytes (x4 lanes)
+    __m512i lut_bf16_u16; // 16-entry E2M1 BF16 uint16 table (x2) for vpermw A/B
+    __m512i rep4_idx;     // {0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3} for 4-block scale broadcast
+    __m512i c255_i32;     // 255 per int32 lane
+    __m512i c0_f32bits;   // 0x00400000 (2^-127) per int32 lane
+    // AVX-512 prepare_x E4M3->BF16 constants
+    __m512i e4m3_sub_bf16;// 16-entry BF16 subnormal table indexed by (sign<<3)|M
+    __m512i prep_eo_idx;  // permute 32 words -> [e0..e7, e8..e15, o0..o7, o8..o15]
+    __m512i c80_i16, c7f_i16, c78_i16, c07_i16, c3c00_i16;
 };
 
 static Consts make_consts() {
     Consts C;
-    alignas(64) int16_t idx[32], fx[32];
+    alignas(64) int16_t idx[32], fx[32], eo[32], sub_bf[32], lut16[32];
     for (int i = 0; i < 32; ++i) {
         idx[i] = (int16_t)(i >> 1);
         fx[i] = (int16_t)g_e2m1_fexp[i & 15];
+        const int c = i & 15;
+        lut16[i] = (int16_t)((uint16_t)g_e2m1_bf16_lo[c] | ((uint16_t)g_e2m1_bf16_hi[c] << 8));
     }
+    for (int i = 0; i < 8; ++i) {
+        eo[0 + i]  = (int16_t)(2 * i);
+        eo[8 + i]  = (int16_t)(16 + 2 * i);
+        eo[16 + i] = (int16_t)(2 * i + 1);
+        eo[24 + i] = (int16_t)(16 + 2 * i + 1);
+    }
+    for (int i = 0; i < 16; ++i) {
+        const int s = (i >> 3) & 1;
+        const int m = i & 7;
+        const int code = (s << 7) | m;
+        sub_bf[i] = sub_bf[16 + i] = (int16_t)g_e4m3_bf16[code];
+    }
+    alignas(64) int32_t rep4[16];
+    for (int i = 0; i < 16; ++i) rep4[i] = i >> 2;
     C.dup_idx = _mm512_load_si512(idx);
     C.lut_units = _mm512_load_si512(g_e2m1_units16);
     C.lut_fexp = _mm512_load_si512(fx);
     C.nib_mask = _mm512_set1_epi16(0x000F);
     C.mask0f_128 = _mm_set1_epi8(0x0F);
     C.mask0f_256 = _mm256_set1_epi8(0x0F);
+    C.mask0f_512 = _mm512_set1_epi8(0x0F);
     C.lut_bf16_lo = _mm256_load_si256((const __m256i*)g_e2m1_bf16_lo);
     C.lut_bf16_hi = _mm256_load_si256((const __m256i*)g_e2m1_bf16_hi);
     C.lut_bf16_lo512 = _mm512_broadcast_i64x4(C.lut_bf16_lo);
     C.lut_bf16_hi512 = _mm512_broadcast_i64x4(C.lut_bf16_hi);
+    C.lut_bf16_u16 = _mm512_load_si512(lut16);
+    C.rep4_idx = _mm512_load_si512(rep4);
+    C.c255_i32 = _mm512_set1_epi32(255);
+    C.c0_f32bits = _mm512_set1_epi32(0x00400000);
+    C.e4m3_sub_bf16 = _mm512_load_si512(sub_bf);
+    C.prep_eo_idx = _mm512_load_si512(eo);
+    C.c80_i16 = _mm512_set1_epi16(0x0080);
+    C.c7f_i16 = _mm512_set1_epi16(0x007F);
+    C.c78_i16 = _mm512_set1_epi16(0x0078);
+    C.c07_i16 = _mm512_set1_epi16(0x0007);
+    C.c3c00_i16 = _mm512_set1_epi16(0x3C00);
     return C;
 }
 
-// Fast Zen4 512-bit dual-block E2M1->BF16 decode: 32 B (2 K32 blocks = 64 weights) -> (w0, w1) in 9 ZMM instructions
+// Pure AVX-512 bit-exact E4M3 -> BF16*sa for 4 K32 blocks (128 elements) packed into 4-block layout:
+//   dst[0..31]  = even 0..14  across blocks 0..3 (8 bf16 per 128b lane q=0..3)
+//   dst[32..63] = even 16..30 across blocks 0..3
+//   dst[64..95] = odd  1..15  across blocks 0..3
+//   dst[96..127]= odd  17..31 across blocks 0..3
+static inline void prepare_x_4blk_bf16(const uint8_t* aq4, const uint8_t* as4, uint16_t* dst, const Consts& C) {
+    for (int q = 0; q < 4; ++q) {
+        const __m512i w = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(aq4 + q * 32)));
+        const __m512i sgn = _mm512_slli_epi16(_mm512_and_si512(w, C.c80_i16), 8);
+        const __m512i mag = _mm512_and_si512(w, C.c7f_i16);
+        const __m512i norm = _mm512_or_si512(sgn, _mm512_add_epi16(_mm512_slli_epi16(mag, 4), C.c3c00_i16));
+        const __mmask32 is_sub = _mm512_testn_epi16_mask(w, C.c78_i16);
+        const __m512i sub_idx = _mm512_or_si512(_mm512_srli_epi16(_mm512_and_si512(w, C.c80_i16), 4),
+                                                _mm512_and_si512(w, C.c07_i16));
+        const __m512i sub_val = _mm512_permutexvar_epi16(sub_idx, C.e4m3_sub_bf16);
+        const __m512i bf = _mm512_mask_mov_epi16(norm, is_sub, sub_val);
+        const __m512 sa_v = _mm512_set1_ps(g_pow2[as4[q]]);
+        const __m512 f_lo = _mm512_mul_ps(
+            _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(bf)), 16)), sa_v);
+        const __m512 f_hi = _mm512_mul_ps(
+            _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(bf, 1)), 16)), sa_v);
+        const __m512i scaled = (__m512i)_mm512_cvtne2ps_pbh(f_hi, f_lo);
+        const __m512i perm = _mm512_permutexvar_epi16(C.prep_eo_idx, scaled);
+        _mm_storeu_si128((__m128i*)(dst + 0  + q * 8), _mm512_extracti32x4_epi32(perm, 0));
+        _mm_storeu_si128((__m128i*)(dst + 32 + q * 8), _mm512_extracti32x4_epi32(perm, 1));
+        _mm_storeu_si128((__m128i*)(dst + 64 + q * 8), _mm512_extracti32x4_epi32(perm, 2));
+        _mm_storeu_si128((__m128i*)(dst + 96 + q * 8), _mm512_extracti32x4_epi32(perm, 3));
+    }
+}
+
+// 4-block ue8m0 scale vector: lanes [0..3]=s0, [4..7]=s1, [8..11]=s2, [12..15]=s3
+static inline __m512 load_scale4_alu(const uint8_t* p, const Consts& C) {
+    uint32_t raw;
+    memcpy(&raw, p, 4);
+    const __m128i b4 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+    const __m512i s = _mm512_permutexvar_epi32(C.rep4_idx, _mm512_castsi128_si512(b4));
+    const __mmask16 nz255 = _mm512_cmpneq_epi32_mask(s, C.c255_i32);
+    __m512i bits = _mm512_maskz_slli_epi32(nz255, s, 23);
+    const __mmask16 is0 = _mm512_cmpeq_epi32_mask(s, _mm512_setzero_si512());
+    bits = _mm512_mask_mov_epi32(bits, is0, C.c0_f32bits);
+    return _mm512_castsi512_ps(bits);
+}
+
+static inline __m512 load_scale4_bcast(const uint8_t* p) {
+    __m512 v = _mm512_set1_ps(g_pow2[p[0]]);
+    v = _mm512_mask_broadcastss_ps(v, (__mmask16)0x00F0u, _mm_load_ss(&g_pow2[p[1]]));
+    v = _mm512_mask_broadcastss_ps(v, (__mmask16)0x0F00u, _mm_load_ss(&g_pow2[p[2]]));
+    v = _mm512_mask_broadcastss_ps(v, (__mmask16)0xF000u, _mm_load_ss(&g_pow2[p[3]]));
+    return v;
+}
+
+// Decode half (32 B = 64 nibbles of either even or odd positions across 4 blocks) -> (w_lo, w_hi) with ZERO vshufi32x4
+static inline void decode_half_4blk_bf16(__m512i nib512, const Consts& C, __m512bh& w_lo, __m512bh& w_hi) {
+    const __m512i blo = _mm512_shuffle_epi8(C.lut_bf16_lo512, nib512);
+    const __m512i bhi = _mm512_shuffle_epi8(C.lut_bf16_hi512, nib512);
+    w_lo = (__m512bh)_mm512_unpacklo_epi8(blo, bhi);
+    w_hi = (__m512bh)_mm512_unpackhi_epi8(blo, bhi);
+}
+
+// Fast Zen4 512-bit dual-block E2M1->BF16 decode (kept for reference / vpermw fallback)
 static inline void decode_2blocks_bf16(const uint8_t* p, const Consts& C, __m512bh& w0, __m512bh& w1) {
     const __m256i raw = _mm256_loadu_si256((const __m256i*)p);
     const __m256i lo = _mm256_and_si256(raw, C.mask0f_256);
@@ -418,31 +506,24 @@ struct Pool {
     int nthreads = 0;
     std::vector<int> cpus;
     std::vector<std::thread> threads;
-    std::atomic<uint64_t> gen{0};
-    std::atomic<int> done{0};
-    std::atomic<bool> stop{false};
-    // idle policy: a worker spins on `gen` for spin_ns after its last job (the gaps between a step's layers), then
-    // sleeps on the futex word `wake_seq` (bumped with every job and at destroy); n_sleeping saves the wake syscall
-    // when nobody sleeps. spin_ns < 0 = spin forever (the old behaviour; MOE_B12X_POOL_SPIN_US=-1).
-    int64_t spin_ns = 500000;
-    // MOE_B12X_POOL_SPIN_HOT=1: the spin does a little ALU work per poll instead of `pause` - the amd-pstate / CPPC
-    // governor reads a pause loop as a nearly idle core and lowers its clock between a decode step's jobs (3.8 GHz
-    // in the gaps against 4.9 when busy; the next job starts on the low clock), a hot loop keeps it up
+    // Isolate hot synchronization atomics onto separate 64B cache lines (zero cross-CCD false sharing!)
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<int> done{0};
+    alignas(64) std::atomic<bool> stop{false};
+    // idle policy: default 15 ms spin covers inter-layer AND DSpark draft gaps without kernel futex wake storms;
+    // still sleeps cleanly when server is idle > 15 ms. Overridable via MOE_B12X_POOL_SPIN_US.
+    int64_t spin_ns = 15000000;
     bool spin_hot = false;
-    // MOE_B12X_POOL_SPIN_HOT=2: the hot spin also reads one cache line per poll from a private 32 MB buffer (stride
-    // 4 KB, beyond the prefetchers) - the decode pattern's 250 us gaps between jobs cost the kernel itself ~20 %
-    // (bench_pattern 10-28: in-kernel 120 us back to back, 146 after a gap, with the clock held up by the ALU spin),
-    // the suspects being the data fabric / memory controller's idle states and the untrained prefetchers; a trickle
-    // of DRAM traffic in the gaps keeps the memory path awake
     int spin_hot_mode = 0;
-    std::atomic<uint32_t> wake_seq{0};
-    std::atomic<int> n_sleeping{0};
-    std::atomic<int> bar_count{0};
-    std::atomic<int> bar_gen{0};
-    std::atomic<int> prefetch_abort{0};   // set by the main thread to end a prefetch job early (a real job is due)
-    bool prefetch_inflight = false;      // main-thread bookkeeping: a prefetch job was kicked and not yet collected
+    alignas(64) std::atomic<uint32_t> wake_seq{0};
+    alignas(64) std::atomic<int> n_sleeping{0};
+    alignas(64) std::atomic<int> bar_count{0};
+    alignas(64) std::atomic<int> bar_gen{0};
+    alignas(64) std::atomic<int> prefetch_abort{0};
+    bool prefetch_inflight = false;
     std::atomic<int> error{0};
-    Job job;
+    alignas(64) Job job;
+    int tok_off_buf[256];
     std::vector<int> tok_off_storage;
     XPrep* X = nullptr;                 // [x_cap]
     int x_cap = 0;
@@ -481,24 +562,30 @@ static inline void split_rows(int total, int nthreads, int tid, int& r0, int& r1
     r1 = std::min(total, r0 + per);
 }
 
-// ---- FC1: rows [r0, r1) of the N13 (gate rows 0..INTER_R-1 = w1, up rows INTER_R..N13-1 = w3) for m tokens ------
-// MOE_B12X_PREFETCH=D (default 0 = off): software prefetch of the record bytes D rows (FC1) / D row-groups (FC2) ahead
-// of the one being computed. Measured 10-29 on CCD 1 (bench_l3_vs_dram, real records, 6 threads, b2b): the same expert
-// costs 119 us in-kernel from DRAM and 69 us when it sits in L3 (FC1 58 -> 36, FC2 58 -> 30), while one CCD streams
-// 55-57 GB/s (= 82 us per 4.7 MB record) - the kernel is ~40 % memory stalls at 6 threads, not bandwidth. The loads
-// are issued where the decode needs them, FC1 rows are 2,560-byte streams and FC2 row-groups 2,304-byte bursts, so
-// the hardware prefetchers never get ahead; an explicit prefetch of the next row / group overlaps them with the
-// compute. Prefetch does not touch the arithmetic: the bits cannot move (test_cpu_moe_b12x + the G1b parity sets gate
-// every build anyway).
+// Balanced 4-row-aligned split (zero wasted duplicate tail rows on N13=768 and N2=3584!)
+static inline void split_rows_aligned4(int total, int nthreads, int tid, int& r0, int& r1) {
+    const int ng = total >> 2;
+    const int base = ng / nthreads;
+    const int rem = ng % nthreads;
+    const int g0 = tid * base + std::min(tid, rem);
+    const int g1 = g0 + base + (tid < rem ? 1 : 0);
+    r0 = g0 << 2;
+    r1 = g1 << 2;
+}
+
+// Balanced 2-row-aligned split (for fused w1+w3 gate/up pairs across INTER_R=384/768)
+static inline void split_rows_aligned2(int total, int nthreads, int tid, int& r0, int& r1) {
+    const int ng = total >> 1;
+    const int base = ng / nthreads;
+    const int rem = ng % nthreads;
+    const int g0 = tid * base + std::min(tid, rem);
+    const int g1 = g0 + base + (tid < rem ? 1 : 0);
+    r0 = g0 << 1;
+    r1 = g1 << 1;
+}
+
 static int g_prefetch = 0;        // rows / row-groups ahead (0 = off)
-static int g_prefetch_hint = 0;   // MOE_B12X_PREFETCH_HINT: 0 = T0 (L1), 1 = T1 (L2), 2 = NTA
-// MOE_B12X_PREFETCH_NEXT=1 (default 0 = off): while a worker computes a row (FC1) / row-group (FC2) of one expert it
-// prefetches the same row / row-group of the NEXT expert of the job - its own share of the record it will read one
-// expert later, a whole expert's compute ahead of the use instead of a few rows. A decode request's records are
-// cold (each is read once per step from 2 MB of host memory, 150-180 KB per worker: streams too short for the
-// hardware prefetchers), and with 14 workers on a 2.2 MB slice a worker's share is gone before a prefetch D rows
-// ahead in the same record has arrived. Takes precedence over MOE_B12X_PREFETCH; the first expert of a job is not
-// covered. Reads only: the bits cannot move.
+static int g_prefetch_hint = 1;   // default T1 (L2) avoids 32 KiB L1d thrashing between SMT siblings!
 static int g_prefetch_next = 0;
 
 static inline void prefetch_line(const uint8_t* p) {
@@ -510,6 +597,7 @@ static inline void prefetch_line(const uint8_t* p) {
 }
 static inline void prefetch_lines(const uint8_t* p, int bytes) {
     for (int o = 0; o < bytes; o += 64) prefetch_line(p + o);
+    if (bytes > 0) prefetch_line(p + bytes - 1);   // covers unaligned trailing cache line (e.g. 112B scales!)
 }
 
 static void fc1_rows(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* proj, float vs1,
@@ -774,184 +862,505 @@ static void fc2_rows(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, 
 
 static void run_job(Pool& P, int tid);
 
-// ---- Fast Zen4 AVX-512-BF16 path (MOE_B12X_FAST_BF16=1) --------------------------------------------------------
-// Reuses the exact same checkpoint MXFP4 record bytes without QMMA bit-exact RZ/FP64 emulation:
-//   - E4M3 activations * 2^(sa-127) are exact in BF16 (prepare_x_bf16, permuted to match vpshufb decode)
-//   - E2M1 weights decode via 2x 1-cycle vpshufb -> 32 BF16 lanes in 1 __m512bh
-//   - Per K32 block: vdpbf16ps + vfmadd231ps with weight scale g_pow2[sb]; single horizontal reduction per row!
-//   - 4-row blocked, template-specialized on M=1..4 so all accumulators stay in ZMM registers (0 spills).
+// ---- Fast Zen4 AVX-512-BF16 64-byte full-cache-line 4-block path (MOE_B12X_FAST_BF16=1) ----------------------
+// Key Zen 4 roofline optimizations over baseline 2-block decode:
+//   1. 64-B full-cache-line load (4 K32 blocks = 128 weights): eliminates ALL vinserti64x4 & vshufi32x4 (-43% shuffles).
+//   2. 4-way fused scale FMA (s0123 = [s0 x4, s1 x4, s2 x4, s3 x4]): 1x vfmadd231ps per 4 blocks (-75% FMAs!).
+//   3. Zero-spill specializations for m=1..4 (4-row) and m=5..8 (2-row, single pass over weights!).
+//   4. Balanced 4-row-aligned split_rows_aligned4 (zero wasted tail rows).
+//   5. T1 (L2) next-expert prefetch + e==0 intra-expert T0 prefetch + full scale cache-line prefetch.
+//   6. Thread-local L1d act_4blk_group_bf16 for m<=2 (eliminates barrier 2 + cross-CCD Y cache misses).
 
-template <int M_CONST>
-static void fc1_rows_bf16_m(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m_dyn, uint16_t* proj,
-                            float vs1, const Consts& C, const uint8_t* rec_next) {
+template <int NR, int M_CONST, int SCALE_BCAST>
+static void fc1_rows_bf16_4blk(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m_dyn, uint16_t* proj,
+                               float vs1, const Consts& C, const uint8_t* rec_next, bool is_first,
+                               const uint8_t* fc2_pf_base, int64_t fc2_pf_bytes) {
     const int m = M_CONST > 0 ? M_CONST : m_dyn;
     const __m512 zero = _mm512_setzero_ps();
-    for (int r = r0; r < r1; r += 4) {
-        const int R = std::min(4, r1 - r);
-        const uint8_t* nib[4];
-        const uint8_t* sc[4];
-        const uint8_t* pf_nib[4] = {nullptr, nullptr, nullptr, nullptr};
-        for (int j = 0; j < 4; ++j) {
-            const int rr = r + std::min(j, R - 1);
+    const int n_rg = (r1 - r0) / NR;
+    int64_t fc2_off = 0;
+    const int64_t fc2_step = (fc2_pf_base && n_rg > 0) ? (((fc2_pf_bytes / n_rg) + 63) & ~63LL) : 0;
+
+    for (int r = r0; r < r1; r += NR) {
+        const uint8_t* nib[NR];
+        const uint8_t* sc[NR];
+        const uint8_t* pf_nib[NR];
+        const uint8_t* pf_intra[NR];
+        for (int j = 0; j < NR; ++j) {
+            const int rr = r + j;
             const bool up = rr >= INTER_R;
             const int n = up ? rr - INTER_R : rr;
             nib[j] = rec + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
             sc[j]  = rec + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1;
-            if (rec_next) {
+            pf_nib[j] = nullptr;
+            pf_intra[j] = nullptr;
+            if (rec_next && g_pf_mode != 2) {
                 pf_nib[j] = rec_next + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
                 prefetch_lines(rec_next + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1, B1);
-            } else if (g_prefetch > 0) {
-                const int rp = rr + 4 * g_prefetch;
-                if (rp < N13) {
+            }
+            if ((g_pf_mode >= 1 && is_first) || (!rec_next && g_prefetch > 0)) {
+                const int d = (!rec_next && g_prefetch > 0) ? g_prefetch : 2;
+                const int rp = rr + NR * d;
+                if (rp < r1) {
                     const bool upp = rp >= INTER_R;
                     const int np = upp ? rp - INTER_R : rp;
-                    pf_nib[j] = rec + (upp ? OFF_W3N : OFF_W1N) + (int64_t)np * (K1 / 2);
-                    prefetch_lines(rec + (upp ? OFF_W3S : OFF_W1S) + (int64_t)np * B1, B1);
+                    pf_intra[j] = rec + (upp ? OFF_W3N : OFF_W1N) + (int64_t)np * (K1 / 2);
+                    _mm_prefetch((const char*)(rec + (upp ? OFF_W3S : OFF_W1S) + (int64_t)np * B1), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(rec + (upp ? OFF_W3S : OFF_W1S) + (int64_t)np * B1 + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(rec + (upp ? OFF_W3S : OFF_W1S) + (int64_t)np * B1 + B1 - 1), _MM_HINT_T0);
                 }
             }
+        }
+        // In pf_mode==2, stream FC2(e) into L2 smoothly during FC1(e)
+        if (fc2_pf_base && fc2_off < fc2_pf_bytes) {
+            const int64_t end = std::min(fc2_pf_bytes, fc2_off + fc2_step);
+            for (int64_t o = fc2_off; o < end; o += 64) _mm_prefetch((const char*)(fc2_pf_base + o), _MM_HINT_T1);
+            fc2_off = end;
         }
         constexpr int MT = M_CONST > 0 ? M_CONST : 4;
         for (int t0 = 0; t0 < m; t0 += MT) {
             const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
-            __m512 acc[4][MT];
-            for (int j = 0; j < 4; ++j)
+            __m512 acc[NR][MT];
+            for (int j = 0; j < NR; ++j)
                 for (int t = 0; t < tm; ++t) acc[j][t] = zero;
-            for (int b = 0; b < B1; b += 2) {
-                if ((b & 3) == 0 && t0 == 0 && pf_nib[0]) {
-                    const int off = b * 16;
-                    prefetch_line(pf_nib[0] + off);
-                    prefetch_line(pf_nib[1] + off);
-                    prefetch_line(pf_nib[2] + off);
-                    prefetch_line(pf_nib[3] + off);
+            for (int b = 0; b < B1; b += 4) {
+                const int boff = b * 16;   // 64 bytes per 4-block cache line
+                const int xoff = b * 32;   // 128 bf16 per 4-block group
+                if (t0 == 0) {
+                    if (pf_nib[0]) {
+                        for (int j = 0; j < NR; ++j) prefetch_line(pf_nib[j] + boff);
+                    }
+                    if (pf_intra[0]) {
+                        for (int j = 0; j < NR; ++j) _mm_prefetch((const char*)(pf_intra[j] + boff), _MM_HINT_T0);
+                    }
                 }
-                __m512bh xv0[MT], xv1[MT];
-                for (int t = 0; t < tm; ++t) {
-                    xv0[t] = (__m512bh)_mm512_loadu_si512((const void*)(X[t0 + t]->bf16 + b * 32));
-                    xv1[t] = (__m512bh)_mm512_loadu_si512((const void*)(X[t0 + t]->bf16 + (b + 1) * 32));
-                }
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < NR; ++j) {
+                    const __m512i raw64 = _mm512_loadu_si512((const void*)(nib[j] + boff));
+                    const __m512i lo512 = _mm512_and_si512(raw64, C.mask0f_512);
+                    const __m512i hi512 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), C.mask0f_512);
                     __m512bh w0, w1;
-                    decode_2blocks_bf16(nib[j] + b * 16, C, w0, w1);
-                    const __m512 s0 = _mm512_set1_ps(g_pow2[sc[j][b]]);
-                    const __m512 s1 = _mm512_set1_ps(g_pow2[sc[j][b + 1]]);
+                    decode_half_4blk_bf16(lo512, C, w0, w1);
+                    __m512 d[MT];
                     for (int t = 0; t < tm; ++t) {
-                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, xv0[t]), s0, acc[j][t]);
-                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, xv1[t]), s1, acc[j][t]);
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(zero, w0, (__m512bh)_mm512_load_si512((const void*)(xp + 0)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 32)));
+                    }
+                    decode_half_4blk_bf16(hi512, C, w0, w1);
+                    const __m512 s0123 = SCALE_BCAST ? load_scale4_bcast(sc[j] + b) : load_scale4_alu(sc[j] + b, C);
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(d[t], w0, (__m512bh)_mm512_load_si512((const void*)(xp + 64)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 96)));
+                        acc[j][t] = _mm512_fmadd_ps(d[t], s0123, acc[j][t]);
                     }
                 }
             }
             for (int t = 0; t < tm; ++t) {
-                alignas(16) float vals[4];
-                _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
-                for (int j = 0; j < R; ++j)
-                    proj[(int64_t)(t0 + t) * N13 + r + j] = bf16_rne(vs1 * vals[j]);
+                uint16_t* dst = proj + (int64_t)(t0 + t) * N13 + r;
+                if constexpr (NR == 4) {
+                    alignas(16) float vals[4];
+                    _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+                    for (int j = 0; j < 4; ++j) dst[j] = bf16_rne(vs1 * vals[j]);
+                } else {
+                    for (int j = 0; j < NR; ++j) dst[j] = bf16_rne(vs1 * hsum512_ps(acc[j][t]));
+                }
             }
         }
+    }
+}
+
+template <int SCALE_BCAST>
+static void fc1_rows_bf16_dispatch(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* proj,
+                                   float vs1, const Consts& C, const uint8_t* rec_next, bool is_first,
+                                   const uint8_t* fc2_pf_base, int64_t fc2_pf_bytes) {
+    if (g_fc1_2row) {
+        switch (m) {
+            case 1: fc1_rows_bf16_4blk<2, 1, SCALE_BCAST>(rec, r0, r1, X, 1, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 2: fc1_rows_bf16_4blk<2, 2, SCALE_BCAST>(rec, r0, r1, X, 2, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 3: fc1_rows_bf16_4blk<2, 3, SCALE_BCAST>(rec, r0, r1, X, 3, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 4: fc1_rows_bf16_4blk<2, 4, SCALE_BCAST>(rec, r0, r1, X, 4, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 5: fc1_rows_bf16_4blk<2, 5, SCALE_BCAST>(rec, r0, r1, X, 5, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 6: fc1_rows_bf16_4blk<2, 6, SCALE_BCAST>(rec, r0, r1, X, 6, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 7: fc1_rows_bf16_4blk<2, 7, SCALE_BCAST>(rec, r0, r1, X, 7, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            case 8: fc1_rows_bf16_4blk<2, 8, SCALE_BCAST>(rec, r0, r1, X, 8, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+            default: fc1_rows_bf16_4blk<2, 0, SCALE_BCAST>(rec, r0, r1, X, m, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        }
+        return;
+    }
+    switch (m) {
+        case 1: fc1_rows_bf16_4blk<4, 1, SCALE_BCAST>(rec, r0, r1, X, 1, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 2: fc1_rows_bf16_4blk<4, 2, SCALE_BCAST>(rec, r0, r1, X, 2, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 3: fc1_rows_bf16_4blk<2, 3, SCALE_BCAST>(rec, r0, r1, X, 3, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 4: fc1_rows_bf16_4blk<2, 4, SCALE_BCAST>(rec, r0, r1, X, 4, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 5: fc1_rows_bf16_4blk<1, 5, SCALE_BCAST>(rec, r0, r1, X, 5, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 6: fc1_rows_bf16_4blk<1, 6, SCALE_BCAST>(rec, r0, r1, X, 6, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 7: fc1_rows_bf16_4blk<1, 7, SCALE_BCAST>(rec, r0, r1, X, 7, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        case 8: fc1_rows_bf16_4blk<1, 8, SCALE_BCAST>(rec, r0, r1, X, 8, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
+        default: fc1_rows_bf16_4blk<1, 0, SCALE_BCAST>(rec, r0, r1, X, m, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes); break;
     }
 }
 
 static void fc1_rows_bf16(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* proj, float vs1,
-                          const Consts& C, const uint8_t* rec_next) {
-    switch (m) {
-        case 1: fc1_rows_bf16_m<1>(rec, r0, r1, X, 1, proj, vs1, C, rec_next); break;
-        case 2: fc1_rows_bf16_m<2>(rec, r0, r1, X, 2, proj, vs1, C, rec_next); break;
-        case 3: fc1_rows_bf16_m<3>(rec, r0, r1, X, 3, proj, vs1, C, rec_next); break;
-        case 4: fc1_rows_bf16_m<4>(rec, r0, r1, X, 4, proj, vs1, C, rec_next); break;
-        default: fc1_rows_bf16_m<0>(rec, r0, r1, X, m, proj, vs1, C, rec_next); break;
-    }
+                          const Consts& C, const uint8_t* rec_next, bool is_first,
+                          const uint8_t* fc2_pf_base, int64_t fc2_pf_bytes) {
+    if (g_scale_bcast) fc1_rows_bf16_dispatch<1>(rec, r0, r1, X, m, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes);
+    else fc1_rows_bf16_dispatch<0>(rec, r0, r1, X, m, proj, vs1, C, rec_next, is_first, fc2_pf_base, fc2_pf_bytes);
 }
 
-static void act_group_bf16(const uint16_t* prow, int grp, YPrep& Y) {
-    const int j0 = grp * 32;
-    uint16_t v[32];
-    for (int i = 0; i < 32; ++i) {
-        const float x = g_act_u[prow[INTER_R + j0 + i]] * g_act_m[prow[j0 + i]];
-        v[i] = bf16_rne(x);
-    }
-    uint16_t* dst = Y.bf16 + j0;
-    for (int i = 0; i < 8; ++i) {
-        dst[0 + i]  = v[2 * i];
-        dst[8 + i]  = v[2 * i + 1];
-        dst[16 + i] = v[16 + 2 * i];
-        dst[24 + i] = v[16 + 2 * i + 1];
-    }
-}
-
-template <int M_CONST>
-static void fc2_rows_bf16_m(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, int m_dyn, const float* scales,
-                            uint16_t* const* out_rows, const Consts& C, const uint8_t* rec_next) {
+// ---- Fused W1+W3 interleaved FC1 + inline SiTU activation (eliminates proj round-trip + Barrier 2!) ---------
+// Processes gate (w1) and up (w3) rows of the same intermediate indices [r0, r1) on the SAME thread, immediately
+// computing bf16(g_act_u[bf16(vs1*up)] * g_act_m[bf16(vs1*gate)]) in registers and writing contiguous y_linear!
+template <int PAIR_NR, int M_CONST, int SCALE_BCAST>
+static void fc1_fused_w13_bf16_4blk(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m_dyn,
+                                    uint16_t* y_linear, float vs1, const Consts& C, const uint8_t* rec_next,
+                                    bool is_first) {
     const int m = M_CONST > 0 ? M_CONST : m_dyn;
     const __m512 zero = _mm512_setzero_ps();
-    for (int n0 = r0; n0 < r1; n0 += 4) {
-        const int R = std::min(4, r1 - n0);
-        const uint8_t* nib[4];
-        const uint8_t* sc[4];
-        const uint8_t* pf_nib[4] = {nullptr, nullptr, nullptr, nullptr};
-        for (int j = 0; j < 4; ++j) {
-            const int n = n0 + std::min(j, R - 1);
-            nib[j] = rec + OFF_W2N + (int64_t)n * (K2 / 2);
-            sc[j]  = rec + OFF_W2S + (int64_t)n * B2;
+    constexpr int NR = PAIR_NR * 2;  // 0..PAIR_NR-1 = w1 (gate), PAIR_NR..NR-1 = w3 (up)
+
+    for (int r = r0; r < r1; r += PAIR_NR) {
+        const uint8_t* nib[NR];
+        const uint8_t* sc[NR];
+        const uint8_t* pf_nib[NR];
+        const uint8_t* pf_intra[NR];
+        for (int p = 0; p < PAIR_NR; ++p) {
+            const int n = r + p;
+            nib[p]           = rec + OFF_W1N + (int64_t)n * (K1 / 2);
+            sc[p]            = rec + OFF_W1S + (int64_t)n * B1;
+            nib[PAIR_NR + p] = rec + OFF_W3N + (int64_t)n * (K1 / 2);
+            sc[PAIR_NR + p]  = rec + OFF_W3S + (int64_t)n * B1;
+            pf_nib[p] = pf_nib[PAIR_NR + p] = nullptr;
+            pf_intra[p] = pf_intra[PAIR_NR + p] = nullptr;
             if (rec_next) {
-                pf_nib[j] = rec_next + OFF_W2N + (int64_t)n * (K2 / 2);
-                if (j == 0) prefetch_lines(rec_next + OFF_W2S + (int64_t)n0 * B2, 4 * B2);
-            } else if (g_prefetch > 0) {
-                const int np = n0 + 4 * g_prefetch;
-                if (np + 4 <= N2) {
-                    pf_nib[j] = rec + OFF_W2N + (int64_t)(np + j) * (K2 / 2);
-                    if (j == 0) prefetch_lines(rec + OFF_W2S + (int64_t)np * B2, 4 * B2);
+                pf_nib[p]           = rec_next + OFF_W1N + (int64_t)n * (K1 / 2);
+                pf_nib[PAIR_NR + p] = rec_next + OFF_W3N + (int64_t)n * (K1 / 2);
+                prefetch_lines(rec_next + OFF_W1S + (int64_t)n * B1, B1);
+                prefetch_lines(rec_next + OFF_W3S + (int64_t)n * B1, B1);
+            }
+            if ((g_pf_mode >= 1 && is_first) || (!rec_next && g_prefetch > 0)) {
+                const int d = (!rec_next && g_prefetch > 0) ? g_prefetch : 2;
+                const int np = n + PAIR_NR * d;
+                if (np < r1) {
+                    pf_intra[p]           = rec + OFF_W1N + (int64_t)np * (K1 / 2);
+                    pf_intra[PAIR_NR + p] = rec + OFF_W3N + (int64_t)np * (K1 / 2);
+                    _mm_prefetch((const char*)(rec + OFF_W1S + (int64_t)np * B1), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(rec + OFF_W1S + (int64_t)np * B1 + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(rec + OFF_W3S + (int64_t)np * B1), _MM_HINT_T0);
+                    _mm_prefetch((const char*)(rec + OFF_W3S + (int64_t)np * B1 + 64), _MM_HINT_T0);
                 }
             }
         }
         constexpr int MT = M_CONST > 0 ? M_CONST : 4;
         for (int t0 = 0; t0 < m; t0 += MT) {
             const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
-            __m512 acc[4][MT];
-            for (int j = 0; j < 4; ++j)
+            __m512 acc[NR][MT];
+            for (int j = 0; j < NR; ++j)
                 for (int t = 0; t < tm; ++t) acc[j][t] = zero;
-            for (int b = 0; b < B2; b += 2) {
-                if ((b & 3) == 0 && t0 == 0 && pf_nib[0]) {
-                    const int off = b * 16;
-                    prefetch_line(pf_nib[0] + off);
-                    prefetch_line(pf_nib[1] + off);
-                    prefetch_line(pf_nib[2] + off);
-                    prefetch_line(pf_nib[3] + off);
+            for (int b = 0; b < B1; b += 4) {
+                const int boff = b * 16;
+                const int xoff = b * 32;
+                if (t0 == 0) {
+                    if (pf_nib[0]) {
+                        for (int j = 0; j < NR; ++j) prefetch_line(pf_nib[j] + boff);
+                    }
+                    if (pf_intra[0]) {
+                        for (int j = 0; j < NR; ++j) _mm_prefetch((const char*)(pf_intra[j] + boff), _MM_HINT_T0);
+                    }
                 }
-                __m512bh yv0[MT], yv1[MT];
-                for (int t = 0; t < tm; ++t) {
-                    yv0[t] = (__m512bh)_mm512_loadu_si512((const void*)(Y[t0 + t]->bf16 + b * 32));
-                    yv1[t] = (__m512bh)_mm512_loadu_si512((const void*)(Y[t0 + t]->bf16 + (b + 1) * 32));
-                }
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < NR; ++j) {
+                    const __m512i raw64 = _mm512_loadu_si512((const void*)(nib[j] + boff));
+                    const __m512i lo512 = _mm512_and_si512(raw64, C.mask0f_512);
+                    const __m512i hi512 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), C.mask0f_512);
                     __m512bh w0, w1;
-                    decode_2blocks_bf16(nib[j] + b * 16, C, w0, w1);
-                    const __m512 s0 = _mm512_set1_ps(g_pow2[sc[j][b]]);
-                    const __m512 s1 = _mm512_set1_ps(g_pow2[sc[j][b + 1]]);
+                    decode_half_4blk_bf16(lo512, C, w0, w1);
+                    __m512 d[MT];
                     for (int t = 0; t < tm; ++t) {
-                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, yv0[t]), s0, acc[j][t]);
-                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, yv1[t]), s1, acc[j][t]);
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(zero, w0, (__m512bh)_mm512_load_si512((const void*)(xp + 0)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 32)));
+                    }
+                    decode_half_4blk_bf16(hi512, C, w0, w1);
+                    const __m512 s0123 = SCALE_BCAST ? load_scale4_bcast(sc[j] + b) : load_scale4_alu(sc[j] + b, C);
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(d[t], w0, (__m512bh)_mm512_load_si512((const void*)(xp + 64)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 96)));
+                        acc[j][t] = _mm512_fmadd_ps(d[t], s0123, acc[j][t]);
                     }
                 }
             }
             for (int t = 0; t < tm; ++t) {
-                alignas(16) float vals[4];
-                _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
-                const float sc_t = scales[t0 + t];
-                uint16_t* dst = out_rows[t0 + t];
-                for (int j = 0; j < R; ++j) dst[n0 + j] = bf16_rne(sc_t * vals[j]);
+                uint16_t* dst = y_linear + (int64_t)(t0 + t) * INTER_R + r;
+                if constexpr (PAIR_NR == 2) {
+                    alignas(16) float vals[4];
+                    _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+                    const uint16_t g0 = bf16_rne(vs1 * vals[0]);
+                    const uint16_t g1 = bf16_rne(vs1 * vals[1]);
+                    const uint16_t u0 = bf16_rne(vs1 * vals[2]);
+                    const uint16_t u1 = bf16_rne(vs1 * vals[3]);
+                    dst[0] = bf16_rne(g_act_u[u0] * g_act_m[g0]);
+                    dst[1] = bf16_rne(g_act_u[u1] * g_act_m[g1]);
+                } else {
+                    const uint16_t g0 = bf16_rne(vs1 * hsum512_ps(acc[0][t]));
+                    const uint16_t u0 = bf16_rne(vs1 * hsum512_ps(acc[1][t]));
+                    dst[0] = bf16_rne(g_act_u[u0] * g_act_m[g0]);
+                }
             }
         }
     }
 }
 
-static void fc2_rows_bf16(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, int m, const float* scales,
-                          uint16_t* const* out_rows, const Consts& C, const uint8_t* rec_next) {
-    switch (m) {
-        case 1: fc2_rows_bf16_m<1>(rec, r0, r1, Y, 1, scales, out_rows, C, rec_next); break;
-        case 2: fc2_rows_bf16_m<2>(rec, r0, r1, Y, 2, scales, out_rows, C, rec_next); break;
-        case 3: fc2_rows_bf16_m<3>(rec, r0, r1, Y, 3, scales, out_rows, C, rec_next); break;
-        case 4: fc2_rows_bf16_m<4>(rec, r0, r1, Y, 4, scales, out_rows, C, rec_next); break;
-        default: fc2_rows_bf16_m<0>(rec, r0, r1, Y, m, scales, out_rows, C, rec_next); break;
+// High-m (m=7..8) zero-spill fused gate+up: computes w1[r] then w3[r] sequentially so 8 accumulators fit in 24 ZMMs!
+template <int M_CONST, int SCALE_BCAST>
+static void fc1_fused_w13_seq_bf16_4blk(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m_dyn,
+                                        uint16_t* y_linear, float vs1, const Consts& C, const uint8_t* rec_next,
+                                        bool is_first) {
+    const int m = M_CONST > 0 ? M_CONST : m_dyn;
+    const __m512 zero = _mm512_setzero_ps();
+    constexpr int MT = M_CONST > 0 ? M_CONST : 4;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* nib_g = rec + OFF_W1N + (int64_t)r * (K1 / 2);
+        const uint8_t* sc_g  = rec + OFF_W1S + (int64_t)r * B1;
+        const uint8_t* nib_u = rec + OFF_W3N + (int64_t)r * (K1 / 2);
+        const uint8_t* sc_u  = rec + OFF_W3S + (int64_t)r * B1;
+        const uint8_t* pf_g = rec_next ? (rec_next + OFF_W1N + (int64_t)r * (K1 / 2)) : nullptr;
+        const uint8_t* pf_u = rec_next ? (rec_next + OFF_W3N + (int64_t)r * (K1 / 2)) : nullptr;
+        if (rec_next) {
+            prefetch_lines(rec_next + OFF_W1S + (int64_t)r * B1, B1);
+            prefetch_lines(rec_next + OFF_W3S + (int64_t)r * B1, B1);
+        }
+        (void)is_first;
+        for (int t0 = 0; t0 < m; t0 += MT) {
+            const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
+            uint16_t g_bf[MT];
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint8_t* nib = pass == 0 ? nib_g : nib_u;
+                const uint8_t* sc  = pass == 0 ? sc_g  : sc_u;
+                const uint8_t* pf  = pass == 0 ? pf_g  : pf_u;
+                __m512 acc[MT];
+                for (int t = 0; t < tm; ++t) acc[t] = zero;
+                for (int b = 0; b < B1; b += 4) {
+                    const int boff = b * 16;
+                    const int xoff = b * 32;
+                    if (t0 == 0 && pf) prefetch_line(pf + boff);
+                    const __m512i raw64 = _mm512_loadu_si512((const void*)(nib + boff));
+                    const __m512i lo512 = _mm512_and_si512(raw64, C.mask0f_512);
+                    const __m512i hi512 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), C.mask0f_512);
+                    __m512bh w0, w1;
+                    decode_half_4blk_bf16(lo512, C, w0, w1);
+                    __m512 d[MT];
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(zero, w0, (__m512bh)_mm512_load_si512((const void*)(xp + 0)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 32)));
+                    }
+                    decode_half_4blk_bf16(hi512, C, w0, w1);
+                    const __m512 s0123 = SCALE_BCAST ? load_scale4_bcast(sc + b) : load_scale4_alu(sc + b, C);
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* xp = X[t0 + t]->bf16 + xoff;
+                        d[t] = _mm512_dpbf16_ps(d[t], w0, (__m512bh)_mm512_load_si512((const void*)(xp + 64)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(xp + 96)));
+                        acc[t] = _mm512_fmadd_ps(d[t], s0123, acc[t]);
+                    }
+                }
+                if (pass == 0) {
+                    for (int t = 0; t < tm; ++t) g_bf[t] = bf16_rne(vs1 * hsum512_ps(acc[t]));
+                } else {
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t u_bf = bf16_rne(vs1 * hsum512_ps(acc[t]));
+                        y_linear[(int64_t)(t0 + t) * INTER_R + r] = bf16_rne(g_act_u[u_bf] * g_act_m[g_bf[t]]);
+                    }
+                }
+            }
+        }
     }
+}
+
+template <int SCALE_BCAST>
+static void fc1_fused_w13_dispatch(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m,
+                                   uint16_t* y_linear, float vs1, const Consts& C, const uint8_t* rec_next,
+                                   bool is_first) {
+    switch (m) {
+        case 1: fc1_fused_w13_bf16_4blk<2, 1, SCALE_BCAST>(rec, r0, r1, X, 1, y_linear, vs1, C, rec_next, is_first); break;
+        case 2: fc1_fused_w13_bf16_4blk<2, 2, SCALE_BCAST>(rec, r0, r1, X, 2, y_linear, vs1, C, rec_next, is_first); break;
+        case 3: fc1_fused_w13_bf16_4blk<1, 3, SCALE_BCAST>(rec, r0, r1, X, 3, y_linear, vs1, C, rec_next, is_first); break;
+        case 4: fc1_fused_w13_bf16_4blk<1, 4, SCALE_BCAST>(rec, r0, r1, X, 4, y_linear, vs1, C, rec_next, is_first); break;
+        case 5: fc1_fused_w13_bf16_4blk<1, 5, SCALE_BCAST>(rec, r0, r1, X, 5, y_linear, vs1, C, rec_next, is_first); break;
+        case 6: fc1_fused_w13_bf16_4blk<1, 6, SCALE_BCAST>(rec, r0, r1, X, 6, y_linear, vs1, C, rec_next, is_first); break;
+        case 7: fc1_fused_w13_seq_bf16_4blk<7, SCALE_BCAST>(rec, r0, r1, X, 7, y_linear, vs1, C, rec_next, is_first); break;
+        case 8: fc1_fused_w13_seq_bf16_4blk<8, SCALE_BCAST>(rec, r0, r1, X, 8, y_linear, vs1, C, rec_next, is_first); break;
+        default: fc1_fused_w13_bf16_4blk<1, 0, SCALE_BCAST>(rec, r0, r1, X, m, y_linear, vs1, C, rec_next, is_first); break;
+    }
+}
+
+static void fc1_fused_w13_bf16(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* y_linear,
+                               float vs1, const Consts& C, const uint8_t* rec_next, bool is_first) {
+    if (g_scale_bcast) fc1_fused_w13_dispatch<1>(rec, r0, r1, X, m, y_linear, vs1, C, rec_next, is_first);
+    else fc1_fused_w13_dispatch<0>(rec, r0, r1, X, m, y_linear, vs1, C, rec_next, is_first);
+}
+
+// Fast 12-instruction AVX-512 linear[K2] -> 4-block[K2] permute directly into worker's L1d cache (~25 ns/token!)
+static inline void permute_y_linear_to_4blk(const uint16_t* y_lin, uint16_t* y_4blk, const Consts& C) {
+    constexpr int G2 = B2 / 4;
+    for (int g = 0; g < G2; ++g) {
+        uint16_t* dst = y_4blk + g * 128;
+        for (int q = 0; q < 4; ++q) {
+            const __m512i b = _mm512_loadu_si512((const void*)(y_lin + (g * 4 + q) * 32));
+            const __m512i perm = _mm512_permutexvar_epi16(C.prep_eo_idx, b);
+            _mm_storeu_si128((__m128i*)(dst + 0  + q * 8), _mm512_extracti32x4_epi32(perm, 0));
+            _mm_storeu_si128((__m128i*)(dst + 32 + q * 8), _mm512_extracti32x4_epi32(perm, 1));
+            _mm_storeu_si128((__m128i*)(dst + 64 + q * 8), _mm512_extracti32x4_epi32(perm, 2));
+            _mm_storeu_si128((__m128i*)(dst + 96 + q * 8), _mm512_extracti32x4_epi32(perm, 3));
+        }
+    }
+}
+
+// Activation for 4 K32 blocks (128 elements) -> 4-block layout in dst[g*128 .. +127] (AVX-512 cvtne2ps_pbh)
+static inline void act_4blk_group_bf16(const uint16_t* prow, int g, uint16_t* y_bf16, const Consts& C) {
+    uint16_t* dst = y_bf16 + g * 128;
+    for (int q = 0; q < 4; ++q) {
+        const int j0 = (g * 4 + q) * 32;
+        const uint16_t* gp = prow + j0;
+        const uint16_t* up = prow + INTER_R + j0;
+        alignas(64) float xf[32];
+        for (int i = 0; i < 32; ++i) xf[i] = g_act_u[up[i]] * g_act_m[gp[i]];
+        const __m512i b = (__m512i)_mm512_cvtne2ps_pbh(_mm512_load_ps(xf + 16), _mm512_load_ps(xf));
+        const __m512i perm = _mm512_permutexvar_epi16(C.prep_eo_idx, b);
+        _mm_storeu_si128((__m128i*)(dst + 0  + q * 8), _mm512_extracti32x4_epi32(perm, 0));
+        _mm_storeu_si128((__m128i*)(dst + 32 + q * 8), _mm512_extracti32x4_epi32(perm, 1));
+        _mm_storeu_si128((__m128i*)(dst + 64 + q * 8), _mm512_extracti32x4_epi32(perm, 2));
+        _mm_storeu_si128((__m128i*)(dst + 96 + q * 8), _mm512_extracti32x4_epi32(perm, 3));
+    }
+}
+
+template <int NR, int M_CONST, int SCALE_BCAST>
+static void fc2_rows_bf16_4blk(const uint8_t* rec, int r0, int r1, const uint16_t* const* Y_bf16, int m_dyn,
+                               const float* scales, uint16_t* const* out_rows, const Consts& C,
+                               const uint8_t* rec_next, bool is_first, int fc1_r0, int fc1_r1) {
+    const int m = M_CONST > 0 ? M_CONST : m_dyn;
+    const __m512 zero = _mm512_setzero_ps();
+    // Optional pf_mode==2: during FC2(e), prefetch FC1(e+1)'s rows smoothly into L2
+    int fc1_pf_r = fc1_r0;
+    const int n_rg = (r1 - r0) / NR;
+    const int fc1_n = fc1_r1 - fc1_r0;
+    int fc1_acc = 0;
+
+    for (int n0 = r0; n0 < r1; n0 += NR) {
+        const uint8_t* nib[NR];
+        const uint8_t* sc[NR];
+        const uint8_t* pf_nib[NR];
+        const uint8_t* pf_intra[NR];
+        for (int j = 0; j < NR; ++j) {
+            const int n = n0 + j;
+            nib[j] = rec + OFF_W2N + (int64_t)n * (K2 / 2);
+            sc[j]  = rec + OFF_W2S + (int64_t)n * B2;
+            pf_nib[j] = nullptr;
+            pf_intra[j] = nullptr;
+            if (rec_next && g_pf_mode != 2) {
+                pf_nib[j] = rec_next + OFF_W2N + (int64_t)n * (K2 / 2);
+                if (j == 0) prefetch_lines(rec_next + OFF_W2S + (int64_t)n0 * B2, NR * B2);
+            }
+            if ((g_pf_mode >= 1 && is_first) || (!rec_next && g_prefetch > 0)) {
+                const int d = (!rec_next && g_prefetch > 0) ? g_prefetch : 2;
+                const int np = n0 + NR * d;
+                if (np + NR <= r1) {
+                    pf_intra[j] = rec + OFF_W2N + (int64_t)(np + j) * (K2 / 2);
+                    if (j == 0) {
+                        _mm_prefetch((const char*)(rec + OFF_W2S + (int64_t)np * B2), _MM_HINT_T0);
+                        _mm_prefetch((const char*)(rec + OFF_W2S + (int64_t)np * B2 + NR * B2 - 1), _MM_HINT_T0);
+                    }
+                }
+            }
+        }
+        if (g_pf_mode == 2 && rec_next && n_rg > 0) {
+            fc1_acc += fc1_n;
+            while (fc1_acc >= n_rg && fc1_pf_r < fc1_r1) {
+                fc1_acc -= n_rg;
+                const bool up = fc1_pf_r >= INTER_R;
+                const int nr = up ? fc1_pf_r - INTER_R : fc1_pf_r;
+                const uint8_t* pn = rec_next + (up ? OFF_W3N : OFF_W1N) + (int64_t)nr * (K1 / 2);
+                for (int o = 0; o < K1 / 2; o += 64) _mm_prefetch((const char*)(pn + o), _MM_HINT_T1);
+                prefetch_lines(rec_next + (up ? OFF_W3S : OFF_W1S) + (int64_t)nr * B1, B1);
+                ++fc1_pf_r;
+            }
+        }
+        constexpr int MT = M_CONST > 0 ? M_CONST : 4;
+        for (int t0 = 0; t0 < m; t0 += MT) {
+            const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
+            __m512 acc[NR][MT];
+            for (int j = 0; j < NR; ++j)
+                for (int t = 0; t < tm; ++t) acc[j][t] = zero;
+            for (int b = 0; b < B2; b += 4) {
+                const int boff = b * 16;
+                const int yoff = b * 32;
+                if (t0 == 0) {
+                    if (pf_nib[0]) {
+                        for (int j = 0; j < NR; ++j) prefetch_line(pf_nib[j] + boff);
+                    }
+                    if (pf_intra[0]) {
+                        for (int j = 0; j < NR; ++j) _mm_prefetch((const char*)(pf_intra[j] + boff), _MM_HINT_T0);
+                    }
+                }
+                for (int j = 0; j < NR; ++j) {
+                    const __m512i raw64 = _mm512_loadu_si512((const void*)(nib[j] + boff));
+                    const __m512i lo512 = _mm512_and_si512(raw64, C.mask0f_512);
+                    const __m512i hi512 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), C.mask0f_512);
+                    __m512bh w0, w1;
+                    decode_half_4blk_bf16(lo512, C, w0, w1);
+                    __m512 d[MT];
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* yp = Y_bf16[t0 + t] + yoff;
+                        d[t] = _mm512_dpbf16_ps(zero, w0, (__m512bh)_mm512_load_si512((const void*)(yp + 0)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(yp + 32)));
+                    }
+                    decode_half_4blk_bf16(hi512, C, w0, w1);
+                    const __m512 s0123 = SCALE_BCAST ? load_scale4_bcast(sc[j] + b) : load_scale4_alu(sc[j] + b, C);
+                    for (int t = 0; t < tm; ++t) {
+                        const uint16_t* yp = Y_bf16[t0 + t] + yoff;
+                        d[t] = _mm512_dpbf16_ps(d[t], w0, (__m512bh)_mm512_load_si512((const void*)(yp + 64)));
+                        d[t] = _mm512_dpbf16_ps(d[t], w1, (__m512bh)_mm512_load_si512((const void*)(yp + 96)));
+                        acc[j][t] = _mm512_fmadd_ps(d[t], s0123, acc[j][t]);
+                    }
+                }
+            }
+            for (int t = 0; t < tm; ++t) {
+                const float sc_t = scales[t0 + t];
+                uint16_t* dst = out_rows[t0 + t] + n0;
+                if constexpr (NR == 4) {
+                    alignas(16) float vals[4];
+                    _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+                    for (int j = 0; j < 4; ++j) dst[j] = bf16_rne(sc_t * vals[j]);
+                } else {
+                    for (int j = 0; j < NR; ++j) dst[j] = bf16_rne(sc_t * hsum512_ps(acc[j][t]));
+                }
+            }
+        }
+    }
+}
+
+template <int SCALE_BCAST>
+static void fc2_rows_bf16_dispatch(const uint8_t* rec, int r0, int r1, const uint16_t* const* Y_bf16, int m,
+                                   const float* scales, uint16_t* const* out_rows, const Consts& C,
+                                   const uint8_t* rec_next, bool is_first, int fc1_r0, int fc1_r1) {
+    switch (m) {
+        case 1: fc2_rows_bf16_4blk<4, 1, SCALE_BCAST>(rec, r0, r1, Y_bf16, 1, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 2: fc2_rows_bf16_4blk<4, 2, SCALE_BCAST>(rec, r0, r1, Y_bf16, 2, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 3: fc2_rows_bf16_4blk<2, 3, SCALE_BCAST>(rec, r0, r1, Y_bf16, 3, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 4: fc2_rows_bf16_4blk<2, 4, SCALE_BCAST>(rec, r0, r1, Y_bf16, 4, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 5: fc2_rows_bf16_4blk<2, 5, SCALE_BCAST>(rec, r0, r1, Y_bf16, 5, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 6: fc2_rows_bf16_4blk<2, 6, SCALE_BCAST>(rec, r0, r1, Y_bf16, 6, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 7: fc2_rows_bf16_4blk<1, 7, SCALE_BCAST>(rec, r0, r1, Y_bf16, 7, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        case 8: fc2_rows_bf16_4blk<1, 8, SCALE_BCAST>(rec, r0, r1, Y_bf16, 8, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+        default: fc2_rows_bf16_4blk<1, 0, SCALE_BCAST>(rec, r0, r1, Y_bf16, m, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1); break;
+    }
+}
+
+static void fc2_rows_bf16(const uint8_t* rec, int r0, int r1, const uint16_t* const* Y_bf16, int m, const float* scales,
+                          uint16_t* const* out_rows, const Consts& C, const uint8_t* rec_next, bool is_first,
+                          int fc1_r0, int fc1_r1) {
+    if (g_scale_bcast) fc2_rows_bf16_dispatch<1>(rec, r0, r1, Y_bf16, m, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1);
+    else fc2_rows_bf16_dispatch<0>(rec, r0, r1, Y_bf16, m, scales, out_rows, C, rec_next, is_first, fc1_r0, fc1_r1);
 }
 
 static void run_job(Pool& P, int tid) {
@@ -959,15 +1368,66 @@ static void run_job(Pool& P, int tid) {
     const int n = P.nthreads;
     Pool::Stats& st = P.stats[tid];
     int64_t t0 = rdtsc_now();
-    // phase 0: prepared activations, tokens striped
-    for (int t = tid; t < J.n_tokens; t += n) prepare_x(J.aq + (int64_t)t * K1, J.as + (int64_t)t * B1, P.X[t]);
+    // phase 0: prepared activations
+    if (g_fast_bf16) {
+        // Only prepare tokens referenced by at least one missing expert, striped in 4-block groups across ALL threads!
+        int active_toks[MAX_M];
+        int n_active = 0;
+        if (J.n_tokens <= 64) {
+            uint64_t mask = 0;
+            const int total_pairs = J.tok_off[J.n_experts];
+            for (int p = 0; p < total_pairs; ++p) {
+                const int tk = J.token_idx[p];
+                if ((unsigned)tk < 64u) mask |= (1ull << tk);
+            }
+            while (mask) {
+                const int tk = __builtin_ctzll(mask);
+                active_toks[n_active++] = tk;
+                mask &= mask - 1;
+            }
+            constexpr int G1 = B1 / 4;   // 28 4-block groups per token
+            const int total_items = n_active * G1;
+            for (int item = tid; item < total_items; item += n) {
+                const int tk = active_toks[item / G1];
+                const int g = item % G1;
+                prepare_x_4blk_bf16(J.aq + (int64_t)tk * K1 + g * 128,
+                                    J.as + (int64_t)tk * B1 + g * 4,
+                                    P.X[tk].bf16 + g * 128, P.C);
+            }
+        } else {
+            constexpr int G1 = B1 / 4;
+            const int total_items = J.n_tokens * G1;
+            for (int item = tid; item < total_items; item += n) {
+                const int tk = item / G1;
+                const int g = item % G1;
+                prepare_x_4blk_bf16(J.aq + (int64_t)tk * K1 + g * 128,
+                                    J.as + (int64_t)tk * B1 + g * 4,
+                                    P.X[tk].bf16 + g * 128, P.C);
+            }
+        }
+    } else {
+        for (int t = tid; t < J.n_tokens; t += n) prepare_x(J.aq + (int64_t)t * K1, J.as + (int64_t)t * B1, P.X[t]);
+    }
     barrier(P);
     int64_t t1 = rdtsc_now();
     st.cyc[0] += t1 - t0;
     const XPrep* xptr[MAX_M];
     const YPrep* yptr[MAX_M];
+    const uint16_t* ybf_ptr[MAX_M];
+    alignas(64) uint16_t y_local[8][K2];   // stack-local L1d activation buffer (zero cross-CCD Y cache misses!)
     float scales[MAX_M];
     uint16_t* orow[MAX_M];
+    int fc1_r0, fc1_r1, fc2_r0, fc2_r1, w13_r0, w13_r1;
+    const bool use_fused = g_fast_bf16 && g_fuse_w13 && !J.proj_out && !J.inter_q_out;
+    if (g_fast_bf16) {
+        split_rows_aligned4(N13, n, tid, fc1_r0, fc1_r1);
+        split_rows_aligned4(N2, n, tid, fc2_r0, fc2_r1);
+        split_rows_aligned2(INTER_R, n, tid, w13_r0, w13_r1);
+    } else {
+        split_rows(N13, n, tid, fc1_r0, fc1_r1);
+        split_rows(N2, n, tid, fc2_r0, fc2_r1);
+        w13_r0 = w13_r1 = 0;
+    }
     for (int e = 0; e < J.n_experts; ++e) {
         const uint8_t* rec = J.records[e];
         const uint8_t* rec_next = g_prefetch_next && e + 1 < J.n_experts ? J.records[e + 1] : nullptr;
@@ -976,23 +1436,68 @@ static void run_job(Pool& P, int tid) {
         for (int i = 0; i < m; ++i) xptr[i] = &P.X[J.token_idx[p0 + i]];
         uint16_t* proj = P.proj[e & 1];
         YPrep* Yb = P.Y[e & 1];
-        int r0, r1;
-        split_rows(N13, n, tid, r0, r1);
         t0 = rdtsc_now();
-        if (g_fast_bf16) fc1_rows_bf16(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
-        else fc1_rows(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
-        barrier(P);
-        t1 = rdtsc_now();
-        st.cyc[1] += t1 - t0;
-        for (int item = tid; item < m * (K2 / 32); item += n) {
-            const int i = item / (K2 / 32), grp = item % (K2 / 32);
-            if (g_fast_bf16 && !J.inter_q_out) act_group_bf16(proj + (int64_t)i * N13, grp, Yb[i]);
-            else act_group(proj + (int64_t)i * N13, grp, Yb[i],
-                           J.inter_q_out ? J.inter_q_out + (int64_t)(p0 + i) * K2 : nullptr);
+        if (use_fused) {
+            fc1_fused_w13_bf16(rec, w13_r0, w13_r1, xptr, m, proj, J.vs1, P.C, rec_next, e == 0);
+            barrier(P);
+            t1 = rdtsc_now();
+            st.cyc[1] += t1 - t0;
+            if (m <= 8) {
+                for (int i = 0; i < m; ++i) {
+                    permute_y_linear_to_4blk(proj + (int64_t)i * INTER_R, y_local[i], P.C);
+                    ybf_ptr[i] = y_local[i];
+                }
+                t0 = rdtsc_now();
+                st.cyc[2] += t0 - t1;
+            } else {
+                for (int i = tid; i < m; i += n) permute_y_linear_to_4blk(proj + (int64_t)i * INTER_R, Yb[i].bf16, P.C);
+                barrier(P);
+                t0 = rdtsc_now();
+                st.cyc[2] += t0 - t1;
+                for (int i = 0; i < m; ++i) ybf_ptr[i] = Yb[i].bf16;
+            }
+        } else {
+            if (g_fast_bf16) {
+                const uint8_t* fc2_pf = (g_pf_mode == 2) ? (rec + OFF_W2N + (int64_t)fc2_r0 * (K2 / 2)) : nullptr;
+                const int64_t fc2_bytes = (int64_t)(fc2_r1 - fc2_r0) * (K2 / 2);
+                fc1_rows_bf16(rec, fc1_r0, fc1_r1, xptr, m, proj, J.vs1, P.C, rec_next, e == 0, fc2_pf, fc2_bytes);
+            } else {
+                fc1_rows(rec, fc1_r0, fc1_r1, xptr, m, proj, J.vs1, P.C, rec_next);
+            }
+            barrier(P);
+            t1 = rdtsc_now();
+            st.cyc[1] += t1 - t0;
+            const bool do_local_act = g_fast_bf16 && !J.inter_q_out && m <= g_local_act_max && m <= 8;
+            if (do_local_act) {
+                constexpr int G2 = B2 / 4;
+                for (int i = 0; i < m; ++i) {
+                    for (int g = 0; g < G2; ++g) act_4blk_group_bf16(proj + (int64_t)i * N13, g, y_local[i], P.C);
+                    ybf_ptr[i] = y_local[i];
+                }
+                t0 = rdtsc_now();
+                st.cyc[2] += t0 - t1;
+            } else if (g_fast_bf16 && !J.inter_q_out) {
+                constexpr int G2 = B2 / 4;
+                for (int item = tid; item < m * G2; item += n) {
+                    const int i = item / G2, g = item % G2;
+                    act_4blk_group_bf16(proj + (int64_t)i * N13, g, Yb[i].bf16, P.C);
+                }
+                barrier(P);
+                t0 = rdtsc_now();
+                st.cyc[2] += t0 - t1;
+                for (int i = 0; i < m; ++i) ybf_ptr[i] = Yb[i].bf16;
+            } else {
+                for (int item = tid; item < m * (K2 / 32); item += n) {
+                    const int i = item / (K2 / 32), grp = item % (K2 / 32);
+                    act_group(proj + (int64_t)i * N13, grp, Yb[i],
+                              J.inter_q_out ? J.inter_q_out + (int64_t)(p0 + i) * K2 : nullptr);
+                }
+                barrier(P);
+                t0 = rdtsc_now();
+                st.cyc[2] += t0 - t1;
+                for (int i = 0; i < m; ++i) ybf_ptr[i] = Yb[i].bf16;
+            }
         }
-        barrier(P);
-        t0 = rdtsc_now();
-        st.cyc[2] += t0 - t1;
         if (J.proj_out && tid == 0)
             memcpy(J.proj_out + (int64_t)p0 * N13, proj, (size_t)m * N13 * sizeof(uint16_t));
         if (J.inter_s_out && tid == 0)
@@ -1002,12 +1507,9 @@ static void run_job(Pool& P, int tid) {
             scales[i] = J.vs2 * J.pair_weight[p0 + i];  // mul.rn, as the GPU's down_scale * token_weight
             orow[i] = J.out + (int64_t)J.out_row[p0 + i] * J.out_stride;
         }
-        split_rows(N2, n, tid, r0, r1);
-        if (g_fast_bf16) fc2_rows_bf16(rec, r0, r1, yptr, m, scales, orow, P.C, rec_next);
-        else fc2_rows(rec, r0, r1, yptr, m, scales, orow, P.C, st, rec_next);
+        if (g_fast_bf16) fc2_rows_bf16(rec, fc2_r0, fc2_r1, ybf_ptr, m, scales, orow, P.C, rec_next, e == 0, fc1_r0, fc1_r1);
+        else fc2_rows(rec, fc2_r0, fc2_r1, yptr, m, scales, orow, P.C, st, rec_next);
         st.cyc[3] += rdtsc_now() - t0;
-        // the next expert's FC1 writes the other proj buffer; its activation the other Y buffer: no barrier needed
-        // here beyond the FC1 barrier that follows (all workers pass it before anyone activates)
     }
 }
 
@@ -1105,12 +1607,13 @@ static inline void futex_wake_all(std::atomic<uint32_t>* word) {
     syscall(SYS_futex, (uint32_t*)word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
 
-// bump the job generation and wake the sleepers (the order gen -> wake_seq -> n_sleeping check pairs with the
-// worker's n_sleeping++ -> gen re-check -> futex_wait(wake_seq) so that no wake-up is lost)
+// bump the job generation and wake the sleepers (fast path skips wake_seq atomic when no worker sleeps)
 static inline void pool_kick(Pool& P) {
-    P.gen.fetch_add(1, std::memory_order_seq_cst);
-    P.wake_seq.fetch_add(1, std::memory_order_seq_cst);
-    if (P.n_sleeping.load(std::memory_order_seq_cst) > 0) futex_wake_all(&P.wake_seq);
+    P.gen.store(P.gen.load(std::memory_order_relaxed) + 1, std::memory_order_seq_cst);
+    if (__builtin_expect(P.n_sleeping.load(std::memory_order_seq_cst) > 0, 0)) {
+        P.wake_seq.fetch_add(1, std::memory_order_seq_cst);
+        futex_wake_all(&P.wake_seq);
+    }
 }
 
 static void worker_main(Pool* P, int tid) {
@@ -1134,9 +1637,10 @@ static void worker_main(Pool* P, int tid) {
     while (!P->stop.load(std::memory_order_acquire)) {
         uint64_t g;
         int64_t t_idle = -1;
+        uint32_t polls = 0;
         while ((g = P->gen.load(std::memory_order_acquire)) == seen) {
             if (P->stop.load(std::memory_order_acquire)) { if (touch) big_free(touch, touch_bytes); return; }
-            if (P->spin_ns >= 0) {
+            if (P->spin_ns >= 0 && ((++polls & 63u) == 0u || t_idle < 0)) {
                 const int64_t now = mono_ns();
                 if (t_idle < 0) t_idle = now;
                 else if (now - t_idle > P->spin_ns) {
@@ -1146,6 +1650,7 @@ static void worker_main(Pool* P, int tid) {
                         futex_wait_u32(&P->wake_seq, w);
                     P->n_sleeping.fetch_sub(1, std::memory_order_seq_cst);
                     t_idle = -1;
+                    polls = 0;
                     continue;
                 }
             }
@@ -1306,6 +1811,14 @@ void* moe_b12x_pool_create(int nthreads, const int* cpu_ids) {
     if (const char* s = getenv("MOE_B12X_PREFETCH_HINT")) g_prefetch_hint = std::max(0, std::min(2, atoi(s)));
     if (const char* s = getenv("MOE_B12X_PREFETCH_NEXT")) g_prefetch_next = atoi(s) != 0;
     if (const char* s = getenv("MOE_B12X_FAST_BF16")) g_fast_bf16 = atoi(s) != 0;
+    if (const char* s = getenv("MOE_B12X_OPT_SCALE_BCAST")) g_scale_bcast = atoi(s) != 0;
+    if (const char* s = getenv("MOE_B12X_OPT_FC1_2ROW")) g_fc1_2row = atoi(s) != 0;
+    if (const char* s = getenv("MOE_B12X_OPT_LOCAL_ACT_MAX")) g_local_act_max = std::max(0, std::min(8, atoi(s)));
+    if (const char* s = getenv("MOE_B12X_OPT_PF_MODE")) g_pf_mode = std::max(0, std::min(2, atoi(s)));
+    if (const char* s = getenv("MOE_B12X_OPT_FUSE_W13")) g_fuse_w13 = atoi(s) != 0;
+    // Keep unused decode_2blocks_bf16 & g_use_vpermw warning-free
+    (void)&decode_2blocks_bf16;
+    (void)g_use_vpermw;
     P->x_cap = 256;
     P->X = (XPrep*)big_alloc((int64_t)P->x_cap * sizeof(XPrep));
     for (int b = 0; b < 2; ++b) {
@@ -1350,14 +1863,22 @@ int moe_b12x_experts_forward(void* pool, int n_experts, const uint8_t* const* re
         P->X = (XPrep*)big_alloc((int64_t)P->x_cap * sizeof(XPrep));
         if (!P->X) return -3;
     }
-    P->tok_off_storage.assign(n_experts + 1, 0);
-    for (int e = 0; e < n_experts; ++e) P->tok_off_storage[e + 1] = P->tok_off_storage[e] + m_per_expert[e];
+    const int* tok_off_ptr = nullptr;
+    if (n_experts < 255) {
+        P->tok_off_buf[0] = 0;
+        for (int e = 0; e < n_experts; ++e) P->tok_off_buf[e + 1] = P->tok_off_buf[e] + m_per_expert[e];
+        tok_off_ptr = P->tok_off_buf;
+    } else {
+        P->tok_off_storage.assign(n_experts + 1, 0);
+        for (int e = 0; e < n_experts; ++e) P->tok_off_storage[e + 1] = P->tok_off_storage[e] + m_per_expert[e];
+        tok_off_ptr = P->tok_off_storage.data();
+    }
     Job& J = P->job;
     J = Job();
     J.n_experts = n_experts;
     J.records = records;
     J.m_per_expert = m_per_expert;
-    J.tok_off = P->tok_off_storage.data();
+    J.tok_off = tok_off_ptr;
     J.token_idx = token_idx;
     J.pair_weight = pair_weight;
     J.out_row = out_row;

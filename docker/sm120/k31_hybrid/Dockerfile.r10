@@ -1,0 +1,47 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r9:
+#   50+ tok/s Blitz — Unified r10 Image (Tracks 1 + 2 + 3 + 4; Track 5 EXL3 MoE staged separately):
+#   1. Track 1 — Adaptive DSpark SPEC_TOKENS in {1..6} via trained confidence_head + zero-varlen
+#      uniform FULL CUDA graphs q in {1..7} + 4.3 us ReversedPromptSuffixAutomaton (lossless greedy &
+#      probabilistic) + K3.1 Triton FusedMarkov + upstream Step 52/54 (FUSED_PREP/REJECT, BOUNDED MASK)
+#   2. Track 2 — Two-layer 64 MiB hardware L2 persistence (l2_persist_k3.py capture-baked window +
+#      PTX L2::evict_last 0x14f00000 on 54.78 MiB KDA states up to 524K), true SM120 L2::evict_first
+#      (0x12f00000) on EXL3 trellis + Fused MoE weights, and native SM120 CUDA KDA RecoverSSM
+#      (192 CTAs, 0 SMEM, 0 BAR.SYNC, eliminating all 69 Triton fallbacks/step)
+#   3. Track 3 — Lossless Zen 4 AVX-512/DDR5 cpu_moe_k31.cpp optimization (39.7 -> 29.6 us/exp cold
+#      4-rank Socket-0, 309.4 GB/s BW, -25% to -38%) + opt-in CUDA-graph-safe 3-way parallel Hybrid
+#      CPU + PCIe Gen5 UVA H2D Decode Split (VLLM_MOET_K31_DECODE_PCIE_SPLIT=1)
+#   4. Track 4 — Opt-in Decode Tail-Skipping & Resident-Biased Routing (default 0 = bit-exact lossless;
+#      VLLM_MOET_K31_TAIL_SKIP_WEIGHT, TAIL_SKIP_MAX_CPU, RESIDENT_BIAS; 0 spills)
+FROM vllm-moet-sm120:k31-hybrid-r9
+
+COPY t1 /opt/vllm-moet/r10_stage/t1
+COPY t2 /opt/vllm-moet/r10_stage/t2
+COPY t3 /opt/vllm-moet/r10_stage/t3
+COPY t4 /opt/vllm-moet/r10_stage/t4
+
+# Track 1: Adaptive DSpark + Suffix Automaton + K3.1 FusedMarkov + Step 52/54
+RUN python3 -B /opt/vllm-moet/r10_stage/t1/patch_adaptive_dspark.py \
+ && python3 -B /opt/vllm-moet/r10_stage/t1/patch_adaptive_dspark.py --check
+
+# Track 2: 64 MiB L2 Persist + SM120 L2::evict_first (EXL3 & Fused MoE) + Native SM120 KDA RecoverSSM
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r10_stage/t2/patch_l2_and_kda_sm120.py --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/r10_stage/t2/patch_l2_and_kda_sm120.py --check
+
+# Track 3: Lossless Zen 4 AVX-512 cpu_moe_k31.cpp + Hybrid CPU + PCIe Gen5 UVA Decode Split
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r10_stage/t3/patch_hybrid_decode_split.py --arch znver4 --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/r10_stage/t3/patch_hybrid_decode_split.py --check
+
+# Track 4: Opt-in Tail-Skipping + Resident-Biased Routing (composes cleanly with Track 3; default 0 = lossless)
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r10_stage/t4/patch_tail_skip.py --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/r10_stage/t4/patch_tail_skip.py --check
+
+LABEL com.vllm-moet.k31.hybrid="10" \
+      com.vllm-moet.k31.adaptive_dspark="1" \
+      com.vllm-moet.k31.l2_persist_64m="1" \
+      com.vllm-moet.k31.native_kda_sm120="1" \
+      com.vllm-moet.k31.zen4_avx512_opt="1" \
+      com.vllm-moet.k31.hybrid_pcie_split="1" \
+      com.vllm-moet.k31.tail_skip_optin="1"
