@@ -6,6 +6,15 @@ the release tag that points at it.
 
 ## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
 
+### 2026-12-04 — NUMA-local single-mmap CPU KV offload (`gpu_worker_single_mmap.py`)
+- Updated `tools/glm53_sm120/gpu_worker_single_mmap.py` (`VLLM_TQ_OFFLOAD_NUMA_BIND=1`, default on)
+  to read each GPU's PCIe NUMA node from `/sys/bus/pci/devices/<bdf>/numa_node` and temporarily pin
+  thread CPU affinity (`os.sched_setaffinity`) to that node's CPUs across `mmap` +
+  `MADV_POPULATE_WRITE` + `cudaHostRegister` (restored in `finally`). Works under default Docker
+  seccomp where `mbind` returns `EPERM`, balancing 8× 67.5 GiB buffers cleanly across dual-socket
+  NUMA nodes (`270 GiB` on Node 0 + `270 GiB` on Node 1 instead of saturating Node 0 and pushing
+  worker processes into swap) while keeping KV DMA local to each GPU's PCIe root complex.
+
 ### 2026-12-04 — EXL3 3.08 per-expert mixed `K=3`/`K=4` loader, CUDA-graph WIDE & mixed `x4c` dispatch
 - Added per-expert mixed-K support across `tools/glm53_sm120/exl3_ckpt.py`, `exl3_tier.py`, and
   `exl3_x4c_fast.cu` together with the frozen 1 536-expert K4 allocation map

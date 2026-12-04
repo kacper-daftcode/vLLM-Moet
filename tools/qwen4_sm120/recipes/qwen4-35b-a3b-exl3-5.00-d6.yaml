@@ -1,0 +1,11 @@
+# Qwen4-35B-A3B EXL3 MUL1 recipe: 5.00 bpw routed experts + 6 bpw dense linears
+# Target VRAM (1x RTX 5090, 31.84 GiB): ~22.9 GiB weights -> ~6.8 GiB KV (~1.0M tokens with trellis-kv)
+# Routed experts: uniform K=5 across all 40 trunk layers (optimal for SM120 SASS wave kernels)
+# Dense linears (GDN, QSA, QSA indexer, shared experts, lm_head, ViT): 6 bpw
+target_bpw: 5.05
+head_bits: 6
+tensors:
+  "model.language_model.layers.*.mlp.experts.*": 5
+  "model.language_model.layers.*.linear_attn.*": 6
+  "model.language_model.layers.*.self_attn.*": 6
+  "model.language_model.layers.*.mlp.shared_expert.*": 6

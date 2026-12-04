@@ -1,0 +1,45 @@
+# vLLM-Moet: Qwen4-35B-A3B (EXL3 MUL1 routed + 6-bpw dense + 4-bit trellis-kv QSA) on 1x RTX 5090 (sm_120)
+#
+# Base image: official vllm/vllm-openai:qwen4 (amd64 digest pinned).
+# Adds:
+#   1. patch_qsa_trellis_kv.py   4-bit L=12 trellis-coded KV cache (`--kv-cache-dtype trellis`, 132 B/vec =
+#                                5.16 KiB/tok across 10 QSA layers) with precompiled SM120 CUDA Viterbi
+#                                encoder + GQA-8 sparse QSA attention kernel (0 stack frame, 0 spills).
+#   2. patch_exl3_qwen4.py       `@register_quantization_config("exl3")` serving EXL3 MUL1 routed experts
+#                                (4.75-5.75 bpw via exl3_moe_coop CUDA-graph decode + exl3_moe prefill)
+#                                and 6-bpw EXL3 dense Linears (GDN, QSA, shared experts, lm_head, ViT, MTP).
+#   3. exllamav3-dev extension   precompiled for sm_120 (or bind-mounted at runtime via VLLM_MOET_EXL3_REPO).
+#
+# Build (repo root):
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-qwen4 -t vllm-moet-sm120:qwen4-exl3-tkv .
+# Serve (1x RTX 5090):
+#   GPUS=6 MODEL_DIR=/path/to/Qwen4-35B-A3B-hybrid-base EXL3_CKPT_DIR=/path/to/Qwen4-35B-A3B-exl3-5.75-d7 \
+#     EXL3_REPO=/path/to/exllamav3-py314 docker/sm120/run-qwen4-5090.sh
+
+ARG BASE_IMAGE=vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae
+FROM ${BASE_IMAGE}
+
+ARG TORCH_CUDA_ARCH_LIST=12.0
+ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
+    CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
+    VLLM_MOET_QWEN4_DIR=/opt/vllm-moet/qwen4_sm120 \
+    VLLM_QWEN4_TRELLIS_BUILD_DIR=/opt/vllm-moet/qwen4_sm120/trellis_kv_qsa/build
+
+# Split COPY so Python edits do not invalidate the CUDA compile layer
+COPY tools/qwen4_sm120/trellis_kv_qsa/ /opt/vllm-moet/qwen4_sm120/trellis_kv_qsa/
+
+# Precompile trellis_kv_qsa CUDA extension for sm_120 (no runtime JIT)
+RUN TORCH_CUDA_ARCH_LIST=12.0 python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/qwen4_sm120'); import trellis_kv_qsa as t; e = t._load_ext(verbose=True); assert hasattr(e, 'qsa_trellis_attention'); print('trellis_kv_qsa built OK')" \
+    && ls -lh /opt/vllm-moet/qwen4_sm120/trellis_kv_qsa/build/*.so
+
+COPY tools/qwen4_sm120/ /opt/vllm-moet/qwen4_sm120/
+
+# Anchored, idempotent vLLM patches (trellis-kv QSA + EXL3 quant plugin + EXL3 lm_head)
+RUN python3 /opt/vllm-moet/qwen4_sm120/patch_qsa_trellis_kv.py \
+    && python3 /opt/vllm-moet/qwen4_sm120/patch_exl3_qwen4.py
+
+# PLE n-gram table (41 GB BF16) stays in Host RAM on a single 32 GB RTX 5090
+ENV VLLM_PLE_CPU_OFFLOAD=1
+
+LABEL org.opencontainers.image.title="vLLM-Moet Qwen4-35B-A3B EXL3 + trellis-kv SM120" \
+      org.opencontainers.image.description="vllm/vllm-openai:qwen4 + EXL3 MUL1 (routed + 6-bpw dense) + 4-bit trellis-coded QSA KV cache on 1x RTX 5090"
