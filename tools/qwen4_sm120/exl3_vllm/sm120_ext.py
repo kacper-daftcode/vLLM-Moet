@@ -11,6 +11,7 @@ import torch
 _DIR = Path(__file__).resolve().parent
 _EXT = None
 _DENSE_WS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_DENSE_SASS_WS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def default_cubin_dir() -> str:
@@ -70,3 +71,16 @@ def get_dense_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tenso
     partials = torch.empty((max_part,), dtype=torch.float32, device=device)
     _DENSE_WS[device] = (counters, partials)
     return counters, partials
+
+
+def get_dense_sass_workspace(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    ws = _DENSE_SASS_WS.get(device)
+    if ws is not None:
+        return ws
+    # Shared scratch across all layers for cubit SM120 SASS K=7 dense canons (< 1 MiB total!)
+    # a_had: up to 4 shards x 16 rows x 4096 fp16 = 512 KiB
+    # c_buf: up to 16 rows x 16384 cols fp16 = 512 KiB
+    a_had = torch.empty((4 * 16 * 4096,), dtype=torch.float16, device=device)
+    c_buf = torch.empty((16 * 16384,), dtype=torch.float16, device=device)
+    _DENSE_SASS_WS[device] = (a_had, c_buf)
+    return a_had, c_buf

@@ -510,6 +510,136 @@ Q4CubinPair* get_q4_pair(int dev, int bits, int up_wk, const std::string& cubin_
     return &p;
 }
 
+struct DenseK7Cubin {
+    CUmodule mod = nullptr;
+    CUfunction fn = nullptr;
+    unsigned block = 256;
+    bool ok = false;
+};
+
+std::unordered_map<uint64_t, DenseK7Cubin> g_dk7;
+
+DenseK7Cubin* get_dk7_cubin(int dev, int m_pad, int k_dim, const std::string& cubin_dir) {
+    uint64_t key = ((uint64_t)dev << 32) | ((uint64_t)m_pad << 16) | (uint64_t)k_dim;
+    std::lock_guard<std::mutex> lk(g_cubin_mu);
+    auto it = g_dk7.find(key);
+    if (it != g_dk7.end()) return it->second.ok ? &it->second : nullptr;
+
+    DenseK7Cubin& c = g_dk7[key];
+    if (!drv().ok) return nullptr;
+    std::string dir = cubin_dir;
+    if (dir.empty()) {
+        const char* env_d = std::getenv("VLLM_MOET_QWEN4_CUBIN_DIR");
+        if (env_d && *env_d) dir = env_d;
+    }
+    if (dir.empty()) return nullptr;
+    std::string tag = "dense_k7_m" + std::to_string(m_pad) + "_k" + std::to_string(k_dim);
+    std::string fn_path = dir + "/" + tag + ".cubin";
+    std::string sym = "exl3_" + tag;
+    if (drv().load(&c.mod, fn_path.c_str()) != CUDA_SUCCESS) return nullptr;
+    if (drv().getfn(&c.fn, c.mod, sym.c_str()) != CUDA_SUCCESS) return nullptr;
+    c.block = (k_dim == 4096) ? 512u : 256u;
+    c.ok = true;
+    return &c;
+}
+
+// ============================================================================
+// ENGINE B-SASS: Glue kernels for direct cubit SM120 SASS K=7 L2EF dense canons
+// ============================================================================
+
+struct DenseSuhTable {
+    const half* suh[4];
+    int num_shards;
+};
+
+struct DenseSvhTable {
+    const half* svh[4];
+    int nb_end[4];
+    int num_shards;
+};
+
+template <int M_PAD>
+__global__ __launch_bounds__(128)
+void q4_dense_k7_stage_in_kernel(
+    const __nv_bfloat16* __restrict__ X,   // [M, K]
+    half* __restrict__ A_had,              // [num_shards, M_PAD * K] fp16 (interleaved for M_PAD==16)
+    const DenseSuhTable st,
+    int M, int K
+) {
+    const int kchunks = K >> 7;
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int total = st.num_shards * M_PAD * kchunks;
+    if (wid >= total) return;
+
+    const int shard = wid / (M_PAD * kchunks);
+    const int rem   = wid % (M_PAD * kchunks);
+    const int m     = rem / kchunks;
+    const int off   = (rem % kchunks) << 7;
+    const int lane  = threadIdx.x & 31;
+    half* dst_shard = A_had + (size_t)shard * M_PAD * K;
+
+    half2 h01, h23;
+    if (m < M) {
+        const bf16x4 xv = ((const bf16x4*)(X + (size_t)m * K + off))[lane];
+        const half4 sc  = ((const half4*)(st.suh[shard] + off))[lane];
+        float v0 = __bfloat162float(__low2bfloat16(xv.x)) * __low2float(sc.x);
+        float v1 = __bfloat162float(__high2bfloat16(xv.x)) * __high2float(sc.x);
+        float v2 = __bfloat162float(__low2bfloat16(xv.y)) * __low2float(sc.y);
+        float v3 = __bfloat162float(__high2bfloat16(xv.y)) * __high2float(sc.y);
+        had128_reg(v0, v1, v2, v3, lane);
+        h01 = __floats2half2_rn(v0, v1);
+        h23 = __floats2half2_rn(v2, v3);
+    } else {
+        h01 = __float2half2_rn(0.0f);
+        h23 = __float2half2_rn(0.0f);
+    }
+
+    if constexpr (M_PAD == 8) {
+        half4 o{h01, h23};
+        ((half4*)(dst_shard + (size_t)m * K + off))[lane] = o;
+    } else {
+        // Interleaved m16 layout: [m&7, kp, m>>3, sub]
+        const int r8 = m & 7;
+        const int hi = m >> 3;
+        const int kp0 = (off >> 1) + (lane << 1);
+        half* row_base = dst_shard + (size_t)r8 * (2 * K) + (size_t)hi * 2;
+        *reinterpret_cast<half2*>(row_base + (size_t)kp0 * 4)       = h01;
+        *reinterpret_cast<half2*>(row_base + (size_t)(kp0 + 1) * 4) = h23;
+    }
+}
+
+__global__ __launch_bounds__(128)
+void q4_dense_k7_epilogue_bf16_kernel(
+    const half* __restrict__ C_in,         // [M_PAD, total_out] fp16
+    __nv_bfloat16* __restrict__ Y,         // [M, total_out] bf16
+    const DenseSvhTable st,
+    int M, int total_out
+) {
+    const int total_nb = total_out >> 7;
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (wid >= M * total_nb) return;
+
+    const int m = wid / total_nb;
+    const int g_nb = wid % total_nb;
+    const int lane = threadIdx.x & 31;
+
+    int shard = 0;
+    while (shard + 1 < st.num_shards && g_nb >= st.nb_end[shard]) ++shard;
+    const int local_nb = g_nb - ((shard == 0) ? 0 : st.nb_end[shard - 1]);
+
+    const half4 cv = ((const half4*)(C_in + (size_t)m * total_out + g_nb * 128))[lane];
+    float v0 = __low2float(cv.x), v1 = __high2float(cv.x);
+    float v2 = __low2float(cv.y), v3 = __high2float(cv.y);
+    had128_reg(v0, v1, v2, v3, lane);
+    const half4 sv = ((const half4*)(st.svh[shard] + local_nb * 128))[lane];
+    v0 *= __low2float(sv.x); v1 *= __high2float(sv.x);
+    v2 *= __low2float(sv.y); v3 *= __high2float(sv.y);
+    bf16x4 o;
+    o.x = __floats2bfloat162_rn(v0, v1);
+    o.y = __floats2bfloat162_rn(v2, v3);
+    ((bf16x4*)(Y + (size_t)m * total_out + g_nb * 128))[lane] = o;
+}
+
 // ============================================================================
 // ENGINE B v2: High-occupancy 8-warp (1 N-tile/warp) SM120 Multi-Row Fused
 // Multi-Shard BF16-Native EXL3 Dense GEMV (K in {6, 7}, D_PIPE=4, <=64-80 regs!)
@@ -1725,11 +1855,92 @@ void qwen4_bf16_gemv_sm120(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+int qwen4_dense_k7_init(int dev, int m_pad, int k_dim, const std::string& cubin_dir) {
+    if (cudaSetDevice(dev) != cudaSuccess) return -1;
+    cudaFree(nullptr);
+    return get_dk7_cubin(dev, m_pad, k_dim, cubin_dir) ? 0 : -2;
+}
+
+void qwen4_exl3_dense_sass_k7_bf16(
+    torch::Tensor x,                    // [M, K] bf16 contiguous (K in {2048, 4096}, 1 <= M <= 16)
+    torch::Tensor y,                    // [M, total_out] bf16 contiguous
+    torch::Tensor d_desc,               // [total_groups * 32] uint8 static DenseCtaDesc
+    torch::Tensor a_had,                // [max_shards * 16 * 4096] fp16 shared scratch
+    torch::Tensor c_buf,                // [16 * max_out] fp16 shared scratch
+    std::vector<int64_t> suh_ptrs,
+    std::vector<int64_t> svh_ptrs,
+    std::vector<int64_t> out_widths,
+    int64_t m_pad,                      // 8 or 16
+    const std::string& cubin_dir
+) {
+    const int M = (int)x.size(0);
+    if (M == 0) return;
+    const int K = (int)x.size(1);
+    const int total_out = (int)y.size(1);
+    const int nshards = (int)suh_ptrs.size();
+    const int dev = x.device().index();
+
+    DenseK7Cubin* cub = get_dk7_cubin(dev, (int)m_pad, K, cubin_dir);
+    TORCH_CHECK(cub != nullptr, "qwen4_exl3_dense_sass_k7_bf16: cubin load failed m=", m_pad, " K=", K);
+
+    const c10::cuda::OptionalCUDAGuard guard(x.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+
+    DenseSuhTable suh_t{}; suh_t.num_shards = nshards;
+    DenseSvhTable svh_t{}; svh_t.num_shards = nshards;
+    int nb_acc = 0;
+    for (int s = 0; s < nshards; ++s) {
+        suh_t.suh[s] = reinterpret_cast<const half*>(suh_ptrs[s]);
+        svh_t.svh[s] = reinterpret_cast<const half*>(svh_ptrs[s]);
+        nb_acc += (int)out_widths[s] >> 7;
+        svh_t.nb_end[s] = nb_acc;
+    }
+
+    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+    __nv_bfloat16* yp = reinterpret_cast<__nv_bfloat16*>(y.data_ptr<at::BFloat16>());
+    half* ap = reinterpret_cast<half*>(a_had.data_ptr<at::Half>());
+    half* cp = reinterpret_cast<half*>(c_buf.data_ptr<at::Half>());
+
+    // Launch 0: BF16 -> Hadamard-128 -> FP16 (contiguous m8 or interleaved m16)
+    {
+        const int warps = nshards * (int)m_pad * (K >> 7);
+        const int blocks = (warps + 3) >> 2;
+        if (m_pad == 8) {
+            q4_dense_k7_stage_in_kernel<8><<<blocks, 128, 0, stream>>>(xp, ap, suh_t, M, K);
+        } else {
+            q4_dense_k7_stage_in_kernel<16><<<blocks, 128, 0, stream>>>(xp, ap, suh_t, M, K);
+        }
+    }
+
+    // Launch 1: Direct cubit SM120 SASS L2::evict_first K=7 HMMA.16816 canon!
+    {
+        uint64_t desc_p = (uint64_t)d_desc.data_ptr();
+        void* args[] = { (void*)&desc_p };
+        const unsigned grid_x = (unsigned)(total_out / 32);
+        CUresult rc = drv().launch(
+            cub->fn, grid_x, 1, 1, cub->block, 1, 1, 0, (CUstream)stream, args, nullptr
+        );
+        TORCH_CHECK(rc == CUDA_SUCCESS, "cuLaunchKernel dense_k7 failed rc=", (int)rc);
+    }
+
+    // Launch 2: FP16 -> Hadamard-128 * svh -> BF16 direct store
+    {
+        const int warps = M * (total_out >> 7);
+        const int blocks = (warps + 3) >> 2;
+        q4_dense_k7_epilogue_bf16_kernel<<<blocks, 128, 0, stream>>>(cp, yp, svh_t, M, total_out);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("qwen4_moe_wide_init", &qwen4_moe_wide_init,
           "Preload cubit SM120 SASS L2::evict_first MoE cubins before CUDA graph capture");
     m.def("qwen4_moe_wide_forward", &qwen4_moe_wide_forward,
           "Cubit SM120 direct SASS L2::evict_first WIDE MoE forward (BF16-native, 8-warp parallel gather)");
+    m.def("qwen4_dense_k7_init", &qwen4_dense_k7_init,
+          "Preload cubit SM120 SASS L2::evict_first K=7 dense cubins before CUDA graph capture");
+    m.def("qwen4_exl3_dense_sass_k7_bf16", &qwen4_exl3_dense_sass_k7_bf16,
+          "Cubit SM120 direct SASS L2::evict_first K=7 multi-shard BF16 dense forward (M=2..16)");
     m.def("qwen4_exl3_dense_bf16", &qwen4_exl3_dense_bf16,
           "SM120 8-warp D_PIPE=4 fused multi-shard BF16-native EXL3 MUL1 dense GEMV (K=6,7)");
     m.def("qwen4_bf16_gemv_sm120", &qwen4_bf16_gemv_sm120,

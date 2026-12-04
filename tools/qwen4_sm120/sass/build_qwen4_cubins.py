@@ -119,14 +119,15 @@ def main() -> int:
                 _run(
                     [sys.executable, str(GEN_DIR / "gen_exl3_wave_k56g.py"), str(up_raw)],
                     env={"K56_BITS": str(K), "K56_DIR": "up", "K56_M": "8",
-                         "K56_KDIM": "2048", "K56_NDIM": "512", "K56_WK": str(wk)},
+                         "K56_KDIM": "2048", "K56_NDIM": "512", "K56_WK": str(wk),
+                         "K56_HMMA_STALL": "02", "K56_U64LAT": "6"},
                 )
                 _run([sys.executable, str(GEN_DIR / "gen_m8_guard.py"), str(up_raw), str(up_w), "shift5"])
                 w_cnt, a_cnt = _apply_l2ef(up_w, up_ef)
                 _run(
                     [str(CUBIT), "asm", str(up_ef), "-o", str(up_cubin),
                      "--kernel", f"exl3_wave_uk{K}cb2", "--mercury-stub", str(STUB)],
-                    env={"CUBIT_VERIFY": "1"},
+                    env={"CUBIT_VERIFY": "1", "CUBIT_VERIFY_FLOW": "1"},
                     cwd=CUBIT_TABLES,
                 )
                 print(f"  L2EF {up_cubin.name}: {w_cnt} weight LDGSTS -> UR6, {a_cnt} act kept on UR4")
@@ -139,18 +140,37 @@ def main() -> int:
             _run(
                 [sys.executable, str(GEN_DIR / "gen_exl3_wave_k56g.py"), str(dn_raw)],
                 env={"K56_BITS": str(K), "K56_DIR": "dn", "K56_M": "8",
-                     "K56_KDIM": "512", "K56_NDIM": "2048", "K56_WK": "8"},
+                     "K56_KDIM": "512", "K56_NDIM": "2048", "K56_WK": "8",
+                     "K56_HMMA_STALL": "02", "K56_U64LAT": "6"},
             )
             _inject_down_shift6_guard(dn_raw, dn_g)
             w_cnt, a_cnt = _apply_l2ef(dn_g, dn_ef)
             _run(
                 [str(CUBIT), "asm", str(dn_ef), "-o", str(dn_cubin),
                  "--kernel", f"exl3_wave_dk{K}cb2", "--mercury-stub", str(STUB)],
-                env={"CUBIT_VERIFY": "1"},
+                env={"CUBIT_VERIFY": "1", "CUBIT_VERIFY_FLOW": "1"},
                 cwd=CUBIT_TABLES,
             )
             print(f"  L2EF {dn_cubin.name}: {w_cnt} weight LDGSTS -> UR6, {a_cnt} act kept on UR4")
             built.append(dn_cubin)
+
+        # Direct SM120 SASS L2::evict_first EXL3 MUL1 K=7 dense canons (M=8/16, K=2048/4096)
+        dense_gen = Path(__file__).resolve().parent / "gen_exl3_dense_k7.py"
+        for M, K_dim, wk in ((8, 2048, 8), (16, 2048, 8), (8, 4096, 16), (16, 4096, 16)):
+            entry = f"exl3_dense_k7_m{M}_k{K_dim}"
+            d_sass = tmp / f"dense_k7_m{M}_k{K_dim}.sass"
+            d_cubin = OUT_DIR / f"dense_k7_m{M}_k{K_dim}.cubin"
+            _run(
+                [sys.executable, str(dense_gen), str(d_sass)],
+                env={"K7_M": str(M), "K7_KDIM": str(K_dim), "K7_WK": str(wk), "K7_ENTRY": entry},
+            )
+            _run(
+                [str(CUBIT), "asm", str(d_sass), "-o", str(d_cubin),
+                 "--kernel", entry, "--mercury-stub", str(STUB)],
+                env={"CUBIT_VERIFY": "1", "CUBIT_VERIFY_FLOW": "1"},
+                cwd=CUBIT_TABLES,
+            )
+            built.append(d_cubin)
 
     sums = []
     for p in sorted(built):

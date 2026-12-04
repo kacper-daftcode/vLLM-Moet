@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import sys
 from dataclasses import dataclass
 
@@ -23,7 +24,12 @@ import torch
 import torch.nn.functional as F
 
 from .exl3_ckpt_qwen4 import Exl3LinearPayload, Exl3Qwen4Checkpoint
-from .sm120_ext import get_dense_workspace, load_sm120_ext
+from .sm120_ext import (
+    default_cubin_dir,
+    get_dense_sass_workspace,
+    get_dense_workspace,
+    load_sm120_ext,
+)
 
 _EXL3_EXT = None
 _RECON_THRESHOLD = int(os.environ.get("VLLM_MOET_EXL3_RECON_THRESHOLD", "144"))
@@ -32,6 +38,7 @@ _INT8_MAX_K = float(os.environ.get("VLLM_MOET_EXL3_INT8_MAX_K", "5"))
 _SM120_DENSE = os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE", "1") != "0"
 _SM120_DENSE_MAX_M = int(os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE_MAX_M", "32"))
 _SM120_DENSE_LD_MODE = int(os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE_LD", "-1"))
+_SM120_SASS_DENSE_K7 = os.environ.get("VLLM_MOET_QWEN4_SASS_DENSE_K7", "1") != "0"
 
 
 def load_exl3_ext():
@@ -191,6 +198,7 @@ def build_exl3_linear_method_cls():
             self._sm120 = None
             self._sm120_ws = None
             self._fast_meta = None
+            self._sass_k7_meta = None
 
         def create_weights(
             self,
@@ -297,6 +305,52 @@ def build_exl3_linear_method_cls():
                     max_m = 2 if tot_out >= 65536 else _SM120_DENSE_MAX_M
                     self._fast_meta = (b_ptrs, suh_ptrs, svh_ptrs, out_w, K0, tot_out, max_m)
 
+                    # Direct cubit SM120 SASS L2::evict_first K=7 dense canons for M=2..16
+                    # on wide/medium K in {2048, 4096}, tot_out in [2048..16384] (GDN qkvz, QSA qkv+idx, out_proj/o_proj)
+                    in_f = r0.payload.in_features
+                    if (
+                        _SM120_SASS_DENSE_K7
+                        and K0 == 7
+                        and in_f in (2048, 4096)
+                        and 2048 <= tot_out <= 16384
+                        and hasattr(self._sm120, "qwen4_dense_k7_init")
+                    ):
+                        cub_dir = default_cubin_dir()
+                        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+                        rc8 = self._sm120.qwen4_dense_k7_init(int(dev_idx), 8, int(in_f), cub_dir)
+                        rc16 = self._sm120.qwen4_dense_k7_init(int(dev_idx), 16, int(in_f), cub_dir)
+                        if rc8 == 0 and rc16 == 0:
+                            a_had, c_buf = get_dense_sass_workspace(dev)
+                            out_stride = tot_out * 2
+                            descs = {}
+                            for m_pad in (8, 16):
+                                blobs = bytearray()
+                                g_off = 0
+                                for s_idx, r in enumerate(self._runners):
+                                    p = r.payload
+                                    n_groups = p.out_features // 32
+                                    slice_gb = (p.out_features // 16) * 56 * 4
+                                    tr0 = p.trellis.data_ptr()
+                                    a_ptr = a_had.data_ptr() + s_idx * m_pad * in_f * 2
+                                    for lg in range(n_groups):
+                                        blobs += struct.pack(
+                                            "<QQQII",
+                                            tr0 + lg * 112 * 4,
+                                            a_ptr,
+                                            c_buf.data_ptr() + (g_off + lg) * 32 * 2,
+                                            slice_gb,
+                                            out_stride,
+                                        )
+                                    g_off += n_groups
+                                descs[m_pad] = torch.frombuffer(blobs, dtype=torch.uint8).to(dev).contiguous()
+                            # For M<=4 on narrow out_proj (tot_out==2048), single-launch HMMA (6.4 us) ties 3-launch SASS;
+                            # SASS K=7 dominates on wide N>=8192 for M=2..16 AND on out_proj for M=5..16 (2.01x faster at M=16!)
+                            min_m_sass = 2 if tot_out >= 8192 else 5
+                            self._sass_k7_meta = (
+                                descs[8], descs[16], a_had, c_buf,
+                                suh_ptrs, svh_ptrs, out_w, tot_out, cub_dir, min_m_sass,
+                            )
+
         def apply(
             self,
             layer: torch.nn.Module,
@@ -307,6 +361,22 @@ def build_exl3_linear_method_cls():
             orig_dtype = x.dtype
             x2d = x.reshape(-1, x.shape[-1])
             M = x2d.shape[0]
+
+            # Primary fast path: direct cubit SM120 SASS L2::evict_first K=7 dense (M=2..16)
+            sk = self._sass_k7_meta
+            if sk is not None and orig_dtype == torch.bfloat16 and sk[9] <= M <= 16:
+                d8, d16, a_had, c_buf, suh_ptrs, svh_ptrs, out_w, tot_out, cub_dir, _ = sk
+                xc = x2d if x2d.is_contiguous() else x2d.contiguous()
+                y2d = torch.empty((M, tot_out), dtype=torch.bfloat16, device=xc.device)
+                m_pad = 8 if M <= 8 else 16
+                self._sm120.qwen4_exl3_dense_sass_k7_bf16(
+                    xc, y2d, d8 if m_pad == 8 else d16, a_had, c_buf,
+                    suh_ptrs, svh_ptrs, out_w, m_pad, cub_dir,
+                )
+                y = y2d.reshape(*orig_shape, tot_out)
+                if bias is not None:
+                    y = y + bias
+                return y
 
             # Fast path: single-launch SM120 fused multi-shard BF16-native EXL3 GEMV/GEMM
             fm = self._fast_meta

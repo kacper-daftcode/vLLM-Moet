@@ -27,7 +27,7 @@ MTP3) and serves it on a single 32 GB RTX 5090 with:
 | `exl3_vllm/qwen4_exl3_sm120.cu`, `sm120_ext.py` | SM120 Blackwell CUDA/SASS runtime: Engine A (cubit SASS `L2::evict_first` WIDE MoE), Engine B (`HMMA.16816` + `L2::evict_first` fused multi-shard BF16 EXL3 dense), Engine C (zero-reg `LDG.E.NA.128` BF16 warp-GEMV) | `VLLM_MOET_QWEN4_SASS_MOE=1`, `VLLM_MOET_QWEN4_SM120_DENSE=1`, `VLLM_MOET_QWEN4_SM120_BF16=1` |
 | `exl3_vllm/` (`exl3_ckpt_qwen4.py`, `exl3_qwen4_linear.py`, `exl3_qwen4_moe.py`, `exl3_quant_config.py`) | `@register_quantization_config("exl3")` plugin for vLLM wiring Engines A/B/C + `exllamav3_ext` prefill | `--quantization exl3`, `VLLM_MOET_EXL3_CKPT` |
 | `patch_exl3_qwen4.py` | Anchored, idempotent vLLM patcher registering `exl3` quantization and EXL3 `ParallelLMHead` on trunk & MTP | baked into `Dockerfile.sm120-qwen4` |
-| `sass/build_qwen4_cubins.py`, `sass/out/*.cubin` | Generates `CUBIT_VERIFY=1`-verified SM120 SASS `L2::evict_first` decode-wave cubins for `H=2048, I=512` (`uk{5,6}_m8w{_wk8}`, `dk{5,6}_m8g`, `UR6:UR7=0x12f00000`, `.regcount 64`, 0 RAW/WAR/recycle hazards) | `VLLM_MOET_QWEN4_SASS_UP_WK=8` |
+| `sass/build_qwen4_cubins.py`, `sass/gen_exl3_dense_k7.py`, `sass/out/*.cubin` | Generates `CUBIT_VERIFY=1` + `CUBIT_VERIFY_FLOW=1` SM120 direct SASS `L2::evict_first` cubins (`cubit f8f91d4a`): 6 MoE canons (`uk{5,6}_m8w{_wk8}`, `dk{5,6}_m8g`) + 4 universal multi-shard `K=7` dense canons (`dense_k7_m{8,16}_k{2048,4096}`, `UR6:UR7=0x12f00000`, `.regcount 64`, 0 RAW/WAR/WAW/recycle/tensor hazards) | `VLLM_MOET_QWEN4_SASS_MOE=1`, `VLLM_MOET_QWEN4_SASS_DENSE_K7=1` |
 | `make_hybrid_base.py` | Zero-copy symlink base dir omitting BF16 expert/dense shards while keeping unquantized tensors & 128 lossless BF16 PLE shards | `MODEL_DIR` |
 | `kl_yardstick_qwen4.py` | BF16 vs FP8 vs EXL3 + `trellis-kv` / NVFP4 KV KL & top-1 quality gate with 95% block-bootstrap CIs | standalone CLI |
 
@@ -50,11 +50,11 @@ while using 8.3% less KV VRAM.
 
 | metric | baseline (`exl3_moe_coop` + `BC_LinearEXL3` + 2-pass `trellis-kv`) | **SM120 Blackwell (Cubit SASS L2EF + `HMMA.16816` + `LDG.E.NA` + SMEM `trellis-kv`)** | speedup |
 |---|---:|---:|---:|
-| **C=1 decode (code, 400 tok, MTP3)** | `202.4 tok/s` | **`360.4 tok/s`** (peak `367.0`) | **`1.78×` (+78%)** |
-| **C=1 decode (prose, 300 tok, MTP3)** | `~185 tok/s` | **`306.5 tok/s`** | **`1.66×`** |
-| **C=1 decode (thinking `low`, MTP3)** | `212.8 tok/s` | **`282.1 tok/s`** (peak `294.8`) | **`1.33×`** |
-| **C=2 concurrent (code, MTP3)** | — | **`521.4 tok/s`** (`260.7 / stream`) | — |
-| **C=4 concurrent (code, MTP3)** | `591.5 tok/s` (`147.9 / stream`) | **`827.4 tok/s`** (peak `880.4`, `207–220 / stream`) | **`1.40–1.49×`** |
+| **C=1 decode (code, 400 tok, MTP3)** | `202.4 tok/s` | **`368.4 tok/s`** | **`1.82×` (+82%)** |
+| **C=1 decode (prose, 300 tok, MTP3)** | `~185 tok/s` | **`316.7 tok/s`** | **`1.71×`** |
+| **C=1 decode (thinking `low`, MTP3)** | `212.8 tok/s` | **`301.2 tok/s`** | **`1.42×`** |
+| **C=2 concurrent (code, MTP3)** | — | **`534.2 tok/s`** (`267.1 / stream`) | — |
+| **C=4 concurrent (code, MTP3)** | `591.5 tok/s` (`147.9 / stream`) | **`856.8 tok/s`** (`214.2 / stream`) | **`1.45×`** |
 | **208K needle cold prefill (`trellis-kv`)** | `3,542 tok/s` (203.6K) | **`3,849 tok/s`** (208,094 tok in 54.1 s, exact PASS) | **`+8.7%`** |
 | **Decode @ 208K cached prefix (144 tok)** | `125.2 tok/s` | **`144.9 tok/s`** | **`+15.7%`** |
 | **GPU KV pool (`max_model_len=262144`)** | `296,985 tok` (`1.13×`) | **`323,532 tok` (`1.23×`)**, `31,742 / 32,607 MiB` peak | `+26.5K tok` |
