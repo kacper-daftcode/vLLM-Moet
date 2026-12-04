@@ -9,6 +9,7 @@
 #   KERNEL=v43b build_sparse_mla_sass.sh [out.cubin] (default: kernels/cubins-sm120/sparse_mla_prefill_v43b.cubin)
 #   KERNEL=v43c build_sparse_mla_sass.sh [out.cubin] (default: kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin)
 #   KERNEL=v43d build_sparse_mla_sass.sh [out.cubin] (default: kernels/cubins-sm120/sparse_mla_prefill_v43d.cubin)
+#   KERNEL=v45 build_sparse_mla_sass.sh [out.cubin]  (default: kernels/cubins-sm120/sparse_mla_prefill_v45.cubin)
 #
 # Requirements (see kernels/MANIFEST.md, "Sparse-MLA prefill"):
 #   CUBIT  — cubit `main` at or after ed4d316: the required fixes are BUG-478 (path-following
@@ -105,7 +106,10 @@ case "$KERNEL" in
   v43d) SCHEDULE=${SCHEDULE:-s1}
        [[ "$SCHEDULE" == s1 ]] || { echo "KERNEL=v43d is v43c's frozen schedule with EF on one-shot Q/len/idx/out streams (SCHEDULE=s1 only)" >&2; exit 2; }
        SRC_KERNEL=v43d ;;
-  *) echo "unknown KERNEL '$KERNEL' (known: v41, v42, v43, v43b, v43c, v43d)" >&2; exit 2 ;;
+  v45) SCHEDULE=${SCHEDULE:-s1}
+       [[ "$SCHEDULE" == s1 ]] || { echo "KERNEL=v45 is v44's frozen schedule with prologue LDCU.128 parameter hoisting (SCHEDULE=s1 only)" >&2; exit 2; }
+       SRC_KERNEL=v45 ;;
+  *) echo "unknown KERNEL '$KERNEL' (known: v41, v42, v43, v43b, v43c, v43d, v45)" >&2; exit 2 ;;
 esac
 case "$SCHEDULE" in
   "") SCHED_ENV=(); DEFAULT_OUT=$REPO/kernels/cubins-sm120/sparse_mla_prefill_v41.cubin ;;
@@ -116,7 +120,7 @@ case "$SCHEDULE" in
       DEFAULT_OUT=$REPO/kernels/cubins-sm120/sparse_mla_prefill_v41s1b.cubin ;;
   *) echo "unknown SCHEDULE '$SCHEDULE' (known: s1, s1b)" >&2; exit 2 ;;
 esac
-[[ "$KERNEL" == v42 || "$KERNEL" == v43 || "$KERNEL" == v43b || "$KERNEL" == v43c || "$KERNEL" == v43d ]] && DEFAULT_OUT=$REPO/kernels/cubins-sm120/sparse_mla_prefill_$KERNEL.cubin
+[[ "$KERNEL" == v42 || "$KERNEL" == v43 || "$KERNEL" == v43b || "$KERNEL" == v43c || "$KERNEL" == v43d || "$KERNEL" == v45 ]] && DEFAULT_OUT=$REPO/kernels/cubins-sm120/sparse_mla_prefill_$KERNEL.cubin
 OUT=${1:-$DEFAULT_OUT}
 SRC_KERNEL=${SRC_KERNEL:-$KERNEL}
 SASS=$REPO/kernels/sass/sparse_mla_prefill_$SRC_KERNEL.sass
@@ -160,7 +164,7 @@ PY
   BUILT=$(mktemp --suffix=.cubin)
   "$CUBIT" asm "$FROZEN" -t "$TABLE" -o "$BUILT" --kernel sparse_mla_prefill_v41 \
     --mercury-stub "$REPO/kernels/sass/qmma_e4m3.merc.stub"
-elif [[ "$KERNEL" == v43d ]]; then
+elif [[ "$KERNEL" == v43d || "$KERNEL" == v45 ]]; then
   # v43d is already a frozen SASS listing (v43c schedule + LDG.E.EF/STG.E.EF on one-shot Q/len/idx/out streams)
   BUILT=$(mktemp --suffix=.cubin)
   "$CUBIT" asm "$SASS" -t "$TABLE" -o "$BUILT" --kernel sparse_mla_prefill_v41 \
@@ -175,7 +179,7 @@ else
   BUILT=$OUT
 fi
 "$CUBIT" disassemble "$BUILT" -t "$TABLE" --frozen > "$FROZEN"
-REQUIRE=(); [[ "$KERNEL" == v43c || "$KERNEL" == v43d ]] && REQUIRE=(--require-none)
+REQUIRE=(); [[ "$KERNEL" == v43c || "$KERNEL" == v43d || "$KERNEL" == v45 ]] && REQUIRE=(--require-none)
 python3 "$HERE/store_war_paths.py" "$FROZEN" --loads ${REQUIRE[@]+"${REQUIRE[@]}"} | sed "s|^$FROZEN|store_war_paths|"
 if [[ "$BUILT" != "$OUT" ]]; then
   cp "$BUILT" "$OUT"

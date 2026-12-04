@@ -3555,14 +3555,29 @@ static void occ_check(const char* kernel_name, Kernel kernel, bool& noted, int s
 // at the first call, as before; the switched paths are bit-identical alternatives of the same compiled kernels, so a flip between two
 // calls changes no bits). Plain ints: written by the Python thread between forwards, read by the same thread at the next call.
 static int g_rt_ws1 = -1, g_rt_sum_items = -1, g_rt_sum_discard = -1, g_rt_sum_route_hint = -1;
-// Opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=1, default 0):
-// skips issuing __ldcg on unwritten padded route slots (id[r] < 0) via TX=3 instantiation, preserving
-// TX=0/1/2 compiler_sha256 byte-for-byte.
+// Opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=0|1|auto, default 0):
+//   0 / off  : disabled (always TX=0/1/2, preserving fc2_Nl2r pinned text)
+//   1 / on   : always enabled (TX=3 instantiation when sum_items is active)
+//   2 / auto : dynamic per-call dispatch — uses TX=3 skip_neg iff caller reports 0 <= n_valid < T
+//              (padded/tail/mixed chunks, winning -1.9..-10.2 %); falls back to TX=1 (fc2_Nl2r)
+//              on full unpadded chunks (n_valid == T or unknown, 0.00 % overhead).
+// Preserves TX=0/1/2 compiler_sha256 byte-for-byte.
 static int g_rt_sum_skip_neg = -1;
+static int sum_skip_neg_env() {
+  const char* v = std::getenv("VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG");
+  if (!v || !v[0]) return 0;
+  if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0 || std::strcmp(v, "2") == 0) return 2;
+  if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
+      std::strcmp(v, "true") == 0 || std::strcmp(v, "TRUE") == 0) return 1;
+  return 0;
+}
 static int sum_skip_neg_mode() {
-  static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG") >= 1 ? 1 : 0;
+  static const int m = sum_skip_neg_env();
   return g_rt_sum_skip_neg >= 0 ? g_rt_sum_skip_neg : m;
 }
+static bool g_skip_neg_call = false;
+// [skip_neg_calls, skip_neg_rows, auto_full_bypass_calls, auto_full_bypass_rows]
+static unsigned long long g_cnt_skip_neg[4] = {0, 0, 0, 0};
 static int ws1_mode() { static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_WS1"); return g_rt_ws1 >= 0 ? g_rt_ws1 : m; }
 static int ws2_mode() { static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_WS2"); return m; }
 // The m-tile loops (VLLM_MOET_B12X_MOE_PREFILL_FAST_MT_LOOPS=1; run-time override set_mt_loops, -1 = the env value): the served FC1 mode
@@ -3885,12 +3900,12 @@ static void with_ws2(int mode, Fn fn) {
     case 2: fn(WsLaunch2<6, 1>{}); break;
     case 3:
       if (g_fc_call) {
-        if (sum_skip_neg_mode() >= 1) {
+        if (g_skip_neg_call) {
           if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 1, 3>{});
           else fn(WsLaunch2<4, 2, 0, 1, 3>{});
         } else if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 1>{});
         else fn(WsLaunch2<4, 2, 0, 1>{});
-      } else if (sum_skip_neg_mode() >= 1) {
+      } else if (g_skip_neg_call) {
         if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 0, 3>{});
         else fn(WsLaunch2<4, 1, 0, 0, 3>{});
       } else if (mt_loops_mode() >= 1) {
@@ -4061,7 +4076,8 @@ std::vector<torch::Tensor> moe_prefill_fast(c10::optional<torch::Tensor> hidden_
                                             c10::optional<torch::Tensor> out_opt, bool topk_sum,
                                             int64_t cfg1, int64_t cfg2, int64_t dynamic_schedule,
                                             int64_t grid1_cap, int64_t grid2_cap,
-                                            c10::optional<torch::Tensor> a_values_opt, c10::optional<torch::Tensor> a_scales_opt) {
+                                            c10::optional<torch::Tensor> a_values_opt, c10::optional<torch::Tensor> a_scales_opt,
+                                            int64_t n_valid = -1) {
   using namespace b12x_moe_prefill_fast;
   const bool prequant = a_values_opt.has_value() && a_values_opt->defined();
   torch::Tensor hidden, a_values, a_scales;
@@ -4165,10 +4181,19 @@ std::vector<torch::Tensor> moe_prefill_fast(c10::optional<torch::Tensor> hidden_
     }
     // the FC1 epilogue's values defined on every path: the calls whose FC1 launch is the FZ form of the served mode's kernel
     if (fc1_fz_mode() >= 1 && fc1_v10 && ws1_mode() == 9) { g_cnt_fz[0] += 1; g_cnt_fz[1] += (unsigned long long)T; }
+    {  // Dynamic skip_neg dispatch: TX=3 on padded/tail chunks (n_valid < T), TX=1 fc2_Nl2r on full chunks (n_valid == T)
+      const int snm = sum_skip_neg_mode();
+      g_skip_neg_call = !persistent && ws2_mode() == 3 && sum_items && (snm == 1 || (snm == 2 && n_valid >= 0 && n_valid < T));
+      if (g_skip_neg_call) {
+        g_cnt_skip_neg[0] += 1; g_cnt_skip_neg[1] += (unsigned long long)T;
+      } else if (!persistent && ws2_mode() == 3 && sum_items && snm == 2) {
+        g_cnt_skip_neg[2] += 1; g_cnt_skip_neg[3] += (unsigned long long)T;
+      }
+    }
     {  // FC_TEXT: this call's twins - only of a kernel named in the mask, and only where the call launches exactly that kernel
       const int tx = fc_text_mode(), mt = mt_loops_mode() >= 1 ? 1 : 0;
       g_tx_fc1 = (tx >= 1 && !g_fc_call && fc1_fz_mode() < 1 && fc1_v10 && ws1_mode() == 9 && ((g_fc_text_mask >> (mt ? 2 : 0)) & 1)) ? tx : 0;
-      g_tx_fc2 = (tx >= 1 && !g_fc_call && !persistent && ws2_mode() == 3 && ((g_fc_text_mask >> (mt ? 3 : 1)) & 1)) ? tx : 0;
+      g_tx_fc2 = (tx >= 1 && !g_fc_call && !g_skip_neg_call && !persistent && ws2_mode() == 3 && ((g_fc_text_mask >> (mt ? 3 : 1)) & 1)) ? tx : 0;
       if (g_tx_fc1 >= 1) { g_cnt_tx[4 * (g_tx_fc1 - 1)] += 1; g_cnt_tx[4 * (g_tx_fc1 - 1) + 1] += (unsigned long long)T; }
       if (g_tx_fc2 >= 1) { g_cnt_tx[4 * (g_tx_fc2 - 1) + 2] += 1; g_cnt_tx[4 * (g_tx_fc2 - 1) + 3] += (unsigned long long)T; }
     }
@@ -4435,6 +4460,11 @@ std::vector<int64_t> moe_prefill_fast_tx_counters(bool clear) {
   if (clear) for (auto& c : g_cnt_tx) c = 0;
   return r;
 }
+std::vector<int64_t> moe_prefill_fast_skip_neg_counters(bool clear) {
+  std::vector<int64_t> r(g_cnt_skip_neg, g_cnt_skip_neg + 4);
+  if (clear) for (auto& c : g_cnt_skip_neg) c = 0;
+  return r;
+}
 std::vector<int64_t> moe_prefill_fast_counters(bool clear) {
   std::vector<int64_t> r(g_cnt, g_cnt + 8);
   if (clear) for (auto& c : g_cnt) c = 0;
@@ -4488,14 +4518,29 @@ std::vector<std::tuple<std::string, int64_t, int64_t, int64_t, int64_t, int64_t,
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("occupancy_facts", &occupancy_facts);
+  m.def("moe_prefill_fast", [](c10::optional<torch::Tensor> hidden_opt, torch::Tensor ids, torch::Tensor token_weights,
+                               torch::Tensor w13, torch::Tensor w13_sf, torch::Tensor w2, torch::Tensor w2_sf,
+                               torch::Tensor alpha, torch::Tensor input_global_scale,
+                               torch::Tensor down_alpha, torch::Tensor global_scale, double limit,
+                               int64_t n, c10::optional<torch::Tensor> route_out_opt,
+                               c10::optional<torch::Tensor> out_opt, bool topk_sum,
+                               int64_t cfg1, int64_t cfg2, int64_t dynamic_schedule,
+                               int64_t grid1_cap, int64_t grid2_cap,
+                               c10::optional<torch::Tensor> a_values_opt, c10::optional<torch::Tensor> a_scales_opt) {
+    return moe_prefill_fast(hidden_opt, ids, token_weights, w13, w13_sf, w2, w2_sf,
+                            alpha, input_global_scale, down_alpha, global_scale, limit, n,
+                            route_out_opt, out_opt, topk_sum, cfg1, cfg2, dynamic_schedule,
+                            grid1_cap, grid2_cap, a_values_opt, a_scales_opt, -1);
+  });
   m.def("moe_prefill_fast", &moe_prefill_fast);
   m.def("moe_prefill_fast_frontend", &moe_prefill_fast_frontend);
   m.def("prequant_rows_supported", &prequant_rows_supported);
   m.def("strided_rows_supported", &strided_rows_supported);
   m.def("persistent_mode", &persistent_mode);
   m.def("sum_items_mode", &sum_items_mode);
-  m.def("set_sum_skip_neg", [](int64_t v) { g_rt_sum_skip_neg = (v < 0) ? -1 : (v >= 1 ? 1 : 0); });
+  m.def("set_sum_skip_neg", [](int64_t v) { g_rt_sum_skip_neg = (v < 0) ? -1 : (v >= 2 ? 2 : (v == 1 ? 1 : 0)); });
   m.def("get_sum_skip_neg", []() -> int64_t { return sum_skip_neg_mode(); });
+  m.def("moe_prefill_fast_skip_neg_counters", &moe_prefill_fast_skip_neg_counters);
   m.def("route_rows_consumed", &route_rows_consumed);
   m.def("set_runtime_switches", &set_runtime_switches);
   m.def("get_runtime_switches", &get_runtime_switches);

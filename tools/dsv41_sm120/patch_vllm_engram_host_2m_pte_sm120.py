@@ -117,6 +117,17 @@ STORAGE_NEW = (
     "                assert _moet_h2m is not None\n"
     "                _dev_idx = int(torch.accelerator.current_device_index())\n"
     "                _moet_h2m.eager_map_devices(self._moet_host_2m_packed, [_dev_idx])\n"
+    "                _q = _moet_h2m.query_ptr(self._moet_host_2m_packed)\n"
+    "                logger.info(\n"
+    '                    "Engram 2 MiB host PTE mapped (dev=%d, mode=%s, pte_2m=%d, "\n'
+    '                    "zero_mig=%s, pref=%d, accessed_by=%s)",\n'
+    "                    _dev_idx,\n"
+    '                    _q.get("mode"),\n'
+    '                    int(_q.get("alloc_bytes", 0)) // (2 << 20),\n'
+    '                    bool(_q.get("uvm_is_host_resident_zero_migration", 0)),\n'
+    '                    int(_q.get("uvm_preferred_location", -2)),\n'
+    '                    _q.get("uvm_accessed_by"),\n'
+    "                )\n"
     "                self._views = (\n"
     "                    _moet_h2m.cuda_view_from_host_2m(\n"
     "                        self.weight.data, _dev_idx, ensure_mapped=False\n"

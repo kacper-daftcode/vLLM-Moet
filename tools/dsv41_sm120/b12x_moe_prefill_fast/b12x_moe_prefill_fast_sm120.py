@@ -159,15 +159,82 @@ def route_rows_consumed() -> bool:
 
 
 def sum_skip_neg_supported() -> bool:
-    """Whether the built extension supports opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=1)."""
+    """Whether the built extension supports opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=0|1|auto)."""
     return hasattr(_ext(), "set_sum_skip_neg")
 
 
-def set_sum_skip_neg(mode: int) -> None:
-    """Runtime override for fc2_sum_item id < 0 read-skip (-1 = env default, 0 = off, 1 = on)."""
+def sum_skip_neg_auto_supported() -> bool:
+    """Whether the built extension supports dynamic per-call skip_neg=auto (n_valid < T_padded)."""
+    return hasattr(_ext(), "moe_prefill_fast_skip_neg_counters")
+
+
+def _parse_skip_neg_mode(mode: int | str) -> int:
+    if isinstance(mode, str):
+        s = mode.strip().lower()
+        if s in ("auto", "2"):
+            return 2
+        if s in ("1", "on", "true"):
+            return 1
+        if s in ("0", "off", "false", ""):
+            return 0
+        if s == "-1":
+            return -1
+        raise ValueError(f"invalid skip_neg mode: {mode!r} (expected 0/off, 1/on, 2/auto, or -1)")
+    return int(mode)
+
+
+def sum_skip_neg_mode() -> int:
+    """Effective fc2_sum_item id < 0 read-skip mode (0=off, 1=on, 2=auto)."""
+    e = _ext()
+    return int(e.get_sum_skip_neg()) if hasattr(e, "get_sum_skip_neg") else 0
+
+
+def set_sum_skip_neg(mode: int | str) -> None:
+    """Runtime override for fc2_sum_item id < 0 read-skip (-1 = env default, 0/off, 1/on, 2/auto)."""
     e = _ext()
     if hasattr(e, "set_sum_skip_neg"):
-        e.set_sum_skip_neg(int(mode))
+        e.set_sum_skip_neg(_parse_skip_neg_mode(mode))
+
+
+_FC_MOD = None
+
+
+def _infer_n_valid(t_padded: int) -> int:
+    """Zero-sync host lookup of num_actual_tokens from active vLLM ForwardContext (-1 if unavailable)."""
+    global _FC_MOD
+    if _FC_MOD is None:
+        try:
+            import vllm.forward_context as _fc
+
+            _FC_MOD = _fc
+        except Exception:  # noqa: BLE001
+            _FC_MOD = False
+    if not _FC_MOD:
+        return -1
+    try:
+        if not _FC_MOD.is_forward_context_available():
+            return -1
+        fc = _FC_MOD.get_forward_context()
+        am = getattr(fc, "attn_metadata", None)
+        if isinstance(am, dict):
+            for m in am.values():
+                nat = getattr(m, "num_actual_tokens", None)
+                if isinstance(nat, int) and 0 <= nat <= t_padded:
+                    return nat
+        elif isinstance(am, list):
+            for d in am:
+                if isinstance(d, dict):
+                    for m in d.values():
+                        nat = getattr(m, "num_actual_tokens", None)
+                        if isinstance(nat, int) and 0 <= nat <= t_padded:
+                            return nat
+        elif am is not None:
+            nat = getattr(am, "num_actual_tokens", None)
+            if isinstance(nat, int) and 0 <= nat <= t_padded:
+                return nat
+    except Exception:  # noqa: BLE001
+        return -1
+    return -1
 
 
 # ----------------------------------------------------------------------------------------------------------------------------------
@@ -358,6 +425,8 @@ def runtime_switches() -> dict:
         l2p, w1ef = (int(v) for v in e.get_l2_switches())
         sw["L2_PERSIST"] = l2p
         sw["W1_EVICT_FIRST"] = w1ef
+    if hasattr(e, "get_sum_skip_neg"):
+        sw["SUM_SKIP_NEG"] = int(e.get_sum_skip_neg())
     return sw
 
 
@@ -374,7 +443,7 @@ def apply_runtime_switches(values: dict) -> list[str]:
         _rt_warn_once("ext", "this build of the extension has no set_runtime_switches entry: runtime A/B inactive")
         return []
     cur = runtime_switches()
-    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg, l2p_arg, w1ef_arg = -1, -1, -1, -1, -1, -1, -1, -1
+    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg, l2p_arg, w1ef_arg, sn_arg = -1, -1, -1, -1, -1, -1, -1, -1, -1
     grid_arg = {"GRID1": -1, "GRID2": -1}
     grid_was = {k: _grid_eff(k) for k in grid_arg}
     has_mt = hasattr(e, "set_mt_loops")
@@ -382,8 +451,20 @@ def apply_runtime_switches(values: dict) -> list[str]:
     has_fz = hasattr(e, "set_fc1_fz")
     has_tx = hasattr(e, "set_fc_text")
     has_l2 = hasattr(e, "set_l2_switches")
+    has_sn = hasattr(e, "set_sum_skip_neg")
     for key, val in values.items():
         if not isinstance(key, str) or not key.startswith("B12X_MOE_PREFILL_FAST_"):
+            continue
+        if key == "B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG" and has_sn:
+            try:
+                sv = _parse_skip_neg_mode(val)
+            except (TypeError, ValueError):
+                sv = -2
+            if sv in (0, 1, 2):
+                sn_arg = sv
+            else:
+                sn_arg = cur["SUM_SKIP_NEG"]
+                _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0 / 1 / 2 / auto) - kept {cur['SUM_SKIP_NEG']}")
             continue
         try:
             v = int(val)
@@ -458,6 +539,8 @@ def apply_runtime_switches(values: dict) -> list[str]:
         e.set_fc_text(int(tx_arg))
     if has_l2:
         e.set_l2_switches(int(l2p_arg), int(w1ef_arg))
+    if has_sn:
+        e.set_sum_skip_neg(int(sn_arg))
     now = runtime_switches()
     changes = []
     _RT_GRID.update(grid_arg)  # a key the file does not carry goes back to its environment value
@@ -478,6 +561,8 @@ def apply_runtime_switches(values: dict) -> list[str]:
         changes.append(f"B12X_MOE_PREFILL_FAST_L2_PERSIST {cur['L2_PERSIST']} -> {now['L2_PERSIST']}")
     if has_l2 and now["W1_EVICT_FIRST"] != cur["W1_EVICT_FIRST"]:
         changes.append(f"B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST {cur['W1_EVICT_FIRST']} -> {now['W1_EVICT_FIRST']}")
+    if has_sn and now["SUM_SKIP_NEG"] != cur["SUM_SKIP_NEG"]:
+        changes.append(f"B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG {cur['SUM_SKIP_NEG']} -> {now['SUM_SKIP_NEG']}")
     if (now["SUM_ITEMS"], now["SUM_DISCARD"], now["SUM_ROUTE_HINT"]) != (cur["SUM_ITEMS"], cur["SUM_DISCARD"], cur["SUM_ROUTE_HINT"]):
         changes.append(f"SUM_ITEMS {cur['SUM_ITEMS']} -> {now['SUM_ITEMS']} (DISCARD {cur['SUM_DISCARD']} -> {now['SUM_DISCARD']}, "
                        f"ROUTE_HINT {cur['SUM_ROUTE_HINT']} -> {now['SUM_ROUTE_HINT']})")
@@ -539,6 +624,9 @@ def activation_counters(clear: bool = False) -> dict:
     if hasattr(e, "moe_prefill_fast_tx_counters"):  # the twins: launches of the pinned texts, then of the twins with the compiler's text
         t = [int(v) for v in e.moe_prefill_fast_tx_counters(bool(clear))]
         out["fc1_text"], out["fc2_text"], out["fc1_twin"], out["fc2_twin"] = (t[0], t[1]), (t[2], t[3]), (t[4], t[5]), (t[6], t[7])
+    if hasattr(e, "moe_prefill_fast_skip_neg_counters"):
+        t = [int(v) for v in e.moe_prefill_fast_skip_neg_counters(bool(clear))]
+        out["fc2_skip_neg"], out["fc2_skip_neg_auto_full"] = (t[0], t[1]), (t[2], t[3])
     return out
 
 
@@ -559,6 +647,10 @@ def _stats_line(reason: str) -> None:
         mt_cnt += (f", fc1 text {c['fc1_text'][0]} / {c['fc1_text'][1]}, fc2 text {c['fc2_text'][0]} / {c['fc2_text'][1]}"
                    f", fc1 twin {c['fc1_twin'][0]} / {c['fc1_twin'][1]}, fc2 twin {c['fc2_twin'][0]} / {c['fc2_twin'][1]}")
         mt_tok += f" B12X_MOE_PREFILL_FAST_FC_TEXT={sw['FC_TEXT']} FC_TEXT_MASK={_FC_TEXT['mask'] or 0}"  # the mask as found (0: not looked for)
+    if "SUM_SKIP_NEG" in sw and "fc2_skip_neg" in c:
+        mt_cnt += (f", fc2 skip_neg {c['fc2_skip_neg'][0]} / {c['fc2_skip_neg'][1]}"
+                   f", fc2 skip_neg_auto_full {c['fc2_skip_neg_auto_full'][0]} / {c['fc2_skip_neg_auto_full'][1]}")
+        mt_tok += f" B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG={sw['SUM_SKIP_NEG']}"
     _rt_log(f"activation counters ({reason}; calls / rows): fc1 v10 {c['fc1_v10'][0]} / {c['fc1_v10'][1]}, fc1 v8-v9 {c['fc1_v8_v9'][0]} / {c['fc1_v8_v9'][1]}, "
             f"fc2 sum-items {c['fc2_sum_items'][0]} / {c['fc2_sum_items'][1]}, fc2 + topk_sum_kernel {c['fc2_topk_sum_kernel'][0]} / {c['fc2_topk_sum_kernel'][1]}{mt_cnt}; "
             f"switches now WS1={sw.get('WS1')} SUM_ITEMS={sw.get('SUM_ITEMS')} DISCARD={sw.get('SUM_DISCARD')} ROUTE_HINT={sw.get('SUM_ROUTE_HINT')}{mt_tok}"
@@ -572,6 +664,10 @@ def _runtime_hooks() -> None:
         st["stats_every"] = _env_int("VLLM_MOET_B12X_MOE_PREFILL_FAST_STATS_EVERY", 0)
         if st["on"] or _env_int("VLLM_MOET_B12X_MOE_PREFILL_FAST_FC_TEXT", 0) >= 1:
             fc_text_mask()  # the twins: which pinned texts stand in the loaded extension - once, before the first launch can use one
+        sn = sum_skip_neg_mode()
+        if sn > 0:
+            _sn_label = {1: "on (always TX=3)", 2: "auto (TX=3 on n_valid < T_padded, TX=1 fc2_Nl2r on full chunks)"}.get(sn, str(sn))
+            _rt_log(f"fc2 sum_skip_neg: active mode={_sn_label}")
     if st["on"]:
         _runtime_ab_poll()
     st["calls"] += 1
@@ -602,7 +698,8 @@ def moe_prefill_fast(hidden: torch.Tensor | None, ids: torch.Tensor, weights: to
                      n: int = N_INTERMEDIATE, route_out: torch.Tensor | None = None, out: torch.Tensor | None = None,
                      topk_sum: bool = True, cfg1: int | None = None, cfg2: int | None = None,
                      dynamic: int | None = None, grid1: int | None = None, grid2: int | None = None,
-                     a_values: torch.Tensor | None = None, a_scales: torch.Tensor | None = None):
+                     a_values: torch.Tensor | None = None, a_scales: torch.Tensor | None = None,
+                     n_valid: int | None = None):
     cfg1 = _env_int("VLLM_MOET_B12X_MOE_PREFILL_FAST_CFG1", 0) if cfg1 is None else cfg1
     cfg2 = _env_int("VLLM_MOET_B12X_MOE_PREFILL_FAST_CFG2", 0) if cfg2 is None else cfg2
     dynamic = _env_int("VLLM_MOET_B12X_MOE_PREFILL_FAST_DYNAMIC", 1) if dynamic is None else dynamic
@@ -610,6 +707,12 @@ def moe_prefill_fast(hidden: torch.Tensor | None, ids: torch.Tensor, weights: to
     grid1 = _grid_eff("GRID1") if grid1 is None else grid1  # after the poll: the control file's cap, else the environment's
     grid2 = _grid_eff("GRID2") if grid2 is None else grid2
     ids = ids.to(torch.int32).contiguous()
+    nv = -1
+    if sum_skip_neg_auto_supported():
+        if n_valid is not None:
+            nv = int(n_valid)
+        elif sum_skip_neg_mode() == 2:
+            nv = _infer_n_valid(int(ids.shape[0]))
     args = (ids, weights.to(torch.float32).contiguous(), planes["w13"],
             planes["w13_sf"], planes["w2"], planes["w2_sf"],
             planes["alpha"].to(torch.float32).contiguous(),
@@ -622,10 +725,15 @@ def moe_prefill_fast(hidden: torch.Tensor | None, ids: torch.Tensor, weights: to
         if not prequant_rows_supported():
             raise RuntimeError("this build of the fast prefill MoE extension takes bf16 rows only (no a_values / a_scales entry)")
         assert a_scales is not None, "a_scales must come with a_values"
+        if sum_skip_neg_auto_supported():
+            return _ext().moe_prefill_fast(None if hidden is None else hidden.contiguous(), *args,
+                                           _rows_arg(a_values), _rows_arg(a_scales), nv)
         return _ext().moe_prefill_fast(None if hidden is None else hidden.contiguous(), *args,
                                        _rows_arg(a_values), _rows_arg(a_scales))
     assert hidden is not None, "hidden (bf16 rows) or a_values + a_scales (pre-quantized rows)"
     if prequant_rows_supported():
+        if sum_skip_neg_auto_supported():
+            return _ext().moe_prefill_fast(hidden.contiguous(), *args, None, None, nv)
         return _ext().moe_prefill_fast(hidden.contiguous(), *args, None, None)
     return _ext().moe_prefill_fast(hidden.contiguous(), *args)
 
