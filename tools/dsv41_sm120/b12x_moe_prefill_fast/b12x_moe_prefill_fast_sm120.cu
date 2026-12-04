@@ -699,7 +699,6 @@ struct Fc1Args {
   int K, topk, igs_per_expert, dynamic_schedule;
   float limit;
   int rows;                  // T (the host's kernel selection only)
-  int w1_evict_first;        // 1: W13 copies carry L2::evict_first hint (VLLM_MOET_B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST)
 };
 
 // STRIDED: a_values / a_scales are row-strided views (lda / lds; the rows' scale offsets staged in s_aoff_sf); the contiguous
@@ -2006,8 +2005,6 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
     } else {
       const uint8_t* a_base = reinterpret_cast<const uint8_t*>(a.a_values);
       const int proj = role - 2;
-      const bool w1_hint = (role >= 2) && (a.w1_evict_first != 0);
-      const uint64_t w1_pol = w1_hint ? l2_policy_evict_first() : 0ull;
       while (true) {
         // producer 8 has written meta[k & 1] (its arrive at d == 6 of item k - 1): bar_meta[s] serves the items k = s, s + 2, ... with
         // k >= 1, i.e. its phase for item k is ((k - 1) >> 1) & 1 (a fresh barrier returns at once on the other parity: K-4's v9j hang)
@@ -2037,37 +2034,19 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
             const bool on = off != 0xFFFFFFFFu;
             cp_async4_zfill(sb + kF1B + kF1A + (32 + lane) * 4, a.a_scales + ((on ? off : 0u) >> 5) + (t >> 1) * 4, on ? 4 : 0);
           } else if (wide) {  // B projection `proj`: 4 KB contiguous per stage + its 512 B of column scales per K128
-            if (w1_hint) {
 #pragma unroll
-              for (int i = 0; i < 8; ++i) {
-                const uint32_t o = (lane + 32 * i) * 16;
-                cp_async16_hint(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o, w1_pol);
-              }
-              cp_async16_hint(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16, w1_pol);
-            } else {
-#pragma unroll
-              for (int i = 0; i < 8; ++i) {
-                const uint32_t o = (lane + 32 * i) * 16;
-                cp_async16(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o);
-              }
-              cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16);
+            for (int i = 0; i < 8; ++i) {
+              const uint32_t o = (lane + 32 * i) * 16;
+              cp_async16(sb + proj * 4096 + o, iss_b + (size_t)t * 4096 + o);
             }
+            cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 512 + lane * 16);
           } else {  // the 64-column tile: 2 x 1 KB per projection per stage, 256 B of column scales
-            if (w1_hint) {
 #pragma unroll
-              for (int i = 0; i < 4; ++i) {
-                const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
-                cp_async16_hint(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16, w1_pol);
-              }
-              if (lane < 16) cp_async16_hint(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16, w1_pol);
-            } else {
-#pragma unroll
-              for (int i = 0; i < 4; ++i) {
-                const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
-                cp_async16(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16);
-              }
-              if (lane < 16) cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16);
+            for (int i = 0; i < 4; ++i) {
+              const uint32_t j = lane + 32 * i, kk = j >> 6, rem = j & 63;
+              cp_async16(sb + proj * 4096 + kk * 2048 + rem * 16, iss_b + (size_t)t * 2048 + kk * 1024 + rem * 16);
             }
+            if (lane < 16) cp_async16(sb + kF1B + kF1A + kF1SFA + proj * 512 + lane * 16, iss_sfb + (t >> 1) * 256 + lane * 16);
           }
           cp_async_mbar_arrive_noinc(full);
           pos.advance<STAGES>();
@@ -4206,7 +4185,6 @@ std::vector<torch::Tensor> moe_prefill_fast(c10::optional<torch::Tensor> hidden_
   f1.dynamic_schedule = (int)dynamic_schedule;
   f1.limit = (float)limit;
   f1.rows = T;
-  f1.w1_evict_first = w1_evict_first_mode();
 
   Fc2Args f2;
   f2.inter = f1.inter;

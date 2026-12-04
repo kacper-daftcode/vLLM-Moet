@@ -116,8 +116,8 @@ RUN if [ "$VLLM_MOET_MHC_OVERLAP" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm1
 #     boot. GPU tests: tools/dsv41_sm120/README.md.
 ARG VLLM_MOET_BF16_GEMM=1
 RUN if [ "$VLLM_MOET_BF16_GEMM" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_bf16_gemm_sm120.py \
-    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/bf16_gemm'); import bf16_replica_gemm_sm120 as b; e = b._ext(); assert hasattr(e, 'chain_out') and hasattr(e, 'spread_out'); print('sm120 bf16 gemm extension built')" \
-    && ls /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120/*.so; fi
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/bf16_gemm'); import bf16_replica_gemm_sm120 as b; e = b._ext_for(False); e2 = b._ext_for(True); assert hasattr(e, 'chain_out') and hasattr(e, 'spread_out') and hasattr(e2, 'chain_out'); print('sm120 bf16 gemm extensions (base + cs) built')" \
+    && ls /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120/*.so /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120_cs/*.so; fi
 
 # 12. Engram's wkv split by output columns; no extension. GPU test: tools/dsv41_sm120/README.md.
 ARG VLLM_MOET_ENGRAM_WKV_TP=1
@@ -322,7 +322,9 @@ ARG VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH=1
 RUN if [ "$VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_b12x_moe_prefill_fast_sm120.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_b12x_moe_prefill_fast_sm120.py --check \
     && grep -q "_moet_prefill_fast_launch" /usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/fused_moe/_impl.py \
-    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast'); print('sm120 fast prefill MoE extension built')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast') and hasattr(e, 'set_fc_text'); print('sm120 fast prefill MoE extension built')" \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py --check \
     && ls /opt/vllm-moet/torch_extensions/vllm_moet_b12x_moe_prefill_fast_sm120/*.so; fi
 
 # 43. The MoET hybrid: the CPU expert tier inside the b12x MoE path (tools/dsv41_5090/, docs/moet-hybrid.md). The patcher
@@ -544,6 +546,17 @@ RUN if [ "$VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH" = "1" ]; then \
        python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py --check; fi
 
+# 57. r35 decode & prefill squeeze (all opt-in, default off, bit-exact):
+#     Zero-Quant Decode MoE (VLLM_MOET_MHC_MXFP8_RM=1: row-major q_scale_rm in mhc_post_norm_kernel deletes 40
+#     MXFP8RowsQuantLaunch calls), mhc_proj L2::evict_first + hoisted pm/cm (VLLM_MOET_MHC_PROJ_EF=1),
+#     p2p_ar PDL on push_phased & topksum_push (VLLM_MOET_P2P_AR_PDL=1, VLLM_MOET_P2P_PUSH_CTAS=16),
+#     sharded_markov unlocked for 16 < M <= 64 (VLLM_MOET_SHARDED_MARKOV_LARGE_M=1),
+#     bf16_gemm WEIGHT_CS=1 + sm120_gemv EVICT_FIRST=2, WOA_DEQUANT_FUSED=1|2, and spliced fc1_BrP_w1_ur4_ef + fc2_Nl2r.
+ARG VLLM_MOET_MHC_MXFP8_RM_PATCH=1
+RUN if [ "$VLLM_MOET_MHC_MXFP8_RM_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py --check; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -594,6 +607,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.candidate-mask-bounded="${VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH}" \
       com.vllm-moet.drafter-wkv-fused="${VLLM_MOET_DRAFTER_WKV_FUSED_PATCH}" \
       com.vllm-moet.dflash-prep-par-pad="${VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH}" \
+      com.vllm-moet.mhc-mxfp8-rm="${VLLM_MOET_MHC_MXFP8_RM_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"
