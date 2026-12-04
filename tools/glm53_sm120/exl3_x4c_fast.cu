@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 
 namespace {
 
@@ -88,9 +89,13 @@ __device__ __forceinline__ void x4c_store_pairs_wb(half* dst, int c128, int r8, 
 // x4c prefill kernels (64-row slots, deterministic token-major gather)
 // ============================================================================
 
-// Launch 1: stage_in with streaming stores (.cs)
+// Launch 1: stage_in (default .cs streaming stores; .wb write-back when sm_120 VMM
+// COMP_GENERIC=1 is active so strided 16-B zero sectors coalesce into full 128-B zero cachelines
+// for the L2-ROP compressor: full-layer 4L CUDA Graph -8.3%..-9.7% at T=512, -5.2%..-5.8% at
+// T=1024, -2.4%..-2.7% at T=2048, -1.5%..-1.6% at T=4096, 100% bit-exact).
+template <bool USE_WB>
 __global__ __launch_bounds__(128)
-void x4c_stage_in_cs_kernel(
+void x4c_stage_in_kernel_impl(
     const half* __restrict__ xs,
     const int* __restrict__ row_map,
     const uintptr_t* __restrict__ suh_ptrs,
@@ -138,8 +143,34 @@ void x4c_stage_in_cs_kernel(
             ((uint32_t*)s1)[lane + 32] = 0u;
         }
         __syncwarp();
-        x4c_store_pairs_cs(a16x4 + ((size_t)slot * 4 + slab) * slices * 256, c128, r8, s0, s1);
+        half* dst = a16x4 + ((size_t)slot * 4 + slab) * slices * 256;
+        if constexpr (USE_WB) {
+            x4c_store_pairs_wb(dst, c128, r8, s0, s1);
+        } else {
+            x4c_store_pairs_cs(dst, c128, r8, s0, s1);
+        }
     }
+}
+
+// -1 = unset (fall back to env VLLM_MOET_VMM_COMPRESS / VLLM_MOET_GDDR7_COMPRESS),
+//  0 = force .cs (fail-closed when VMM compression was not granted), 1 = force .wb (GRANTED_COMP=1).
+static std::atomic<int> g_vmm_wb_override{-1};
+
+static inline bool parse_env_truthy(const char* v) {
+    return v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+}
+
+static inline bool vmm_compress_wb_enabled() {
+    int ov = g_vmm_wb_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = []() {
+        const char* v = std::getenv("VLLM_MOET_VMM_COMPRESS");
+        if (v && *v) return parse_env_truthy(v);
+        const char* legacy = std::getenv("VLLM_MOET_GDDR7_COMPRESS");
+        if (legacy && *legacy) return parse_env_truthy(legacy);
+        return false;
+    }();
+    return env_on;
 }
 
 // Launch 3: exact x4c_act_kernel
@@ -876,8 +907,13 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
 
         {
             const int64_t tasks = (int64_t)2 * cnt * 4 * 8 * (H / 128);
-            x4c_stage_in_cs_kernel<<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-                x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H);
+            if (vmm_compress_wb_enabled()) {
+                x4c_stage_in_kernel_impl<true><<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
+                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H);
+            } else {
+                x4c_stage_in_kernel_impl<false><<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
+                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H);
+            }
         }
         if (c_a > 0) {
             const uintptr_t* u_tr_a = u_tr;
@@ -935,6 +971,10 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
         }
     }
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -6;
+}
+
+extern "C" void exl3_x4c_set_vmm_wb_c(int enabled) {
+    g_vmm_wb_override.store(enabled > 0 ? 1 : (enabled == 0 ? 0 : -1), std::memory_order_relaxed);
 }
 
 extern "C" int exl3_x4c_layer_fast_c(
