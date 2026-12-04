@@ -13,7 +13,10 @@ MTP3) and serves it on a single 32 GB RTX 5090 with:
   `in_proj_ba`, `shared_expert_gate`)
 - **4-bit L=12 `trellis-kv` QSA KV cache** (`--kv-cache-dtype trellis`, 132 B/vector = 5.16 KiB/tok
   across 10 QSA layers) with single-launch 36 KB fused-SMEM K+V Viterbi encoder (0 global scratch,
-  100% bitwise parity with `trellis-kv` reference) and GQA-8 sparse paged attention
+  100% bitwise parity with `trellis-kv` reference), GQA-8 sparse paged attention, and optional
+  **1M+ Cold-RAM NUMA-local UVA mode** (`VLLM_QWEN4_TRELLIS_CPU_RAM=1`) using 2-stage physical-block
+  deduplication + `uint4` burst-gather into L2-hot VRAM scratch (`3.93M` token pool, native
+  `max_model_len=1,048,576`, and `C=8 @ 256K` concurrent on a single 32 GB RTX 5090)
 - **Lossless BF16 PLE n-gram table** (41 GB) pinned in host RAM via UVA (`VLLM_PLE_CPU_OFFLOAD=1`).
 
 ## Components
@@ -22,8 +25,8 @@ MTP3) and serves it on a single 32 GB RTX 5090 with:
 |---|---|---|
 | `recipes/qwen4-35b-a3b-exl3-{4.75,5.00,5.50,5.75}-d6.yaml`, `5.75-d7.yaml` | EXL3 MUL1 per-layer recipes (`5.75-d7`: 30× K=6 + 10× K=5 routed, 7-bpw dense Linears, 6-bpw `lm_head` + ViT, 5-bpw MTP) | `-rcp` in `convert_qwen4_exl3.sh` |
 | `convert_qwen4_exl3.sh` | Resumable BF16 → EXL3 conversion driver (`exllamav3` `dev`) with `-mae` affinity Hessian & `-ngf` n-gram reuse | `GPU`, `RECIPE`, `MTP_BITS`, `NGRAM_FILE` |
-| `trellis_kv_qsa/trellis_kv_qsa.cu`, `__init__.py` | SM120 CUDA extension: single-launch 36 KB fused-SMEM K+V FWHT-256 + RMS + L=12 K=4 Viterbi encoder (0 global scratch, 46.5 µs/layer) + GQA-8 sparse paged attention (`0` stack/spills) | `--kv-cache-dtype trellis` |
-| `patch_qsa_trellis_kv.py` | Anchored, idempotent vLLM patcher wiring `--kv-cache-dtype trellis` and fused dual-KV store into `qsa.py`, `config/cache.py`, `utils/torch_utils.py`, `v1/kv_cache_interface.py`, `qwen4_exp_qsa_warmup.py` | baked into `Dockerfile.sm120-qwen4` |
+| `trellis_kv_qsa/trellis_kv_qsa.cu`, `__init__.py` | SM120 CUDA extension: single-launch 36 KB fused-SMEM K+V FWHT-256 + RMS + L=12 K=4 Viterbi encoder (0 global scratch, 49.2 µs/layer in VRAM or UVA) + GQA-8 sparse paged attention + 2-stage dedup (`T=1` direct / `T<=8` SMEM / `T>8` L2 hash) + `uint4` burst-gather over NUMA-local pinned Host RAM UVA | `--kv-cache-dtype trellis`, `VLLM_QWEN4_TRELLIS_CPU_RAM=1` |
+| `patch_qsa_trellis_kv.py` | Anchored, idempotent vLLM patcher wiring `--kv-cache-dtype trellis`, fused dual-KV store, NUMA-local cold-RAM `bind_kv_cache`, and packed hybrid block sizing (`get_packed_hybrid_block_size`) into `qsa.py`, `model.py`, `config/cache.py`, `utils/torch_utils.py`, `v1/kv_cache_interface.py`, `qwen4_exp_qsa_warmup.py` | baked into `Dockerfile.sm120-qwen4` |
 | `exl3_vllm/qwen4_exl3_sm120.cu`, `sm120_ext.py` | SM120 Blackwell CUDA/SASS runtime: Engine A (cubit SASS `L2::evict_first` WIDE MoE), Engine B (`HMMA.16816` + `L2::evict_first` fused multi-shard BF16 EXL3 dense), Engine C (zero-reg `LDG.E.NA.128` BF16 warp-GEMV) | `VLLM_MOET_QWEN4_SASS_MOE=1`, `VLLM_MOET_QWEN4_SM120_DENSE=1`, `VLLM_MOET_QWEN4_SM120_BF16=1` |
 | `exl3_vllm/` (`exl3_ckpt_qwen4.py`, `exl3_qwen4_linear.py`, `exl3_qwen4_moe.py`, `exl3_quant_config.py`) | `@register_quantization_config("exl3")` plugin for vLLM wiring Engines A/B/C + `exllamav3_ext` prefill | `--quantization exl3`, `VLLM_MOET_EXL3_CKPT` |
 | `patch_exl3_qwen4.py` | Anchored, idempotent vLLM patcher registering `exl3` quantization and EXL3 `ParallelLMHead` on trunk & MTP | baked into `Dockerfile.sm120-qwen4` |
@@ -59,6 +62,23 @@ while using 8.3% less KV VRAM.
 | **Decode @ 208K cached prefix (144 tok)** | `125.2 tok/s` | **`144.9 tok/s`** | **`+15.7%`** |
 | **GPU KV pool (`max_model_len=262144`)** | `296,985 tok` (`1.13×`) | **`323,532 tok` (`1.23×`)**, `31,742 / 32,607 MiB` peak | `+26.5K tok` |
 
+### 1M+ Cold-RAM `trellis-kv` Mode (`TRELLIS_CPU_RAM=1`, PCIe Gen5 x16 NUMA-local UVA)
+
+Moving the 11 QSA main `trellis-kv` slabs to a single NUMA-local anonymous `mmap` (`cudaHostRegisterMapped`)
+while keeping the FP8 QSA indexer and GDN states in GPU VRAM (packed hybrid `block_size=17,664`, 13 KV
+cache groups, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`) preserves **bitwise-identical `trellis-kv`**
+(`0` bit diffs, `KL = 0.01184` unchanged) and expands 1× RTX 5090 capacity by **12.1×**:
+
+| metric (`5.75-d7` + `TRELLIS_CPU_RAM=1` + `KV_CACHE_MEMORY=3000M`) | measured on 1× RTX 5090 (PCIe Gen5 x16) |
+|---|---:|
+| **KV pool (`max_model_len=1,048,576`)** | **`3,930,095 tok`** (`3.75×` @ 1M), `31,450 MiB` VRAM + `45.5 GiB` NUMA-local RAM |
+| **C=1 decode (code / thinking, 512 tok, MTP3)** | **`360.5 tok/s`** (`345.0` e2e) / **`354.1 tok/s`** |
+| **C=2 / C=4 / C=8 concurrent (code, 512 tok, MTP3)** | **`570.5`** / **`885.8–900.1`** / **`1,152.1–1,173.5 tok/s`** |
+| **272K cached decode (`C=1`)** | **`242.8 tok/s`** (272,559 tok, exact needle PASS) |
+| **512K needle (`512,118 tok`, depth 52%)** | **`2,440 tok/s`** cold prefill, **`120.2 tok/s`** cached decode, **exact PASS** |
+| **1M needle (`1,002,121 tok`, depth 47%)** | **`2,432 tok/s`** cold prefill, **`164.1 tok/s`** cached decode, **exact PASS** |
+| **C=8 @ 268K concurrent (`2,145,567` aggregate tok)** | **8/8 exact needle PASS** (`2,645 tok/s` prefill, 0 OOM, 0 preemptions) |
+
 Vision (`6-bpw` EXL3 ViT) and tool calling (`qwen4` parser): **PASS**.
 
 ## Quick Workflow
@@ -72,7 +92,12 @@ Vision (`6-bpw` EXL3 ViT) and tool calling (`qwen4` parser): **PASS**.
    ```bash
    python3 tools/qwen4_sm120/make_hybrid_base.py --bf16-dir /path/to/Qwen4-35B-A3B --out-dir /path/to/Qwen4-35B-A3B-hybrid-base --skip-dense
    docker build -f Dockerfile.sm120-qwen4 -t vllm-moet-sm120:qwen4-exl3-tkv .
+   # Standard in-VRAM mode (323K pool, 262K max_model_len):
    GPUS=0 MODEL_DIR=/path/to/Qwen4-35B-A3B-hybrid-base EXL3_CKPT_DIR=/path/to/Qwen4-35B-A3B-exl3-5.75-d7 \
      EXL3_REPO=/path/to/exllamav3-py314 KV_CACHE_MEMORY=2500M MAX_MODEL_LEN=262144 \
+     docker/sm120/run-qwen4-5090.sh
+   # 1M+ Cold-RAM mode (3.93M pool, native 1,048,576 max_model_len, C=8 @ 256K):
+   GPUS=0 MODEL_DIR=/path/to/Qwen4-35B-A3B-hybrid-base EXL3_CKPT_DIR=/path/to/Qwen4-35B-A3B-exl3-5.75-d7 \
+     EXL3_REPO=/path/to/exllamav3-py314 TRELLIS_CPU_RAM=1 KV_CACHE_MEMORY=3000M MAX_MODEL_LEN=1048576 \
      docker/sm120/run-qwen4-5090.sh
    ```

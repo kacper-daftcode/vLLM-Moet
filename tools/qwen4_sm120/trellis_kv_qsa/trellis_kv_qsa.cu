@@ -358,7 +358,7 @@ __device__ __forceinline__ void decode_trellis8_warp(
     }
 }
 
-template <int G, int WARPS_PER_CTA, bool WRITE_FINAL>
+template <int G, int WARPS_PER_CTA, bool WRITE_FINAL, bool USE_SCRATCH = false>
 __global__ void k_qsa_trellis_attn(
     const at::BFloat16* __restrict__ q_ptr,         // [num_rows, num_heads, 256]
     const uint8_t* __restrict__ k_cache,            // [num_blocks, page_size, num_kv_heads, 132]
@@ -372,6 +372,9 @@ __global__ void k_qsa_trellis_attn(
     at::BFloat16* __restrict__ out_ptr,             // [num_rows, num_heads, 256] (used if WRITE_FINAL)
     float* __restrict__ partial_o,                  // [num_splits, num_rows, num_heads, 256] (if !WRITE_FINAL)
     float* __restrict__ partial_lse,                // [num_splits, num_rows, num_heads] (if !WRITE_FINAL)
+    const uint8_t* __restrict__ scratch_kv,         // [pool_blocks, num_kv_heads, compress_ratio, 264] (if USE_SCRATCH)
+    const int32_t* __restrict__ remap_bi,           // [num_rows, block_topk] (if USE_SCRATCH)
+    const int32_t* __restrict__ remap_tail,         // [num_rows] (if USE_SCRATCH)
     int num_rows,
     int num_heads,
     int num_kv_heads,
@@ -460,6 +463,8 @@ __global__ void k_qsa_trellis_attn(
 
     const int32_t* bi_row = block_ids + (int64_t)row * sbi_row;
     const int32_t* bt_row = (req >= 0 && req < num_reqs) ? (block_table + (int64_t)req * sbt_req) : nullptr;
+    const int32_t* remap_bi_row = USE_SCRATCH ? (remap_bi + (int64_t)row * block_topk) : nullptr;
+    const int32_t remap_tail_slot = USE_SCRATCH ? remap_tail[row] : -1;
 
     // Per-warp online softmax state across G query heads, 8 dims per lane
     // Use finite sentinel (-1e30f) + l_w == 0 check so no -INF - (-INF) = NaN is ever possible.
@@ -479,18 +484,44 @@ __global__ void k_qsa_trellis_attn(
     // Keeping Q in smem (s_q) saves registers; s_q[g][8*lane+j] is L1/smem hit with 0 bank conflicts
     const int col_stride = num_splits * WARPS_PER_CTA;
     for (int col = split_id * WARPS_PER_CTA + warp; col < valid_count; col += col_stride) {
-        const int tok = qsa_token_at(bi_row, col, expanded_count, tail_start, compress_ratio);
-        if (tok < 0) continue;
-        const int log_page = tok / page_size;
-        if (log_page >= page_table_width) continue;
-        const int phys_page = bt_row[log_page];
-        if (phys_page < 0 || phys_page >= num_cache_blocks) continue;
-        const int page_off = tok % page_size;
+        const uint8_t* kptr = nullptr;
+        const uint8_t* vptr = nullptr;
+        if constexpr (USE_SCRATCH) {
+            int slot_u;
+            int off;
+            if (col < expanded_count) {
+                slot_u = remap_bi_row[col / compress_ratio];
+                off = col % compress_ratio;
+            } else {
+                slot_u = remap_tail_slot;
+                off = col - expanded_count;
+            }
+            if (slot_u >= 0) {
+                const int64_t soff = (((int64_t)slot_u * num_kv_heads + kv_head) * compress_ratio + off) * (2 * CACHE_BYTES);
+                kptr = scratch_kv + soff;
+                vptr = kptr + CACHE_BYTES;
+            } else if (slot_u == -1) {
+                continue;
+            }
+            // slot_u == -2 (scratch pool overflow) falls through to direct cache lookup
+        }
+        if (kptr == nullptr) {
+            const int tok = qsa_token_at(bi_row, col, expanded_count, tail_start, compress_ratio);
+            if (tok < 0) continue;
+            const int log_page = tok / page_size;
+            if (log_page >= page_table_width) continue;
+            const int phys_page = bt_row[log_page];
+            if (phys_page < 0 || phys_page >= num_cache_blocks) continue;
+            const int page_off = tok % page_size;
+            kptr = k_cache + (int64_t)phys_page * sk_blk
+                 + (int64_t)page_off * sk_tok
+                 + (int64_t)kv_head * sk_head;
+            vptr = v_cache + (int64_t)phys_page * sv_blk
+                 + (int64_t)page_off * sv_tok
+                 + (int64_t)kv_head * sv_head;
+        }
 
         // Decode K (once for all G heads!)
-        const uint8_t* kptr = k_cache + (int64_t)phys_page * sk_blk
-                            + (int64_t)page_off * sk_tok
-                            + (int64_t)kv_head * sk_head;
         float kv[8];
         decode_trellis8_warp(kptr, s_lut, lane, kv);
 
@@ -519,9 +550,6 @@ __global__ void k_qsa_trellis_attn(
         }
 
         // Decode V (once for all G heads!) and accumulate P * V in rotated space
-        const uint8_t* vptr = v_cache + (int64_t)phys_page * sv_blk
-                            + (int64_t)page_off * sv_tok
-                            + (int64_t)kv_head * sv_head;
         float vv[8];
         decode_trellis8_warp(vptr, s_lut, lane, vv);
 
@@ -731,13 +759,471 @@ __global__ void k_decode_trellis_rows(
     out[(int64_t)tile * HEAD_DIM + tid] = v;
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 4 (Cold-RAM UVA 2-Stage Burst-Gather):
+//   Stage 1a: Clear L2-resident 65536-entry dedup hash table + slot counter
+//   Stage 1b: Deduplicate physical 4-token QSA blocks across MTP rows AND
+//             shared prefix-cached requests into compact slots [0, total_slots)
+//   Stage 1c: Persistent-CTA uint4 burst-gather from NUMA-local pinned Host RAM
+//             into L2-hot VRAM scratch_kv [pool_blocks, H_kv, compress_ratio, 264]
+//   Stage 2 : Existing k_qsa_trellis_attn<G, W, WF, true> out of L2-hot VRAM!
+//   100% CUDA-graph capture-safe (zero host syncs, static grids, -2 overflow fallback).
+// ---------------------------------------------------------------------------
+__global__ void k_qsa_dedup_clear(
+    int32_t* __restrict__ ht_keys,
+    int32_t* __restrict__ ht_vals,
+    int32_t* __restrict__ total_slots,
+    int ht_size)
+{
+    const int idx4 = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = ht_size >> 2;
+    const int4 neg1 = make_int4(-1, -1, -1, -1);
+    if (idx4 < n4) {
+        reinterpret_cast<int4*>(ht_keys)[idx4] = neg1;
+        reinterpret_cast<int4*>(ht_vals)[idx4] = neg1;
+    }
+    if (idx4 == 0) {
+        *total_slots = 0;
+    }
+}
+
+__device__ __forceinline__ int32_t ht_dedup_insert(
+    int32_t phys_blk,
+    int32_t* __restrict__ ht_keys,
+    int32_t* __restrict__ ht_vals,
+    int32_t* __restrict__ gather_phys_blk,
+    int32_t* __restrict__ total_slots,
+    int ht_mask,
+    int pool_blocks)
+{
+    uint32_t h = (uint32_t)phys_blk * 2654435761u;
+    h ^= h >> 16;
+    for (int probe = 0; probe < 128; ++probe) {
+        const uint32_t idx = (h + (uint32_t)probe) & (uint32_t)ht_mask;
+        const int32_t prev = atomicCAS(&ht_keys[idx], -1, phys_blk);
+        if (prev == -1) {
+            int32_t u = atomicAdd(total_slots, 1);
+            if (u >= pool_blocks) {
+                u = -2;
+            } else {
+                gather_phys_blk[u] = phys_blk;
+            }
+            atomicExch(&ht_vals[idx], u);
+            return u;
+        }
+        if (prev == phys_blk) {
+            int32_t u;
+            do {
+                u = atomicAdd(&ht_vals[idx], 0);
+                if (u == -1) {
+#if __CUDA_ARCH__ >= 700
+                    __nanosleep(32);
+#endif
+                }
+            } while (u == -1);
+            return u;
+        }
+    }
+    return -2;
+}
+
+__global__ void k_qsa_dedup_insert(
+    const int32_t* __restrict__ block_ids,     // [num_rows, block_topk]
+    const int32_t* __restrict__ block_table,   // [num_reqs, page_table_width]
+    const int32_t* __restrict__ token_to_req,  // [num_rows]
+    const int64_t* __restrict__ positions,     // [num_rows]
+    int32_t* __restrict__ ht_keys,             // [ht_size]
+    int32_t* __restrict__ ht_vals,             // [ht_size]
+    int32_t* __restrict__ gather_phys_blk,     // [pool_blocks]
+    int32_t* __restrict__ total_slots,         // [1]
+    int32_t* __restrict__ remap_bi,            // [num_rows, block_topk]
+    int32_t* __restrict__ remap_tail,          // [num_rows]
+    int num_rows,
+    int num_reqs,
+    int num_cache_blocks,
+    int page_size,
+    int page_table_width,
+    int block_topk,
+    int compress_ratio,
+    int ht_mask,
+    int pool_blocks,
+    int64_t sbi_row,
+    int64_t sbt_req)
+{
+    const int row = blockIdx.x;
+    if (row >= num_rows) return;
+    const int tid = threadIdx.x;
+
+    const int req = token_to_req[row];
+    const int64_t pos = positions[row];
+    int32_t* rbi_row = remap_bi + (int64_t)row * block_topk;
+
+    if (req < 0 || req >= num_reqs || pos < 0) {
+        for (int c = tid; c < block_topk; c += blockDim.x) {
+            rbi_row[c] = -1;
+        }
+        if (tid == 0) remap_tail[row] = -1;
+        return;
+    }
+
+    const int seq_len = (int)(pos + 1);
+    const int visible = seq_len / compress_ratio;
+    const int n_exp_blocks = min(visible, block_topk);
+    const int tail_count = seq_len - visible * compress_ratio;
+    const int bpp = page_size / compress_ratio;
+
+    const int32_t* bi_row = block_ids + (int64_t)row * sbi_row;
+    const int32_t* bt_row = block_table + (int64_t)req * sbt_req;
+
+    for (int c = tid; c < block_topk; c += blockDim.x) {
+        if (c >= n_exp_blocks) {
+            rbi_row[c] = -1;
+            continue;
+        }
+        const int32_t qsa_blk = bi_row[c];
+        if (qsa_blk < 0) {
+            rbi_row[c] = -1;
+            continue;
+        }
+        const int tok0 = qsa_blk * compress_ratio;
+        const int log_page = tok0 / page_size;
+        if (log_page >= page_table_width) {
+            rbi_row[c] = -1;
+            continue;
+        }
+        const int phys_page = bt_row[log_page];
+        if (phys_page < 0 || phys_page >= num_cache_blocks) {
+            rbi_row[c] = -1;
+            continue;
+        }
+        const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
+        rbi_row[c] = ht_dedup_insert(
+            phys_blk, ht_keys, ht_vals, gather_phys_blk, total_slots, ht_mask, pool_blocks);
+    }
+
+    if (tid == 0) {
+        int32_t tail_slot = -1;
+        if (tail_count > 0) {
+            const int tok0 = visible * compress_ratio;
+            const int log_page = tok0 / page_size;
+            if (log_page < page_table_width) {
+                const int phys_page = bt_row[log_page];
+                if (phys_page >= 0 && phys_page < num_cache_blocks) {
+                    const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
+                    tail_slot = ht_dedup_insert(
+                        phys_blk, ht_keys, ht_vals, gather_phys_blk, total_slots, ht_mask, pool_blocks);
+                }
+            }
+        }
+        remap_tail[row] = tail_slot;
+    }
+}
+
+__global__ void k_gather_qsa_blocks_u4(
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    uint8_t* __restrict__ scratch_kv,         // [pool_blocks, num_kv_heads, compress_ratio, 264]
+    const int32_t* __restrict__ gather_phys_blk,
+    const int32_t* __restrict__ total_slots,
+    int num_kv_heads,
+    int page_size,
+    int compress_ratio,
+    int pool_blocks,
+    int64_t sk_blk, int64_t sk_tok, int64_t sk_head,
+    int64_t sv_blk, int64_t sv_tok, int64_t sv_head,
+    bool fast_interleaved_4x2)
+{
+    const int n_slots = min(*total_slots, pool_blocks);
+    const int bpp = page_size / compress_ratio;
+    const int tid = threadIdx.x;  // 0..127
+
+    if (fast_interleaved_4x2) {
+        // Fast path: compress_ratio=4, H_kv=2, interleaved K+V (264 B/tok -> 4*264 = 1056 B = 66 uint4/head)
+        // 128 threads = 64 threads per KV head -> 2 coalesced uint4 waves per block!
+        const int kvh = tid >> 6;   // 0 or 1
+        const int lane = tid & 63;  // 0..63
+        constexpr int CHUNK_BYTES = 4 * 2 * CACHE_BYTES;  // 1056
+        constexpr int N_U4 = CHUNK_BYTES / 16;            // 66
+        for (int u = blockIdx.x; u < n_slots; u += gridDim.x) {
+            const int32_t pblk = gather_phys_blk[u];
+            const int phys_page = pblk / bpp;
+            const int page_off = (pblk % bpp) * 4;
+            const uint8_t* src = k_cache + (int64_t)phys_page * sk_blk
+                               + (int64_t)page_off * sk_tok
+                               + (int64_t)kvh * sk_head;
+            uint8_t* dst = scratch_kv + ((int64_t)u * 2 + kvh) * CHUNK_BYTES;
+            const uint4* src4 = reinterpret_cast<const uint4*>(src);
+            uint4* dst4 = reinterpret_cast<uint4*>(dst);
+            dst4[lane] = src4[lane];
+            if (lane < N_U4 - 64) {
+                dst4[lane + 64] = src4[lane + 64];
+            }
+        }
+    } else {
+        // Generic fallback for any H_kv, compress_ratio, or non-interleaved K/V layouts
+        const int vecs_per_blk = num_kv_heads * compress_ratio;
+        for (int u = blockIdx.x; u < n_slots; u += gridDim.x) {
+            const int32_t pblk = gather_phys_blk[u];
+            const int phys_page = pblk / bpp;
+            const int page_off = (pblk % bpp) * compress_ratio;
+            for (int v = 0; v < vecs_per_blk; ++v) {
+                const int kvh = v / compress_ratio;
+                const int off = v % compress_ratio;
+                const uint8_t* ks = k_cache + (int64_t)phys_page * sk_blk
+                                  + (int64_t)(page_off + off) * sk_tok
+                                  + (int64_t)kvh * sk_head;
+                const uint8_t* vs = v_cache + (int64_t)phys_page * sv_blk
+                                  + (int64_t)(page_off + off) * sv_tok
+                                  + (int64_t)kvh * sv_head;
+                uint8_t* dst = scratch_kv + ((int64_t)u * vecs_per_blk + v) * (2 * CACHE_BYTES);
+                if (tid < 33) {
+                    reinterpret_cast<uint32_t*>(dst)[tid] = reinterpret_cast<const uint32_t*>(ks)[tid];
+                } else if (tid < 66) {
+                    const int w = tid - 33;
+                    reinterpret_cast<uint32_t*>(dst + CACHE_BYTES)[w] = reinterpret_cast<const uint32_t*>(vs)[w];
+                }
+            }
+        }
+    }
+}
+
+__global__ void k_gather_qsa_t1_u4(
+    const uint8_t* __restrict__ k_cache,
+    const uint8_t* __restrict__ v_cache,
+    const int32_t* __restrict__ block_ids,     // [1, block_topk]
+    const int32_t* __restrict__ block_table,   // [num_reqs, page_table_width]
+    const int32_t* __restrict__ token_to_req,  // [1]
+    const int64_t* __restrict__ positions,     // [1]
+    uint8_t* __restrict__ scratch_kv,          // [pool_blocks, num_kv_heads, compress_ratio, 264]
+    int32_t* __restrict__ remap_bi,            // [block_topk]
+    int32_t* __restrict__ remap_tail,          // [1]
+    int num_reqs,
+    int num_cache_blocks,
+    int num_kv_heads,
+    int page_size,
+    int page_table_width,
+    int block_topk,
+    int compress_ratio,
+    int pool_blocks,
+    int64_t sk_blk, int64_t sk_tok, int64_t sk_head,
+    int64_t sv_blk, int64_t sv_tok, int64_t sv_head,
+    int64_t sbt_req,
+    bool fast_interleaved_4x2)
+{
+    const int b = blockIdx.x;  // 0 .. block_topk (block_topk = tail slot)
+    const int tid = threadIdx.x;
+    const int req = token_to_req[0];
+    const int64_t pos = positions[0];
+
+    if (req < 0 || req >= num_reqs || pos < 0) {
+        if (tid == 0) {
+            if (b < block_topk) remap_bi[b] = -1;
+            else remap_tail[0] = -1;
+        }
+        return;
+    }
+
+    const int seq_len = (int)(pos + 1);
+    const int visible = seq_len / compress_ratio;
+    const int n_exp = min(visible, block_topk);
+    const int tail_count = seq_len - visible * compress_ratio;
+
+    int qsa_blk = -1;
+    if (b < block_topk) {
+        if (b < n_exp) qsa_blk = block_ids[b];
+    } else {
+        if (tail_count > 0) qsa_blk = visible;
+    }
+
+    if (qsa_blk < 0) {
+        if (tid == 0) {
+            if (b < block_topk) remap_bi[b] = -1;
+            else remap_tail[0] = -1;
+        }
+        return;
+    }
+
+    const int tok0 = qsa_blk * compress_ratio;
+    const int log_page = tok0 / page_size;
+    if (log_page >= page_table_width) {
+        if (tid == 0) {
+            if (b < block_topk) remap_bi[b] = -1;
+            else remap_tail[0] = -1;
+        }
+        return;
+    }
+    const int phys_page = block_table[(int64_t)req * sbt_req + log_page];
+    if (phys_page < 0 || phys_page >= num_cache_blocks) {
+        if (tid == 0) {
+            if (b < block_topk) remap_bi[b] = -1;
+            else remap_tail[0] = -1;
+        }
+        return;
+    }
+
+    if (b >= pool_blocks) {
+        if (tid == 0) {
+            if (b < block_topk) remap_bi[b] = -2;
+            else remap_tail[0] = -2;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        if (b < block_topk) remap_bi[b] = b;
+        else remap_tail[0] = b;
+    }
+
+    const int page_off = tok0 % page_size;
+    if (fast_interleaved_4x2) {
+        const int kvh = tid >> 6;
+        const int lane = tid & 63;
+        constexpr int CHUNK_BYTES = 4 * 2 * CACHE_BYTES;  // 1056
+        constexpr int N_U4 = CHUNK_BYTES / 16;            // 66
+        const uint8_t* src = k_cache + (int64_t)phys_page * sk_blk
+                           + (int64_t)page_off * sk_tok
+                           + (int64_t)kvh * sk_head;
+        uint8_t* dst = scratch_kv + ((int64_t)b * 2 + kvh) * CHUNK_BYTES;
+        const uint4* src4 = reinterpret_cast<const uint4*>(src);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst);
+        dst4[lane] = src4[lane];
+        if (lane < N_U4 - 64) {
+            dst4[lane + 64] = src4[lane + 64];
+        }
+    } else {
+        const int vecs_per_blk = num_kv_heads * compress_ratio;
+        for (int v = 0; v < vecs_per_blk; ++v) {
+            const int kvh = v / compress_ratio;
+            const int off = v % compress_ratio;
+            const uint8_t* ks = k_cache + (int64_t)phys_page * sk_blk
+                              + (int64_t)(page_off + off) * sk_tok
+                              + (int64_t)kvh * sk_head;
+            const uint8_t* vs = v_cache + (int64_t)phys_page * sv_blk
+                              + (int64_t)(page_off + off) * sv_tok
+                              + (int64_t)kvh * sv_head;
+            uint8_t* dst = scratch_kv + ((int64_t)b * vecs_per_blk + v) * (2 * CACHE_BYTES);
+            if (tid < 33) {
+                reinterpret_cast<uint32_t*>(dst)[tid] = reinterpret_cast<const uint32_t*>(ks)[tid];
+            } else if (tid < 66) {
+                const int w = tid - 33;
+                reinterpret_cast<uint32_t*>(dst + CACHE_BYTES)[w] = reinterpret_cast<const uint32_t*>(vs)[w];
+            }
+        }
+    }
+}
+
+// Single-CTA SMEM dedup for small decode/MTP batches (2 <= num_rows <= 8):
+// 4096-entry on-chip hash table (32 KB SMEM) -> zero global clear, zero global HT traffic!
+__global__ void k_qsa_dedup_insert_smem(
+    const int32_t* __restrict__ block_ids,     // [num_rows, block_topk]
+    const int32_t* __restrict__ block_table,   // [num_reqs, page_table_width]
+    const int32_t* __restrict__ token_to_req,  // [num_rows]
+    const int64_t* __restrict__ positions,     // [num_rows]
+    int32_t* __restrict__ gather_phys_blk,     // [pool_blocks]
+    int32_t* __restrict__ total_slots,         // [1]
+    int32_t* __restrict__ remap_bi,            // [num_rows, block_topk]
+    int32_t* __restrict__ remap_tail,          // [num_rows]
+    int num_rows,
+    int num_reqs,
+    int num_cache_blocks,
+    int page_size,
+    int page_table_width,
+    int block_topk,
+    int compress_ratio,
+    int pool_blocks,
+    int64_t sbi_row,
+    int64_t sbt_req)
+{
+    constexpr int SMEM_HT = 4096;
+    constexpr int SMEM_MASK = SMEM_HT - 1;
+    __shared__ int32_t s_keys[SMEM_HT];
+    __shared__ int32_t s_vals[SMEM_HT];
+    __shared__ int32_t s_total;
+
+    const int tid = threadIdx.x;  // 0..255
+    for (int i = tid; i < SMEM_HT; i += 256) {
+        s_keys[i] = -1;
+        s_vals[i] = -1;
+    }
+    if (tid == 0) s_total = 0;
+    __syncthreads();
+
+    const int bpp = page_size / compress_ratio;
+    for (int row = 0; row < num_rows; ++row) {
+        const int req = token_to_req[row];
+        const int64_t pos = positions[row];
+        int32_t* rbi_row = remap_bi + (int64_t)row * block_topk;
+        if (req < 0 || req >= num_reqs || pos < 0) {
+            for (int c = tid; c < block_topk; c += 256) rbi_row[c] = -1;
+            if (tid == 0) remap_tail[row] = -1;
+            continue;
+        }
+        const int seq_len = (int)(pos + 1);
+        const int visible = seq_len / compress_ratio;
+        const int n_exp = min(visible, block_topk);
+        const int tail_count = seq_len - visible * compress_ratio;
+        const int32_t* bi_row = block_ids + (int64_t)row * sbi_row;
+        const int32_t* bt_row = block_table + (int64_t)req * sbt_req;
+
+        for (int c = tid; c < block_topk; c += 256) {
+            if (c >= n_exp) { rbi_row[c] = -1; continue; }
+            const int32_t qsa_blk = bi_row[c];
+            if (qsa_blk < 0) { rbi_row[c] = -1; continue; }
+            const int tok0 = qsa_blk * compress_ratio;
+            const int log_page = tok0 / page_size;
+            if (log_page >= page_table_width) { rbi_row[c] = -1; continue; }
+            const int phys_page = bt_row[log_page];
+            if (phys_page < 0 || phys_page >= num_cache_blocks) { rbi_row[c] = -1; continue; }
+            const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
+            rbi_row[c] = ht_dedup_insert(
+                phys_blk, s_keys, s_vals, gather_phys_blk, &s_total, SMEM_MASK, pool_blocks);
+        }
+        if (tid == 0) {
+            int32_t tail_slot = -1;
+            if (tail_count > 0) {
+                const int tok0 = visible * compress_ratio;
+                const int log_page = tok0 / page_size;
+                if (log_page < page_table_width) {
+                    const int phys_page = bt_row[log_page];
+                    if (phys_page >= 0 && phys_page < num_cache_blocks) {
+                        const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
+                        tail_slot = ht_dedup_insert(
+                            phys_blk, s_keys, s_vals, gather_phys_blk, &s_total, SMEM_MASK, pool_blocks);
+                    }
+                }
+            }
+            remap_tail[row] = tail_slot;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *total_slots = s_total;
+    }
+}
+
+static inline uint8_t* resolve_device_or_uva_u8(const torch::Tensor& t, const char* name) {
+    if (t.is_cuda()) {
+        return t.data_ptr<uint8_t>();
+    }
+    cudaPointerAttributes attr{};
+    cudaError_t err = cudaPointerGetAttributes(&attr, t.data_ptr());
+    TORCH_CHECK(err == cudaSuccess && attr.type == cudaMemoryTypeHost,
+                name, " must be CUDA tensor or CUDA host-pinned/registered UVA tensor (err=",
+                cudaGetErrorString(err), ", type=", (int)attr.type, ")");
+    void* dev_ptr = nullptr;
+    err = cudaHostGetDevicePointer(&dev_ptr, t.data_ptr(), 0);
+    TORCH_CHECK(err == cudaSuccess && dev_ptr != nullptr,
+                name, ": cudaHostGetDevicePointer failed: ", cudaGetErrorString(err));
+    return reinterpret_cast<uint8_t*>(dev_ptr);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Python bindings
 // ---------------------------------------------------------------------------
 void store_trellis_cache(
-    torch::Tensor cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8
+    torch::Tensor cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8 (CUDA or UVA)
     torch::Tensor slot_mapping, // [T] int64
     torch::Tensor rows,         // [T, num_kv_heads, 256] bf16/fp16/fp32
     torch::Tensor cb,           // [4096] fp32
@@ -746,8 +1232,8 @@ void store_trellis_cache(
     torch::Tensor scale_scratch,// [max_chunk_tiles] uint16/int16
     bool do_rotate)
 {
-    TORCH_CHECK(cache.is_cuda() && cache.scalar_type() == torch::kUInt8 && cache.dim() == 4,
-                "cache must be CUDA uint8 [B, page, H_kv, 132]");
+    TORCH_CHECK(cache.scalar_type() == torch::kUInt8 && cache.dim() == 4,
+                "cache must be uint8 [B, page, H_kv, 132]");
     TORCH_CHECK(cache.size(3) == CACHE_BYTES && cache.stride(3) == 1,
                 "cache last dim must be 132 contiguous");
     TORCH_CHECK(rows.is_cuda() && rows.dim() == 3 && rows.size(2) == HEAD_DIM,
@@ -762,7 +1248,8 @@ void store_trellis_cache(
     const int num_kv_heads = (int)rows.size(1);
     TORCH_CHECK(cache.size(2) == num_kv_heads && rows.size(0) >= T, "rows/cache shape mismatch");
 
-    const c10::cuda::OptionalCUDAGuard guard(cache.device());
+    const c10::cuda::OptionalCUDAGuard guard(rows.device());
+    uint8_t* cache_ptr = resolve_device_or_uva_u8(cache, "cache");
     auto stream = c10::cuda::getCurrentCUDAStream();
 
     const int n_tiles = (int)(T * num_kv_heads);
@@ -770,7 +1257,7 @@ void store_trellis_cache(
     if (rows.scalar_type() == torch::kBFloat16) {
         k_store_fused_smem<at::BFloat16, false><<<n_tiles, NT, 0, stream>>>(
             rows.data_ptr<at::BFloat16>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
-            cache.data_ptr<uint8_t>(), nullptr,
+            cache_ptr, nullptr,
             n_tiles, num_kv_heads,
             rows.stride(0), rows.stride(1), rows.stride(2),
             0, 0, 0,
@@ -781,7 +1268,7 @@ void store_trellis_cache(
     } else if (rows.scalar_type() == torch::kHalf) {
         k_store_fused_smem<at::Half, false><<<n_tiles, NT, 0, stream>>>(
             rows.data_ptr<at::Half>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
-            cache.data_ptr<uint8_t>(), nullptr,
+            cache_ptr, nullptr,
             n_tiles, num_kv_heads,
             rows.stride(0), rows.stride(1), rows.stride(2),
             0, 0, 0,
@@ -792,7 +1279,7 @@ void store_trellis_cache(
     } else if (rows.scalar_type() == torch::kFloat32) {
         k_store_fused_smem<float, false><<<n_tiles, NT, 0, stream>>>(
             rows.data_ptr<float>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
-            cache.data_ptr<uint8_t>(), nullptr,
+            cache_ptr, nullptr,
             n_tiles, num_kv_heads,
             rows.stride(0), rows.stride(1), rows.stride(2),
             0, 0, 0,
@@ -807,18 +1294,17 @@ void store_trellis_cache(
 }
 
 void store_trellis_kv_cache(
-    torch::Tensor k_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8
-    torch::Tensor v_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8
+    torch::Tensor k_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8 (CUDA or UVA)
+    torch::Tensor v_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8 (CUDA or UVA)
     torch::Tensor slot_mapping, // [T] int64
     torch::Tensor k_rows,       // [T, num_kv_heads, 256] bf16/fp16/fp32
     torch::Tensor v_rows,       // [T, num_kv_heads, 256] bf16/fp16/fp32
     torch::Tensor cb,           // [4096] fp32
     bool do_rotate)
 {
-    TORCH_CHECK(k_cache.is_cuda() && v_cache.is_cuda() &&
-                k_cache.scalar_type() == torch::kUInt8 && v_cache.scalar_type() == torch::kUInt8 &&
+    TORCH_CHECK(k_cache.scalar_type() == torch::kUInt8 && v_cache.scalar_type() == torch::kUInt8 &&
                 k_cache.dim() == 4 && v_cache.dim() == 4,
-                "k_cache/v_cache must be CUDA uint8 [B, page, H_kv, 132]");
+                "k_cache/v_cache must be uint8 [B, page, H_kv, 132]");
     TORCH_CHECK(k_cache.size(3) == CACHE_BYTES && v_cache.size(3) == CACHE_BYTES &&
                 k_cache.stride(3) == 1 && v_cache.stride(3) == 1,
                 "cache last dim must be 132 contiguous");
@@ -837,7 +1323,9 @@ void store_trellis_kv_cache(
     TORCH_CHECK(k_cache.size(2) == num_kv_heads && v_cache.size(2) == num_kv_heads &&
                 k_rows.size(0) >= T && v_rows.size(0) >= T, "rows/cache shape mismatch");
 
-    const c10::cuda::OptionalCUDAGuard guard(k_cache.device());
+    const c10::cuda::OptionalCUDAGuard guard(k_rows.device());
+    uint8_t* kc_ptr = resolve_device_or_uva_u8(k_cache, "k_cache");
+    uint8_t* vc_ptr = resolve_device_or_uva_u8(v_cache, "v_cache");
     auto stream = c10::cuda::getCurrentCUDAStream();
     const int n_tiles = (int)(T * num_kv_heads);
     const float* cbp = cb.data_ptr<float>();
@@ -846,7 +1334,7 @@ void store_trellis_kv_cache(
         k_store_fused_smem<at::BFloat16, true><<<2 * n_tiles, NT, 0, stream>>>(
             k_rows.data_ptr<at::BFloat16>(), v_rows.data_ptr<at::BFloat16>(),
             slot_mapping.data_ptr<int64_t>(), cbp,
-            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            kc_ptr, vc_ptr,
             n_tiles, num_kv_heads,
             k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
             v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
@@ -858,7 +1346,7 @@ void store_trellis_kv_cache(
         k_store_fused_smem<at::Half, true><<<2 * n_tiles, NT, 0, stream>>>(
             k_rows.data_ptr<at::Half>(), v_rows.data_ptr<at::Half>(),
             slot_mapping.data_ptr<int64_t>(), cbp,
-            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            kc_ptr, vc_ptr,
             n_tiles, num_kv_heads,
             k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
             v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
@@ -870,7 +1358,7 @@ void store_trellis_kv_cache(
         k_store_fused_smem<float, true><<<2 * n_tiles, NT, 0, stream>>>(
             k_rows.data_ptr<float>(), v_rows.data_ptr<float>(),
             slot_mapping.data_ptr<int64_t>(), cbp,
-            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            kc_ptr, vc_ptr,
             n_tiles, num_kv_heads,
             k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
             v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
@@ -884,10 +1372,111 @@ void store_trellis_kv_cache(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+static void launch_qsa_trellis_attn_impl(
+    torch::Tensor q,
+    const uint8_t* kc_ptr,
+    const uint8_t* vc_ptr,
+    torch::Tensor k_cache,
+    torch::Tensor v_cache,
+    torch::Tensor bi32,
+    torch::Tensor bt32,
+    torch::Tensor t2r32,
+    torch::Tensor pos64,
+    torch::Tensor engine_table,
+    torch::Tensor output_gate,
+    torch::Tensor out,
+    torch::Tensor partial_o,
+    torch::Tensor partial_lse,
+    const uint8_t* scratch_kv_ptr,
+    const int32_t* remap_bi_ptr,
+    const int32_t* remap_tail_ptr,
+    bool use_scratch,
+    int64_t compress_ratio,
+    double sm_scale,
+    int64_t num_splits)
+{
+    const int num_rows = (int)q.size(0);
+    const int num_heads = (int)q.size(1);
+    const int num_kv_heads = (int)k_cache.size(2);
+    const int G = num_heads / num_kv_heads;
+    const int splits = (int)std::max<int64_t>(1, num_splits);
+    auto stream = c10::cuda::getCurrentCUDAStream();
+
+    dim3 grid(num_rows, num_kv_heads, splits);
+    const int num_reqs = (int)bt32.size(0);
+    const int num_cache_blocks = (int)k_cache.size(0);
+    const int page_size = (int)k_cache.size(1);
+    const int page_table_width = (int)bt32.size(1);
+    const int block_topk = (int)bi32.size(1);
+
+    auto launch = [&](auto g_tag, auto final_tag, auto scratch_tag) {
+        constexpr int GG = decltype(g_tag)::value;
+        constexpr bool WF = decltype(final_tag)::value;
+        constexpr bool US = decltype(scratch_tag)::value;
+        constexpr int W = (GG <= 4) ? 8 : 4;
+        k_qsa_trellis_attn<GG, W, WF, US><<<grid, W * 32, 0, stream>>>(
+            q.data_ptr<at::BFloat16>(),
+            kc_ptr,
+            vc_ptr,
+            bi32.data_ptr<int32_t>(),
+            bt32.data_ptr<int32_t>(),
+            t2r32.data_ptr<int32_t>(),
+            pos64.data_ptr<int64_t>(),
+            reinterpret_cast<const __half*>(engine_table.data_ptr<at::Half>()),
+            output_gate.data_ptr<at::BFloat16>(),
+            out.data_ptr<at::BFloat16>(),
+            WF ? nullptr : partial_o.data_ptr<float>(),
+            WF ? nullptr : partial_lse.data_ptr<float>(),
+            US ? scratch_kv_ptr : nullptr,
+            US ? remap_bi_ptr : nullptr,
+            US ? remap_tail_ptr : nullptr,
+            num_rows, num_heads, num_kv_heads, num_reqs, num_cache_blocks,
+            page_size, page_table_width, block_topk, (int)compress_ratio, splits, (float)sm_scale,
+            q.stride(0), q.stride(1),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            bi32.stride(0), bt32.stride(0),
+            output_gate.stride(0), output_gate.stride(1),
+            out.stride(0), out.stride(1));
+    };
+
+    auto dispatch_g = [&](auto final_tag, auto scratch_tag) {
+        switch (G) {
+            case 1: launch(std::integral_constant<int, 1>{}, final_tag, scratch_tag); break;
+            case 2: launch(std::integral_constant<int, 2>{}, final_tag, scratch_tag); break;
+            case 4: launch(std::integral_constant<int, 4>{}, final_tag, scratch_tag); break;
+            case 8: launch(std::integral_constant<int, 8>{}, final_tag, scratch_tag); break;
+            default: TORCH_CHECK(false, "unsupported GQA group size G=", G);
+        }
+    };
+
+    if (splits == 1) {
+        if (use_scratch) dispatch_g(std::true_type{}, std::true_type{});
+        else             dispatch_g(std::true_type{}, std::false_type{});
+    } else {
+        TORCH_CHECK(partial_o.numel() >= (int64_t)splits * num_rows * num_heads * HEAD_DIM,
+                    "partial_o too small");
+        TORCH_CHECK(partial_lse.numel() >= (int64_t)splits * num_rows * num_heads,
+                    "partial_lse too small");
+        if (use_scratch) dispatch_g(std::false_type{}, std::true_type{});
+        else             dispatch_g(std::false_type{}, std::false_type{});
+        dim3 mgrid(num_rows, num_heads);
+        k_qsa_trellis_merge<<<mgrid, 256, 0, stream>>>(
+            partial_o.data_ptr<float>(),
+            partial_lse.data_ptr<float>(),
+            output_gate.data_ptr<at::BFloat16>(),
+            out.data_ptr<at::BFloat16>(),
+            num_rows, num_heads, splits,
+            output_gate.stride(0), output_gate.stride(1),
+            out.stride(0), out.stride(1));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void qsa_trellis_attention(
     torch::Tensor q,              // [num_rows, num_heads, 256] bf16
-    torch::Tensor k_cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8
-    torch::Tensor v_cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8
+    torch::Tensor k_cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8 (CUDA or UVA)
+    torch::Tensor v_cache,        // [num_blocks, page_size, num_kv_heads, 132] uint8 (CUDA or UVA)
     torch::Tensor block_ids,      // [num_rows, block_topk] int32
     torch::Tensor block_table,    // [num_reqs, page_table_width] int32
     torch::Tensor token_to_req,   // [num_rows] int32
@@ -916,9 +1505,73 @@ void qsa_trellis_attention(
                 engine_table.is_contiguous(), "engine_table must be contiguous fp16 [4096]");
     TORCH_CHECK(num_heads % num_kv_heads == 0, "num_heads must be divisible by num_kv_heads");
 
-    const int G = num_heads / num_kv_heads;
-    const int splits = (int)std::max<int64_t>(1, num_splits);
     const c10::cuda::OptionalCUDAGuard guard(q.device());
+    const uint8_t* kc_ptr = resolve_device_or_uva_u8(k_cache, "k_cache");
+    const uint8_t* vc_ptr = resolve_device_or_uva_u8(v_cache, "v_cache");
+
+    auto pos64 = (positions.scalar_type() == torch::kInt64) ? positions : positions.to(torch::kInt64);
+    auto t2r32 = (token_to_req.scalar_type() == torch::kInt32) ? token_to_req : token_to_req.to(torch::kInt32);
+    auto bi32 = (block_ids.scalar_type() == torch::kInt32) ? block_ids : block_ids.to(torch::kInt32);
+    auto bt32 = (block_table.scalar_type() == torch::kInt32) ? block_table : block_table.to(torch::kInt32);
+
+    launch_qsa_trellis_attn_impl(
+        q, kc_ptr, vc_ptr, k_cache, v_cache, bi32, bt32, t2r32, pos64,
+        engine_table, output_gate, out, partial_o, partial_lse,
+        nullptr, nullptr, nullptr, false,
+        compress_ratio, sm_scale, num_splits);
+}
+
+void qsa_trellis_attention_uva(
+    torch::Tensor q,               // [num_rows, num_heads, 256] bf16
+    torch::Tensor k_cache,         // [num_blocks, page_size, num_kv_heads, 132] uint8 (UVA or CUDA)
+    torch::Tensor v_cache,         // [num_blocks, page_size, num_kv_heads, 132] uint8 (UVA or CUDA)
+    torch::Tensor block_ids,       // [num_rows, block_topk] int32
+    torch::Tensor block_table,     // [num_reqs, page_table_width] int32
+    torch::Tensor token_to_req,    // [num_rows] int32
+    torch::Tensor positions,       // [num_rows] int64
+    torch::Tensor engine_table,    // [4096] fp16
+    torch::Tensor output_gate,     // [num_rows, num_heads, 256] bf16
+    torch::Tensor out,             // [num_rows, num_heads, 256] bf16
+    torch::Tensor partial_o,       // [max_splits, num_rows, num_heads, 256] fp32
+    torch::Tensor partial_lse,     // [max_splits, num_rows, num_heads] fp32
+    torch::Tensor scratch_kv,      // [pool_blocks, num_kv_heads, compress_ratio, 264] uint8 (CUDA)
+    torch::Tensor ht_keys,         // [ht_size] int32 (power-of-2, CUDA)
+    torch::Tensor ht_vals,         // [ht_size] int32 (CUDA)
+    torch::Tensor gather_phys_blk, // [pool_blocks] int32 (CUDA)
+    torch::Tensor total_slots,     // [1] int32 (CUDA)
+    torch::Tensor remap_bi,        // [>= num_rows * block_topk] int32 (CUDA)
+    torch::Tensor remap_tail,      // [>= num_rows] int32 (CUDA)
+    int64_t compress_ratio,
+    double sm_scale,
+    int64_t num_splits)
+{
+    const int num_rows = (int)q.size(0);
+    if (num_rows == 0) return;
+    const int num_heads = (int)q.size(1);
+    const int num_kv_heads = (int)k_cache.size(2);
+    const int page_size = (int)k_cache.size(1);
+    const int block_topk = (int)block_ids.size(1);
+    const int ht_size = (int)ht_keys.numel();
+    const int pool_blocks = (int)gather_phys_blk.numel();
+    TORCH_CHECK(q.size(2) == HEAD_DIM && k_cache.size(3) == CACHE_BYTES && v_cache.size(3) == CACHE_BYTES,
+                "invalid head/cache dim");
+    TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && out.scalar_type() == torch::kBFloat16 &&
+                output_gate.scalar_type() == torch::kBFloat16, "q/out/gate must be bf16");
+    TORCH_CHECK(q.stride(2) == 1 && out.stride(2) == 1 && output_gate.stride(2) == 1 &&
+                k_cache.stride(3) == 1 && v_cache.stride(3) == 1 && block_ids.stride(1) == 1 &&
+                block_table.stride(1) == 1, "last dims must be contiguous");
+    TORCH_CHECK(page_size % compress_ratio == 0, "page_size must be divisible by compress_ratio for 2-stage gather");
+    TORCH_CHECK((ht_size & (ht_size - 1)) == 0 && ht_size >= 1024 && (ht_size % 1024) == 0,
+                "ht_size must be power-of-2 >= 1024");
+    TORCH_CHECK(scratch_kv.is_cuda() && scratch_kv.is_contiguous() &&
+                scratch_kv.numel() >= (int64_t)pool_blocks * num_kv_heads * compress_ratio * 2 * CACHE_BYTES,
+                "scratch_kv too small");
+    TORCH_CHECK(remap_bi.numel() >= (int64_t)num_rows * block_topk && remap_tail.numel() >= num_rows,
+                "remap scratch too small");
+
+    const c10::cuda::OptionalCUDAGuard guard(q.device());
+    const uint8_t* kc_ptr = resolve_device_or_uva_u8(k_cache, "k_cache");
+    const uint8_t* vc_ptr = resolve_device_or_uva_u8(v_cache, "v_cache");
     auto stream = c10::cuda::getCurrentCUDAStream();
 
     auto pos64 = (positions.scalar_type() == torch::kInt64) ? positions : positions.to(torch::kInt64);
@@ -926,88 +1579,145 @@ void qsa_trellis_attention(
     auto bi32 = (block_ids.scalar_type() == torch::kInt32) ? block_ids : block_ids.to(torch::kInt32);
     auto bt32 = (block_table.scalar_type() == torch::kInt32) ? block_table : block_table.to(torch::kInt32);
 
-    dim3 grid(num_rows, num_kv_heads, splits);
-    const int num_reqs = (int)bt32.size(0);
-    const int num_cache_blocks = (int)k_cache.size(0);
-    const int page_size = (int)k_cache.size(1);
-    const int page_table_width = (int)bt32.size(1);
-    const int block_topk = (int)bi32.size(1);
+    const bool fast_interleaved_4x2 =
+        (compress_ratio == 4) && (num_kv_heads == 2) &&
+        (vc_ptr == kc_ptr + CACHE_BYTES) &&
+        (k_cache.stride(1) == 2 * CACHE_BYTES) && (v_cache.stride(1) == 2 * CACHE_BYTES) &&
+        (k_cache.stride(0) == v_cache.stride(0)) && (k_cache.stride(2) == v_cache.stride(2)) &&
+        ((((uintptr_t)kc_ptr) & 15u) == 0u) &&
+        ((k_cache.stride(0) & 15) == 0) && ((k_cache.stride(2) & 15) == 0);
 
-    auto launch = [&](auto g_tag, auto final_tag) {
-        constexpr int GG = decltype(g_tag)::value;
-        constexpr bool WF = decltype(final_tag)::value;
-        constexpr int W = (GG <= 4) ? 8 : 4;  // 4 warps for G=8 keeps regs/CTA compact for high SM120 occupancy
-        k_qsa_trellis_attn<GG, W, WF><<<grid, W * 32, 0, stream>>>(
-            q.data_ptr<at::BFloat16>(),
-            k_cache.data_ptr<uint8_t>(),
-            v_cache.data_ptr<uint8_t>(),
+    if (num_rows == 1) {
+        // Fast T=1 path (MTP draft steps & C=1 decode): zero dedup, zero hash-table clear, single gather launch!
+        k_gather_qsa_t1_u4<<<block_topk + 1, 128, 0, stream>>>(
+            kc_ptr,
+            vc_ptr,
             bi32.data_ptr<int32_t>(),
             bt32.data_ptr<int32_t>(),
             t2r32.data_ptr<int32_t>(),
             pos64.data_ptr<int64_t>(),
-            reinterpret_cast<const __half*>(engine_table.data_ptr<at::Half>()),
-            output_gate.data_ptr<at::BFloat16>(),
-            out.data_ptr<at::BFloat16>(),
-            WF ? nullptr : partial_o.data_ptr<float>(),
-            WF ? nullptr : partial_lse.data_ptr<float>(),
-            num_rows, num_heads, num_kv_heads, num_reqs, num_cache_blocks,
-            page_size, page_table_width, block_topk, (int)compress_ratio, splits, (float)sm_scale,
-            q.stride(0), q.stride(1),
+            scratch_kv.data_ptr<uint8_t>(),
+            remap_bi.data_ptr<int32_t>(),
+            remap_tail.data_ptr<int32_t>(),
+            (int)bt32.size(0),
+            (int)k_cache.size(0),
+            num_kv_heads,
+            page_size,
+            (int)bt32.size(1),
+            block_topk,
+            (int)compress_ratio,
+            pool_blocks,
             k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
             v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-            bi32.stride(0), bt32.stride(0),
-            output_gate.stride(0), output_gate.stride(1),
-            out.stride(0), out.stride(1));
-    };
-
-    if (splits == 1) {
-        switch (G) {
-            case 1: launch(std::integral_constant<int, 1>{}, std::true_type{}); break;
-            case 2: launch(std::integral_constant<int, 2>{}, std::true_type{}); break;
-            case 4: launch(std::integral_constant<int, 4>{}, std::true_type{}); break;
-            case 8: launch(std::integral_constant<int, 8>{}, std::true_type{}); break;
-            default: TORCH_CHECK(false, "unsupported GQA group size G=", G);
-        }
+            bt32.stride(0),
+            fast_interleaved_4x2);
+    } else if (num_rows <= 8) {
+        // Fast small-batch path (C=1/C=2 MTP3): single-CTA on-chip SMEM dedup (zero global clear!)
+        k_qsa_dedup_insert_smem<<<1, 256, 0, stream>>>(
+            bi32.data_ptr<int32_t>(),
+            bt32.data_ptr<int32_t>(),
+            t2r32.data_ptr<int32_t>(),
+            pos64.data_ptr<int64_t>(),
+            gather_phys_blk.data_ptr<int32_t>(),
+            total_slots.data_ptr<int32_t>(),
+            remap_bi.data_ptr<int32_t>(),
+            remap_tail.data_ptr<int32_t>(),
+            num_rows,
+            (int)bt32.size(0),
+            (int)k_cache.size(0),
+            page_size,
+            (int)bt32.size(1),
+            block_topk,
+            (int)compress_ratio,
+            pool_blocks,
+            bi32.stride(0),
+            bt32.stride(0));
+        const int gather_ctas = std::min<int>(num_rows * (block_topk + 1), 640);
+        k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
+            kc_ptr,
+            vc_ptr,
+            scratch_kv.data_ptr<uint8_t>(),
+            gather_phys_blk.data_ptr<int32_t>(),
+            total_slots.data_ptr<int32_t>(),
+            num_kv_heads,
+            page_size,
+            (int)compress_ratio,
+            pool_blocks,
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            fast_interleaved_4x2);
     } else {
-        TORCH_CHECK(partial_o.numel() >= (int64_t)splits * num_rows * num_heads * HEAD_DIM,
-                    "partial_o too small");
-        TORCH_CHECK(partial_lse.numel() >= (int64_t)splits * num_rows * num_heads,
-                    "partial_lse too small");
-        switch (G) {
-            case 1: launch(std::integral_constant<int, 1>{}, std::false_type{}); break;
-            case 2: launch(std::integral_constant<int, 2>{}, std::false_type{}); break;
-            case 4: launch(std::integral_constant<int, 4>{}, std::false_type{}); break;
-            case 8: launch(std::integral_constant<int, 8>{}, std::false_type{}); break;
-            default: TORCH_CHECK(false, "unsupported GQA group size G=", G);
-        }
-        dim3 mgrid(num_rows, num_heads);
-        k_qsa_trellis_merge<<<mgrid, 256, 0, stream>>>(
-            partial_o.data_ptr<float>(),
-            partial_lse.data_ptr<float>(),
-            output_gate.data_ptr<at::BFloat16>(),
-            out.data_ptr<at::BFloat16>(),
-            num_rows, num_heads, splits,
-            output_gate.stride(0), output_gate.stride(1),
-            out.stride(0), out.stride(1));
+        // General high-concurrency / prefill sub-batch path: L2-resident 65536-entry dedup + persistent gather
+        k_qsa_dedup_clear<<<(ht_size >> 2) / 256, 256, 0, stream>>>(
+            ht_keys.data_ptr<int32_t>(),
+            ht_vals.data_ptr<int32_t>(),
+            total_slots.data_ptr<int32_t>(),
+            ht_size);
+        k_qsa_dedup_insert<<<num_rows, 256, 0, stream>>>(
+            bi32.data_ptr<int32_t>(),
+            bt32.data_ptr<int32_t>(),
+            t2r32.data_ptr<int32_t>(),
+            pos64.data_ptr<int64_t>(),
+            ht_keys.data_ptr<int32_t>(),
+            ht_vals.data_ptr<int32_t>(),
+            gather_phys_blk.data_ptr<int32_t>(),
+            total_slots.data_ptr<int32_t>(),
+            remap_bi.data_ptr<int32_t>(),
+            remap_tail.data_ptr<int32_t>(),
+            num_rows,
+            (int)bt32.size(0),
+            (int)k_cache.size(0),
+            page_size,
+            (int)bt32.size(1),
+            block_topk,
+            (int)compress_ratio,
+            ht_size - 1,
+            pool_blocks,
+            bi32.stride(0),
+            bt32.stride(0));
+        const int gather_ctas = std::min<int>(num_rows * (block_topk + 1), 2048);
+        k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
+            kc_ptr,
+            vc_ptr,
+            scratch_kv.data_ptr<uint8_t>(),
+            gather_phys_blk.data_ptr<int32_t>(),
+            total_slots.data_ptr<int32_t>(),
+            num_kv_heads,
+            page_size,
+            (int)compress_ratio,
+            pool_blocks,
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            fast_interleaved_4x2);
     }
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // Stage 2: L2-hot VRAM QSA trellis attention (with seamless -2 overflow fallback)
+    launch_qsa_trellis_attn_impl(
+        q, kc_ptr, vc_ptr, k_cache, v_cache, bi32, bt32, t2r32, pos64,
+        engine_table, output_gate, out, partial_o, partial_lse,
+        scratch_kv.data_ptr<uint8_t>(),
+        remap_bi.data_ptr<int32_t>(),
+        remap_tail.data_ptr<int32_t>(),
+        true,
+        compress_ratio, sm_scale, num_splits);
 }
 
 torch::Tensor decode_trellis_rows(
-    torch::Tensor cache_rows,    // [T, 132] uint8 contiguous
+    torch::Tensor cache_rows,    // [T, 132] uint8 contiguous (CUDA or UVA)
     torch::Tensor engine_table,  // [4096] fp16 contiguous
     bool do_unrotate)
 {
-    TORCH_CHECK(cache_rows.is_cuda() && cache_rows.scalar_type() == torch::kUInt8 &&
+    TORCH_CHECK(cache_rows.scalar_type() == torch::kUInt8 &&
                 cache_rows.dim() == 2 && cache_rows.size(1) == CACHE_BYTES && cache_rows.is_contiguous(),
-                "cache_rows must be contiguous CUDA uint8 [T, 132]");
+                "cache_rows must be contiguous uint8 [T, 132]");
     const int64_t T = cache_rows.size(0);
-    auto out = torch::empty({T, HEAD_DIM}, cache_rows.options().dtype(torch::kFloat32));
+    auto out = torch::empty({T, HEAD_DIM}, engine_table.options().dtype(torch::kFloat32));
     if (T == 0) return out;
-    const c10::cuda::OptionalCUDAGuard guard(cache_rows.device());
+    const c10::cuda::OptionalCUDAGuard guard(engine_table.device());
+    const uint8_t* ptr = resolve_device_or_uva_u8(cache_rows, "cache_rows");
     auto stream = c10::cuda::getCurrentCUDAStream();
     k_decode_trellis_rows<<<(int)T, 256, 0, stream>>>(
-        cache_rows.data_ptr<uint8_t>(),
+        ptr,
         reinterpret_cast<const __half*>(engine_table.data_ptr<at::Half>()),
         out.data_ptr<float>(),
         do_unrotate,
@@ -1023,6 +1733,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Single-launch fused SMEM K+V trellis-kv encode directly into paged caches (132 B/vec)");
     m.def("qsa_trellis_attention", &qsa_trellis_attention,
           "QSA sparse paged attention over 4-bit trellis-coded KV cache with fused FWHT + sigmoid gate");
+    m.def("qsa_trellis_attention_uva", &qsa_trellis_attention_uva,
+          "2-stage dedup + uint4 burst-gather + L2-hot QSA sparse attention over NUMA-local cold-RAM UVA trellis-kv");
     m.def("decode_trellis_rows", &decode_trellis_rows,
           "Decode contiguous [T, 132] trellis cache rows to fp32 [T, 256]");
 }

@@ -254,16 +254,137 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
                 '                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None\n'
                 '            ),',
                 '            state_content_bytes=(\n'
-                '                2 * self.impl.cache_head_size\n'
-                '                if (self.impl.is_nvfp4 or self.impl.is_trellis)\n'
-                '                else None\n'
+                '                (\n'
+                '                    1\n'
+                '                    if _trellis_kv_mod().is_cold_ram_enabled()\n'
+                '                    else 2 * self.impl.cache_head_size\n'
+                '                )\n'
+                '                if self.impl.is_trellis\n'
+                '                else (2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None)\n'
                 '            ),',
+            ),
+            # 4f. Register cold-RAM QSA layer & override bind_kv_cache for NUMA-local UVA pool
+            (
+                '        self.kv_sharing_target_layer_name = None\n'
+                '        self.kv_cache = torch.tensor([])',
+                '        self.kv_sharing_target_layer_name = None\n'
+                '        self.kv_cache = torch.tensor([])\n'
+                '        if self.kv_cache_dtype == "trellis" and _trellis_kv_mod().is_cold_ram_enabled():\n'
+                '            _trellis_kv_mod().register_cold_ram_layer(self.layer_name)',
+            ),
+            (
+                '    def get_attn_backend(self) -> type[AttentionBackend]:\n'
+                '        return self.attn_backend',
+                '    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:\n'
+                '        if (\n'
+                '            self.impl.is_trellis\n'
+                '            and kv_cache.numel() > 0\n'
+                '            and _trellis_kv_mod().is_cold_ram_enabled()\n'
+                '        ):\n'
+                '            self.kv_cache = _trellis_kv_mod().bind_cold_ram_layer(\n'
+                '                self.layer_name,\n'
+                '                int(kv_cache.shape[0]),\n'
+                '                int(kv_cache.shape[1]),\n'
+                '                int(kv_cache.shape[2]),\n'
+                '                kv_cache.device,\n'
+                '            )\n'
+                '            return\n'
+                '        self.kv_cache = kv_cache\n'
+                '\n'
+                '    def get_attn_backend(self) -> type[AttentionBackend]:\n'
+                '        return self.attn_backend',
             ),
         ],
         dry_run=dry_run,
     )
 
-    # 5. vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py — skip BF16/FP8 Triton QSA warmup for trellis
+    # 5. vllm/models/qwen4_exp/nvidia/model.py — packed hybrid block size for cold-RAM trellis-kv
+    results["models/qwen4_exp/nvidia/model.py"] = _patch_file(
+        vllm_root / "models" / "qwen4_exp" / "nvidia" / "model.py",
+        [
+            (
+                '            MambaSpec(\n'
+                '                shapes=cls.get_ple_mamba_state_shape_from_config(vllm_config),\n'
+                '                dtypes=cls.get_ple_mamba_state_dtype_from_config(vllm_config),\n'
+                '                block_size=-1,\n'
+                '                tp_replicated=True,\n'
+                '            ),\n'
+                '        )\n',
+                '            MambaSpec(\n'
+                '                shapes=cls.get_ple_mamba_state_shape_from_config(vllm_config),\n'
+                '                dtypes=cls.get_ple_mamba_state_dtype_from_config(vllm_config),\n'
+                '                block_size=-1,\n'
+                '                tp_replicated=True,\n'
+                '            ),\n'
+                '        )\n'
+                '\n'
+                f'    @classmethod  {MARKER}\n'
+                '    def get_packed_hybrid_block_size(\n'
+                '        cls,\n'
+                '        vllm_config: VllmConfig,\n'
+                '        attn_page_size_1_token: int,\n'
+                '        mamba_page_size: int,\n'
+                '        alignment: int,\n'
+                '    ) -> int | None:\n'
+                '        import os\n'
+                '        if (\n'
+                '            vllm_config.cache_config.cache_dtype != "trellis"\n'
+                '            or os.environ.get("VLLM_QWEN4_TRELLIS_CPU_RAM", "0") != "1"\n'
+                '        ):\n'
+                '            return None\n'
+                '        states_per_block = int(os.environ.get("VLLM_QWEN4_TRELLIS_STATES_PER_BLOCK", "3"))\n'
+                '        if states_per_block <= 0:\n'
+                '            return None\n'
+                '        tc = vllm_config.model_config.hf_text_config\n'
+                '        layer_types = getattr(tc, "layer_types", None) or ()\n'
+                '        n_qsa = sum(1 for t in layer_types if t != "linear_attention")\n'
+                '        if n_qsa == 0:\n'
+                '            interval = int(getattr(tc, "full_attention_interval", 4) or 4)\n'
+                '            n_layers = int(getattr(tc, "num_hidden_layers", 40) or 40)\n'
+                '            n_qsa = max(1, n_layers // interval)\n'
+                '        if vllm_config.speculative_config is not None:\n'
+                '            n_qsa += int(getattr(tc, "mtp_num_hidden_layers", 0) or 0)\n'
+                '        n_qsa = max(1, n_qsa)\n'
+                '        idx_elem = 1 if vllm_config.attention_config.indexer_kv_dtype == "fp8" else 2\n'
+                '        idx_head_dim = int(getattr(tc, "indexer_head_dim", 128))\n'
+                '        cr = int(getattr(tc, "indexer_compress_ratio", 4))\n'
+                '        n_kv_heads = int(getattr(tc, "num_key_value_heads", 2))\n'
+                '        row_bytes_per_tok = n_qsa * ((idx_head_dim * idx_elem) // cr + n_kv_heads)\n'
+                '        align = max(128, int(alignment))\n'
+                '        units = (\n'
+                '            states_per_block * mamba_page_size + align * row_bytes_per_tok - 1\n'
+                '        ) // (align * row_bytes_per_tok)\n'
+                '        return align * max(1, units)\n',
+            ),
+            (
+                '    @classmethod\n'
+                '    def get_mamba_specs_from_config(\n'
+                '        cls, vllm_config: VllmConfig\n'
+                '    ) -> tuple[MambaSpec, ...]:\n'
+                '        return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)\n',
+                '    @classmethod\n'
+                '    def get_mamba_specs_from_config(\n'
+                '        cls, vllm_config: VllmConfig\n'
+                '    ) -> tuple[MambaSpec, ...]:\n'
+                '        return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)\n'
+                '\n'
+                f'    @classmethod  {MARKER}\n'
+                '    def get_packed_hybrid_block_size(\n'
+                '        cls,\n'
+                '        vllm_config: VllmConfig,\n'
+                '        attn_page_size_1_token: int,\n'
+                '        mamba_page_size: int,\n'
+                '        alignment: int,\n'
+                '    ) -> int | None:\n'
+                '        return Qwen4ExpForCausalLM.get_packed_hybrid_block_size(\n'
+                '            vllm_config, attn_page_size_1_token, mamba_page_size, alignment\n'
+                '        )\n',
+            ),
+        ],
+        dry_run=dry_run,
+    )
+
+    # 6. vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py — skip BF16/FP8 Triton QSA warmup for trellis
     results["model_executor/warmup/qwen4_exp_qsa_warmup.py"] = _patch_file(
         vllm_root / "model_executor" / "warmup" / "qwen4_exp_qsa_warmup.py",
         [

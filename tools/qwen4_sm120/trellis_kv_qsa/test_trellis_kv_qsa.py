@@ -264,6 +264,158 @@ class TestTrellisKvQsaCUDA(unittest.TestCase):
         self.assertLess(np.max(np.abs(outs[1] - outs[4])), 1e-5)
         self.assertLess(np.max(np.abs(outs[1] - outs[8])), 1e-5)
 
+    def test_cuda_cold_ram_uva_two_stage_bitwise_parity_and_cudagraph(self):
+        import torch
+        from trellis_kv_qsa import (
+            TRELLIS_CACHE_BYTES,
+            bind_cold_ram_layer,
+            qsa_store_trellis_kv_cache,
+            qsa_trellis_paged_attention,
+            register_cold_ram_layer,
+        )
+
+        torch.manual_seed(777)
+        dev = torch.device("cuda:0")
+        num_blocks, page_size, H_kv, H_q, D = 12, 32, 2, 16, 256
+        T_store = 256  # 8 full pages of 32 tokens
+
+        # Allocate both VRAM and NUMA-local pinned UVA caches with exact vLLM head-major layout
+        vram_kv = torch.zeros((num_blocks, H_kv, page_size, 2 * TRELLIS_CACHE_BYTES), dtype=torch.uint8, device=dev)
+        register_cold_ram_layer("test.layer.0")
+        uva_kv = bind_cold_ram_layer("test.layer.0", num_blocks, H_kv, page_size, dev)
+        self.assertFalse(uva_kv.is_cuda)
+        self.assertEqual(tuple(uva_kv.shape), tuple(vram_kv.shape))
+
+        vk, vv = vram_kv.transpose(1, 2).split(TRELLIS_CACHE_BYTES, dim=-1)
+        uk, uv = uva_kv.transpose(1, 2).split(TRELLIS_CACHE_BYTES, dim=-1)
+
+        k_in = torch.randn((T_store, H_kv, D), dtype=torch.bfloat16, device=dev) * 0.5
+        v_in = torch.randn((T_store, H_kv, D), dtype=torch.bfloat16, device=dev) * 0.5
+        perm = torch.randperm(num_blocks, dtype=torch.int32, device=dev)
+        slots = torch.tensor(
+            [int(perm[t // page_size]) * page_size + (t % page_size) for t in range(T_store)],
+            dtype=torch.int64,
+            device=dev,
+        )
+
+        # 1. Store parity (0 byte diffs)
+        qsa_store_trellis_kv_cache(vk, vv, slots, k_in, v_in, do_rotate=True)
+        qsa_store_trellis_kv_cache(uk, uv, slots, k_in, v_in, do_rotate=True)
+        torch.cuda.synchronize()
+        self.assertEqual(int((vram_kv.cpu() != uva_kv).sum().item()), 0)
+
+        # 2. Multi-request MTP3 + shared prefix + edge positions (0, 3, 255, padding -1) + splits=1,4,8,32
+        bt = torch.stack([
+            perm[:8],
+            torch.cat([perm[:4], perm[4:8].flip(0)]),  # shares first 4 prefix pages!
+        ], dim=0).to(dev)
+        # 8 rows: req 0 MTP3 (positions 252..255 with overlapping+differing blocks), req 1 pos 0 (tail only),
+        # req 1 pos 3 (exact block, 0 tail), req 1 pos 131 (blocks+tail), padding row (-1)
+        num_rows = 8
+        block_topk = 32
+        q = torch.randn((num_rows, H_q, D), dtype=torch.bfloat16, device=dev) * 0.4
+        gate = torch.randn((num_rows, H_q, D), dtype=torch.bfloat16, device=dev)
+        t2r = torch.tensor([0, 0, 0, 0, 1, 1, 1, -1], dtype=torch.int32, device=dev)
+        positions = torch.tensor([252, 253, 254, 255, 0, 3, 131, -1], dtype=torch.int64, device=dev)
+        base_bi = torch.randperm(63, dtype=torch.int32)[:block_topk]
+        bi_rows = []
+        for r in range(num_rows):
+            if r < 4:
+                row_bi = base_bi.clone()
+                if r > 0:
+                    row_bi[r] = (row_bi[r] + 7) % 63  # slightly differing MTP block!
+                bi_rows.append(row_bi)
+            elif r == 4:
+                bi_rows.append(torch.full((block_topk,), -1, dtype=torch.int32))
+            elif r == 5:
+                b = torch.full((block_topk,), -1, dtype=torch.int32)
+                b[0] = 0
+                bi_rows.append(b)
+            elif r == 6:
+                bi_rows.append(torch.randperm(32, dtype=torch.int32)[:block_topk])
+            else:
+                bi_rows.append(torch.full((block_topk,), -1, dtype=torch.int32))
+        bi = torch.stack(bi_rows, dim=0).to(dev)
+
+        for sp in (1, 4, 8, 16, 32):
+            out_v = torch.full_like(q, 99.0)
+            out_u = torch.full_like(q, -99.0)
+            qsa_trellis_paged_attention(q, vk, vv, bi, bt, t2r, positions, 4, False, out_v, gate, num_splits=sp)
+            qsa_trellis_paged_attention(q, uk, uv, bi, bt, t2r, positions, 4, False, out_u, gate, num_splits=sp)
+            torch.cuda.synchronize()
+            bit_diffs = int((out_v.view(torch.uint16) != out_u.view(torch.uint16)).sum().item())
+            self.assertEqual(bit_diffs, 0, f"UVA 2-stage (SMEM dedup, T=8) mismatch at splits={sp}: {bit_diffs}")
+
+        # 2b. Fast T=1 direct gather path (MTP draft steps: num_rows == 1, pos with tail & pos=0 & padding)
+        for row_idx in (0, 4, 5, 7):
+            out_v1 = torch.empty_like(q[row_idx : row_idx + 1])
+            out_u1 = torch.empty_like(q[row_idx : row_idx + 1])
+            qsa_trellis_paged_attention(
+                q[row_idx : row_idx + 1], vk, vv, bi[row_idx : row_idx + 1], bt,
+                t2r[row_idx : row_idx + 1], positions[row_idx : row_idx + 1],
+                4, False, out_v1, gate[row_idx : row_idx + 1], num_splits=16,
+            )
+            qsa_trellis_paged_attention(
+                q[row_idx : row_idx + 1], uk, uv, bi[row_idx : row_idx + 1], bt,
+                t2r[row_idx : row_idx + 1], positions[row_idx : row_idx + 1],
+                4, False, out_u1, gate[row_idx : row_idx + 1], num_splits=16,
+            )
+            torch.cuda.synchronize()
+            self.assertEqual(int((out_v1.view(torch.uint16) != out_u1.view(torch.uint16)).sum().item()), 0)
+
+        # 2c. Global hash-table dedup path (num_rows = 16 > 8, C=4 MTP3)
+        q16 = torch.cat([q, q], dim=0)
+        g16 = torch.cat([gate, gate], dim=0)
+        bi16 = torch.cat([bi, bi], dim=0)
+        t2r16 = torch.cat([t2r, t2r], dim=0)
+        pos16 = torch.cat([positions, positions], dim=0)
+        out_v16 = torch.empty_like(q16)
+        out_u16 = torch.empty_like(q16)
+        qsa_trellis_paged_attention(q16, vk, vv, bi16, bt, t2r16, pos16, 4, False, out_v16, g16, num_splits=16)
+        qsa_trellis_paged_attention(q16, uk, uv, bi16, bt, t2r16, pos16, 4, False, out_u16, g16, num_splits=16)
+        torch.cuda.synchronize()
+        self.assertEqual(int((out_v16.view(torch.uint16) != out_u16.view(torch.uint16)).sum().item()), 0)
+
+        # 3. Forced scratch-pool overflow (-2 direct fallback) must STILL be bitwise identical!
+        out_v = torch.empty_like(q)
+        out_u_ovf = torch.empty_like(q)
+        qsa_trellis_paged_attention(q, vk, vv, bi, bt, t2r, positions, 4, False, out_v, gate, num_splits=8)
+        qsa_trellis_paged_attention(
+            q, uk, uv, bi, bt, t2r, positions, 4, False, out_u_ovf, gate, num_splits=8, uva_pool_blocks=8
+        )
+        torch.cuda.synchronize()
+        self.assertEqual(int((out_v.view(torch.uint16) != out_u_ovf.view(torch.uint16)).sum().item()), 0)
+
+        # 4. Chunked prefill sub-batching (> 64 rows: T=160 -> 3 sub-batches of 64+64+32) bitwise parity!
+        Tp = 160
+        qp = torch.randn((Tp, H_q, D), dtype=torch.bfloat16, device=dev) * 0.4
+        gp = torch.randn((Tp, H_q, D), dtype=torch.bfloat16, device=dev)
+        t2r_p = torch.zeros(Tp, dtype=torch.int32, device=dev)
+        pos_p = torch.arange(Tp, dtype=torch.int64, device=dev)
+        bi_p = torch.stack([
+            torch.arange(block_topk, dtype=torch.int32) % max(1, (t + 1) // 4)
+            for t in range(Tp)
+        ], dim=0).to(dev)
+        out_vp = torch.empty_like(qp)
+        out_up = torch.empty_like(qp)
+        qsa_trellis_paged_attention(qp, vk, vv, bi_p, bt, t2r_p, pos_p, 4, True, out_vp, gp, num_splits=1)
+        qsa_trellis_paged_attention(qp, uk, uv, bi_p, bt, t2r_p, pos_p, 4, True, out_up, gp, num_splits=1, uva_pool_blocks=16384)
+        torch.cuda.synchronize()
+        self.assertEqual(int((out_vp.view(torch.uint16) != out_up.view(torch.uint16)).sum().item()), 0)
+
+        # 5. CUDA Graph capture + replay over NUMA-local UVA (store + 2-stage attention!)
+        out_cg = torch.empty_like(q)
+        out_ref = torch.empty_like(q)
+        qsa_trellis_paged_attention(q, uk, uv, bi, bt, t2r, positions, 4, False, out_ref, gate, num_splits=32)
+        torch.cuda.synchronize()
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            qsa_store_trellis_kv_cache(uk, uv, slots[:4], k_in[:4], v_in[:4], do_rotate=True)
+            qsa_trellis_paged_attention(q, uk, uv, bi, bt, t2r, positions, 4, False, out_cg, gate, num_splits=32)
+        cg.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(int((out_cg.view(torch.uint16) != out_ref.view(torch.uint16)).sum().item()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

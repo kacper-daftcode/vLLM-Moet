@@ -2,15 +2,24 @@
 """vLLM-Moet QSA 4-bit trellis-coded KV cache extension (head_dim=256, L=12, K=4, 132 B/vec).
 
 Wraps `trellis_kv_qsa.cu` with cached per-device codebooks, engine decode LUTs,
-and CUDA-graph-safe reusable scratch buffers (~64 MiB/device for encoder traceback).
+CUDA-graph-safe scratch buffers, and an optional NUMA-local pinned Host RAM UVA
+backing pool (`VLLM_QWEN4_TRELLIS_CPU_RAM=1`) using 2-stage dedup + uint4 burst-gather
+for 1M+ context and high concurrency on 32 GB SM120 GPUs.
 """
 from __future__ import annotations
 
+import atexit
+import gc
+import logging
+import mmap as _mmap
 import os
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
+
+logger = logging.getLogger(__name__)
 
 TRELLIS_HEAD_DIM = 256
 TRELLIS_CACHE_BYTES = 132  # 128 symbol bytes + 4-byte side word [prefix, fp16_rms, pad]
@@ -19,12 +28,24 @@ _DIR = Path(__file__).resolve().parent
 
 _EXT = None
 _DEVICE_STATE: dict[torch.device, dict[str, torch.Tensor]] = {}
+_UVA_SCRATCH: dict[tuple[torch.device, int, int], dict[str, torch.Tensor]] = {}
+
+# Cold-RAM NUMA-local pinned UVA pool state (used when VLLM_QWEN4_TRELLIS_CPU_RAM=1)
+_REGISTERED_COLD_LAYERS: list[str] = []
+_COLD_RAM_POOLS: list["_TrellisColdRamPool"] = []
+_SHARED_COLD_POOL_KEY: tuple[int, int, int, int] | None = None
+_SHARED_COLD_POOL: "_TrellisColdRamPool | None" = None
+_COLD_LAYER_VIEWS: dict[str, torch.Tensor] = {}
 
 
 def trellis_kv_cache_full_dim(head_size: int = TRELLIS_HEAD_DIM) -> int:
     if head_size != TRELLIS_HEAD_DIM:
         raise NotImplementedError(f"trellis-kv requires head_dim={TRELLIS_HEAD_DIM}, got {head_size}")
     return TRELLIS_CACHE_BYTES
+
+
+def is_cold_ram_enabled() -> bool:
+    return os.environ.get("VLLM_QWEN4_TRELLIS_CPU_RAM", "0") == "1"
 
 
 def load_codebook_np(path: str | os.PathLike | None = None) -> np.ndarray:
@@ -82,16 +103,216 @@ def _load_ext(verbose: bool = False):
     return _EXT
 
 
+def _parse_cpulist(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _gpu_numa_node(device: torch.device | None = None) -> int | None:
+    try:
+        if not torch.cuda.is_available():
+            return None
+        dev_idx = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(dev_idx)
+        bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+        p = f"/sys/bus/pci/devices/{bdf}/numa_node"
+        if os.path.exists(p):
+            nn = int(Path(p).read_text().strip())
+            return nn if nn >= 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def _numa_node_cpus(node: int) -> set[int] | None:
+    try:
+        p = f"/sys/devices/system/node/node{node}/cpulist"
+        if not os.path.exists(p):
+            return None
+        node_cpus = _parse_cpulist(Path(p).read_text())
+        avail = os.sched_getaffinity(0)
+        target = node_cpus & avail
+        return target if target else None
+    except Exception:
+        return None
+
+
+class _TrellisColdRamPool:
+    """Single anonymous page-aligned mmap faulted on the GPU's local PCIe NUMA node
+    and registered once with cudaHostRegisterMapped for zero-copy UVA access."""
+
+    def __init__(
+        self,
+        num_layers: int,
+        num_blocks: int,
+        num_kv_heads: int,
+        block_size: int,
+        device: torch.device,
+    ):
+        ps = _mmap.PAGESIZE
+        row_width = 2 * TRELLIS_CACHE_BYTES  # 264 B (K + V interleaved)
+        layer_bytes = num_layers and (num_blocks * num_kv_heads * block_size * row_width)
+        # Align each layer slice to 4096 bytes so every layer base pointer is 16B/4KB aligned
+        layer_stride_bytes = ((layer_bytes + ps - 1) // ps) * ps
+        total_bytes = num_layers * layer_stride_bytes
+        self.total_bytes = total_bytes
+        self.is_pinned = False
+        self.numa_node: int | None = None
+        self._mm: _mmap.mmap | None = None
+        self._base: torch.Tensor | None = None
+        self.views: list[torch.Tensor] = []
+
+        if total_bytes == 0:
+            return
+
+        t0 = time.monotonic()
+        numa_bind = os.environ.get("VLLM_QWEN4_TRELLIS_NUMA_BIND", "1") != "0"
+        target_node = _gpu_numa_node(device) if numa_bind else None
+        target_cpus = _numa_node_cpus(target_node) if target_node is not None else None
+        orig_aff: set[int] | None = None
+        if target_cpus is not None:
+            try:
+                orig_aff = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, target_cpus)
+                self.numa_node = target_node
+            except OSError:
+                orig_aff = None
+
+        try:
+            self._mm = _mmap.mmap(
+                -1,
+                total_bytes,
+                flags=_mmap.MAP_PRIVATE | _mmap.MAP_ANONYMOUS,
+                prot=_mmap.PROT_READ | _mmap.PROT_WRITE,
+            )
+            try:
+                self._mm.madvise(getattr(_mmap, "MADV_POPULATE_WRITE", 23), 0, total_bytes)
+            except OSError:
+                mv = memoryview(self._mm)
+                mv[::ps] = b"\x00" * (total_bytes // ps)
+                mv.release()
+            self._base = torch.frombuffer(memoryview(self._mm), dtype=torch.uint8)
+            base_ptr = self._base.data_ptr()
+            # cudaHostRegisterMapped = 0x02
+            res = torch.cuda.cudart().cudaHostRegister(base_ptr, total_bytes, 0x02)
+            code = getattr(res, "value", res)
+            if code != 0:
+                raise RuntimeError(
+                    f"TRELLIS_COLD_RAM: cudaHostRegister failed for {total_bytes / (1024**3):.2f} GiB "
+                    f"(code={code}); ensure container runs with --ulimit memlock=-1:-1"
+                )
+            self.is_pinned = True
+        finally:
+            if orig_aff is not None:
+                try:
+                    os.sched_setaffinity(0, orig_aff)
+                except OSError:
+                    pass
+
+        for idx in range(num_layers):
+            off = idx * layer_stride_bytes
+            v = self._base[off : off + layer_bytes].view(num_blocks, num_kv_heads, block_size, row_width)
+            self.views.append(v)
+
+        dt = time.monotonic() - t0
+        msg = (
+            f"TRELLIS_COLD_RAM: allocated single NUMA-local UVA slab "
+            f"{total_bytes / (1024**3):.2f} GiB ({num_layers} layers, {num_blocks} blocks x "
+            f"{block_size} tok, pinned={self.is_pinned}, numa_node={self.numa_node}) in {dt:.2f}s"
+        )
+        logger.info(msg)
+        print(msg, flush=True)
+
+    def cleanup(self) -> None:
+        if self.is_pinned and self._base is not None:
+            try:
+                torch.cuda.cudart().cudaHostUnregister(self._base.data_ptr())
+            except Exception:
+                pass
+            self.is_pinned = False
+        self.views.clear()
+        self._base = None
+        gc.collect()
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            except BufferError:
+                pass
+            self._mm = None
+
+
+def _cleanup_cold_ram_pools() -> None:
+    global _SHARED_COLD_POOL, _SHARED_COLD_POOL_KEY
+    _COLD_LAYER_VIEWS.clear()
+    for pool in _COLD_RAM_POOLS:
+        pool.cleanup()
+    _COLD_RAM_POOLS.clear()
+    _SHARED_COLD_POOL = None
+    _SHARED_COLD_POOL_KEY = None
+
+
+atexit.register(_cleanup_cold_ram_pools)
+
+
+def register_cold_ram_layer(layer_name: str) -> None:
+    """Register a QSA layer name so all QSA layers share one NUMA-local pinned mmap."""
+    if layer_name not in _REGISTERED_COLD_LAYERS:
+        _REGISTERED_COLD_LAYERS.append(layer_name)
+
+
+def bind_cold_ram_layer(
+    layer_name: str,
+    num_blocks: int,
+    num_kv_heads: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a NUMA-local pinned UVA `[num_blocks, num_kv_heads, block_size, 264]` uint8 view."""
+    global _SHARED_COLD_POOL, _SHARED_COLD_POOL_KEY
+    if layer_name not in _REGISTERED_COLD_LAYERS:
+        _REGISTERED_COLD_LAYERS.append(layer_name)
+
+    key = (len(_REGISTERED_COLD_LAYERS), num_blocks, num_kv_heads, block_size)
+    if _SHARED_COLD_POOL is not None and _SHARED_COLD_POOL_KEY == key and layer_name in _COLD_LAYER_VIEWS:
+        return _COLD_LAYER_VIEWS[layer_name]
+
+    if _SHARED_COLD_POOL is None or _SHARED_COLD_POOL_KEY != key:
+        _cleanup_cold_ram_pools()
+        pool = _TrellisColdRamPool(
+            num_layers=len(_REGISTERED_COLD_LAYERS),
+            num_blocks=num_blocks,
+            num_kv_heads=num_kv_heads,
+            block_size=block_size,
+            device=device,
+        )
+        _COLD_RAM_POOLS.append(pool)
+        _SHARED_COLD_POOL = pool
+        _SHARED_COLD_POOL_KEY = key
+        for name, view in zip(_REGISTERED_COLD_LAYERS, pool.views):
+            _COLD_LAYER_VIEWS[name] = view
+
+    return _COLD_LAYER_VIEWS[layer_name]
+
+
 def _device_state(device: torch.device) -> dict[str, torch.Tensor]:
     st = _DEVICE_STATE.get(device)
     if st is not None:
         return st
     cb_np = load_codebook_np()
     tbl_np = build_engine_table_np(cb_np)
-    # Split-K scratch for decode/verify up to 256 rows x 16 heads x 8 splits = ~8 MiB
+    # Split-K scratch: 32 splits x 64 rows x 16 heads x 256 fp32 = 32 MiB
     # (k_store_fused_smem uses 36 KB on-chip SMEM only -> 0 global traceback scratch!)
-    max_split_rows = int(os.environ.get("VLLM_QWEN4_TRELLIS_SPLIT_ROWS", "256"))
-    max_splits = 8
+    max_split_rows = int(os.environ.get("VLLM_QWEN4_TRELLIS_SPLIT_ROWS", "64"))
+    max_splits = 32
     max_heads = 16
     empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
     empty_i16 = torch.empty((0,), dtype=torch.int16, device=device)
@@ -110,6 +331,45 @@ def _device_state(device: torch.device) -> dict[str, torch.Tensor]:
     return st
 
 
+def _uva_scratch_state(
+    device: torch.device,
+    num_kv_heads: int,
+    compress_ratio: int,
+    block_topk: int,
+    pool_blocks: int | None = None,
+) -> dict[str, torch.Tensor]:
+    """Lazily allocate fixed, CUDA-graph-safe VRAM scratch for 2-stage UVA burst-gather (~34 MiB)."""
+    if pool_blocks is None:
+        pool_blocks = int(os.environ.get("VLLM_QWEN4_TRELLIS_UVA_POOL_BLOCKS", "16384"))
+    key = (device, num_kv_heads, compress_ratio)
+    st = _UVA_SCRATCH.get(key)
+    max_rows = 64
+    need_rbi = max_rows * max(block_topk, 512)
+    if (
+        st is not None
+        and st["gather_phys_blk"].numel() == pool_blocks
+        and st["remap_bi"].numel() >= need_rbi
+    ):
+        return st
+
+    ht_size = 65536
+    st = {
+        "scratch_kv": torch.empty(
+            (pool_blocks, num_kv_heads, compress_ratio, 2 * TRELLIS_CACHE_BYTES),
+            dtype=torch.uint8,
+            device=device,
+        ),
+        "ht_keys": torch.empty((ht_size,), dtype=torch.int32, device=device),
+        "ht_vals": torch.empty((ht_size,), dtype=torch.int32, device=device),
+        "gather_phys_blk": torch.empty((pool_blocks,), dtype=torch.int32, device=device),
+        "total_slots": torch.empty((1,), dtype=torch.int32, device=device),
+        "remap_bi": torch.empty((need_rbi,), dtype=torch.int32, device=device),
+        "remap_tail": torch.empty((max_rows,), dtype=torch.int32, device=device),
+    }
+    _UVA_SCRATCH[key] = st
+    return st
+
+
 def qsa_store_trellis_cache(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -121,7 +381,7 @@ def qsa_store_trellis_cache(
     if slot_mapping.numel() == 0:
         return
     ext = _load_ext()
-    st = _device_state(cache.device)
+    st = _device_state(rows.device)
     ext.store_trellis_cache(
         cache, slot_mapping, rows, st["cb"], st["tb"], st["best"], st["scale"], do_rotate
     )
@@ -136,11 +396,11 @@ def qsa_store_trellis_kv_cache(
     *,
     do_rotate: bool = True,
 ) -> None:
-    """Single-launch fused SMEM K+V trellis-kv encode into paged caches."""
+    """Single-launch fused SMEM K+V trellis-kv encode into paged caches (VRAM or NUMA-local UVA)."""
     if slot_mapping.numel() == 0:
         return
     ext = _load_ext()
-    st = _device_state(k_cache.device)
+    st = _device_state(k_rows.device)
     ext.store_trellis_kv_cache(k_cache, v_cache, slot_mapping, k_rows, v_rows, st["cb"], do_rotate)
 
 
@@ -159,8 +419,14 @@ def qsa_trellis_paged_attention(
     *,
     sm_scale: float | None = None,
     num_splits: int | None = None,
+    use_uva_gather: bool | None = None,
+    uva_pool_blocks: int | None = None,
 ) -> None:
-    """Run QSA sparse paged attention over trellis-kv with fused FWHT-256 + sigmoid output gate."""
+    """Run QSA sparse paged attention over trellis-kv with fused FWHT-256 + sigmoid output gate.
+
+    When k_cache/v_cache reside in NUMA-local pinned Host RAM (UVA), automatically runs the
+    2-stage dedup + uint4 burst-gather + L2-hot VRAM attention path (100% CUDA-graph safe).
+    """
     num_rows = q.shape[0]
     if num_rows == 0:
         return
@@ -171,42 +437,84 @@ def qsa_trellis_paged_attention(
     if num_splits is None:
         if is_prefill or num_rows > 64:
             splits = 1
-        elif num_rows <= 8:
+        elif num_rows <= 16:
+            splits = 16
+        elif num_rows <= 32:
             splits = 8
-        elif num_rows <= 24:
-            splits = 4
         else:
-            splits = 2
+            splits = 4
     else:
         splits = max(1, int(num_splits))
-
-    if splits > 1 and (
-        num_rows > st["partial_o"].shape[1]
-        or q.shape[1] > st["partial_o"].shape[2]
-        or splits > st["partial_o"].shape[0]
-    ):
-        partial_o = torch.empty((splits, num_rows, q.shape[1], TRELLIS_HEAD_DIM),
-                                dtype=torch.float32, device=q.device)
-        partial_lse = torch.empty((splits, num_rows, q.shape[1]),
-                                  dtype=torch.float32, device=q.device)
-    else:
-        partial_o = st["partial_o"]
-        partial_lse = st["partial_lse"]
 
     if output_gate.ndim != 3:
         output_gate = output_gate.reshape_as(q)
     if out.ndim != 3:
         out = out.view_as(q)
-    ext.qsa_trellis_attention(
-        q, k_cache, v_cache, block_ids, block_table, token_to_req, positions,
-        st["table"], output_gate, out, partial_o, partial_lse,
-        int(compress_ratio), scale, splits,
-    )
+
+    do_uva = (not k_cache.is_cuda) if use_uva_gather is None else bool(use_uva_gather)
+
+    if not do_uva:
+        if splits > 1 and (
+            num_rows > st["partial_o"].shape[1]
+            or q.shape[1] > st["partial_o"].shape[2]
+            or splits > st["partial_o"].shape[0]
+        ):
+            partial_o = torch.empty((splits, num_rows, q.shape[1], TRELLIS_HEAD_DIM),
+                                    dtype=torch.float32, device=q.device)
+            partial_lse = torch.empty((splits, num_rows, q.shape[1]),
+                                      dtype=torch.float32, device=q.device)
+        else:
+            partial_o = st["partial_o"]
+            partial_lse = st["partial_lse"]
+        ext.qsa_trellis_attention(
+            q, k_cache, v_cache, block_ids, block_table, token_to_req, positions,
+            st["table"], output_gate, out, partial_o, partial_lse,
+            int(compress_ratio), scale, splits,
+        )
+        return
+
+    # 2-Stage Dedup + uint4 Burst-Gather over Cold-RAM UVA:
+    # Decode/MTP batches (num_rows <= 64) run in one CUDA-graph-safe shot.
+    # Large prefill chunks (e.g. T=2048) run in 64-row sub-batches to maximize dedup & L2 residency.
+    num_kv_heads = int(k_cache.shape[2])
+    block_topk = int(block_ids.shape[1])
+    ust = _uva_scratch_state(q.device, num_kv_heads, int(compress_ratio), block_topk, pool_blocks=uva_pool_blocks)
+    sub_batch = 64
+    for r0 in range(0, num_rows, sub_batch):
+        r1 = min(r0 + sub_batch, num_rows)
+        sub_n = r1 - r0
+        if splits > 1 and (
+            sub_n > st["partial_o"].shape[1]
+            or q.shape[1] > st["partial_o"].shape[2]
+            or splits > st["partial_o"].shape[0]
+        ):
+            partial_o = torch.empty((splits, sub_n, q.shape[1], TRELLIS_HEAD_DIM),
+                                    dtype=torch.float32, device=q.device)
+            partial_lse = torch.empty((splits, sub_n, q.shape[1]),
+                                      dtype=torch.float32, device=q.device)
+        else:
+            partial_o = st["partial_o"]
+            partial_lse = st["partial_lse"]
+        ext.qsa_trellis_attention_uva(
+            q[r0:r1], k_cache, v_cache, block_ids[r0:r1], block_table,
+            token_to_req[r0:r1], positions[r0:r1],
+            st["table"], output_gate[r0:r1], out[r0:r1], partial_o, partial_lse,
+            ust["scratch_kv"], ust["ht_keys"], ust["ht_vals"],
+            ust["gather_phys_blk"], ust["total_slots"],
+            ust["remap_bi"], ust["remap_tail"],
+            int(compress_ratio), scale, splits,
+        )
 
 
-def decode_trellis_rows(cache_rows: torch.Tensor, *, do_unrotate: bool = True) -> torch.Tensor:
+def decode_trellis_rows(
+    cache_rows: torch.Tensor,
+    *,
+    do_unrotate: bool = True,
+    device: torch.device | None = None,
+) -> torch.Tensor:
     ext = _load_ext()
-    st = _device_state(cache_rows.device)
+    dev = cache_rows.device if cache_rows.is_cuda else (device or torch.device("cuda"))
+    st = _device_state(dev)
     return ext.decode_trellis_rows(cache_rows.contiguous(), st["table"], do_unrotate)
 
 
@@ -214,11 +522,14 @@ __all__ = [
     "TRELLIS_CACHE_BYTES",
     "TRELLIS_HEAD_DIM",
     "TRELLIS_L",
+    "bind_cold_ram_layer",
     "build_engine_table_np",
     "decode_trellis_rows",
+    "is_cold_ram_enabled",
     "load_codebook_np",
     "qsa_store_trellis_cache",
     "qsa_store_trellis_kv_cache",
     "qsa_trellis_paged_attention",
+    "register_cold_ram_layer",
     "trellis_kv_cache_full_dim",
 ]
