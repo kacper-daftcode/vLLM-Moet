@@ -1458,7 +1458,7 @@ def device_comm_mode() -> str:
     step's comm phases from the device (a 64-CTA kernel per collective, PCIe P2P pushes, NCCL's summation order from a probed
     table - moet_device_comm.py); "verify" = both, compared every time, NCCL's result consumed."""
     value = os.environ.get("VLLM_MOET_PREFILL_PIPE_DEVICE_COMM", "0")
-    return value if value in ("0", "1", "verify") else "0"
+    return value if value in ("0", "1", "verify", "ce_v2") else "0"
 
 
 _DEVICE_COMM: Any = None  # the module, False when the import failed (said once)
@@ -1468,7 +1468,10 @@ def _device_comm():
     global _DEVICE_COMM
     if _DEVICE_COMM is None:
         try:
-            from vllm.v1.worker import moet_device_comm
+            if device_comm_mode() == "ce_v2":
+                from vllm.v1.worker import moet_ce_comm_v2 as moet_device_comm
+            else:
+                from vllm.v1.worker import moet_device_comm
 
             _DEVICE_COMM = moet_device_comm
         except Exception as exc:  # noqa: BLE001

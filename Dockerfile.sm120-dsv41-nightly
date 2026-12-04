@@ -557,6 +557,19 @@ RUN if [ "$VLLM_MOET_MHC_MXFP8_RM_PATCH" = "1" ]; then \
        python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py --check; fi
 
+# 58. r36 verified reserves (all opt-in, default off, bit-exact):
+#     (a) Skew-tolerant chunked Copy-Engine Ring Collective (moet_ce_comm_v2: VLLM_MOET_PREFILL_PIPE_DEVICE_COMM=ce_v2,
+#         VLLM_MOET_PREFILL_PIPE_CE_COMM_V2=0..5; mode 1 = V2_ring_K4 RS+0-SM AG, mode 4 = HYBRID NCCL RS + 0-SM Ring AG
+#         with BAR1-safe ag_only arena + collective NCCL fallback on cudaIpcOpenMemHandle failure).
+#     (b) Fused wo_a MXFP8 grouped GEMV + FlashInfer-bit-exact swizzled quant (VLLM_MOET_WOA_FUSED_QUANT=1, gated to
+#         T >= VLLM_MOET_WOA_FUSED_QUANT_MIN_T [default 33, C=8 only] with eager pre-graph scratch preallocation).
+ARG VLLM_MOET_CE_COMM_V2_PATCH=1
+RUN if [ "$VLLM_MOET_CE_COMM_V2_PATCH" = "1" ] && [ "$VLLM_MOET_PREFILL_PIPE_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_prefill_device_comm_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_prefill_device_comm_sm120.py --check \
+    && python3 -c "from vllm.v1.worker import moet_ce_comm_v2 as c; e = c._ext(); assert hasattr(e, 'rs_run') and hasattr(e, 'ag_run') and hasattr(e, 'reset_region'); print('ce_comm_v2 extension built')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sm120_gemv'); import mxfp8_gemv_sm120 as g; e = g._ext(); assert hasattr(e, 'mxfp8_gemv_grouped_quant') and hasattr(e, 'woa_prealloc_scratch'); print('woa_fused_quant verified')"; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -608,6 +621,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.drafter-wkv-fused="${VLLM_MOET_DRAFTER_WKV_FUSED_PATCH}" \
       com.vllm-moet.dflash-prep-par-pad="${VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH}" \
       com.vllm-moet.mhc-mxfp8-rm="${VLLM_MOET_MHC_MXFP8_RM_PATCH}" \
+      com.vllm-moet.ce-comm-v2="${VLLM_MOET_CE_COMM_V2_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"

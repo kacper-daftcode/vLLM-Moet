@@ -343,6 +343,12 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
         # the first forward, and mark the layer for the o-projection dispatch.
         self._mod = _gemv_module()
         self._mod._ext()
+        if (
+            os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
+            and N % 32 == 0
+            and hasattr(self._mod, "woa_prealloc_scratch")
+        ):
+            self._mod.woa_prealloc_scratch(N // 32, weight.device.index)
         layer.sm120_gemv_bmm = self
         logger.info_once(
             "vllm-moet: wo_a stays MXFP8 on sm_120 (grouped tensor-core GEMV, %d groups)",
@@ -406,6 +412,21 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
                 quantize=True,
             )
             # q/sf are [T, G, *] views of group-major buffers; hand the buffers over.
+            if (
+                os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
+                and tokens >= int(os.environ.get("VLLM_MOET_WOA_FUSED_QUANT_MIN_T", "33"))
+                and o_lora_rank % 32 == 0
+                and getattr(wo_b, "input_is_parallel", False)
+                and hasattr(self._mod, "mxfp8_gemv_grouped_quant")
+            ):
+                _zq, _zsf = self._mod.mxfp8_gemv_grouped_quant(
+                    q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
+                )
+                _z_stub = torch.empty(
+                    (tokens, n_groups * o_lora_rank), device=o.device, dtype=torch.bfloat16
+                )
+                _z_stub._moet_mxfp8 = (_zq, _zsf)
+                return wo_b(_z_stub)
             z = self._mod.mxfp8_gemv_grouped(
                 q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
             )

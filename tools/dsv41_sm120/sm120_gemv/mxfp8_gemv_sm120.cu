@@ -1548,6 +1548,319 @@ torch::Tensor mxfp8_gemv_grouped(torch::Tensor a, torch::Tensor a_sf, torch::Ten
   return z;
 }
 
+
+// [vllm-moet] sm_120 fused wo_a grouped MXFP8 GEMV + FlashInfer-bit-exact swizzled MXFP8 quant epilogue
+__device__ __forceinline__ uint32_t woa_mxfp8_block_sf(float amax) {
+  const float normalized = amax * __uint_as_float(0x3b124925u);
+  const uint32_t bits = __float_as_uint(normalized);
+  const uint32_t exponent = (bits >> 23) & 255u, mantissa = bits & 0x7FFFFFu;
+  const bool bump = (mantissa != 0u) && !((exponent == 0u) && (mantissa <= 0x400000u));
+  const uint32_t sf = min(exponent + (bump ? 1u : 0u), 254u);
+  return normalized <= 0.0f ? 0u : sf;
+}
+__device__ __forceinline__ float woa_mxfp8_inv_scale(uint32_t sf) {
+  return sf == 0u ? 0.0f : __uint_as_float((254u - sf) << 23);
+}
+__device__ __forceinline__ uint8_t woa_cvt_e4m3(float x) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(0.0f), "f"(x));
+  return static_cast<uint8_t>(r & 0xFFu);
+}
+__device__ __forceinline__ size_t woa_swizzle_128x4_off(int row, int kb, int num_k_tiles) {
+  const int mt = row >> 7, r = row & 127, a = r >> 5, b = r & 31, kt = kb >> 2, c = kb & 3;
+  return ((((size_t)mt * num_k_tiles + kt) * 32 + b) * 4 + a) * 4 + c;
+}
+__device__ __forceinline__ uint2 woa_ld_na_v2(const void* p, bool ok) {
+  uint2 v{0u, 0u};
+  if (ok) {
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p));
+  }
+  return v;
+}
+__device__ __forceinline__ uint2 woa_ld_ca_v2(const void* p, bool ok) {
+  uint2 v{0u, 0u};
+  if (ok) v = *reinterpret_cast<const uint2*>(p);
+  return v;
+}
+__device__ __forceinline__ uint32_t woa_load_a_sf(const uint8_t* __restrict__ sf, int row, int kb, int t_al) {
+  const int s = kb >> 2, c = kb & 3;
+  return (reinterpret_cast<const uint32_t*>(sf)[(size_t)s * t_al + row] >> (8 * c)) & 0xFFu;
+}
+
+struct WoaFusedArgs {
+  const uint8_t* A;
+  const uint8_t* A_sf;
+  const uint8_t* B;
+  const uint8_t* B_sf;
+  uint8_t* out_q;
+  uint8_t* out_sf;
+  float* partials;
+  int* counters;
+  int M, Ng, K, G;
+  int a_sf_t_al, b_sf_ld, out_num_k_tiles;
+  long long a_gstride, a_sf_gstride, b_gstride, b_sf_gstride;
+};
+
+template <int MT, int SPLIT_K, bool USE_PDL>
+__global__ void __launch_bounds__((4 * (kWarps / SPLIT_K)) * 32)
+woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
+  constexpr int kKW = kWarps / SPLIT_K;
+  constexpr int kTotalW = 4 * kKW;
+  constexpr int UNROLL = 4;
+
+  const int lw = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int ct = lw / kKW;
+  const int kw = lw % kKW;
+  const int s = blockIdx.z;
+  const int w_log = s * kKW + kw;
+
+  const int g = lane >> 2;
+  const int tig = lane & 3;
+  const int bx = blockIdx.x;
+  const int grp = blockIdx.y;
+
+  const uint8_t* __restrict__ A = p.A + grp * p.a_gstride;
+  const uint8_t* __restrict__ A_sf = p.A_sf + grp * p.a_sf_gstride;
+  const uint8_t* __restrict__ B = p.B + grp * p.b_gstride;
+  const uint8_t* __restrict__ B_sf = p.B_sf + grp * p.b_sf_gstride;
+  const int M = p.M, K = p.K;
+  const int KB = K / kBlockSize;
+  const int n_base = bx * 32;
+  const int n0 = n_base + ct * 8;
+
+  const uint8_t* brow = B + (size_t)(n0 + g) * K + tig * 8;
+  const uint8_t* acol = A + tig * 8;
+  const int c0 = n0 + tig * 2, c1 = c0 + 1;
+
+  float acc[MT][4];
+#pragma unroll
+  for (int t = 0; t < MT; ++t)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[t][i] = 0.0f;
+
+  uint2 wb[UNROLL];
+  uint32_t sb0[UNROLL], sb1[UNROLL];
+  auto load_b = [&](int kb0) {
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      const int kb = kb0 + u * kWarps;
+      const bool ok = kb < KB;
+      const int kbc = ok ? kb : 0;
+      wb[u] = woa_ld_na_v2(brow + (size_t)kbc * kBlockSize, ok);
+      sb0[u] = B_sf[(size_t)c0 * p.b_sf_ld + kbc];
+      sb1[u] = B_sf[(size_t)c1 * p.b_sf_ld + kbc];
+    }
+  };
+  auto k_step = [&](int kb0, bool do_b) {
+    if (do_b) load_b(kb0);
+    uint2 wa0[MT][UNROLL], wa1[MT][UNROLL];
+    uint32_t sa0[MT][UNROLL], sa1[MT][UNROLL];
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      const int kb = kb0 + u * kWarps;
+      const bool ok = kb < KB;
+      const int kbc = ok ? kb : 0;
+      const size_t off = (size_t)kbc * kBlockSize;
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        const int r0 = g + 16 * t, r1 = r0 + 8;
+        const bool r0_ok = r0 < M, r1_ok = r1 < M;
+        wa0[t][u] = woa_ld_ca_v2(acol + (size_t)r0 * K + off, ok && r0_ok);
+        wa1[t][u] = woa_ld_ca_v2(acol + (size_t)r1 * K + off, ok && r1_ok);
+        sa0[t][u] = r0_ok ? woa_load_a_sf(A_sf, r0, kbc, p.a_sf_t_al) : 0u;
+        sa1[t][u] = r1_ok ? woa_load_a_sf(A_sf, r1, kbc, p.a_sf_t_al) : 0u;
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      const int kb = kb0 + u * kWarps;
+      if (kb >= KB) break;
+      const float fb0 = ue8m0_to_float(sb0[u]), fb1 = ue8m0_to_float(sb1[u]);
+#pragma unroll
+      for (int t = 0; t < MT; ++t) {
+        const uint32_t afrag[4] = {wa0[t][u].x, wa1[t][u].x, wa0[t][u].y, wa1[t][u].y};
+        float d[4];
+        mma_m16n8k32_e4m3(d, afrag, wb[u].x, wb[u].y);
+        const float fa0 = ue8m0_to_float(sa0[t][u]), fa1 = ue8m0_to_float(sa1[t][u]);
+        acc[t][0] = fmaf(d[0], fa0 * fb0, acc[t][0]);
+        acc[t][1] = fmaf(d[1], fa0 * fb1, acc[t][1]);
+        acc[t][2] = fmaf(d[2], fa1 * fb0, acc[t][2]);
+        acc[t][3] = fmaf(d[3], fa1 * fb1, acc[t][3]);
+      }
+    }
+  };
+
+  if constexpr (USE_PDL) {
+    load_b(w_log);
+    griddep_wait();
+    griddep_launch_dependents();
+    if (w_log < KB) k_step(w_log, false);
+    for (int kb0 = w_log + kWarps * UNROLL; kb0 < KB; kb0 += kWarps * UNROLL) k_step(kb0, true);
+  } else {
+    for (int kb0 = w_log; kb0 < KB; kb0 += kWarps * UNROLL) k_step(kb0, true);
+  }
+
+  const int blk_id = grp * (p.Ng / 32) + bx;
+  constexpr int kRowsCap = 16 * MT;
+  const int col0 = ct * 8 + tig * 2;
+  float* my_base = p.partials + ((size_t)blk_id * kWarps + w_log) * kRowsCap * 32;
+#pragma unroll
+  for (int t = 0; t < MT; ++t) {
+    const int r0 = g + 16 * t, r1 = r0 + 8;
+    if (r0 < M) {
+      my_base[(size_t)r0 * 32 + col0]     = acc[t][0];
+      my_base[(size_t)r0 * 32 + col0 + 1] = acc[t][1];
+    }
+    if (r1 < M) {
+      my_base[(size_t)r1 * 32 + col0]     = acc[t][2];
+      my_base[(size_t)r1 * 32 + col0 + 1] = acc[t][3];
+    }
+  }
+
+  __syncthreads();
+  __shared__ int s_last;
+  if (threadIdx.x == 0) {
+    __threadfence();
+    const int old = atomicAdd(&p.counters[blk_id], 1);
+    s_last = (old == SPLIT_K - 1) ? 1 : 0;
+    if (s_last) p.counters[blk_id] = 0;
+  }
+  __syncthreads();
+  if (!s_last) return;
+
+  const float* blk_base = p.partials + (size_t)blk_id * kWarps * kRowsCap * 32;
+  for (int r = lw; r < M; r += kTotalW) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) sum += blk_base[((size_t)w * kRowsCap + r) * 32 + lane];
+    const __nv_bfloat16 bf = __float2bfloat16(sum);
+    const float v = __bfloat162float(bf);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const uint32_t sf = woa_mxfp8_block_sf(amax);
+    p.out_q[(size_t)r * (p.G * p.Ng) + grp * p.Ng + n_base + lane] = woa_cvt_e4m3(v * woa_mxfp8_inv_scale(sf));
+    if (lane == 0) {
+      p.out_sf[woa_swizzle_128x4_off(r, blk_id, p.out_num_k_tiles)] = static_cast<uint8_t>(sf);
+    }
+  }
+  if (lane == 0) {
+    for (int r = M + lw; r < 128; r += kTotalW) {
+      p.out_sf[woa_swizzle_128x4_off(r, blk_id, p.out_num_k_tiles)] = 0u;
+    }
+  }
+}
+
+struct WoaScratch {
+  torch::Tensor partials;
+  torch::Tensor counters;
+};
+static std::mutex g_woa_mu;
+static std::unordered_map<int, WoaScratch> g_woa_scratch;
+
+void woa_prealloc_scratch(int64_t n_blks, int64_t dev) {
+  TORCH_CHECK(n_blks > 0, "n_blks must be positive");
+  std::lock_guard<std::mutex> lk(g_woa_mu);
+  auto& e = g_woa_scratch[(int)dev];
+  const size_t need_p = (size_t)n_blks * kWarps * 64 * 32;
+  if (!e.partials.defined() || (size_t)e.partials.numel() < need_p) {
+    auto opts = torch::TensorOptions().device(torch::Device(torch::kCUDA, (int)dev));
+    e.partials = torch::empty({(int64_t)need_p}, opts.dtype(torch::kFloat32));
+    e.counters = torch::zeros({n_blks}, opts.dtype(torch::kInt32));
+  }
+}
+
+template <typename Fn>
+static void woa_launch_ex(Fn* fn, dim3 grid, dim3 block, cudaStream_t stream, bool pdl, const WoaFusedArgs& p) {
+  if (!pdl) {
+    fn<<<grid, block, 0, stream>>>(p);
+    return;
+  }
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.stream = stream;
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &attr;
+  cfg.numAttrs = 1;
+  cudaLaunchKernelEx(&cfg, fn, p);
+}
+
+std::vector<torch::Tensor> mxfp8_gemv_grouped_quant(
+    torch::Tensor a, torch::Tensor a_sf, torch::Tensor w, torch::Tensor w_sf,
+    int64_t variant, int64_t pdl) {
+  TORCH_CHECK(a.is_cuda() && w.is_cuda() && a_sf.is_cuda() && w_sf.is_cuda(), "cuda tensors");
+  const int G = a.size(0), T = a.size(1), K = a.size(2);
+  const int Ng = w.size(0) / G;
+  TORCH_CHECK(T >= 1 && T <= 64 && K % 128 == 0 && Ng % 32 == 0, "bad shape for grouped_quant");
+  const int N_tot = G * Ng;
+  const int out_num_k_tiles = (N_tot + 127) / 128;
+  const int pad_m = ((T + 127) / 128) * 128;
+  const int pad_kb = out_num_k_tiles * 4;
+  const int mt = (T + 15) / 16;
+
+  auto out_q = torch::empty({T, N_tot}, a.options().dtype(torch::kFloat8_e4m3fn));
+  auto out_sf = torch::empty({pad_m, pad_kb}, a.options().dtype(torch::kUInt8));
+
+  const int n_blks = G * (Ng / 32);
+  const int dev = a.get_device();
+  WoaScratch* sc = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_woa_mu);
+    auto& e = g_woa_scratch[dev];
+    const size_t need_p = (size_t)n_blks * kWarps * 64 * 32;
+    if (!e.partials.defined() || (size_t)e.partials.numel() < need_p) {
+      e.partials = torch::empty({(int64_t)need_p}, a.options().dtype(torch::kFloat32));
+      e.counters = torch::zeros({n_blks}, a.options().dtype(torch::kInt32));
+    }
+    sc = &e;
+  }
+
+  WoaFusedArgs p{};
+  p.A = reinterpret_cast<const uint8_t*>(a.data_ptr());
+  p.A_sf = reinterpret_cast<const uint8_t*>(a_sf.data_ptr());
+  p.B = reinterpret_cast<const uint8_t*>(w.data_ptr());
+  p.B_sf = reinterpret_cast<const uint8_t*>(w_sf.data_ptr());
+  p.out_q = reinterpret_cast<uint8_t*>(out_q.data_ptr());
+  p.out_sf = out_sf.data_ptr<uint8_t>();
+  p.partials = sc->partials.data_ptr<float>();
+  p.counters = sc->counters.data_ptr<int>();
+  p.M = T; p.Ng = Ng; p.K = K; p.G = G;
+  p.a_sf_t_al = (int)a_sf.stride(2);
+  p.b_sf_ld = K / 32;
+  p.out_num_k_tiles = out_num_k_tiles;
+  p.a_gstride = (long long)T * K;
+  p.a_sf_gstride = (long long)a_sf.stride(0) * 4;
+  p.b_gstride = (long long)Ng * K;
+  p.b_sf_gstride = (long long)Ng * (K / 32);
+
+  const int use_sk = (variant == 1) ? 2 : ((variant == 2) ? 4 : ((T > 16 && T <= 32) ? 4 : 2));
+  const bool use_pdl = (pdl >= 0) ? (pdl != 0) : (T > 16);
+
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev).stream();
+  auto run_mt = [&](auto mt_tag) {
+    constexpr int MT_V = decltype(mt_tag)::value;
+    if (use_sk == 2) {
+      if (use_pdl) woa_launch_ex(woa_gemv_quant_par_kernel<MT_V, 2, true>,  dim3(Ng / 32, G, 2), dim3(512), stream, true,  p);
+      else         woa_launch_ex(woa_gemv_quant_par_kernel<MT_V, 2, false>, dim3(Ng / 32, G, 2), dim3(512), stream, false, p);
+    } else {
+      if (use_pdl) woa_launch_ex(woa_gemv_quant_par_kernel<MT_V, 4, true>,  dim3(Ng / 32, G, 4), dim3(256), stream, true,  p);
+      else         woa_launch_ex(woa_gemv_quant_par_kernel<MT_V, 4, false>, dim3(Ng / 32, G, 4), dim3(256), stream, false, p);
+    }
+  };
+  if (mt == 1) run_mt(std::integral_constant<int, 1>{});
+  else if (mt == 2) run_mt(std::integral_constant<int, 2>{});
+  else if (mt == 3) run_mt(std::integral_constant<int, 3>{});
+  else run_mt(std::integral_constant<int, 4>{});
+
+  return {out_q, out_sf};
+}
+
 }  // namespace vllm_moet_sm120
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -1562,4 +1875,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "ue8m0 scales -> [T, G, Ng] bf16",
         py::arg("a"), py::arg("a_sf"), py::arg("w"), py::arg("w_sf"), py::arg("pdl") = -1,
         py::arg("evict") = -1);
+  m.def("mxfp8_gemv_grouped_quant", &vllm_moet_sm120::mxfp8_gemv_grouped_quant,
+        "Fused grouped wo_a MXFP8 GEMV + FlashInfer-bit-exact swizzled MXFP8 quant",
+        py::arg("a"), py::arg("a_sf"), py::arg("w"), py::arg("w_sf"),
+        py::arg("variant") = 0, py::arg("pdl") = -1);
+  m.def("woa_prealloc_scratch", &vllm_moet_sm120::woa_prealloc_scratch,
+        "Preallocate and zero wo_a fused quant split-K scratch before CUDA graph capture",
+        py::arg("n_blks"), py::arg("dev"));
 }

@@ -88,3 +88,21 @@ def mxfp8_gemv_grouped(
         a, a_sf, w, w_sf, -1 if pdl is None else int(pdl), -1 if evict is None else int(evict)
     )
 
+
+
+def mxfp8_gemv_grouped_quant(
+    a: torch.Tensor,
+    a_sf: torch.Tensor,
+    w: torch.Tensor,
+    w_sf: torch.Tensor,
+    variant: int = 0,
+    pdl: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused wo_a MXFP8 grouped GEMV + FlashInfer-bit-exact F8_128x4 swizzled quant -> (z_q, z_sf)."""
+    res = _ext().mxfp8_gemv_grouped_quant(a, a_sf, w, w_sf, int(variant), int(pdl))
+    return res[0], res[1]
+
+
+def woa_prealloc_scratch(n_blks: int, dev: int) -> None:
+    """Preallocate and zero wo_a fused quant split-K scratch eagerly before CUDA graph capture."""
+    _ext().woa_prealloc_scratch(int(n_blks), int(dev))
