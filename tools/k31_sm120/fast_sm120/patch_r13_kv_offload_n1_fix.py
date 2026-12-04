@@ -309,6 +309,16 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                 self._region.numa_node,
                 self._region.total_bytes / (1 << 30),
                 time.monotonic() - t0,
+            )
+        else:
+            self._direct_pinned = False
+            logger.warning(
+                "[k31-compact-offload-v2] rank=%d cudaHostRegister failed for arena=%d "
+                "%.2f GiB (code=%s); falling back to bounded staging ring",
+                self._rank,
+                self._arena_idx,
+                self._region.total_bytes / (1 << 30),
+                code,
             )"""
 
     new_try_reg = f"""    def _migrate_arena_before_pin(self) -> None:
@@ -327,17 +337,10 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     locked = True
-            # Fault local PTEs so mbind(MPOL_MF_MOVE[|MOVE_ALL]) can walk and migrate existing tmpfs pages!
             self._region.fault_local_ptes()
-            should_migrate = is_lead
-            if not should_migrate:
-                nm_pre = query_range_numa_maps(self._region.base_ptr)
-                if nm_pre is not None:
-                    _, counts_pre = nm_pre
-                    off_node = sum(v for k, v in counts_pre.items() if k != target_node)
-                    if off_node > 0:
-                        should_migrate = True
-            if should_migrate:
+            # Only the lead rank migrates pages before ANY rank pins; non-lead ranks must
+            # NEVER invoke mbind(MPOL_MF_MOVE_ALL) concurrently with another rank's cudaHostRegister!
+            if is_lead:
                 t0 = time.monotonic()
                 mig_res = apply_numa_mbind(
                     self._region.base_ptr,
@@ -366,26 +369,56 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                     fcntl.flock(fd, fcntl.LOCK_UN)
 
     def _try_register_arena_cuda(self) -> None:
-        \"\"\"Perform 1 contiguous `cudaHostRegister` on this rank's NUMA-local arena.\"\"\"
+        \"\"\"Register this rank's NUMA-local arena in 2 GiB chunks and ALWAYS clear sticky CUDA error on fallback.\"\"\"
         t0 = time.monotonic()
         torch.cuda.set_device(self._device)
-        res = torch.cuda.cudart().cudaHostRegister(
-            self._region.base_ptr, self._region.total_bytes, 0
-        )
-        code = getattr(res, "value", res)
+        cudart = torch.cuda.cudart()
+        chunk_bytes = 2 * (1 << 30)  # 2 GiB chunks (matches cpu_tier's proven chunked pinning!)
+        total = int(self._region.total_bytes)
+        base = int(self._region.base_ptr)
+        registered: list[int] = []
+        code = 0
+        off = 0
+        while off < total:
+            sz = min(chunk_bytes, total - off)
+            res = cudart.cudaHostRegister(base + off, sz, 0)
+            code = getattr(res, "value", res)
+            if code != 0:
+                break
+            registered.append(base + off)
+            off += sz
         if code == 0:
             self._direct_pinned = True
-            nm_pinned = query_range_numa_maps(self._region.base_ptr)
+            self._registered_chunks = registered
+            nm_pinned = query_range_numa_maps(base)
             residency_str = format_numa_maps_residency(nm_pinned, self._region.numa_node)
             logger.info(
                 "[k31-compact-offload-v2] rank=%d cudaHostRegister arena=%d (numa=%s) "
-                "%.2f GiB succeeded in %.2f s (zero-memcpy direct DMA enabled, 0 B staging; %s)",
+                "%.2f GiB (%d chunks) succeeded in %.2f s (zero-memcpy direct DMA enabled, 0 B staging; %s)",
                 self._rank,
                 self._arena_idx,
                 self._region.numa_node,
-                self._region.total_bytes / (1 << 30),
+                total / (1 << 30),
+                len(registered),
                 time.monotonic() - t0,
                 residency_str,
+            )
+        else:
+            # CRITICAL: unregister partial chunks & clear sticky CUDA error so PyTorch never sees stale cudaErrorInvalidValue!
+            for ptr in registered:
+                with contextlib.suppress(Exception):
+                    cudart.cudaHostUnregister(ptr)
+            with contextlib.suppress(Exception):
+                cudart.cudaGetLastError()
+            self._direct_pinned = False
+            logger.warning(
+                "[k31-compact-offload-v2] rank=%d cudaHostRegister failed for arena=%d "
+                "%.2f GiB at chunk %d (code=%s, cleared sticky error); falling back to bounded staging ring",
+                self._rank,
+                self._arena_idx,
+                total / (1 << 30),
+                len(registered),
+                code,
             )"""
 
     return [
