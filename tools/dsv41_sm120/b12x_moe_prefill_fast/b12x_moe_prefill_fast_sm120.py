@@ -328,7 +328,7 @@ def watchdog_record(clear: bool = False) -> list[int]:
 
 def runtime_switches() -> dict:
     """The effective switch values of this process (env or runtime override): ws1, sum_items, sum_discard, sum_route_hint and, with a
-    build that has them, mt_loops, first_claim, fc1_fz and fc_text."""
+    build that has them, mt_loops, first_claim, fc1_fz, fc_text, l2_persist and w1_evict_first."""
     e = _ext()
     if not hasattr(e, "get_runtime_switches"):
         return {}
@@ -342,12 +342,17 @@ def runtime_switches() -> dict:
         sw["FC1_FZ"] = int(e.get_fc1_fz())
     if hasattr(e, "get_fc_text"):
         sw["FC_TEXT"] = int(e.get_fc_text())
+    if hasattr(e, "get_l2_switches"):
+        l2p, w1ef = (int(v) for v in e.get_l2_switches())
+        sw["L2_PERSIST"] = l2p
+        sw["W1_EVICT_FIRST"] = w1ef
     return sw
 
 
 def apply_runtime_switches(values: dict) -> list[str]:
     """Apply {"B12X_MOE_PREFILL_FAST_SUM_ITEMS": 0|1, "B12X_MOE_PREFILL_FAST_WS1": 0..11, "B12X_MOE_PREFILL_FAST_MT_LOOPS": 0|1,
     "B12X_MOE_PREFILL_FAST_FIRST_CLAIM": 0|1, "B12X_MOE_PREFILL_FAST_FC1_FZ": 0|1, "B12X_MOE_PREFILL_FAST_FC_TEXT": 0|1|2,
+    "B12X_MOE_PREFILL_FAST_L2_PERSIST": 0..3, "B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST": 0|1,
     "B12X_MOE_PREFILL_FAST_GRID1": 0..4096, "B12X_MOE_PREFILL_FAST_GRID2": 0..4096}
     (keys of other modules ignored); returns the change descriptions. A key the file does not carry goes back to its env value (-1); an
     out-of-range value keeps the current effective value (one WARNING). The sum-items unit sets SUM_ITEMS, SUM_DISCARD and
@@ -357,13 +362,14 @@ def apply_runtime_switches(values: dict) -> list[str]:
         _rt_warn_once("ext", "this build of the extension has no set_runtime_switches entry: runtime A/B inactive")
         return []
     cur = runtime_switches()
-    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg = -1, -1, -1, -1, -1, -1
+    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg, l2p_arg, w1ef_arg = -1, -1, -1, -1, -1, -1, -1, -1
     grid_arg = {"GRID1": -1, "GRID2": -1}
     grid_was = {k: _grid_eff(k) for k in grid_arg}
     has_mt = hasattr(e, "set_mt_loops")
     has_fc = hasattr(e, "set_first_claim")
     has_fz = hasattr(e, "set_fc1_fz")
     has_tx = hasattr(e, "set_fc_text")
+    has_l2 = hasattr(e, "set_l2_switches")
     for key, val in values.items():
         if not isinstance(key, str) or not key.startswith("B12X_MOE_PREFILL_FAST_"):
             continue
@@ -407,6 +413,18 @@ def apply_runtime_switches(values: dict) -> list[str]:
             else:
                 tx_arg = cur["FC_TEXT"]
                 _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0 / 1 / 2) - kept {cur['FC_TEXT']}")
+        elif key == "B12X_MOE_PREFILL_FAST_L2_PERSIST" and has_l2:
+            if 0 <= v <= 3:
+                l2p_arg = v
+            else:
+                l2p_arg = cur["L2_PERSIST"]
+                _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0..3) - kept {cur['L2_PERSIST']}")
+        elif key == "B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST" and has_l2:
+            if v in (0, 1):
+                w1ef_arg = v
+            else:
+                w1ef_arg = cur["W1_EVICT_FIRST"]
+                _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0 / 1) - kept {cur['W1_EVICT_FIRST']}")
         elif key in ("B12X_MOE_PREFILL_FAST_GRID1", "B12X_MOE_PREFILL_FAST_GRID2"):
             name = key[-5:]
             if 0 <= v <= 4096:
@@ -426,6 +444,8 @@ def apply_runtime_switches(values: dict) -> list[str]:
         e.set_fc1_fz(int(fz_arg))
     if has_tx:
         e.set_fc_text(int(tx_arg))
+    if has_l2:
+        e.set_l2_switches(int(l2p_arg), int(w1ef_arg))
     now = runtime_switches()
     changes = []
     _RT_GRID.update(grid_arg)  # a key the file does not carry goes back to its environment value
@@ -442,6 +462,10 @@ def apply_runtime_switches(values: dict) -> list[str]:
         changes.append(f"B12X_MOE_PREFILL_FAST_FC1_FZ {cur['FC1_FZ']} -> {now['FC1_FZ']}")
     if has_tx and now["FC_TEXT"] != cur["FC_TEXT"]:
         changes.append(f"B12X_MOE_PREFILL_FAST_FC_TEXT {cur['FC_TEXT']} -> {now['FC_TEXT']}")
+    if has_l2 and now["L2_PERSIST"] != cur["L2_PERSIST"]:
+        changes.append(f"B12X_MOE_PREFILL_FAST_L2_PERSIST {cur['L2_PERSIST']} -> {now['L2_PERSIST']}")
+    if has_l2 and now["W1_EVICT_FIRST"] != cur["W1_EVICT_FIRST"]:
+        changes.append(f"B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST {cur['W1_EVICT_FIRST']} -> {now['W1_EVICT_FIRST']}")
     if (now["SUM_ITEMS"], now["SUM_DISCARD"], now["SUM_ROUTE_HINT"]) != (cur["SUM_ITEMS"], cur["SUM_DISCARD"], cur["SUM_ROUTE_HINT"]):
         changes.append(f"SUM_ITEMS {cur['SUM_ITEMS']} -> {now['SUM_ITEMS']} (DISCARD {cur['SUM_DISCARD']} -> {now['SUM_DISCARD']}, "
                        f"ROUTE_HINT {cur['SUM_ROUTE_HINT']} -> {now['SUM_ROUTE_HINT']})")

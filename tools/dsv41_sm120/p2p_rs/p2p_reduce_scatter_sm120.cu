@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
+#include <dlfcn.h>
 #include <vector>
 
 #ifdef P2P_RS_H
@@ -151,17 +152,20 @@ __global__ void push_rs_kernel(const uint4* __restrict__ x, int M, int rank, Pee
 __global__ void reduce_rows_kernel(const __nv_bfloat16* __restrict__ x, int M, int c, int rank,
                                    const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
                                    unsigned* __restrict__ ctrl, const uint8_t* __restrict__ order,
-                                   __nv_bfloat16* __restrict__ out, unsigned* __restrict__ timeout_flag) {
+                                   __nv_bfloat16* __restrict__ out, unsigned* __restrict__ timeout_flag,
+                                   int skip_wait) {
   const unsigned seq = ld_volatile_u32(ctrl) + 1u;
   const int slot = seq % NSLOTS;
-  if (threadIdx.x < NSRC && threadIdx.x != rank) {
-    const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
-    unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 28)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+  if (!skip_wait) {
+    if (threadIdx.x < NSRC && threadIdx.x != rank) {
+      const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
+      unsigned spins = 0;
+      while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+        if (++spins > (1u << 28)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      }
     }
+    __syncthreads();
   }
-  __syncthreads();
   __threadfence();
   const int col = threadIdx.x * 16;
   for (int m = blockIdx.x; m < c; m += gridDim.x) {
@@ -266,30 +270,80 @@ void push(torch::Tensor x, int64_t rank, std::vector<int64_t> peers_data, std::v
   }
 }
 
+using CuWaitValue32V2Fn = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
+using CuDevGetAttrFn = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+
+static void* cuda_driver_handle() {
+  static void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+  return h;
+}
+static CuWaitValue32V2Fn load_cu_wait_v2() {
+  static CuWaitValue32V2Fn fn = []() -> CuWaitValue32V2Fn {
+    void* h = cuda_driver_handle();
+    return h ? reinterpret_cast<CuWaitValue32V2Fn>(dlsym(h, "cuStreamWaitValue32_v2")) : nullptr;
+  }();
+  return fn;
+}
+std::vector<int64_t> stream_memops_caps(int64_t device) {
+  int v1 = 0, v2 = 0;
+  void* h = cuda_driver_handle();
+  auto get_attr = h ? reinterpret_cast<CuDevGetAttrFn>(dlsym(h, "cuDeviceGetAttribute")) : nullptr;
+  if (get_attr) {
+    get_attr(&v1, static_cast<CUdevice_attribute>(92), static_cast<CUdevice>(device));   // CAN_USE_STREAM_MEM_OPS_V1
+    get_attr(&v2, static_cast<CUdevice_attribute>(122), static_cast<CUdevice>(device));  // CAN_USE_STREAM_MEM_OPS (v2)
+  }
+  return {v1, v2, load_cu_wait_v2() != nullptr ? 1 : 0};
+}
+
 // the consumer: out [ceil(M/4), H] bf16; order uint8 [>= M * H / 8] (the full table of this M); reduce_ctas persistent
-// CTAs (<= 0: one per row)
+// CTAs (<= 0: one per row). Optional zero-SM peer wait via cuStreamWaitValue32_v2 (use_memops=true, expected_seq > 0):
+// frees all SMs for overlapped compute/mHC while waiting for remote PCIe P2P writes; falls back cleanly to in-kernel spin.
 void reduce(torch::Tensor x, int64_t rank, torch::Tensor rbuf, torch::Tensor flags, torch::Tensor ctrl,
-            torch::Tensor order, torch::Tensor out, torch::Tensor timeout_flag, int64_t reduce_ctas) {
+            torch::Tensor order, torch::Tensor out, torch::Tensor timeout_flag, int64_t reduce_ctas,
+            bool use_memops = false, int64_t expected_seq = 0) {
   const int M = x.size(0), c = (M + NSRC - 1) / NSRC;
   TORCH_CHECK(out.is_contiguous() && out.dtype() == torch::kBFloat16 && out.size(0) == c && out.size(1) == H);
   TORCH_CHECK(order.is_cuda() && order.scalar_type() == torch::kUInt8 && order.is_contiguous() && order.numel() >= (int64_t)M * H / 8,
               "order: uint8 [M * H / 8] on the GPU");
   auto stream = c10::cuda::getCurrentCUDAStream();
+  int skip_wait = 0;
+  if (use_memops && expected_seq > 0) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_st);
+    auto wait_fn = load_cu_wait_v2();
+    auto caps = stream_memops_caps(x.get_device());
+    if (cap_st == cudaStreamCaptureStatusNone && wait_fn != nullptr && caps[1] == 1) {
+      const unsigned seq = static_cast<unsigned>(expected_seq);
+      const int slot = static_cast<int>(seq % NSLOTS);
+      const unsigned* fbase = reinterpret_cast<const unsigned*>(flags.data_ptr());
+      bool all_ok = true;
+      for (int r = 0; r < NSRC; ++r) {
+        if (r == (int)rank) continue;
+        const CUdeviceptr fptr = reinterpret_cast<CUdeviceptr>(fbase + (size_t)(slot * NSRC + r) * FLAG_STRIDE);
+        if (wait_fn(reinterpret_cast<CUstream>(stream.stream()), fptr, seq, CU_STREAM_WAIT_VALUE_GEQ) != CUDA_SUCCESS) {
+          all_ok = false;
+          break;
+        }
+      }
+      if (all_ok) skip_wait = 1;
+    }
+  }
   const int grid = (reduce_ctas <= 0 || reduce_ctas > c) ? c : (int)reduce_ctas;
   reduce_rows_kernel<<<grid, H / 16, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, c, (int)rank,
       reinterpret_cast<const __nv_bfloat16*>(rbuf.data_ptr()), reinterpret_cast<const unsigned*>(flags.data_ptr()),
       reinterpret_cast<unsigned*>(ctrl.data_ptr()), order.data_ptr<uint8_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), reinterpret_cast<unsigned*>(timeout_flag.data_ptr()));
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), reinterpret_cast<unsigned*>(timeout_flag.data_ptr()),
+      skip_wait);
 }
 
 // reduce-scatter = push (1 or 3 launches) + reduce
 void reduce_scatter(torch::Tensor x, torch::Tensor out, int64_t rank, torch::Tensor rbuf, torch::Tensor flags,
                     std::vector<int64_t> peers_data, std::vector<int64_t> peers_flags, torch::Tensor ctrl,
                     torch::Tensor order, torch::Tensor timeout_flag, int64_t ctas_per_dest, int64_t unroll, bool split,
-                    int64_t reduce_ctas) {
+                    int64_t reduce_ctas, bool use_memops = false, int64_t expected_seq = 0) {
   push(x, rank, peers_data, peers_flags, ctrl, ctas_per_dest, unroll, true, split);
-  reduce(x, rank, rbuf, flags, ctrl, order, out, timeout_flag, reduce_ctas);
+  reduce(x, rank, rbuf, flags, ctrl, order, out, timeout_flag, reduce_ctas, use_memops, expected_seq);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -300,7 +354,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("flags_bytes", &flags_bytes);
   m.def("m_max", &m_max);
   m.def("hidden", &hidden);
+  m.def("stream_memops_caps", &stream_memops_caps, py::arg("device") = 0);
   m.def("push", &push);
-  m.def("reduce", &reduce);
-  m.def("reduce_scatter", &reduce_scatter);
+  m.def("reduce", &reduce, py::arg("x"), py::arg("rank"), py::arg("rbuf"), py::arg("flags"), py::arg("ctrl"),
+        py::arg("order"), py::arg("out"), py::arg("timeout_flag"), py::arg("reduce_ctas"),
+        py::arg("use_memops") = false, py::arg("expected_seq") = 0);
+  m.def("reduce_scatter", &reduce_scatter, py::arg("x"), py::arg("out"), py::arg("rank"), py::arg("rbuf"),
+        py::arg("flags"), py::arg("peers_data"), py::arg("peers_flags"), py::arg("ctrl"), py::arg("order"),
+        py::arg("timeout_flag"), py::arg("ctas_per_dest"), py::arg("unroll"), py::arg("split"),
+        py::arg("reduce_ctas"), py::arg("use_memops") = false, py::arg("expected_seq") = 0);
 }

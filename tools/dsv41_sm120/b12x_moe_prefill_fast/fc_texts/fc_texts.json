@@ -48,6 +48,22 @@
       "from_cubin_sha256": "cf6ae451dace6701b675f57871a4b0af49bd39d320a54f625b38a2db01bf0d23",
       "built": "cubit, the record text's recipe with CUBIT_SCHED2_PACE=tensor and CUBIT_TENSOR_YIELD=holds",
       "status": "measured on one card model (RTX PRO 6000 Blackwell Server Edition): for a test image only"
+    },
+    {
+      "kernel": "fc1_mt",
+      "name": "fc1_BrP_w1_ur4_ef",
+      "file": "fc1_BrP_w1_ur4_ef.text",
+      "sha256": "7d30e765887b0c39bfaf4bb7193d61c6940946feded72e8436005a28fee718fc",
+      "built": "cubit direct-SASS BrP + 14x W1 LDGSTS L2::evict_first desc[UR4] + B0 WAR-clean",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE"
+    },
+    {
+      "kernel": "fc2_mt",
+      "name": "fc2_Nl2r",
+      "file": "fc2_Nl2r.text",
+      "sha256": "9278fe8186eba6866bd4c08ae303b52ed444e97e8a433801fdbd13412bf8676c",
+      "built": "cubit direct-SASS sv18_Nl2r pure-code schedule",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE"
     }
   ]
 }

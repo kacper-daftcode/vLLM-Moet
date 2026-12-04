@@ -76,13 +76,20 @@ __device__ __forceinline__ uint4 nccl_order_sum8(unsigned order, Src src) {
   return acc;
 }
 
+__device__ __forceinline__ int peer_index(int rank, int dest) { return dest - (dest > rank ? 1 : 0); }
+
 // ctrl: [0] seq counter (completed all-reduces), [1..3] phase counters, [4] consumer done counter
+template <bool PDL>
 __global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, int M_MAX, int rank, Peers3 peers,
-                                   unsigned* __restrict__ ctrl, int ctas_per_dest) {
-  const unsigned seq = ld_volatile_u32(ctrl) + 1u;
-  const int slot = seq % NSLOTS;
+                                   unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
   const int p = blockIdx.x / ctas_per_dest;
   const int b = blockIdx.x - p * ctas_per_dest;
+  const int pidx = use_xor ? peer_index(rank, rank ^ (p + 1)) : p;
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+  const unsigned seq = ld_volatile_u32(ctrl) + 1u;
+  const int slot = seq % NSLOTS;
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
@@ -90,9 +97,12 @@ __global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, i
     }
     __syncthreads();
   }
+  if constexpr (PDL) {
+    if (p == NPEER - 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
   const int chunks = M * (H / 8);
   const uint4* src = reinterpret_cast<const uint4*>(x);
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[p]) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8);
+  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8);
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) dst[i] = src[i];
   __threadfence();  // gpu scope: this thread's P2P stores are ordered before the phase counter
   __syncthreads();
@@ -100,8 +110,94 @@ __global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, i
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {  // last CTA of this destination
       __threadfence_system();
-      st_release_sys_u32(peers.flags[p] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) {  // every CTA of every phase has passed its spin by now: reset for the next all-reduce
+        phase[0] = 0u; phase[1] = 0u; phase[2] = 0u;
+      }
+    }
+  }
+}
+
+// Fused MoE topk-sum + shared-expert add + phased P2P push (bit-exact with _moet_topksum_add_kernel + push_phased_kernel).
+template <bool PDL>
+__global__ void topksum_push_xor_kernel(
+    const __nv_bfloat16* __restrict__ route_output,
+    const int32_t* __restrict__ route_ids,
+    const __nv_bfloat16* __restrict__ shared,
+    __nv_bfloat16* __restrict__ out,
+    int M, int M_MAX, int num_topk, int shared_stride8,
+    int rank, Peers3 peers, unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
+  const int p = blockIdx.x / ctas_per_dest;
+  const int b = blockIdx.x - p * ctas_per_dest;
+  const int pidx = use_xor ? peer_index(rank, rank ^ (p + 1)) : p;
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+  const unsigned seq = ld_volatile_u32(ctrl) + 1u;
+  const int slot = seq % NSLOTS;
+  unsigned* phase = ctrl + 1;
+  if (p > 0) {
+    if (threadIdx.x == 0) {
+      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+    }
+    __syncthreads();
+  }
+  if constexpr (PDL) {
+    if (p == NPEER - 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+  constexpr int H8 = H / 8;
+  const int chunks = M * H8;
+  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * H8;
+  if (p == 0) {
+    const uint4* r_u4 = reinterpret_cast<const uint4*>(route_output);
+    const uint4* s_u4 = reinterpret_cast<const uint4*>(shared);
+    uint4* o_u4 = reinterpret_cast<uint4*>(out);
+    for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
+      const int m = i / H8;
+      const int c8 = i - m * H8;
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      const int32_t* ids_m = route_ids + (size_t)m * num_topk;
+      for (int r = 0; r < num_topk; ++r) {
+        if (ids_m[r] >= 0) {
+          const uint4 rv = r_u4[((size_t)m * num_topk + r) * H8 + c8];
+          const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&rv);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const float2 f = __bfloat1622float2(bp[k]);
+            acc[2 * k]     = __fadd_rn(acc[2 * k],     f.x);
+            acc[2 * k + 1] = __fadd_rn(acc[2 * k + 1], f.y);
+          }
+        }
+      }
+      const uint4 sv = s_u4[(size_t)m * shared_stride8 + c8];
+      const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+      uint4 res;
+      __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&res);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 sf = __bfloat1622float2(sp[k]);
+        const float s0 = __bfloat162float(__float2bfloat16(acc[2 * k]));
+        const float s1 = __bfloat162float(__float2bfloat16(acc[2 * k + 1]));
+        op[k] = __halves2bfloat162(__float2bfloat16(__fadd_rn(s0, sf.x)),
+                                   __float2bfloat16(__fadd_rn(s1, sf.y)));
+      }
+      o_u4[i] = res;
+      dst[i] = res;
+    }
+  } else {
+    const uint4* src = reinterpret_cast<const uint4*>(out);
+    for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
+      dst[i] = __ldcg(src + i);
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const unsigned done = atomicAdd(phase + p, 1u);
+    if (done == (unsigned)ctas_per_dest - 1) {
+      __threadfence_system();
+      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      if (p == NPEER - 1) {
         phase[0] = 0u; phase[1] = 0u; phase[2] = 0u;
       }
     }
@@ -195,11 +291,12 @@ __global__ void wait_reduce_kernel(const __nv_bfloat16* __restrict__ x_local, in
 #define CH_MAX 4096  // 64 KB rows: the lm_head logits [rows, 32320] bf16 = 4040 chunks per rank
 
 __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, int row_chunks, int rank, Peers3 peers,
-                                          unsigned* __restrict__ ctrl, int ctas_per_dest) {
+                                          unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
   const unsigned seq = ld_volatile_u32(ctrl) + 1u;
   const int slot = seq % NSLOTS;
   const int p = blockIdx.x / ctas_per_dest;
   const int b = blockIdx.x - p * ctas_per_dest;
+  const int pidx = use_xor ? peer_index(rank, rank ^ (p + 1)) : p;
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
@@ -208,7 +305,7 @@ __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, in
     __syncthreads();
   }
   const int chunks = M * row_chunks;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[p]) + (size_t)(slot * NSRC + rank) * M_MAX_G * CH_MAX;
+  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX_G * CH_MAX;
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
     const int m = i / row_chunks, c = i - m * row_chunks;
     dst[(size_t)m * CH_MAX + c] = x[i];
@@ -219,20 +316,21 @@ __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, in
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[p] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) { phase[0] = 0u; phase[1] = 0u; phase[2] = 0u; }
     }
   }
 }
 
-// out[m][s*row_chunks + c] = (s == rank) ? x[m][c] : slot[s][m][c];  grid = M CTAs x 256 threads
+// out[m][s*row_chunks + c] = (s == rank) ? x[m][c] : slot[s][m][c];  grid = (M * ctas_per_row) CTAs x 256 threads
 __global__ void wait_gather_kernel(const uint4* __restrict__ x_local, int rank, int M, int row_chunks,
                                    const uint4* __restrict__ rbuf, const unsigned* __restrict__ flags,
                                    unsigned* __restrict__ ctrl, uint4* __restrict__ out,
-                                   unsigned* __restrict__ timeout_flag) {
+                                   unsigned* __restrict__ timeout_flag, int ctas_per_row) {
   const unsigned seq = ld_volatile_u32(ctrl) + 1u;
   const int slot = seq % NSLOTS;
-  const int m = blockIdx.x;
+  const int m = blockIdx.x / ctas_per_row;
+  const int rc = blockIdx.x - m * ctas_per_row;
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
@@ -247,7 +345,8 @@ __global__ void wait_gather_kernel(const uint4* __restrict__ x_local, int rank, 
     const uint4* src = (s == rank) ? x_local + (size_t)m * row_chunks
                                    : rbuf + ((size_t)(slot * NSRC + s) * M_MAX_G + m) * CH_MAX;
     uint4* o = out + (size_t)m * (NSRC * row_chunks) + (size_t)s * row_chunks;
-    for (int c = threadIdx.x; c < row_chunks; c += blockDim.x) o[c] = (s == rank) ? src[c] : __ldcg(src + c);
+    for (int c = rc * blockDim.x + threadIdx.x; c < row_chunks; c += ctas_per_row * blockDim.x)
+      o[c] = (s == rank) ? src[c] : __ldcg(src + c);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -268,8 +367,7 @@ __global__ void wait_gather_kernel(const uint4* __restrict__ x_local, int rank, 
 // On rank p the RS data of source r lands in [src=r][slice p] and the AG data of source j in [src=j][slice j]: disjoint.
 #define SLICE_CH (H / 8 / NSRC)  // 160 chunks of 16 B
 
-__device__ __forceinline__ int peer_index(int rank, int dest) { return dest - (dest > rank ? 1 : 0); }
-
+// peer_index defined above
 // mode 0: RS (source = x[:, slice dest], dest slice region), mode 1: AG (source = out[:, slice rank], region slice rank)
 template <int MODE>
 __global__ void push_twoshot_kernel(const uint4* __restrict__ src_rows, int M, int M_MAX, int rank, Peers3 peers,
@@ -394,7 +492,7 @@ int64_t ipc_open(std::vector<uint8_t> bytes) {
 
 // peers_data / peers_flags: the 3 REMOTE ranks in increasing rank order (own rank skipped)
 void push(torch::Tensor x, int64_t M_MAX, int64_t rank, std::vector<int64_t> peers_data, std::vector<int64_t> peers_flags,
-          torch::Tensor ctrl, int64_t max_ctas_per_dest) {
+          torch::Tensor ctrl, int64_t max_ctas_per_dest, int64_t use_xor, bool pdl = false) {
   TORCH_CHECK(x.is_contiguous() && x.dtype() == torch::kBFloat16 && x.size(1) == H && x.size(0) <= M_MAX);
   TORCH_CHECK(peers_data.size() == NPEER && peers_flags.size() == NPEER);
   Peers3 peers;
@@ -408,8 +506,74 @@ void push(torch::Tensor x, int64_t M_MAX, int64_t rank, std::vector<int64_t> pee
   int ctas = (chunks + block - 1) / block;
   if (ctas > max_ctas_per_dest) ctas = max_ctas_per_dest;
   auto stream = c10::cuda::getCurrentCUDAStream();
-  push_phased_kernel<<<ctas * NPEER, block, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, M_MAX,
-                                                         (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas);
+  if (pdl) {
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned)(ctas * NPEER));
+    cfg.blockDim = dim3(block);
+    cfg.stream = stream.stream();
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, push_phased_kernel<true>, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, (int)M_MAX,
+                       (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
+  } else {
+    push_phased_kernel<false><<<ctas * NPEER, block, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, M_MAX,
+                                                                  (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas,
+                                                                  (int)use_xor);
+  }
+}
+
+void topksum_push(torch::Tensor route_output, torch::Tensor route_ids, torch::Tensor shared, torch::Tensor out,
+                  int64_t num_topk, int64_t M_MAX, int64_t rank, std::vector<int64_t> peers_data,
+                  std::vector<int64_t> peers_flags, torch::Tensor ctrl, int64_t max_ctas_per_dest, int64_t use_xor,
+                  bool pdl = false) {
+  TORCH_CHECK(out.is_contiguous() && out.dtype() == torch::kBFloat16 && out.dim() == 2 && out.size(1) == H && out.size(0) <= M_MAX);
+  TORCH_CHECK(route_output.is_contiguous() && route_output.dtype() == torch::kBFloat16);
+  TORCH_CHECK(route_ids.is_contiguous() && route_ids.dtype() == torch::kInt32);
+  TORCH_CHECK(shared.dtype() == torch::kBFloat16 && shared.dim() == 2 && shared.size(0) == out.size(0) && shared.size(1) == H);
+  TORCH_CHECK(shared.stride(1) == 1 && (shared.stride(0) % 8) == 0);
+  TORCH_CHECK(num_topk >= 1 && num_topk <= 8);
+  TORCH_CHECK(route_output.numel() >= out.size(0) * num_topk * H && route_ids.numel() >= out.size(0) * num_topk);
+  TORCH_CHECK(peers_data.size() == NPEER && peers_flags.size() == NPEER);
+  Peers3 peers;
+  for (int p = 0; p < NPEER; ++p) {
+    peers.data[p] = reinterpret_cast<__nv_bfloat16*>(peers_data[p]);
+    peers.flags[p] = reinterpret_cast<unsigned*>(peers_flags[p]);
+  }
+  const int M = (int)out.size(0);
+  const int chunks = M * (H / 8);
+  const int block = 256;
+  int ctas = (chunks + block - 1) / block;
+  if (ctas > max_ctas_per_dest) ctas = max_ctas_per_dest;
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  if (pdl) {
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned)(ctas * NPEER));
+    cfg.blockDim = dim3(block);
+    cfg.stream = stream.stream();
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, topksum_push_xor_kernel<true>,
+                       reinterpret_cast<const __nv_bfloat16*>(route_output.data_ptr()),
+                       route_ids.data_ptr<int32_t>(),
+                       reinterpret_cast<const __nv_bfloat16*>(shared.data_ptr()),
+                       reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+                       M, (int)M_MAX, (int)num_topk, (int)(shared.stride(0) / 8),
+                       (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
+  } else {
+    topksum_push_xor_kernel<false><<<ctas * NPEER, block, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(route_output.data_ptr()),
+        route_ids.data_ptr<int32_t>(),
+        reinterpret_cast<const __nv_bfloat16*>(shared.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+        M, (int)M_MAX, (int)num_topk, (int)(shared.stride(0) / 8),
+        (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
+  }
 }
 
 // order: NCCL's summation order for this M (uint8, M * H / 8 bytes; see nccl_order_sum8)
@@ -446,7 +610,7 @@ void wait_reduce(torch::Tensor x_local, int64_t rank, int64_t M_MAX, torch::Tens
 
 // all-gather along the last dim: x [M, W] contiguous (W*itemsize % 16 == 0), out [M, 4*W]; peers in increasing rank order
 void gather_push(torch::Tensor x, int64_t rank, std::vector<int64_t> peers_data, std::vector<int64_t> peers_flags,
-                 torch::Tensor ctrl, int64_t max_ctas_per_dest) {
+                 torch::Tensor ctrl, int64_t max_ctas_per_dest, int64_t use_xor) {
   TORCH_CHECK(x.is_contiguous() && x.dim() == 2);
   const int64_t row_bytes = x.size(1) * x.element_size();
   TORCH_CHECK(row_bytes % 16 == 0 && row_bytes / 16 <= CH_MAX && x.size(0) <= M_MAX_G);
@@ -461,18 +625,20 @@ void gather_push(torch::Tensor x, int64_t rank, std::vector<int64_t> peers_data,
   if (ctas > max_ctas_per_dest) ctas = max_ctas_per_dest;
   auto stream = c10::cuda::getCurrentCUDAStream();
   push_phased_gather_kernel<<<ctas * NPEER, block, 0, stream>>>(reinterpret_cast<const uint4*>(x.data_ptr()), M, row_chunks,
-                                                                (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas);
+                                                                (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas,
+                                                                (int)use_xor);
 }
 
 void wait_gather(torch::Tensor x_local, int64_t rank, torch::Tensor rbuf, torch::Tensor flags, torch::Tensor ctrl,
-                 torch::Tensor out, torch::Tensor timeout_flag) {
+                 torch::Tensor out, torch::Tensor timeout_flag, int64_t ctas_per_row) {
   const int M = x_local.size(0), row_chunks = x_local.size(1) * x_local.element_size() / 16;
+  const int cpr = ctas_per_row > 0 ? (int)ctas_per_row : 1;
   auto stream = c10::cuda::getCurrentCUDAStream();
-  wait_gather_kernel<<<M, 256, 0, stream>>>(reinterpret_cast<const uint4*>(x_local.data_ptr()), (int)rank, M, row_chunks,
-                                            reinterpret_cast<const uint4*>(rbuf.data_ptr()),
-                                            reinterpret_cast<const unsigned*>(flags.data_ptr()),
-                                            reinterpret_cast<unsigned*>(ctrl.data_ptr()), reinterpret_cast<uint4*>(out.data_ptr()),
-                                            reinterpret_cast<unsigned*>(timeout_flag.data_ptr()));
+  wait_gather_kernel<<<M * cpr, 256, 0, stream>>>(reinterpret_cast<const uint4*>(x_local.data_ptr()), (int)rank, M, row_chunks,
+                                                  reinterpret_cast<const uint4*>(rbuf.data_ptr()),
+                                                  reinterpret_cast<const unsigned*>(flags.data_ptr()),
+                                                  reinterpret_cast<unsigned*>(ctrl.data_ptr()), reinterpret_cast<uint4*>(out.data_ptr()),
+                                                  reinterpret_cast<unsigned*>(timeout_flag.data_ptr()), cpr);
 }
 
 // two-shot all-reduce: 4 launches (push RS, reduce slice, push AG, assemble) on the second buffer set.
@@ -510,9 +676,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("alloc_shared", &alloc_shared);
   m.def("ipc_handle", &ipc_handle);
   m.def("ipc_open", &ipc_open);
-  m.def("push", &push);
+  m.def("push", &push, py::arg("x"), py::arg("M_MAX"), py::arg("rank"), py::arg("peers_data"),
+        py::arg("peers_flags"), py::arg("ctrl"), py::arg("max_ctas_per_dest"), py::arg("use_xor") = 0,
+        py::arg("pdl") = false);
+  m.def("topksum_push", &topksum_push, py::arg("route_output"), py::arg("route_ids"), py::arg("shared"),
+        py::arg("out"), py::arg("num_topk"), py::arg("M_MAX"), py::arg("rank"), py::arg("peers_data"),
+        py::arg("peers_flags"), py::arg("ctrl"), py::arg("max_ctas_per_dest"), py::arg("use_xor") = 1,
+        py::arg("pdl") = false);
   m.def("wait_reduce", &wait_reduce);
   m.def("all_reduce_twoshot", &all_reduce_twoshot);
-  m.def("gather_push", &gather_push);
-  m.def("wait_gather", &wait_gather);
+  m.def("gather_push", &gather_push, py::arg("x"), py::arg("rank"), py::arg("peers_data"),
+        py::arg("peers_flags"), py::arg("ctrl"), py::arg("max_ctas_per_dest"), py::arg("use_xor") = 0);
+  m.def("wait_gather", &wait_gather, py::arg("x_local"), py::arg("rank"), py::arg("rbuf"),
+        py::arg("flags"), py::arg("ctrl"), py::arg("out"), py::arg("timeout_flag"), py::arg("ctas_per_row") = 1);
 }

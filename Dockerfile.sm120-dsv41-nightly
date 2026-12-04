@@ -116,8 +116,8 @@ RUN if [ "$VLLM_MOET_MHC_OVERLAP" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm1
 #     boot. GPU tests: tools/dsv41_sm120/README.md.
 ARG VLLM_MOET_BF16_GEMM=1
 RUN if [ "$VLLM_MOET_BF16_GEMM" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_bf16_gemm_sm120.py \
-    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/bf16_gemm'); import bf16_replica_gemm_sm120 as b; e = b._ext(); assert hasattr(e, 'chain_out') and hasattr(e, 'spread_out'); print('sm120 bf16 gemm extension built')" \
-    && ls /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120/*.so; fi
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/bf16_gemm'); import bf16_replica_gemm_sm120 as b; e = b._ext_for(False); e2 = b._ext_for(True); assert hasattr(e, 'chain_out') and hasattr(e, 'spread_out') and hasattr(e2, 'chain_out'); print('sm120 bf16 gemm extensions (base + cs) built')" \
+    && ls /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120/*.so /opt/vllm-moet/torch_extensions/vllm_moet_bf16_replica_gemm_sm120_cs/*.so; fi
 
 # 12. Engram's wkv split by output columns; no extension. GPU test: tools/dsv41_sm120/README.md.
 ARG VLLM_MOET_ENGRAM_WKV_TP=1
@@ -322,7 +322,9 @@ ARG VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH=1
 RUN if [ "$VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH" = "1" ]; then python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_b12x_moe_prefill_fast_sm120.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_b12x_moe_prefill_fast_sm120.py --check \
     && grep -q "_moet_prefill_fast_launch" /usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/fused_moe/_impl.py \
-    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast'); print('sm120 fast prefill MoE extension built')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast') and hasattr(e, 'set_fc_text'); print('sm120 fast prefill MoE extension built')" \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py --check \
     && ls /opt/vllm-moet/torch_extensions/vllm_moet_b12x_moe_prefill_fast_sm120/*.so; fi
 
 # 43. The MoET hybrid: the CPU expert tier inside the b12x MoE path (tools/dsv41_5090/, docs/moet-hybrid.md). The patcher
@@ -410,6 +412,12 @@ COPY kernels/cubins-sm120/sparse_mla_prefill_v43b.cubin /opt/vllm-moet/kernels/c
 #     selected). Bit-identical with v43b on the gate in kernels/MANIFEST.md. NOT loaded by default:
 #     VLLM_MOET_SPARSE_MLA_PREFILL_SASS_CUBIN_B may name it instead of the file of 46b, 46c or 46d.
 COPY kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin /opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin
+# 46f. sparse_mla_prefill_v44: v43c re-scheduled with cubit (CUBIT_SYNC_CLASSES=1, CUBIT_WAIT_POLICY=1,
+#     CUBIT_SCHED2_MEMSTALL=table, CUBIT_SCHED2_LOWER=1, CUBIT_SCHED2_PACE=tensor, CUBIT_TENSOR_YIELD=holds,
+#     CUBIT_SB_LONG_KEEP=1, CUBIT_SB_APART=1, CUBIT_WAIT_DRAINED=paths, CUBIT_LOAD_COVER=1): -618 static stalls
+#     (-333 inner loop), 0 store-WAR / 0 MMA WAW hazards, bit-identical on 8/8 synthetic cases (-2.6..-3.15 % time).
+#     NOT loaded by default: VLLM_MOET_SPARSE_MLA_PREFILL_SASS_CUBIN_B may name it.
+COPY kernels/cubins-sm120/sparse_mla_prefill_v44.cubin /opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v44.cubin
 ARG VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH=1
 RUN if [ "$VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH" = "1" ] && [ "$VLLM_MOET_SPARSE_MLA_PREFILL_BF16_PATCH" = "1" ]; then \
        python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sparse_mla_prefill_sass_sm120.py \
@@ -419,7 +427,8 @@ RUN if [ "$VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH" = "1" ] && [ "$VLLM_MOET_SPA
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v41s1.cubin', 'rb').read()).hexdigest(); assert h.startswith('5924622b6289fca4'), h; print('sparse-MLA prefill SASS cubin, schedule s1', h[:16])" \
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43.cubin', 'rb').read()).hexdigest(); assert h.startswith('43f04db5cc9e9874'), h; print('sparse-MLA prefill SASS cubin v43', h[:16])" \
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43b.cubin', 'rb').read()).hexdigest(); assert h.startswith('a163aea6d869c55e'), h; print('sparse-MLA prefill SASS cubin v43b', h[:16])" \
-    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin', 'rb').read()).hexdigest(); assert h.startswith('7e812fa2d9c47770'), h; print('sparse-MLA prefill SASS cubin v43c', h[:16])"; fi
+    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin', 'rb').read()).hexdigest(); assert h.startswith('7e812fa2d9c47770'), h; print('sparse-MLA prefill SASS cubin v43c', h[:16])" \
+    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v44.cubin', 'rb').read()).hexdigest(); assert h.startswith('c9dbfc7e6cb3a6d0'), h; print('sparse-MLA prefill SASS cubin v44', h[:16])"; fi
 
 # 47. The pipelined sequence-parallel prefill (runtime switch VLLM_MOET_PREFILL_PIPE=2 with --max-num-batched-tokens 8192,
 #     default off; needs steps 41 and 45). An eager step of > 4096 tokens is split into two 4096-row groups run one layer apart
@@ -487,6 +496,80 @@ RUN if [ "$VLLM_MOET_GC_IDLE_FREEZE_PATCH" = "1" ]; then \
     && grep -q "moet_gc_idle_freeze" /usr/local/lib/python3.12/dist-packages/vllm/utils/gc_utils.py \
     && python3 -c "from vllm.utils import moet_gc_idle_freeze as m; assert callable(m.after_startup_freeze) and not m.enabled(); print('gc idle freeze module importable, switch off by default')"; fi
 
+# 50. TP4 vocab-sharded persistent Markov sampling in DSpark (VLLM_MOET_SHARDED_MARKOV=1, default off) and
+#     vocab-sharded greedy target verification (VLLM_MOET_SHARDED_VERIFY=1, default off).
+ARG VLLM_MOET_SHARDED_MARKOV_PATCH=1
+RUN if [ "$VLLM_MOET_SHARDED_MARKOV_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sharded_markov_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sharded_markov_sm120.py --check \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sharded_markov'); import sharded_markov_sm120 as sm; e = sm._build(); assert hasattr(e, 'run_persistent_markov') and hasattr(e, 'sharded_greedy_verify'); print('sharded_markov extension built')"; fi
+
+# 51. Decode P2P AR/AG sites (vocab embedding AR, Engram wkv + embed AG, drafter final AR, mHC fallback AR)
+#     and fused MoE topk-sum + Phase-0 P2P push (VLLM_MOET_EMBED_P2P_AR, VLLM_MOET_ENGRAM_P2P_AG,
+#     VLLM_MOET_P2P_TOPKSUM_PUSH; all default off).
+ARG VLLM_MOET_P2P_DECODE_SITES_PATCH=1
+RUN if [ "$VLLM_MOET_P2P_DECODE_SITES_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_p2p_decode_sites_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_p2p_decode_sites_sm120.py --check; fi
+
+# 52. Fused prepare_pos_seq_lens_and_combine (VLLM_MOET_FUSED_PREP=1, default off) and fused rejection_sampler
+#     with UVA->device param staging (VLLM_MOET_FUSED_REJECT=1, default off).
+ARG VLLM_MOET_FUSED_PREP_REJECT_PATCH=1
+RUN if [ "$VLLM_MOET_FUSED_PREP_REJECT_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_fused_prep_reject_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_fused_prep_reject_sm120.py --check; fi
+
+# 53. Batched metadata-build launches: 8x target SWA decode (VLLM_MOET_SWA_DECODE_BATCHED=1), 3x drafter SWA +
+#     FlashInfer decode lens (VLLM_MOET_SWA_DRAFT_BATCHED=1), and 3x compressor ring slot mapping + fused
+#     uniform decode tail-zero & compress_ratio (VLLM_MOET_EAGER_PREP_BATCHED=1; all default off).
+ARG VLLM_MOET_SWA_BATCHED_PATCH=1
+RUN if [ "$VLLM_MOET_SWA_BATCHED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_swa_batched_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_swa_batched_sm120.py --check; fi
+
+# 54. Bounded DSA candidate-block masking in candidate_blocks.py (VLLM_MOET_CANDIDATE_MASK_BOUNDED=1, default off).
+ARG VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH=1
+RUN if [ "$VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_candidate_mask_bounded_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_candidate_mask_bounded_sm120.py --check; fi
+
+# 55. Drafter precompute_and_store_context_kv WKV-only fused MXFP8 GEMV (VLLM_MOET_DRAFTER_WKV_FUSED=1, default off).
+ARG VLLM_MOET_DRAFTER_WKV_FUSED_PATCH=1
+RUN if [ "$VLLM_MOET_DRAFTER_WKV_FUSED_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_drafter_wkv_fused_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_drafter_wkv_fused_sm120.py --check; fi
+
+# 56. Parallel padding (PAD_BLOCK=1024) in _moet_prepare_dflash_inputs_groups_kernel
+#     (VLLM_MOET_DFLASH_PREP_PAR_PAD=1, default off).
+ARG VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH=1
+RUN if [ "$VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_dflash_prep_par_pad_sm120.py --check; fi
+
+# 57. r35 decode & prefill squeeze (all opt-in, default off, bit-exact):
+#     Zero-Quant Decode MoE (VLLM_MOET_MHC_MXFP8_RM=1: row-major q_scale_rm in mhc_post_norm_kernel deletes 40
+#     MXFP8RowsQuantLaunch calls), mhc_proj L2::evict_first + hoisted pm/cm (VLLM_MOET_MHC_PROJ_EF=1),
+#     p2p_ar PDL on push_phased & topksum_push (VLLM_MOET_P2P_AR_PDL=1, VLLM_MOET_P2P_PUSH_CTAS=16),
+#     sharded_markov unlocked for 16 < M <= 64 (VLLM_MOET_SHARDED_MARKOV_LARGE_M=1),
+#     bf16_gemm WEIGHT_CS=1 + sm120_gemv EVICT_FIRST=2, WOA_DEQUANT_FUSED=1|2, and spliced fc1_BrP_w1_ur4_ef + fc2_Nl2r.
+ARG VLLM_MOET_MHC_MXFP8_RM_PATCH=1
+RUN if [ "$VLLM_MOET_MHC_MXFP8_RM_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mhc_mxfp8_rm_sm120.py --check; fi
+
+# 58. r36 verified reserves (all opt-in, default off, bit-exact):
+#     (a) Skew-tolerant chunked Copy-Engine Ring Collective (moet_ce_comm_v2: VLLM_MOET_PREFILL_PIPE_DEVICE_COMM=ce_v2,
+#         VLLM_MOET_PREFILL_PIPE_CE_COMM_V2=0..5; mode 1 = V2_ring_K4 RS+0-SM AG, mode 4 = HYBRID NCCL RS + 0-SM Ring AG
+#         with BAR1-safe ag_only arena + collective NCCL fallback on cudaIpcOpenMemHandle failure).
+#     (b) Fused wo_a MXFP8 grouped GEMV + FlashInfer-bit-exact swizzled quant (VLLM_MOET_WOA_FUSED_QUANT=1, gated to
+#         T >= VLLM_MOET_WOA_FUSED_QUANT_MIN_T [default 33, C=8 only] with eager pre-graph scratch preallocation).
+ARG VLLM_MOET_CE_COMM_V2_PATCH=1
+RUN if [ "$VLLM_MOET_CE_COMM_V2_PATCH" = "1" ] && [ "$VLLM_MOET_PREFILL_PIPE_PATCH" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_prefill_device_comm_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_prefill_device_comm_sm120.py --check \
+    && python3 -c "from vllm.v1.worker import moet_ce_comm_v2 as c; e = c._ext(); assert hasattr(e, 'rs_run') and hasattr(e, 'ag_run') and hasattr(e, 'reset_region'); print('ce_comm_v2 extension built')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sm120_gemv'); import mxfp8_gemv_sm120 as g; e = g._ext(); assert hasattr(e, 'mxfp8_gemv_grouped_quant') and hasattr(e, 'woa_prealloc_scratch'); print('woa_fused_quant verified')"; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -530,6 +613,15 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.prefill-pipe="${VLLM_MOET_PREFILL_PIPE_PATCH}" \
       com.vllm-moet.kv-swap-async="${VLLM_MOET_KV_SWAP_ASYNC_PATCH}" \
       com.vllm-moet.gc-idle-freeze="${VLLM_MOET_GC_IDLE_FREEZE_PATCH}" \
+      com.vllm-moet.sharded-markov="${VLLM_MOET_SHARDED_MARKOV_PATCH}" \
+      com.vllm-moet.p2p-decode-sites="${VLLM_MOET_P2P_DECODE_SITES_PATCH}" \
+      com.vllm-moet.fused-prep-reject="${VLLM_MOET_FUSED_PREP_REJECT_PATCH}" \
+      com.vllm-moet.swa-batched="${VLLM_MOET_SWA_BATCHED_PATCH}" \
+      com.vllm-moet.candidate-mask-bounded="${VLLM_MOET_CANDIDATE_MASK_BOUNDED_PATCH}" \
+      com.vllm-moet.drafter-wkv-fused="${VLLM_MOET_DRAFTER_WKV_FUSED_PATCH}" \
+      com.vllm-moet.dflash-prep-par-pad="${VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH}" \
+      com.vllm-moet.mhc-mxfp8-rm="${VLLM_MOET_MHC_MXFP8_RM_PATCH}" \
+      com.vllm-moet.ce-comm-v2="${VLLM_MOET_CE_COMM_V2_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"

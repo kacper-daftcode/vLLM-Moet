@@ -4,9 +4,143 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
+## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
+
+### 2026-12-04 — EXL3 3.08 per-expert mixed `K=3`/`K=4` loader, CUDA-graph WIDE & mixed `x4c` dispatch
+- Added per-expert mixed-K support across `tools/glm53_sm120/exl3_ckpt.py`, `exl3_tier.py`, and
+  `exl3_x4c_fast.cu` together with the frozen 1 536-expert K4 allocation map
+  (`glm53_exl3_3.08_k4_map.json`), zero-copy hardlink checkpoint mixer (`build_exl3_mixed_ckpt.py`),
+  and CPU unit tests (`test_exl3_mixed_ckpt.py`). Reads K per expert directly from `.trellis`
+  headers into zero-padding per-K arenas (`−13.5 GiB` total: `−4.17 GiB/card` on 8× PP1,
+  `−3.375 GiB/card` on 4×), runs partitioned CUDA-graph WIDE decode (`exl3_wide_layer_mixed_c`)
+  and bitwise-deterministic mixed `x4c` prefill (`exl3_x4c_layer_mixed_fast_c`) on unchanged
+  `m8_l2ef` / `ws8-v3` cubins, and keeps uniform-K checkpoints (`3.24`) on the exact prior path.
+- Wired `exl3_ckpt.py` overlay and `MIXED_WIDE_PAR` (`0` default) into `docker/sm120/run-glm53-exl3.sh`
+  and `tools/glm53_sm120/test_glm53_4gpu_launcher.py`.
+- Verified on SM120 silicon (`docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md`): GPU 0 WIDE
+  eager + CUDAGraph (`par=0/1`) and deterministic `x4c` PASS; 8× (`TP4×PP2`, 1M): GPU KV
+  `2.81M → 2.91M` (+101K), cold prefill `64K/131K/262K` `5 938 / 5 943 / 5 731 tok/s`, decode
+  `C=1/8/16/32` `166 / 512 / 728 / 1 087 tok/s`, `TQ_FAIR o=1` old `65.1 tok/s` (p95 `46 ms`),
+  229K 3/3 needle (`41.7 s`); 4× (`TP4×PP1, DCP=2`, 512K): GPU KV `559K → 705K` (**+26.0 %**),
+  cold prefill `2 727 / 2 658 / 2 518 tok/s` (+0.3…+1.1 % vs `3.24`), 229K 3/3 needle (`94.0 s`),
+  `0` errors, `0` Xids.
+
+### 2026-12-04 — EXL3 MUL1 decode `L2::evict_first` (`m8_l2ef`) + 4×/8× silicon certification
+- Ported SM120 `L2::evict_first` (`UR6:UR7 = 0x12f00000` on streaming weight `LDGSTS.E.64` loads,
+  `.regcount 64`, activation `LDGSTS.E` kept on `UR4`, normal `STG.E.U16` so `c_up`/`c_down` stay
+  warm in L2) to all 4 active GLM-5.3 EXL3-3.24 decode canons via `kernels/gen/gen_exl3_m8_l2ef.py`
+  and `kernels/cubins-sm120/exl3-m8-l2ef/` (assembled with `cubit` `56f9c3ac`, `0` RAW/WAR/`b112`
+  deficits, 100 % bit-exact on CPU emulator and SM120 silicon). Single-GPU: `uk3`/`uk4` −5.30 % /
+  −5.48 % solo, all 4 kernels −2.31…−3.57 % under KV and −53.15…−55.77 % on 48 MiB KV re-read.
+- Wired `M8_L2EF=1` (default on; opt-out `M8_L2EF=0`) into `docker/sm120/run-glm53-exl3.sh` and
+  `tools/glm53_sm120/test_glm53_4gpu_launcher.py`.
+- Completed paired E2E A/B (`docs/benchmarks/glm53-exl3-sm120-2026-12-04.md`):
+  - **8× RTX PRO 6000 (`TP4×PP2`, 1M, `FAIR_SHARE=0.5`, `+200/+5000` OC):** decode step time
+    `C=8` −8.0/−7.1 % (`467–471 → 527–529 tok/s`), `C=16` −7.4/−7.9 % (`695–699 → 744–750`),
+    `C=32` −6.4/−5.8 % (`1 014–1 039 → 1 104–1 122`); `TQ_FAIR` `others=1`/`4` +2.9…+3.3 % prefill
+    and +3.9…+5.0 % decoders simultaneously (`lp_probe` `pl`/`mix` `mean|dlp| = 0.0000`, `top1 = 1.000`).
+  - **4× RTX PRO 6000 (`TP4×PP1, DCP=2`, 512K, `FAIR_SHARE=0.5/512`):** certified on silicon
+    (`64K/131K/262K` cold prefill `2 697 / 2 649 / 2 507 tok/s`, 229K 3/3 needle exact, `DCP=2`
+    `IDX_SPLIT` active, `0` errors); `m8_l2ef` cuts decode step time across `C=1..32` by −3.1…−7.8 %
+    (`C=1` `117.6`, `C=8` `340–360`, `C=16` `487–489`, `C=32` `621–657 tok/s`).
+
+### 2026-12-03 — 4-GPU lean profile (`TP4×PP1, DCP=2`, 512K) + `DCP=2` replica-pair indexer split
+- Generalized `tools/glm53_sm120/sparse_attn_indexer_l78.py` to support `DCP > 1` with contiguous
+  DCP rank blocks inside TP (`TP=4, DCP=2`: replica pairs `[0, 1]` and `[2, 3]` each score half of
+  the prefill rows against their local half-context shard, run `_merge_dcp_topk_global` on half as
+  many rows, and gather all final rows in one TP `all_gather` while keeping the L78 draft guard).
+  Verified bit-exact on 4 CPU `torch.distributed` (gloo) ranks (`tools/glm53_sm120/test_idxsplit_dcp2.py`:
+  aligned, odd/asymmetric, zero-shard, L78 guard, fail-closed topology, `DCP=1` regression).
+- Added unified 4-card / 8-card launcher `docker/sm120/run-glm53-exl3.sh` with lean 4-card defaults
+  (`TP=4, PP=1, DCP=2, 512K, util=0.96, BATCHED=4096, X4C_CHUNK=128, FAIR_SHARE=0.5, FAIR_CHUNK=512`,
+  `PROMPT_LOGPROBS_SAFE=1`, `IPC=private` for dual 2×4-card DP=2 replicas, automatic `KV_OFFLOAD_GB=auto`
+  sizing across 64/128/256/512/751 GiB RAM at 60 KiB/token) and CPU unit tests
+  (`tools/glm53_sm120/test_glm53_4gpu_launcher.py`).
+
+### 2026-12-03 — `x4c-ws8-v3` warp-specialized prefill, deterministic `x4c_out`, single-mmap 540 GiB offload, L78 indexer guard
+- Warp-specialized SM120 EXL3 MUL1 prefill cubins (`kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`,
+  `kernels/cubins-sm120/exl3-ws8-v3/`): 8 MMA warps (32×32 tiles, `Y=1` on `HMMA`) + 8 DECODE warps
+  (symmetric 8-warp `LDGSTS`, cross-round 2-bank `LDG` prefetch, `LDG.E.EF` on `dk` / `LDG.E.LTC128B`
+  on `uk`, FP16-SMEM `F2FP.F16.F32.PACK_AB` + 2× `LDS.128`/`STG.E.128` epilogue; 769–808 insns vs
+  11 219 baseline). Steady-state 375 W single-GPU gains vs `m16x4cf`: `uk3` −4.91 %, `dk3` −8.18 %,
+  `uk4` −4.64 %, `dk4` −8.52 %, bit-exact vs `ws8-v2`.
+- Standalone deterministic `x4c_out` library (`tools/glm53_sm120/exl3_x4c_fast.cu`, `exl3_tier.py`):
+  replaces `atomicAdd` scatter with per-chunk sorted token-major gather (`MAX_K=16`, zero `atomicAdd`,
+  skips `y.zero_()`) + streaming-store `stage_in` (`st.global.cs.v4.u32`). Cuts `x4c_out` by −47.6 %
+  (1.146 → 0.600 ms, 1.56 TB/s) and adds −9.2…−9.4 % on full `x4c` layers on top of `ws8-v3`
+  (combined −13.9 % vs `m16x4cf` baseline), `rel 6.41e-8`, bitwise deterministic.
+- Single-mmap pinned CPU KV offload (`tools/glm53_sm120/gpu_worker_single_mmap.py`): one 4 KiB-aligned
+  anonymous `mmap` + one `cudaHostRegister` per worker, eliminating PyTorch's ~50 % power-of-2 pinned
+  rounding and unlocking 540.00 GiB exact CPU KV (4.53M tokens, +61.6 % over 334 GiB) on 751 GiB RAM;
+  verified 525.6 GB `GPU_to_CPU` (22.1 GB/s) and 58.88 GB `CPU_to_GPU` reload (479K tokens in 1.55 s
+  wall, 20.7 GB/s per-worker).
+- Indexer TP-split single-layer draft guard (`tools/glm53_sm120/sparse_attn_indexer_l78.py`): skips
+  split on 1-layer MTP draft buffer (L78); 56/56 self-checks at 32K–500K report `max_diff = 0`.
+- SM120 quadrant & EXL3 ALU probes (`tools/glm53_sm120/probe_t3_quadrant_sm120.py`,
+  `probe_clockbench_exl3_sm120.py`, `docs/sm120-alu-subunits.md`): confirms `wid % 4` quadrant
+  isolation (`S/W = 2.000` cross-quadrant vs `1.775` same-quadrant) and `Y=1` on `HMMA` collapsing
+  intra-quadrant skew from 26 % to 0.02 %.
+- End-to-end 8× RTX PRO 6000 (375 W, TP4×PP2 MTP3, `BATCHED=4096`, `X4C_CHUNK=188`, `IDX_SPLIT=32768`,
+  `FAIR_SHARE=0.5`): cold prefill 6 023 tok/s @ 131K (+25.5 % vs prior EXL3, +11 % vs NVFP4),
+  5 630–5 722 @ 262K (+33 % / +22 %), 5 261 @ 500K; decode 152.4 tok/s @ C=1, 444.8 @ C=8; decode
+  beside 131K prefill 57.3 tok/s (`o=1`, +112 %) and 33.5 tok/s/stream (`o=4`, +30 %) with 0.09–0.13 s
+  TTFT; `lp_probe` top-1 0.969–0.990, 3/3 needle @ 228.7K ([record](docs/benchmarks/glm53-exl3-sm120-2026-12-03.md)).
+
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
-### In the tree after `-r33` (in no released image)
+### 2026-12-04 — `-r36` (`9d6b297`, served on reference host)
+- Verified SM120 prefill & decode reserves (Dockerfile step 58 + `docker/sm120/run-dsv41.sh` `SERVED=1` defaults,
+  all runtime switches opt-in, 100 % bit-exact):
+  - **Prefill (`PREFILL_PIPE=2`, `moet_ce_comm_v2`):** skew-tolerant true-ring chunked Copy-Engine collectives
+    (`VLLM_MOET_PREFILL_PIPE_DEVICE_COMM=ce_v2`, `VLLM_MOET_PREFILL_PIPE_CE_COMM_V2=1` `V2_ring_K4` RS+0-SM AG
+    or `=4` `HYBRID` NCCL RS + 0-SM Ring AG). Eliminates 2-to-1 PCIe fan-in collisions (`r → ring_next` only),
+    keeps RS `ring_tx` local (non-IPC), defaults `HYBRID` (`=4`) to `ag_only` single-parity (`n_par=1`,
+    `VLLM_MOET_CE_COMM_V2_ARENA_MB=24` → **`48.3 MiB` IPC/rank** fitting `256 MiB` BAR1 GPUs), and enforces
+    deadlock-free 4-rank collective `cudaIpcOpenMemHandle` error handling with clean NCCL fallback.
+  - **Decode (`C=8`, `mxfp8_gemv_grouped_quant`):** fused `wo_a` MXFP8 grouped GEMV + FlashInfer-bit-exact
+    `128×4` swizzled quant (`VLLM_MOET_WOA_FUSED_QUANT=1`, strictly gated to `VLLM_MOET_WOA_FUSED_QUANT_MIN_T=33`
+    so `C=1`/`C=4` keep exact `-r35` PDL overlap, with eager pre-graph scratch preallocation).
+- **Measured:** reference host (4× RTX PRO 6000 Workstation, 425 W, `256 MiB` BAR1, tight interleaved ABBA
+  `0→4→4→0`): **9/9 clean quartets won** across `20K` (`−0.39…−0.90 %`), `64K` (**−38.7 ms / −2.05 %**,
+  34.6K tok/s), `128K` (**−39.4 ms / −1.00…−1.26 %**, 32.9K tok/s), and `171K` (**−76.0 ms / −1.43 %**,
+  32.6K tok/s, 0 overlap); `C=1` Fraser 788.4 best / 139.4 steps/s heat-soaked (identical `0.0506 steps/s/MHz`
+  as `-r35`); `C=8` `40.66 batch steps/s` (`1,022.6 tok/s` agg); **4/4 greedy prompts bit-identical vs `-r35`** +
+  20K prefill `HYBRID` == NCCL identical, 0 Xids. Same-server ABAB on 4× Server Edition (400 W, `128 GiB` BAR1):
+  `V2_ring_K4` `16K −2.82 %`, `32K −1.96 %`, `64K −1.89 %` (35.4K tok/s), `128K −91.3 ms (−1.96 %)`, Prefix-Hit
+  `−2.67 %`, Mixed PF+Dec `−1.9…−3.8 %` (3/3), exposed comm wait `−15.9 %` (`−52.5 %` vs `-r34`); `WOA_FUSED_QUANT`
+  at `C=8` **+10.02 % live decode-window step rate (3/3 wins)** ([record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md)).
+
+### 2026-12-04 — `-r35` (`00ff2b4`, served on reference host)
+- Profiler-driven bit-exact decode & prefill squeeze (Dockerfile step 57 + `docker/sm120/run-dsv41.sh` `SERVED=1`
+  defaults, all runtime switches opt-in):
+  - **Decode:** PDL on `p2p_ar` `push_phased` (`VLLM_MOET_P2P_PUSH_CTAS=16`) and re-enabled fused
+    `VLLM_MOET_P2P_TOPKSUM_PUSH=1` (`AR_CTAS=20`, `VLLM_MOET_P2P_AR_PDL=1`), `VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8`,
+    Zero-Quant Decode MoE (`VLLM_MOET_MHC_MXFP8_RM=1`, writing row-major `q_scale_rm` inside `mhc_post_norm_kernel`
+    to delete all 40 `MXFP8RowsQuantLaunch` calls), `VLLM_MOET_MHC_PROJ_EF=1` (`L2::evict_first` on cold `fn` +
+    hoisted `pm`/`cm`), `VLLM_MOET_BF16_GEMM_WEIGHT_CS=1`, `VLLM_MOET_GEMV_EVICT_FIRST=2`, and
+    `VLLM_MOET_SHARDED_MARKOV_LARGE_M=1` unlocking persistent transposed `sharded_markov` for `16 < M <= 64`.
+  - **Prefill (`PREFILL_PIPE=2`):** `VLLM_MOET_B12X_MOE_PREFILL_FAST_GRID2=128` (eliminating 10× `deep_gemm` SM
+    starvation on `comm_stream`, cutting exposed comm wait −40.9 %), `VLLM_MOET_WOA_DEQUANT_FUSED=1` (opt-in `=2`
+    cached BF16), `sparse_mla_prefill_v44.cubin` primary, and spliced `cubit` direct-SASS `fc1_BrP_w1_ur4_ef.text` +
+    `fc2_Nl2r.text` twins (`VLLM_MOET_B12X_MOE_PREFILL_FAST_FC_TEXT=1`).
+- **Measured:** reference host (4× RTX PRO 6000 Workstation, 425 W, Fraser 20 reps): **794.3 tok/s best-of-20**,
+  **761.6 tok/s median** (heat-soaked series 2; 740.2 series 1) at **140.4–141.4 steps/s** (`7.07–7.12 ms/step`,
+  TTFT 121–122 ms), fresh prefill 171K in 5.19 s (33.0K tok/s) / 20K in 0.60 s (33.4K tok/s), **4/4 greedy prompts
+  bit-identical vs `-r34`**, 0 Xids; controlled same-server ABAB on 4× Server Edition 400 W: C=1 **−185.7 µs/step
+  (+2.14 %, 20/20 wins)**, C=8 **−890 µs/step (+2.95 %)**, 155K prefill **−214.0 ms (−4.58 %)**
+  ([record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)).
+
+### 2026-12-03 — `-r34` (`ddc8102`)
+- Bit-exact SM120 decode optimizations (steps 50–56, all runtime switches off by default) plus
+  `sparse_mla_prefill_v44.cubin` (step 46f) and SM120 occupancy/yield probes (`tools/dsv41_sm120/occ_probes/`):
+  TP4 persistent 1-launch transposed sharded Markov (`sharded_markov/`), vocab-sharded greedy target verify
+  (`VLLM_MOET_SHARDED_VERIFY`), XOR-rotated P2P AR/AG + multi-CTA `wait_gather` + decode P2P sites (vocab embed AR,
+  Engram `wkv` + `embed` AG, drafter final AR), fused `prepare_pos_seq_lens_and_combine` + fused `RejectionSampler`,
+  batched target/drafter SWA & compressor ring metadata (`swa_batched/`), bounded DSA candidate masking, drafter
+  WKV-only fused MXFP8 GEMV, parallel DFlash input padding, and optional Server-Edition GEMV `R` table. End-to-end
+  on 4× RTX PRO 6000 SE (Fraser 40 warm reps): 105.4 → **111.9 steps/s** (+6.17 %, −551 µs/step), 4/4 greedy
+  bit-exact identical; `sparse_mla_prefill_v44.cubin` −2.5…−3.15 % vs `v43c` on 8/8 synthetic cases
+  ([record](docs/benchmarks/dsv41-sm120-max2-2026-12-03.md)).
 - Twins of the served FC1 / FC2 kernels of the prefill MoE, and a build step for pinned texts
   (`VLLM_MOET_B12X_MOE_PREFILL_FAST_FC_TEXT`, runtime key `B12X_MOE_PREFILL_FAST_FC_TEXT`; both 0 by default, in no
   released image): four kernels — FC1 and FC2 of the served modes, without and with the m-tile loops — are instantiated

@@ -67,6 +67,30 @@ def verify_new_m() -> bool:
     return os.environ.get("VLLM_MOET_P2P_RS_VERIFY", "1") == "1"
 
 
+def use_memops() -> bool:
+    """Opt-in zero-SM peer flag wait via cuStreamWaitValue32_v2 (default off).
+
+    Works on stock 610.43.02 (CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS attr 122 = 1;
+    v1 attrs 92/93/94 additionally unlock with NVreg_EnableStreamMemOPs=1). Automatically
+    falls back to in-kernel spin if unsupported or inside a CUDA graph capture.
+    """
+    return os.environ.get("VLLM_MOET_P2P_RS_MEMOPS", "0") == "1"
+
+
+def stream_memops_caps(device: int = 0) -> dict[str, bool]:
+    """Query CUDA StreamMemOPs v1 (attr 92) and v2 (attr 122) readiness on `device`."""
+    import ctypes
+
+    cu = ctypes.CDLL("libcuda.so.1")
+    cu.cuInit(0)
+    out = {}
+    for k, aid in (("v1", 92), ("v2", 122)):
+        val = ctypes.c_int(0)
+        rc = cu.cuDeviceGetAttribute(ctypes.byref(val), ctypes.c_int(aid), ctypes.c_int(device))
+        out[k] = (rc == 0 and val.value == 1)
+    return out
+
+
 def _build():
     from torch.utils.cpp_extension import load
 
@@ -184,7 +208,7 @@ def _init() -> dict | None:
             peers_flags=[ext.ipc_open(handles[r][1]) for r in peers],
             ctrl=torch.zeros(8, dtype=torch.int32, device=dev),
             timeout=torch.zeros(1, dtype=torch.int32, device=dev),
-            orders=OrderedDict(), failed=set(), probe_ms={},
+            orders=OrderedDict(), failed=set(), probe_ms={}, seq=0,
         )
         logger.info("vllm-moet sm_120 P2P reduce-scatter (NCCL all-reduce order): rank %d of %d, slots %.1f MB, M <= %d, "
                     "push %d CTAs/peer x unroll %d, %s, consumer %d CTAs (VLLM_MOET_PREFILL_SP_RS=nccl turns it off)", rank, ws,
@@ -201,8 +225,10 @@ def _init() -> dict | None:
 def _run(st: dict, x: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
     c = (x.shape[0] + NSRC - 1) // NSRC
     out = torch.empty((c, H), dtype=x.dtype, device=x.device)
+    st["seq"] += 1
     st["ext"].reduce_scatter(x, out, st["rank"], st["data"], st["flags"], st["peers_data"], st["peers_flags"],
-                             st["ctrl"], order, st["timeout"], ctas_per_dest(), unroll(), split_launches(), reduce_ctas())
+                             st["ctrl"], order, st["timeout"], ctas_per_dest(), unroll(), split_launches(),
+                             reduce_ctas(), use_memops(), st["seq"])
     return out
 
 

@@ -63,9 +63,23 @@ def _ext():
     )
 
 
+def _configured_l2_persist_mb() -> int:
+    for var in ("VLLM_MOET_SPARSE_MLA_LDG_L2_PERSIST_MB", "VLLM_MOET_L2_PERSIST_MB"):
+        v = os.environ.get(var, "").strip()
+        if v:
+            try:
+                return max(0, int(v))
+            except ValueError:
+                pass
+    return 0
+
+
 def supported(plan_facts: dict, q: torch.Tensor, extra, extra_indices) -> bool:
     """The served configuration: the mixed-cache (fp8 SWA + fp4 compressed) decode plan, 16 heads x 512 bf16 queries,
     1-16 splits, int32 indices."""
+    mb = _configured_l2_persist_mb()
+    if mb > 0 and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+        _l2_persist_mod().ensure_persisting_l2_limit(mb << 20)
     try:
         return (
             extra is not None
@@ -85,12 +99,41 @@ def supported(plan_facts: dict, q: torch.Tensor, extra, extra_indices) -> bool:
 CALLS = 0  # launches so far (the test's subprocess checks the patched execute really routed here)
 
 
+def _l2_persist_mod():
+    import sys
+
+    l2_dir = str(_HERE.parent / "moe_l2")
+    if l2_dir not in sys.path:
+        sys.path.insert(0, l2_dir)
+    import l2_persist_sm120  # type: ignore[import-not-found]
+
+    return l2_persist_sm120
+
+
 def decode(plan_facts: dict, q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra, extra_indices,
-           extra_lengths, lse_scale, interleaved: bool) -> None:
+           extra_lengths, lse_scale, interleaved: bool, extra_na: bool | None = None,
+           l2_persist_mb: int | None = None) -> None:
     global CALLS
     CALLS += 1
     hoisted = os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_MERGE", "1") != "0"
-    _ext().sparse_mla_decode_ldg(q, cache, indices, mid, mlse, output, lse, int(plan_facts["scratch_split_stride"]),
-                                 float(scale), lengths, sink, extra, extra_indices, extra_lengths, bool(interleaved),
-                                 float(lse_scale), int(plan_facts["cpb"]), int(plan_facts["block_threads"]),
-                                 int(plan_facts["shared_bytes"]), hoisted)
+    if extra_na is None:
+        # Opt-in: VLLM_MOET_SPARSE_MLA_LDG_EXTRA_NA=1 uses zero-reg LDG.E.NA.128.CONSTANT
+        # (ld.global.nc.L1::no_allocate) on compressed FP4 KV gather rows (default off).
+        extra_na = os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_EXTRA_NA", "0") == "1"
+    if l2_persist_mb is None:
+        l2_persist_mb = _configured_l2_persist_mb()
+    ext = _ext()
+    if l2_persist_mb > 0 and cache is not None:
+        lp = _l2_persist_mod()
+        with lp.l2_persist_window(cache, limit_mb=l2_persist_mb, clear_on_exit=False):
+            ext.sparse_mla_decode_ldg(
+                q, cache, indices, mid, mlse, output, lse, int(plan_facts["scratch_split_stride"]),
+                float(scale), lengths, sink, extra, extra_indices, extra_lengths, bool(interleaved),
+                float(lse_scale), int(plan_facts["cpb"]), int(plan_facts["block_threads"]),
+                int(plan_facts["shared_bytes"]), hoisted, bool(extra_na),
+            )
+        return
+    ext.sparse_mla_decode_ldg(q, cache, indices, mid, mlse, output, lse, int(plan_facts["scratch_split_stride"]),
+                              float(scale), lengths, sink, extra, extra_indices, extra_lengths, bool(interleaved),
+                              float(lse_scale), int(plan_facts["cpb"]), int(plan_facts["block_threads"]),
+                              int(plan_facts["shared_bytes"]), hoisted, bool(extra_na))

@@ -193,7 +193,8 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
     __nv_bfloat16* __restrict__ scratch,            // [T, H] bf16 workspace: every block's collapsed values
     uint8_t* __restrict__ q_data,                   // kQuant: [T, H] e4m3 of layer_input
     uint8_t* __restrict__ q_scale,                  // kQuant: F8_128x4 ue8m0 scales (ceil(T/128)*128 x H/32 bytes)
-    const int q_ktiles) {                           // kQuant: H / 128
+    const int q_ktiles,                             // kQuant: H / 128
+    uint8_t* __restrict__ q_scale_rm) {             // optional row-major [T, H/32] ue8m0 scales for b12x_moe_fused
   __shared__ float s_red[kTLThreads + 4];
   cg::cluster_group cluster = cg::this_cluster();
   const int nb = H / kTLBlock;                            // CTAs per token = cluster size
@@ -392,7 +393,12 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
       q.x = cvt_e4m3x2(f[0] * inv, f[1] * inv) | (cvt_e4m3x2(f[2] * inv, f[3] * inv) << 16);
       q.y = cvt_e4m3x2(f[4] * inv, f[5] * inv) | (cvt_e4m3x2(f[6] * inv, f[7] * inv) << 16);
       *reinterpret_cast<uint2*>(q_data + static_cast<int64_t>(i) * H + h0) = q;
-      if ((ct & 3) == 0) q_scale[mxfp8_sf_offset(i, h0 >> 5, q_ktiles)] = static_cast<uint8_t>(sf);
+      if ((ct & 3) == 0) {
+        q_scale[mxfp8_sf_offset(i, h0 >> 5, q_ktiles)] = static_cast<uint8_t>(sf);
+        if (q_scale_rm != nullptr) {
+          q_scale_rm[static_cast<int64_t>(i) * (H >> 5) + (h0 >> 5)] = static_cast<uint8_t>(sf);
+        }
+      }
     }
   }
   if constexpr (kAR) {
@@ -430,7 +436,18 @@ constexpr int kProjGroups = 2;          // 128-thread groups per CTA
 constexpr int kProjPer = kMix / kProjGroups;  // outputs per group
 constexpr int kProjThreads = kSplitThreads * kProjGroups;
 
-template <int kTok>
+__device__ __forceinline__ uint64_t mhc_evict_first_policy() {
+  uint64_t pol;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+}
+__device__ __forceinline__ float ld_fn_ef(const float* p, uint64_t pol) {
+  float v;
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.f32 %0, [%1], %2;" : "=f"(v) : "l"(p), "l"(pol));
+  return v;
+}
+
+template <int kTok, bool kEF>
 __global__ void __launch_bounds__(kProjThreads, 1) mhc_proj_kernel(
     const __nv_bfloat16* __restrict__ x,            // [T, H]
     const __nv_bfloat16* __restrict__ residual_in,  // [T, kHC, H]
@@ -461,6 +478,24 @@ __global__ void __launch_bounds__(kProjThreads, 1) mhc_proj_kernel(
 #pragma unroll
   for (int tok = 0; tok < kTok; ++tok) sqr[tok] = 0.f;
 
+  float pm_h[kTok][kHC];
+  float cm_h[kTok][kHC * kHC];
+  uint64_t pol = 0;
+  if constexpr (kEF) {
+    pol = mhc_evict_first_policy();
+#pragma unroll
+    for (int tok = 0; tok < kTok; ++tok) {
+      const int ic = (tok < n_tok) ? (i0 + tok) : i0;
+      const float4 a = __ldg(reinterpret_cast<const float4*>(post_layer_mix + ic * kHC));
+      pm_h[tok][0] = a.x; pm_h[tok][1] = a.y; pm_h[tok][2] = a.z; pm_h[tok][3] = a.w;
+#pragma unroll
+      for (int q = 0; q < kHC; ++q) {
+        const float4 c = __ldg(reinterpret_cast<const float4*>(comb_res_mix + ic * kHC * kHC) + q);
+        cm_h[tok][4 * q + 0] = c.x; cm_h[tok][4 * q + 1] = c.y; cm_h[tok][4 * q + 2] = c.z; cm_h[tok][4 * q + 3] = c.w;
+      }
+    }
+  }
+
   for (int it = 0; it < h_iters; ++it) {
     const int pos = s * h_per_split + it * kSplitThreads + t;
     // the post-mix of every token of the block at this position (mode 1, as the kernel above)
@@ -474,13 +509,18 @@ __global__ void __launch_bounds__(kProjThreads, 1) mhc_proj_kernel(
       float rf[kHC];
 #pragma unroll
       for (int k = 0; k < kHC; ++k) rf[k] = __bfloat162float(residual_in[(static_cast<int64_t>(ic) * kHC + k) * H + pos]);
-      float pm[kHC], cm[kHC * kHC];
+      if constexpr (kEF) {
 #pragma unroll
-      for (int c = 0; c < kHC; ++c) pm[c] = __ldg(post_layer_mix + ic * kHC + c);
+        for (int j = 0; j < kHC; ++j) new_r[tok][j] = post_mix_value<1>(pm_h[tok][j], xf, cm_h[tok], j, rf);
+      } else {
+        float pm[kHC], cm[kHC * kHC];
 #pragma unroll
-      for (int e = 0; e < kHC * kHC; ++e) cm[e] = __ldg(comb_res_mix + ic * kHC * kHC + e);
+        for (int c = 0; c < kHC; ++c) pm[c] = __ldg(post_layer_mix + ic * kHC + c);
 #pragma unroll
-      for (int j = 0; j < kHC; ++j) new_r[tok][j] = post_mix_value<1>(pm[j], xf, cm, j, rf);
+        for (int e = 0; e < kHC * kHC; ++e) cm[e] = __ldg(comb_res_mix + ic * kHC * kHC + e);
+#pragma unroll
+        for (int j = 0; j < kHC; ++j) new_r[tok][j] = post_mix_value<1>(pm[j], xf, cm, j, rf);
+      }
       if (g == 0) {
 #pragma unroll
         for (int j = 0; j < kHC; ++j) sqr[tok] = fmaf(new_r[tok][j], new_r[tok][j], sqr[tok]);
@@ -492,7 +532,8 @@ __global__ void __launch_bounds__(kProjThreads, 1) mhc_proj_kernel(
     for (int n = 0; n < kProjPer; ++n) {
 #pragma unroll
       for (int j = 0; j < kHC; ++j) {
-        const float w = __ldg(wcol + (static_cast<int64_t>(n) * kHC + j) * H);
+        const float* wp = wcol + (static_cast<int64_t>(n) * kHC + j) * H;
+        const float w = kEF ? ld_fn_ef(wp, pol) : __ldg(wp);
 #pragma unroll
         for (int tok = 0; tok < kTok; ++tok) acc[tok][n] = fmaf(w, new_r[tok][j], acc[tok][n]);
       }
@@ -542,7 +583,8 @@ __global__ void __launch_bounds__(kProjThreads, 1) mhc_proj_kernel(
 }  // namespace
 
 void mhc_proj(const at::Tensor& x, const at::Tensor& residual_in, const at::Tensor& post_layer_mix,
-              const at::Tensor& comb_res_mix, const at::Tensor& fn, at::Tensor mixes, at::Tensor sqrsum, int64_t tok_block) {
+              const at::Tensor& comb_res_mix, const at::Tensor& fn, at::Tensor mixes, at::Tensor sqrsum, int64_t tok_block,
+              bool fn_ef = false) {
   TORCH_CHECK(residual_in.is_cuda() && residual_in.dim() == 3 && residual_in.scalar_type() == at::kBFloat16 &&
                   residual_in.is_contiguous(),
               "residual: bf16 [T, hc, H] contiguous");
@@ -575,9 +617,17 @@ void mhc_proj(const at::Tensor& x, const at::Tensor& residual_in, const at::Tens
         post_layer_mix.data_ptr<float>(), comb_res_mix.data_ptr<float>(), fn.data_ptr<float>(), mixes.data_ptr<float>(),
         sqrsum.data_ptr<float>(), static_cast<int>(H), static_cast<int>(S), static_cast<int>(T));
   };
-  if (tok_block == 1) launch(mhc_proj_kernel<1>, 1);
-  else if (tok_block == 2) launch(mhc_proj_kernel<2>, 2);
-  else launch(mhc_proj_kernel<4>, 4);
+  const bool use_ef = fn_ef && (reinterpret_cast<uintptr_t>(post_layer_mix.data_ptr()) % 16 == 0) &&
+                      (reinterpret_cast<uintptr_t>(comb_res_mix.data_ptr()) % 16 == 0);
+  if (use_ef) {
+    if (tok_block == 1) launch(mhc_proj_kernel<1, true>, 1);
+    else if (tok_block == 2) launch(mhc_proj_kernel<2, true>, 2);
+    else launch(mhc_proj_kernel<4, true>, 4);
+  } else {
+    if (tok_block == 1) launch(mhc_proj_kernel<1, false>, 1);
+    else if (tok_block == 2) launch(mhc_proj_kernel<2, false>, 2);
+    else launch(mhc_proj_kernel<4, false>, 4);
+  }
   C10_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -587,7 +637,8 @@ void mhc_post_norm(const at::Tensor& x, const at::Tensor& residual_in, const at:
                    int64_t mode, bool pdl, const c10::optional<at::Tensor>& ar_buf, const c10::optional<at::Tensor>& ar_flags,
                    const c10::optional<at::Tensor>& ar_ctrl, int64_t ar_rank, int64_t ar_mmax,
                    const c10::optional<at::Tensor>& ar_x_out, const c10::optional<at::Tensor>& ar_order,
-                   const c10::optional<at::Tensor>& q_data, const c10::optional<at::Tensor>& q_scale) {
+                   const c10::optional<at::Tensor>& q_data, const c10::optional<at::Tensor>& q_scale,
+                   const c10::optional<at::Tensor>& q_scale_rm = c10::nullopt) {
   const bool ar = ar_buf.has_value();
   const bool quant = q_data.has_value();
   if (ar) {
@@ -679,7 +730,8 @@ void mhc_post_norm(const at::Tensor& x, const at::Tensor& residual_in, const at:
         ar ? reinterpret_cast<__nv_bfloat16*>(ar_x_out->data_ptr()) : nullptr,
         reinterpret_cast<__nv_bfloat16*>(scratch.data_ptr()),
         quant ? reinterpret_cast<uint8_t*>(q_data->data_ptr()) : nullptr,
-        quant ? reinterpret_cast<uint8_t*>(q_scale->data_ptr()) : nullptr, static_cast<int>(q_ktiles)));
+        quant ? reinterpret_cast<uint8_t*>(q_scale->data_ptr()) : nullptr, static_cast<int>(q_ktiles),
+        (quant && q_scale_rm.has_value()) ? reinterpret_cast<uint8_t*>(q_scale_rm->data_ptr()) : nullptr));
   };
   auto by_mode = [&](auto pdl_c, auto ar_c, auto quant_c) {
     constexpr bool P = decltype(pdl_c)::value, A = decltype(ar_c)::value, Q = decltype(quant_c)::value;
@@ -705,9 +757,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("norm_w"), py::arg("residual_out"), py::arg("layer_input"), py::arg("aux"), py::arg("norm_eps"),
         py::arg("mode") = 1, py::arg("pdl") = true, py::arg("ar_buf") = py::none(), py::arg("ar_flags") = py::none(),
         py::arg("ar_ctrl") = py::none(), py::arg("ar_rank") = 0, py::arg("ar_mmax") = 64, py::arg("ar_x_out") = py::none(),
-        py::arg("ar_order") = py::none(), py::arg("q_data") = py::none(), py::arg("q_scale") = py::none());
+        py::arg("ar_order") = py::none(), py::arg("q_data") = py::none(), py::arg("q_scale") = py::none(),
+        py::arg("q_scale_rm") = py::none());
   m.def("mhc_proj", &mhc_proj,
         "DeepSeek-V4.1 mHC fn projection of the fp32 post-mix, split partials (mhc_fused_tilelang's outputs, one CTA per token x split)",
         py::arg("x"), py::arg("residual_in"), py::arg("post_layer_mix"), py::arg("comb_res_mix"), py::arg("fn"), py::arg("mixes"),
-        py::arg("sqrsum"), py::arg("tok_block") = 4);
+        py::arg("sqrsum"), py::arg("tok_block") = 4, py::arg("fn_ef") = false);
 }

@@ -41,6 +41,15 @@ namespace flashinfer::sparse_mla_sm120 {
 // instead of 128 (3 rounds per thread instead of 5). Every task is an element-wise function of its 16 packed bytes and 2
 // scale bytes writing its own 32 fp8 bytes + 1 scale byte, so the bytes in the slot do not depend on who computes them.
 // Both producer groups therefore acquire a KV slot before writing it and publish it when done (384-thread handoffs).
+__device__ __forceinline__ uint4 ld_v4_no_allocate(const void* p) {
+  uint4 v;
+  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+template <bool EXTRA_NA = false>
 struct LdgMixedCacheDecodeSchedule : kernels::dsv41_fp8::Dsv41MixedCacheDecodeResources {
   using Plan = kernels::dsv41_fp8::Dsv41MixedCacheDecodeResources;
   static constexpr bool RAW_PIPELINE = true;
@@ -130,10 +139,16 @@ struct LdgMixedCacheDecodeSchedule : kernels::dsv41_fp8::Dsv41MixedCacheDecodeRe
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         d[k] = make_uint4(0u, 0u, 0u, 0u);
-        if (dp[k] != nullptr) d[k] = *reinterpret_cast<const uint4*>(dp[k] + (lane & 15) * 16);
+        if (dp[k] != nullptr) {
+          const void* p = dp[k] + (lane & 15) * 16;
+          d[k] = EXTRA_NA ? ld_v4_no_allocate(p) : *reinterpret_cast<const uint4*>(p);
+        }
       }
       uint4 sc = make_uint4(0u, 0u, 0u, 0u);
-      if (scp != nullptr) sc = *reinterpret_cast<const uint4*>(scp + (tid & 1) * 16);
+      if (scp != nullptr) {
+        const void* p = scp + (tid & 1) * 16;
+        sc = EXTRA_NA ? ld_v4_no_allocate(p) : *reinterpret_cast<const uint4*>(p);
+      }
 #pragma unroll
       for (int k = 0; k < 4; ++k)
         *reinterpret_cast<uint4*>(raw + (8 * k + 2 * warp + (lane >> 4)) * Raw::DATA_BYTES + (lane & 15) * 16) = d[k];
@@ -444,13 +459,15 @@ constexpr size_t extra_smem_bytes(size_t plan_shared_bytes) {
   return w_offset + w_bytes + amax_bytes - plan_shared_bytes;
 }
 
-void launch(const execution::AttentionParams& p, int head_blocks, int block_threads, int plan_smem_bytes,
-            bool hoisted_merge, cudaStream_t stream) {
-  auto kernel = sparse_mla_decode_dsv4_spec_kernel<kModel, kHeads, LdgMixedCacheDecodeSchedule>;
+template <bool EXTRA_NA>
+void launch_impl(const execution::AttentionParams& p, int head_blocks, int block_threads, int plan_smem_bytes,
+                 bool hoisted_merge, cudaStream_t stream) {
+  using S = LdgMixedCacheDecodeSchedule<EXTRA_NA>;
+  auto kernel = sparse_mla_decode_dsv4_spec_kernel<kModel, kHeads, S>;
   // the plan's shared bytes must be the schedule's layout total: the kernel places its extra buffers at that offset
   using Layout = Fp8DecodeSharedLayout<kModel, true>;
   constexpr size_t kRawOffset = Layout::OFF_W_FP8 + Layout::W_FP8_SLOTS * Layout::SMEM_W_FP8_BUF;
-  constexpr size_t kLayoutTotal = LdgMixedCacheDecodeSchedule::Layout<kRawOffset>::TOTAL_BYTES;
+  constexpr size_t kLayoutTotal = S::template Layout<kRawOffset>::TOTAL_BYTES;
   TORCH_CHECK((size_t)plan_smem_bytes == kLayoutTotal, "sparse MLA decode: the plan's shared bytes ", plan_smem_bytes,
               " differ from the mixed schedule's layout ", kLayoutTotal);
   const int smem_bytes = (int)(kLayoutTotal + extra_smem_bytes(kLayoutTotal));
@@ -459,7 +476,6 @@ void launch(const execution::AttentionParams& p, int head_blocks, int block_thre
     TORCH_CHECK(execution::validate_mixed_smem(kernel, smem_bytes) == cudaSuccess, "mixed schedule shared memory");
     cudaFuncAttributes fa{};
     TORCH_CHECK(cudaFuncGetAttributes(&fa, kernel) == cudaSuccess);
-    using S = LdgMixedCacheDecodeSchedule;
     TORCH_CHECK((long long)fa.numRegs * block_threads >=
                     (long long)S::GROUP_THREADS * (S::MATH_REGS + S::CONVERT_REGS + S::LDG_GATHER_REGS),
                 "sparse MLA decode: the launch allocates ", fa.numRegs, " registers per thread; the roles need ",
@@ -492,6 +508,15 @@ void launch(const execution::AttentionParams& p, int head_blocks, int block_thre
   TORCH_CHECK(e == cudaSuccess, "sparse MLA merge launch: ", cudaGetErrorString(e));
 }
 
+void launch(const execution::AttentionParams& p, int head_blocks, int block_threads, int plan_smem_bytes,
+            bool hoisted_merge, bool extra_na, cudaStream_t stream) {
+  if (extra_na) {
+    launch_impl<true>(p, head_blocks, block_threads, plan_smem_bytes, hoisted_merge, stream);
+  } else {
+    launch_impl<false>(p, head_blocks, block_threads, plan_smem_bytes, hoisted_merge, stream);
+  }
+}
+
 }  // namespace
 
 // The decode-dsv4 binding's argument derivation (attention_binding.cu) for DSV4_1 / 16 heads / the mixed cache
@@ -503,7 +528,7 @@ void sparse_mla_decode_ldg(torch::Tensor q, torch::Tensor kv_cache, torch::Tenso
                            c10::optional<torch::Tensor> attn_sink, torch::Tensor extra_kv_cache,
                            torch::Tensor extra_indices, c10::optional<torch::Tensor> extra_topk_length,
                            bool interleaved, double lse_scale, int64_t plan_cpb, int64_t plan_block_threads,
-                           int64_t plan_shared_bytes, bool hoisted_merge) {
+                           int64_t plan_shared_bytes, bool hoisted_merge, bool extra_na = false) {
   TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && q.dim() == 3 && q.size(1) == kHeads && q.size(2) == 512 &&
               q.is_contiguous(), "q [tokens, 16, 512] bf16 expected");
   const int num_tokens = (int)q.size(0);
@@ -516,7 +541,7 @@ void sparse_mla_decode_ldg(torch::Tensor q, torch::Tensor kv_cache, torch::Tenso
   TORCH_CHECK(num_splits >= 1 && num_splits <= kMaxSplits, "1-16 splits expected, got ", num_splits);
   TORCH_CHECK(mid_out.numel() >= (int64_t)num_tokens * kHeads * num_splits * 512 &&
               mid_lse.numel() >= (int64_t)num_tokens * kHeads * num_splits);
-  constexpr int kMixedThreads = DecodeTileCfg<kModel, true>::block_threads<LdgMixedCacheDecodeSchedule>();
+  constexpr int kMixedThreads = DecodeTileCfg<kModel, true>::block_threads<LdgMixedCacheDecodeSchedule<false>>();
   TORCH_CHECK(plan_block_threads == kMixedThreads, "mixed schedule block threads");
   const int bpt = bytes_per_token(kModel);  // 528
   const PagedLayout kv = parse_layout(kv_cache, bpt, "kv_cache");
@@ -558,8 +583,16 @@ void sparse_mla_decode_ldg(torch::Tensor q, torch::Tensor kv_cache, torch::Tenso
   p.extra_fp4 = true;
   p.lse_scale = (float)lse_scale;
   p.interleaved_scales = interleaved;
-  launch(p, /*head_blocks=*/1, (int)plan_block_threads, (int)plan_shared_bytes, hoisted_merge,
+  launch(p, /*head_blocks=*/1, (int)plan_block_threads, (int)plan_shared_bytes, hoisted_merge, extra_na,
          c10::cuda::getCurrentCUDAStream());
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("sparse_mla_decode_ldg", &sparse_mla_decode_ldg); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("sparse_mla_decode_ldg", &sparse_mla_decode_ldg,
+        py::arg("q"), py::arg("kv_cache"), py::arg("indices"), py::arg("mid_out"), py::arg("mid_lse"),
+        py::arg("output"), py::arg("out_lse"), py::arg("num_splits"), py::arg("sm_scale"),
+        py::arg("topk_length"), py::arg("attn_sink"), py::arg("extra_kv_cache"), py::arg("extra_indices"),
+        py::arg("extra_topk_length"), py::arg("interleaved"), py::arg("lse_scale"), py::arg("plan_cpb"),
+        py::arg("plan_block_threads"), py::arg("plan_shared_bytes"), py::arg("hoisted_merge"),
+        py::arg("extra_na") = false);
+}

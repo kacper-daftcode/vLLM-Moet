@@ -30,7 +30,7 @@ from pathlib import Path
 
 DEFAULT_DIST = Path("/usr/local/lib/python3.12/dist-packages/vllm")
 DEFAULT_SRC = Path(__file__).resolve().parent / "sp_pipeline"
-HELPERS = ("moet_device_comm.py", "moet_device_comm_sm120.cu")
+HELPERS = ("moet_device_comm.py", "moet_device_comm_sm120.cu", "moet_ce_comm_v2.py", "moet_ce_comm_v2_sm120.cu")
 HELPER_DIR = "v1/worker"
 MARKER = "[vllm-moet] sm_120 prefill device comm"
 
@@ -154,7 +154,8 @@ def main() -> int:
         if not (args.src / h).is_file():
             print(f"helper missing: {args.src / h}")
             return 1
-    compile((args.src / HELPERS[0]).read_text(), str(args.src / HELPERS[0]), "exec")
+        if h.endswith(".py"):
+            compile((args.src / h).read_text(), str(args.src / h), "exec")
     outputs = []
     for rel, edits in FILES:
         path = args.dist / rel

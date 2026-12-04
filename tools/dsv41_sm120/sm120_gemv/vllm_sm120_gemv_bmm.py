@@ -100,10 +100,19 @@ def _woa_warn_once(key: str, msg: str) -> None:
         _woa_log("WARNING: " + msg)
 
 
+def woa_dequant_mode_effective() -> int:
+    """0 = six kernels, 1 = 1 fused Triton kernel, 2 = cached BF16 weight (0 kernels)."""
+    f = _WOA_RT["fused"]
+    if f is not None:
+        return int(f)
+    if _WOA_DEQUANT_CACHE:
+        return 2
+    return 1 if _WOA_DEQUANT_FUSED else 0
+
+
 def woa_dequant_fused_effective() -> bool:
     """The fused-dequant switch in effect: the runtime A/B override when set, else the env value."""
-    f = _WOA_RT["fused"]
-    return _WOA_DEQUANT_FUSED if f is None else bool(f)
+    return woa_dequant_mode_effective() >= 1
 
 
 def _woa_runtime_ab_poll() -> None:
@@ -135,21 +144,21 @@ def _woa_runtime_ab_poll() -> None:
         return
     _WOA_RT["warned"].discard("missing")
     _WOA_RT["warned"].discard("malformed")
-    old = woa_dequant_fused_effective()
+    old = woa_dequant_mode_effective()
     if "WOA_DEQUANT_FUSED" in values:
         try:
             v = int(values["WOA_DEQUANT_FUSED"])
         except (TypeError, ValueError):
             v = -1
-        if v in (0, 1):
+        if v in (0, 1, 2):
             _WOA_RT["fused"] = v
         else:
-            _woa_warn_once("val", f"runtime A/B: WOA_DEQUANT_FUSED={values['WOA_DEQUANT_FUSED']!r} out of range (0 / 1) - kept {int(old)}")
+            _woa_warn_once("val", f"runtime A/B: WOA_DEQUANT_FUSED={values['WOA_DEQUANT_FUSED']!r} out of range (0 / 1 / 2) - kept {old}")
     else:
         _WOA_RT["fused"] = None  # the key dropped -> the env value
-    new = woa_dequant_fused_effective()
+    new = woa_dequant_mode_effective()
     if new != old:
-        _woa_log(f"runtime A/B: WOA_DEQUANT_FUSED {int(old)} -> {int(new)}")
+        _woa_log(f"runtime A/B: WOA_DEQUANT_FUSED {old} -> {new}")
 
 
 def woa_dequant_counters() -> dict:
@@ -257,18 +266,18 @@ def dequant_mxfp8_to_bf16_guarded(x: torch.Tensor, scales: torch.Tensor, cache_k
 
 
 def _woa_dequant(wo_a: nn.Module) -> torch.Tensor:
-    """The bf16 wo_a weight of the prefill branch: cached per layer (_CACHE=1), fused with the code-0 guard (_FUSED=1 or the runtime A/B
-    key), or today's six-kernel chain."""
+    """The bf16 wo_a weight of the prefill branch: cached per layer (mode 2 / _CACHE=1), fused with the code-0 guard
+    (mode 1 / _FUSED=1), or today's six-kernel chain (mode 0)."""
     _woa_runtime_hooks()
     rows = int(wo_a.weight.shape[0]) if wo_a.weight.dim() >= 1 else 0
-    if _WOA_DEQUANT_CACHE:
+    mode = woa_dequant_mode_effective()
+    if mode == 2:
         w = getattr(wo_a, "_moet_woa_bf16", None)
         if w is None:
-            w = (dequant_mxfp8_to_bf16_guarded(wo_a.weight, wo_a.weight_scale, wo_a) if woa_dequant_fused_effective()
-                 else dequant_mxfp8_to_bf16(wo_a.weight, wo_a.weight_scale))
+            w = dequant_mxfp8_to_bf16_guarded(wo_a.weight, wo_a.weight_scale, wo_a)
             wo_a._moet_woa_bf16 = w
         return w
-    if woa_dequant_fused_effective():
+    if mode == 1:
         w = dequant_mxfp8_to_bf16_guarded(wo_a.weight, wo_a.weight_scale, wo_a)
         if getattr(wo_a, "_moet_woa_fused_safe", True):
             _WOA_RT["n_fused"] += 1; _WOA_RT["rows_fused"] += rows
@@ -334,6 +343,12 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
         # the first forward, and mark the layer for the o-projection dispatch.
         self._mod = _gemv_module()
         self._mod._ext()
+        if (
+            os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
+            and N % 32 == 0
+            and hasattr(self._mod, "woa_prealloc_scratch")
+        ):
+            self._mod.woa_prealloc_scratch(N // 32, weight.device.index)
         layer.sm120_gemv_bmm = self
         logger.info_once(
             "vllm-moet: wo_a stays MXFP8 on sm_120 (grouped tensor-core GEMV, %d groups)",
@@ -397,6 +412,21 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
                 quantize=True,
             )
             # q/sf are [T, G, *] views of group-major buffers; hand the buffers over.
+            if (
+                os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
+                and tokens >= int(os.environ.get("VLLM_MOET_WOA_FUSED_QUANT_MIN_T", "33"))
+                and o_lora_rank % 32 == 0
+                and getattr(wo_b, "input_is_parallel", False)
+                and hasattr(self._mod, "mxfp8_gemv_grouped_quant")
+            ):
+                _zq, _zsf = self._mod.mxfp8_gemv_grouped_quant(
+                    q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
+                )
+                _z_stub = torch.empty(
+                    (tokens, n_groups * o_lora_rank), device=o.device, dtype=torch.bfloat16
+                )
+                _z_stub._moet_mxfp8 = (_zq, _zsf)
+                return wo_b(_z_stub)
             z = self._mod.mxfp8_gemv_grouped(
                 q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
             )

@@ -177,6 +177,25 @@ afford its deep interleave only because ptxas hoists the *producers*
    sets = 101 MB still fits the 126 MB L2 and measures hot — the cb2
    contract needs SETS ≥ 8 (the 1-bpw K1 stream needs SETS ≥ 24).
 
+## Quadrant sharing (HMMA × EXL3-ALU) and the yield flag
+
+Probed on RTX PRO 6000 Blackwell (`sm_120`, `tools/glm53_sm120/probe_t3_quadrant_sm120.py` and
+`probe_clockbench_exl3_sm120.py`; full tables in [record](benchmarks/glm53-exl3-sm120-2026-12-03.md)):
+
+- **Quadrant map (`wid % 4`):** pairing `HMMA.16816.F32` (warp A) with EXL3-ALU decode (warp B) on
+  **distinct** quadrants `(0,1)`, `(0,2)`, `(0,3)` gives **`S/W = 2.000`** (`1.000× / 1.000×`, zero
+  interference). Pairing them in the **same** quadrant `(0,4)` or `(0,8)` costs ~12 % per stream
+  (`S/W = 1.775` for phase-separated EXL3-ALU, `1.732` for X/Y-interleaved). In asymmetric
+  `pair_1+4` / `pair_4+1`, only the co-resident quadrant slows (`1.12×`); the other three remain `1.000×`.
+- **Yield flag (`Y`) in warp-specialized CTA mixes (`pair_8+4`, warps `0..7` HMMA | `8..11` EXL3):**
+  with `Y=0` on `HMMA`, warps sharing a quadrant exhibit 26 % completion skew (`3.54M..4.48M` cy).
+  Setting `Y=1` on `HMMA` collapses the skew to **0.02 % (`4.437M..4.438M` cy)** and improves combined
+  throughput (`1.78 → 1.82` streams); setting `Y=1` on EXL3-ALU hurts `HMMA`.
+- **EXL3 3-source op pairings (`clockbench_exl3`, `w=8`):** `SGXT + IMAD` and `PRMT + IMAD` run at
+  `16.02 cy` (`0.996× max` — full parallel), while 3-source `IDP` / `HFMA2` paired with Group-X ops
+  (`SGXT`, `PRMT`, `IADD3`) run at `23.7–24.1 cy` (`1.50× max` / `0.75× sum`, bounded by 3-source
+  register-file read ports).
+
 ## Provenance
 
 Series 1: 25 probe variants + three bit-exact kernel

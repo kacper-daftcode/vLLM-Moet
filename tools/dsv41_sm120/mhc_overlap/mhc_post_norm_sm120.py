@@ -130,11 +130,14 @@ def mhc_post_norm(
     if quant_out is True:
         quant_out = mxfp8_buffers(T, H, residual.device)
     q_data, q_scale = quant_out if quant_out else (None, None)
+    q_scale_rm = None
+    if q_data is not None and os.environ.get("VLLM_MOET_MHC_MXFP8_RM", "0") == "1":
+        q_scale_rm = torch.empty((T, H // 32), dtype=torch.uint8, device=residual.device)
     if ar is None:
         _ext().mhc_post_norm(
             x, residual, post_layer_mix.reshape(T, hc).contiguous(), comb_res_mix.contiguous(), pre_mix.contiguous(),
             norm_weight.contiguous(), residual_out, layer_input, aux if capture_aux else None, float(norm_eps), int(mode),
-            bool(pdl), q_data=q_data, q_scale=q_scale,
+            bool(pdl), q_data=q_data, q_scale=q_scale, q_scale_rm=q_scale_rm,
         )
     else:
         x_out = torch.empty_like(x)
@@ -142,10 +145,12 @@ def mhc_post_norm(
             x, residual, post_layer_mix.reshape(T, hc).contiguous(), comb_res_mix.contiguous(), pre_mix.contiguous(),
             norm_weight.contiguous(), residual_out, layer_input, aux if capture_aux else None, float(norm_eps), int(mode),
             bool(pdl), ar["data"], ar["flags"], ar["ctrl"], int(ar["rank"]), int(ar["m_max"]), x_out, ar["order"],
-            q_data=q_data, q_scale=q_scale,
+            q_data=q_data, q_scale=q_scale, q_scale_rm=q_scale_rm,
         )
     if q_data is not None:
         setattr(layer_input, MXFP8_ATTR, (q_data, q_scale))
+        if q_scale_rm is not None:
+            setattr(layer_input, "_moet_mxfp8_rm", (q_data, q_scale_rm))
     if ar is not None:
         return residual_out, layer_input, aux, x_out
     return residual_out, layer_input, aux
@@ -185,8 +190,9 @@ def mhc_proj(
     T, hc, H = residual.shape
     mixes = torch.empty(n_splits, T, HC_MULT * (HC_MULT + 2), dtype=torch.float32, device=residual.device)
     sqrsum = torch.empty(n_splits, T, dtype=torch.float32, device=residual.device)
+    fn_ef = os.environ.get("VLLM_MOET_MHC_PROJ_EF", "0") == "1"
     _ext().mhc_proj(
         x, residual, post_layer_mix.reshape(T, hc).contiguous(), comb_res_mix.contiguous(), fn.contiguous(), mixes, sqrsum,
-        int(tok_block),
+        int(tok_block), fn_ef,
     )
     return mixes, sqrsum

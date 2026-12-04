@@ -9,7 +9,8 @@ The first import compiles the extension with torch.utils.cpp_extension.load
 Launch switches (read once per process, bit-identical either way; test_gemv_pdl_sm120.py):
 VLLM_MOET_GEMV_PDL=1 (default; 0 = plain launches, 2 / 3 = later launch_dependents) launches the
 v3 / v1 / grouped kernels with programmatic dependent launch; VLLM_MOET_GEMV_EVICT_FIRST=1
-(default) gives v3's weight loads an L2 evict-first policy under PDL.
+(default) gives v3's weight loads an L2 evict-first policy under PDL, and =2 selects the
+opt-in zero-register LDG.E.NA.128.CONSTANT (ld.global.nc.L1::no_allocate, no createpolicy).
 """
 
 from __future__ import annotations
@@ -87,3 +88,21 @@ def mxfp8_gemv_grouped(
         a, a_sf, w, w_sf, -1 if pdl is None else int(pdl), -1 if evict is None else int(evict)
     )
 
+
+
+def mxfp8_gemv_grouped_quant(
+    a: torch.Tensor,
+    a_sf: torch.Tensor,
+    w: torch.Tensor,
+    w_sf: torch.Tensor,
+    variant: int = 0,
+    pdl: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused wo_a MXFP8 grouped GEMV + FlashInfer-bit-exact F8_128x4 swizzled quant -> (z_q, z_sf)."""
+    res = _ext().mxfp8_gemv_grouped_quant(a, a_sf, w, w_sf, int(variant), int(pdl))
+    return res[0], res[1]
+
+
+def woa_prealloc_scratch(n_blks: int, dev: int) -> None:
+    """Preallocate and zero wo_a fused quant split-K scratch eagerly before CUDA graph capture."""
+    _ext().woa_prealloc_scratch(int(n_blks), int(dev))

@@ -15,23 +15,23 @@ behind a runtime switch.
 | **Kimi-K3.1-Pro + DSpark on 8× B300 (HGX, sm_103)** | the day-0 `kimi-k31` image with its specialized decode path unlocked on a 148-SM B300 (the persistent experts grid was sized for GB300's 152 SMs): single-stream 252 vs 143 tok/s, 8K C=32 61.5 vs 48.4 tok/s per session at the same acceptance and GSM8K | **active, served** | [docs/benchmarks/k31-b300-2026-11-04.md](docs/benchmarks/k31-b300-2026-11-04.md) |
 | **Ripple-65B Preview (NVFP4) on 4× RTX PRO 6000** | Ricursive's 65B dense model with its DFlash2 drafter on vLLM main: the TP all-reduces on the PCIe P2P push, the draft length by batch size, the drafter at the schedule's k, two microbatches at 16+ requests; code ~630 tok/s single stream, ~3050 aggregate at 8 requests, ~5100 at 32 on the NVFP4 checkpoint, ~740 / ~3350 / ~5800 with an optional derived checkpoint (attention projections in MXFP8) | serving | [docs/ripple-sm120.md](docs/ripple-sm120.md) |
 | **Inkling-2-Small on 4× RTX PRO 6000** | Thinking Machines' 594B MoE, experts of layers 40–47 repacked from MXFP8 to six bits (e2m3, lossy: 76–79 % of those weights exact; GSM8K-200 194/200 against 195/200 as released in an 8K-context setup both fit: 6.4 against 0.7 GiB of KV cache a card); the day-0 image is sm_100 only: expert GEMM and relative attention on `mma.sync`; code ~490 tok/s at 1 request, ~4200 at 32 with the DSpark draft | as built and measured | [docs/inkling2-sm120.md](docs/inkling2-sm120.md) |
+| **GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000** | 753B MoE (NVFP4 KV, MTP3), per-expert mixed `3.08` (−13.5 GiB, −7.5 % 4K KL) or `3.24` EXL3 MUL1 (`ws8-v3` prefill, `m8_l2ef` decode, det `x4c_out`, single-mmap KV, `TQ_FAIR`): 8c (2.91M KV) 5.9K/5.9K/5.7K PF, 166/512/1 087 dec; 4c (705K KV, +26 %) 2.7K/2.66K/2.52K PF | **active, serving** | [docs/glm53-sm120.md](docs/glm53-sm120.md) |
 
 ## Results, as served
 
 ### 4× RTX PRO 6000: DeepSeek-V4.1-Flash native
 
-DeepSeek-V4.1-Flash, 4× RTX PRO 6000 at 400 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r33`
-(TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk; the Fraser
-series is of `-r32`):
+DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r36`
+(TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk;
+[`-r36` record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md), [`-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
 
 | | vLLM-Moet | official vLLM image on the same cards |
 |---|---|---|
-| decode, 1 stream | prose ~293 tok/s, code ~802 tok/s (129 steps/s); Fraser bench 671.5 tok/s median, 724.5 best at 128.4 steps/s over 40 reps | 60 steps/s with only the fixes it needs to start |
-| decode, 8 streams | prose ~721, code ~2,258 tok/s aggregate | — |
-| fresh prefill | 163K tokens in 5.12 s (31.8K tok/s), 19K in 0.64 s as the reference host serves — `v43c`, the m-tile loops and FC2 on 256 CTAs set by their runtime keys (medians of runs with no other request in flight; the pipelined sequence-parallel prefill, bit-identical to `-r26b`'s 5.6–5.8 s, `-r25`'s 6.6 s, `-r24`'s 6.8 s and `-r23`'s 7.1 s); BRRR aggregate +11…+28 % over the recipe's stock vLLM at 2K–65K | 163K in ~15.5 s |
-| fresh prefill as `SERVED=1` starts | 163K in 5.44 s, 19K in 0.66 s on the shipped attention cubin: `-r32`'s series, the same kernels bit for bit | — |
-| KV cache | 6.14M tokens on the GPUs (11.7× concurrency at 512K; 9.62M with the one-group prefill) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
-| quality | GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass; a request repeated while no other request is in flight returns identical logits (checked at 12 and 128 rows and on prompts of 3K–13K tokens); a request that shares its steps with another request can return other logprobs ([record](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
+| decode, 1 stream | **Fraser bench (best of 20): 794.3 tok/s best, 761.6 median** (`-r35` @ 140.4–141.4 steps/s, 67–71 °C; `-r36` heat-soaked @ 76–77 °C: 788.4 best, 139.4 steps/s, identical 0.0506 steps/s/MHz); same-server ABAB (4× SE 400 W): **+2.14 % (`−185.7 µs/step`, 20/20 wins)** at C=1 | 60 steps/s with only the fixes it needs to start |
+| decode, 8 streams | **1,022.6 tok/s agg** at **40.66 batch steps/s** (`8×512` code, `WOA_FUSED_QUANT=1` `MIN_T=33`); same-server ABAB (4× SE 400 W): **+10.02 % decode-window step rate (3/3 wins, 175.8 vs 159.8 steps/s)** on top of `-r35` (`−890 µs/step` vs `-r34`) | — |
+| fresh prefill | **64K in 1.85 s (34.6K tok/s, −2.05 %), 128K in 3.89 s (32.9K, −1.00 %), 171K in 5.25 s (32.6K, −1.43 %)** via BAR1-safe `ce_comm_v2` `HYBRID` (`48.3 MiB` IPC, **9/9 clean ABBA wins** vs NCCL); 4× SE 400 W (`128 GiB` BAR1 `V2_ring_K4`): **64K 35.4K tok/s (−1.89 %), 128K −91.3 ms (−1.96 %), comm wait −15.9 %** | 163K in ~15.5 s |
+| KV cache | **6.25M tokens on the GPUs** (11.92× concurrency at 512K; 9.62M with the one-group prefill) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
+| quality | **4/4 greedy prompts bit-identical (`-r36` == `-r35` == `-r34` == `-r33`)**, 20K prefill `HYBRID` == NCCL identical, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
 
 ### 4× RTX PRO 6000: Ripple-65B Preview
 
@@ -175,6 +175,7 @@ NVMe for the store and, in the NVMe modes, the Engram shards. Knobs, the per-hos
 | `Dockerfile.b300-k31`, `tools/k3_b300/patch_vllm_k31_experts_grid.py`, `tools/k3_b300/k31/`, `tools/k3_b300/apply_file_patches.py` | Kimi-K3.1-Pro on 8× B300: the day-0 image + the specialized decode's experts grid capped at the device's SM count + three sha256-anchored file patch sets: two for the decode step (the DSpark drafter and the MoE tail; the Markov head across the TP ranks and the sampler chain) and one for what API clients such as Codex send (the `developer` role, tool results the model's encoding cannot name); switches in [tools/k3_b300/README.md](tools/k3_b300/README.md); the same launcher serves both families |
 | `Dockerfile.sm120-ripple`, `tools/ripple_sm120/`, `docker/sm120/run-ripple.sh` | Ripple-65B Preview (the all-reduce module is `tools/dsv41_sm120/p2p_ar/`, shared with DeepSeek) |
 | `Dockerfile.sm120-inkling2`, `tools/inkling2_sm120/`, `docker/sm120/run-inkling2.sh` | Inkling-2-Small: the official day-0 image + the sm_120 steps (kernels, anchored patchers, tests), the launcher |
+| `tools/glm53_sm120/`, `docker/sm120/run-glm53-exl3.sh`, `kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`, `kernels/gen/gen_exl3_m8_l2ef.py`, `kernels/cubins-sm120/{exl3-ws8-v3,exl3-m8-l2ef}/` | GLM-5.3 EXL3 (3.24 bpw) on 4× or 8× RTX PRO 6000: warp-specialized SASS prefill cubins, `L2::evict_first` decode cubins, deterministic `x4c_out` library, single-mmap CPU KV offload, `DCP=1`/`2` L78-guarded indexer TP-split, `TQ_FAIR` scheduler, 4c/8c launcher, SM120 quadrant probes |
 | `patch/`, `Dockerfile.sm120-v024`, `Dockerfile.recipes`, `docker/serve_recipe.py`, `bench/`, `kernels/`, `tools/*.py` | the 2-bit line: the generated v0.24.0 patch (never edited by hand), its images, the recipes and the benchmark runner, SASS sources and cubins, its tests |
 | `tools/sm120_perf/` | benchmark and profiling scripts |
 | `docs/` | one doc per line, the benchmark records, the kernel-design notes |
