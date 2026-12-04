@@ -31,7 +31,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -991,6 +993,440 @@ void cpu_tier_pool_stats(void* tier, int64_t* out, int reset) {
     Tier* T = (Tier*)tier;
     if (!T || !T->pool) return;
     moe_b12x_pool_stats(T->pool, out, reset);
+}
+
+// ---- Fast C++ SlotMirror + Deterministic 8-Rank Lockstep PromotionPolicy (LRU or EWMA+Hysteresis) ------------
+struct PolicyLayer {
+    int R = 0, E = 0;
+    std::vector<int32_t> expert_of_slot;   // [R]
+    std::vector<int32_t> slot_of_expert;   // [E]
+    std::vector<int64_t> last_used;        // [R]
+    std::vector<int64_t> use_count;        // [R]
+    std::vector<int64_t> promoted_step;    // [R] step when slot was last populated (cooldown)
+    std::vector<int32_t> batch_emit_idx;   // [R] index into emitted[] for coalescing multi-step batch writes to same slot
+    std::vector<uint32_t> slot_batch_gen;  // [R] generation tag for batch_emit_idx / prefill_warm
+    std::vector<uint8_t> evictable;        // [E]
+    std::vector<int64_t> last_miss;        // [E]
+    std::vector<float> ewma;               // [E] lazily decayed routing frequency score
+    std::vector<int64_t> ewma_step;        // [E] last step at which ewma[e] was updated
+    std::vector<uint32_t> protect_gen;     // [E]
+    std::vector<uint32_t> seen_gen;        // [E]
+    std::vector<int32_t> step_count;       // [E] pair count in the current Use entry
+    int64_t cur_step = 0;
+    uint32_t gen = 1;
+};
+
+struct CpuTierPolicy {
+    int n_layers = 0, n_experts = 0, window = 0, max_per_layer = 4;
+    int mode = 0;            // 0 = lockstep LRU + window, 1 = lockstep EWMA + hysteresis
+    float decay = 0.97f;
+    float hyst = 1.8f;
+    int cooldown = 2;        // min steps before a newly promoted slot can be evicted
+    float decay_pow[256];
+    uint32_t batch_gen = 1;
+    static constexpr int64_t KEY_USES = 1LL << 20;
+    static constexpr int64_t NEVER = -1000000000LL;
+    std::vector<PolicyLayer> layers;
+    int64_t stat_promotions = 0, stat_no_victim = 0, stat_already = 0, stat_window = 0, stat_no_record = 0;
+    int64_t stat_prefill_warmed = 0;
+};
+
+static inline void policy_init_decay(CpuTierPolicy* P) {
+    float v = 1.0f;
+    for (int i = 0; i < 256; ++i) {
+        P->decay_pow[i] = v;
+        v *= P->decay;
+    }
+}
+
+static inline float policy_decay_at(const CpuTierPolicy* P, int64_t dt) {
+    if (dt <= 0) return 1.0f;
+    if (dt < 256) return P->decay_pow[dt];
+    if (dt > 4096) return 0.0f;
+    return std::pow(P->decay, (float)dt);
+}
+
+static inline float policy_ewma_at(const CpuTierPolicy* P, const PolicyLayer& L, int e, int64_t step) {
+    const float v = L.ewma[e];
+    if (v <= 0.0f) return 0.0f;
+    return v * policy_decay_at(P, step - L.ewma_step[e]);
+}
+
+static inline int64_t policy_key(int64_t lu, int64_t uc) {
+    return lu * CpuTierPolicy::KEY_USES + (uc < (CpuTierPolicy::KEY_USES - 1) ? uc : (CpuTierPolicy::KEY_USES - 1));
+}
+
+static inline void policy_set_slot(PolicyLayer& L, int s, int e, int64_t step) {
+    const int old = L.expert_of_slot[s];
+    if (old >= 0) L.slot_of_expert[old] = -1;
+    L.expert_of_slot[s] = e;
+    if (e >= 0) {
+        L.slot_of_expert[e] = s;
+        L.last_used[s] = step;
+        L.use_count[s] = step > 0 ? 1 : 0;
+    }
+}
+
+void* cpu_tier_policy_create(int n_layers, int n_experts, const int32_t* R_per_layer, int window, int max_per_layer,
+                             const uint8_t* evictable_flat) {
+    auto* P = new CpuTierPolicy();
+    P->n_layers = n_layers;
+    P->n_experts = n_experts;
+    P->window = window;
+    P->max_per_layer = max_per_layer;
+    policy_init_decay(P);
+    P->layers.resize(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        auto& L = P->layers[l];
+        L.R = R_per_layer[l];
+        L.E = n_experts;
+        L.expert_of_slot.assign(L.R, -1);
+        L.slot_of_expert.assign(L.E, -1);
+        L.last_used.assign(L.R, -1);
+        L.use_count.assign(L.R, 0);
+        L.promoted_step.assign(L.R, CpuTierPolicy::NEVER);
+        L.batch_emit_idx.assign(L.R, -1);
+        L.slot_batch_gen.assign(L.R, 0);
+        L.evictable.resize(L.E);
+        if (evictable_flat) memcpy(L.evictable.data(), evictable_flat + (int64_t)l * n_experts, (size_t)n_experts);
+        else std::fill(L.evictable.begin(), L.evictable.end(), 1);
+        L.last_miss.assign(L.E, CpuTierPolicy::NEVER);
+        L.ewma.assign(L.E, 0.0f);
+        L.ewma_step.assign(L.E, 0);
+        L.protect_gen.assign(L.E, 0);
+        L.seen_gen.assign(L.E, 0);
+        L.step_count.assign(L.E, 0);
+    }
+    return P;
+}
+
+void cpu_tier_policy_set_mode(void* pol, int mode, float decay, float hyst, int cooldown) {
+    auto* P = (CpuTierPolicy*)pol;
+    if (!P) return;
+    P->mode = (mode == 1) ? 1 : 0;
+    if (decay > 0.0f && decay <= 1.0f) P->decay = decay;
+    if (hyst >= 0.0f) P->hyst = hyst;
+    if (cooldown >= 0) P->cooldown = cooldown;
+    policy_init_decay(P);
+}
+
+void cpu_tier_policy_destroy(void* pol) { delete (CpuTierPolicy*)pol; }
+
+void cpu_tier_policy_fill(void* pol, int layer, int n_res, const int32_t* residents) {
+    auto* P = (CpuTierPolicy*)pol;
+    if (!P || layer < 0 || layer >= P->n_layers) return;
+    auto& L = P->layers[layer];
+    for (int s = 0; s < n_res && s < L.R; ++s) {
+        policy_set_slot(L, s, residents[s], 0);
+        L.promoted_step[s] = CpuTierPolicy::NEVER;
+    }
+}
+
+void cpu_tier_policy_snapshot(void* pol, int layer, int32_t* out_slot_of_expert) {
+    auto* P = (CpuTierPolicy*)pol;
+    if (!P || !out_slot_of_expert || layer < 0 || layer >= P->n_layers) return;
+    const auto& L = P->layers[layer];
+    memcpy(out_slot_of_expert, L.slot_of_expert.data(), sizeof(int32_t) * (size_t)L.E);
+}
+
+// Prefill-guided D2D warming: deterministically pick up to `max_warm` hottest non-resident experts from prompt counts.
+// Updates host mirror in place so all TP ranks stay in exact lockstep. Returns number of experts planned for D2D copy.
+int cpu_tier_policy_prefill_warm(void* pol, int layer, const int32_t* counts, int max_warm,
+                                 int32_t* out_victim, int32_t* out_expert, int32_t* out_slot, int cap) {
+    auto* P = (CpuTierPolicy*)pol;
+    if (!P || !counts || layer < 0 || layer >= P->n_layers || max_warm <= 0 || cap <= 0) return 0;
+    auto& L = P->layers[layer];
+    const int64_t step = L.cur_step;
+    const int limit = std::min(max_warm, cap);
+
+    // 1. Gently warm EWMA / LRU metadata for all prompt-active experts, collect non-resident candidates
+    std::vector<int32_t> cands;
+    cands.reserve(256);
+    for (int e = 0; e < L.E; ++e) {
+        const int c = counts[e];
+        if (c <= 0) continue;
+        const float add = std::min((float)c, 10.0f) * 0.2f;
+        L.ewma[e] = policy_ewma_at(P, L, e, step) + add;
+        L.ewma_step[e] = step;
+        const int s = L.slot_of_expert[e];
+        if (s >= 0) {
+            if (step > L.last_used[s]) L.last_used[s] = step;
+            L.use_count[s] += c;
+        } else if (L.evictable[e]) {
+            cands.push_back(e);
+        }
+    }
+    if (cands.empty()) return 0;
+
+    // Sort candidates strictly deterministically: count descending, then expert id ascending
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        if (counts[a] != counts[b]) return counts[a] > counts[b];
+        return a < b;
+    });
+
+    const uint32_t bg = ++P->batch_gen;
+    if (bg == 0) {
+        for (auto& lay : P->layers) std::fill(lay.slot_batch_gen.begin(), lay.slot_batch_gen.end(), 0);
+        P->batch_gen = 1;
+    }
+    const uint32_t cur_bg = P->batch_gen;
+
+    int n_out = 0;
+    for (int e : cands) {
+        if (n_out >= limit) break;
+        if (L.slot_of_expert[e] >= 0) continue;
+        const int ce = counts[e];
+
+        // Empty slot first, else coldest evictable slot whose resident has counts[oe] < counts[e]
+        int best_s = -1;
+        for (int s = 0; s < L.R; ++s) {
+            if (L.expert_of_slot[s] < 0 && L.slot_batch_gen[s] != cur_bg) { best_s = s; break; }
+        }
+        if (best_s < 0) {
+            if (P->mode == 1) {
+                float best_sc = 1e30f;
+                for (int s = 0; s < L.R; ++s) {
+                    if (L.slot_batch_gen[s] == cur_bg) continue;
+                    const int oe = L.expert_of_slot[s];
+                    if (oe < 0 || !L.evictable[oe] || counts[oe] >= ce) continue;
+                    const float sc = policy_ewma_at(P, L, oe, step);
+                    if (sc < best_sc) { best_sc = sc; best_s = s; }
+                }
+            } else {
+                int64_t best_k = INT64_MAX;
+                for (int s = 0; s < L.R; ++s) {
+                    if (L.slot_batch_gen[s] == cur_bg) continue;
+                    const int oe = L.expert_of_slot[s];
+                    if (oe < 0 || !L.evictable[oe] || counts[oe] >= ce) continue;
+                    const int64_t k = policy_key(L.last_used[s], L.use_count[s]);
+                    if (k < best_k) { best_k = k; best_s = s; }
+                }
+            }
+        }
+        if (best_s < 0) continue;
+
+        const int victim = L.expert_of_slot[best_s];
+        policy_set_slot(L, best_s, e, step);
+        L.use_count[best_s] = ce;
+        L.promoted_step[best_s] = step;
+        L.slot_batch_gen[best_s] = cur_bg;
+        out_victim[n_out] = victim;
+        out_expert[n_out] = e;
+        out_slot[n_out]   = best_s;
+        ++n_out;
+        ++P->stat_prefill_warmed;
+    }
+    return n_out;
+}
+
+// Deterministic 8-rank lockstep policy step: processes T->uses[] strictly one (step, layer) entry at a time
+// (eliminating multi-step miss-collapse and per-rank copy_stream race divergence). T->misses[] is drained solely
+// for exact GPU->CPU pairs_cpu KPI telemetry.
+// Writes up to `cap` promotions (sorted by layer) into out_{layer,victim,expert,slot,ptr}. out_stats[8]:
+//   [0]=pairs_all_delta, [1]=pairs_cpu_delta, [2]=promotions, [3]=skipped_no_victim, [4]=skipped_already,
+//   [5]=skipped_window, [6]=skipped_no_record, [7]=prefill_warmed
+int cpu_tier_policy_step(void* tier, void* pol, int64_t* use_cursor, int64_t* miss_cursor,
+                         int32_t* out_layer, int32_t* out_victim, int32_t* out_expert, int32_t* out_slot,
+                         int64_t* out_ptr, int cap, int64_t* out_stats) {
+    Tier* T = (Tier*)tier;
+    auto* P = (CpuTierPolicy*)pol;
+    if (!T || !P) return 0;
+
+    // 1. Drain misses[] ring solely for exact GPU->CPU pairs_cpu KPI telemetry
+    int64_t pairs_cpu = 0;
+    {
+        const int64_t n = T->miss_n.load(std::memory_order_acquire);
+        int64_t from = *miss_cursor;
+        if (n - from > MISS_RING) from = n - MISS_RING;
+        for (int64_t i = from; i < n; ++i) {
+            pairs_cpu += T->misses[i % MISS_RING].m;
+        }
+        *miss_cursor = n;
+    }
+
+    const uint32_t bg = ++P->batch_gen;
+    if (bg == 0) {
+        for (auto& lay : P->layers) std::fill(lay.slot_batch_gen.begin(), lay.slot_batch_gen.end(), 0);
+        P->batch_gen = 1;
+    }
+    const uint32_t cur_bg = P->batch_gen;
+
+    struct PromoOut { int32_t layer, victim, expert, slot; int64_t ptr; };
+    std::vector<PromoOut> emitted;
+    emitted.reserve(256);
+
+    // 2. Drain uses[] ring strictly one (step, layer) entry at a time (100% deterministic across all TP ranks)
+    int64_t pairs_all = 0;
+    {
+        const int64_t n = T->use_n.load(std::memory_order_acquire);
+        int64_t from = *use_cursor;
+        if (n - from > USE_RING) from = n - USE_RING;
+
+        int32_t uniq_all[CPU_TIER_MAX_PAIRS];
+        int32_t step_miss[CPU_TIER_MAX_PAIRS];
+
+        for (int64_t i = from; i < n; ++i) {
+            const Use& U = T->uses[i % USE_RING];
+            const int l = U.layer;
+            const int64_t step = U.step;
+            if (l < 0 || l >= P->n_layers) continue;
+            auto& L = P->layers[l];
+            if (step > L.cur_step) L.cur_step = step;
+
+            const uint32_t g = ++L.gen;
+            if (g == 0) {
+                std::fill(L.seen_gen.begin(), L.seen_gen.end(), 0);
+                std::fill(L.protect_gen.begin(), L.protect_gen.end(), 0);
+                L.gen = 1;
+            }
+            const uint32_t cur_g = L.gen;
+
+            const int cnt = U.n < CPU_TIER_MAX_PAIRS ? U.n : CPU_TIER_MAX_PAIRS;
+            int n_uniq = 0;
+            for (int k = 0; k < cnt; ++k) {
+                const int e = (int)U.ids[k];
+                if (e < 0) continue;
+                ++pairs_all;
+                if (e >= L.E) continue;
+                if (L.seen_gen[e] != cur_g) {
+                    L.seen_gen[e] = cur_g;
+                    L.protect_gen[e] = cur_g;
+                    L.step_count[e] = 1;
+                    uniq_all[n_uniq++] = e;
+                } else {
+                    L.step_count[e] += 1;
+                }
+            }
+
+            // Update EWMA + resident slot recency/counts, collect mirror misses in deterministic pair order
+            int n_miss = 0;
+            for (int u = 0; u < n_uniq; ++u) {
+                const int e = uniq_all[u];
+                const int c = L.step_count[e];
+                L.ewma[e] = policy_ewma_at(P, L, e, step) + (float)c;
+                L.ewma_step[e] = step;
+                const int s = L.slot_of_expert[e];
+                if (s >= 0) {
+                    if (step > L.last_used[s]) L.last_used[s] = step;
+                    L.use_count[s] += c;
+                } else {
+                    step_miss[n_miss++] = e;
+                }
+            }
+
+            if (n_miss == 0 || P->max_per_layer <= 0) continue;
+
+            // In EWMA mode, prioritize misses by hottest score descending (tie-break smaller expert id)
+            if (P->mode == 1 && n_miss > 1) {
+                std::sort(step_miss, step_miss + n_miss, [&](int a, int b) {
+                    if (L.ewma[a] != L.ewma[b]) return L.ewma[a] > L.ewma[b];
+                    return a < b;
+                });
+            }
+
+            int layer_promos = 0;
+            for (int m = 0; m < n_miss; ++m) {
+                const int e = step_miss[m];
+                if (P->mode == 0 && P->window > 0) {
+                    const bool admitted = (step - L.last_miss[e]) <= P->window;
+                    L.last_miss[e] = step;
+                    if (!admitted) { ++P->stat_window; continue; }
+                }
+                if (layer_promos >= P->max_per_layer) continue;
+                if (L.slot_of_expert[e] >= 0) { ++P->stat_already; continue; }
+
+                // Pick victim purely from deterministic per-step state (100% invariant to async drain boundaries!)
+                int best_s = -1;
+                for (int s = 0; s < L.R; ++s) {
+                    if (L.expert_of_slot[s] < 0) { best_s = s; break; }
+                }
+                if (best_s < 0) {
+                    if (P->mode == 1) {
+                        const float cand_sc = L.ewma[e];
+                        float best_sc = 1e30f;
+                        for (int s = 0; s < L.R; ++s) {
+                            const int oe = L.expert_of_slot[s];
+                            if (oe < 0 || !L.evictable[oe] || L.protect_gen[oe] == cur_g) continue;
+                            if (L.last_used[s] >= step) continue;
+                            if ((step - L.promoted_step[s]) < P->cooldown) continue;
+                            const float sc = policy_ewma_at(P, L, oe, step);
+                            if (sc < best_sc) { best_sc = sc; best_s = s; }
+                        }
+                        if (best_s >= 0 && cand_sc <= best_sc * P->hyst) {
+                            ++P->stat_window;
+                            continue;
+                        }
+                    } else {
+                        const int64_t cand = policy_key(step, 1);
+                        int64_t best_k = cand;
+                        for (int s = 0; s < L.R; ++s) {
+                            const int oe = L.expert_of_slot[s];
+                            if (oe < 0 || !L.evictable[oe] || L.protect_gen[oe] == cur_g) continue;
+                            if ((step - L.promoted_step[s]) < P->cooldown) continue;
+                            const int64_t k = policy_key(L.last_used[s], L.use_count[s]);
+                            if (k < best_k) { best_k = k; best_s = s; }
+                        }
+                    }
+                }
+                if (best_s < 0) { ++P->stat_no_victim; continue; }
+
+                const uint8_t* ptr = (l < T->n_layers && e < T->n_experts) ? T->layers[l].records[e] : nullptr;
+                if (!ptr) { ++P->stat_no_record; continue; }
+
+                const bool already_in_batch = (L.slot_batch_gen[best_s] == cur_bg);
+                if (!already_in_batch && (int)emitted.size() >= cap) continue;
+
+                const int victim = L.expert_of_slot[best_s];
+                policy_set_slot(L, best_s, e, step);
+                L.promoted_step[best_s] = step;
+                ++P->stat_promotions;
+                ++layer_promos;
+                if (already_in_batch) {
+                    // Coalesce multiple promotions into the same (layer, slot) within one drain batch:
+                    // keep original pre-batch GPU victim, overwrite target expert/ptr to latest.
+                    auto& prev = emitted[(size_t)L.batch_emit_idx[best_s]];
+                    prev.expert = e;
+                    prev.ptr    = (int64_t)(uintptr_t)ptr;
+                } else {
+                    L.slot_batch_gen[best_s] = cur_bg;
+                    L.batch_emit_idx[best_s] = (int32_t)emitted.size();
+                    emitted.push_back({l, victim, e, best_s, (int64_t)(uintptr_t)ptr});
+                }
+            }
+        }
+        *use_cursor = n;
+    }
+
+    // Drop any coalesced no-ops (where an expert was evicted and re-promoted back into the exact same slot in one batch)
+    emitted.erase(std::remove_if(emitted.begin(), emitted.end(), [](const PromoOut& p) {
+        return p.victim >= 0 && p.victim == p.expert;
+    }), emitted.end());
+
+    // Sort emitted promotions in forward layer order (safe: all (layer, slot) and (layer, expert) are distinct)
+    std::sort(emitted.begin(), emitted.end(), [](const PromoOut& a, const PromoOut& b) {
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.slot < b.slot;
+    });
+    const int n_out = (int)emitted.size();
+    for (int i = 0; i < n_out; ++i) {
+        out_layer[i]  = emitted[i].layer;
+        out_victim[i] = emitted[i].victim;
+        out_expert[i] = emitted[i].expert;
+        out_slot[i]   = emitted[i].slot;
+        out_ptr[i]    = emitted[i].ptr;
+    }
+
+    if (out_stats) {
+        out_stats[0] = pairs_all;
+        out_stats[1] = pairs_cpu;
+        out_stats[2] = P->stat_promotions;
+        out_stats[3] = P->stat_no_victim;
+        out_stats[4] = P->stat_already;
+        out_stats[5] = P->stat_window;
+        out_stats[6] = P->stat_no_record;
+        out_stats[7] = P->stat_prefill_warmed;
+    }
+    return n_out;
 }
 
 }  // extern "C"

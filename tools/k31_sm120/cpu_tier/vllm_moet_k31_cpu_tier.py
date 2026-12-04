@@ -178,8 +178,9 @@ LOG_EVERY = int(_env("LOG_EVERY", "100"))
 SCRATCH_SLOTS = int(_env("SCRATCH", "0"))
 PREFILL_FP32 = int(_env("PREFILL_FP32", "0"))
 FAST_MATH = _env("FAST_MATH", "1") == "1"
-MAX_PROMOTIONS = int(_env("MAX_PROMOTIONS", "4"))
+MAX_PROMOTIONS = int(_env("MAX_PROMOTIONS", "3"))
 PROMOTE_WINDOW = int(_env("PROMOTE_WINDOW", "12"))
+PREFILL_WARM = int(_env("PREFILL_WARM", "128"))
 PROFILE = _env("PROFILE", "0") in ("1", "2")
 PROFILE_DECODE_EVERY = int(_env("PROFILE_DECODE_EVERY", "50")) if _env("PROFILE", "0") == "2" else 0
 PROFILE_LOG_RANKS = {int(r) for r in _env("PROFILE_LOG_RANKS", "0,1").split(",") if r}
@@ -255,6 +256,9 @@ class _State:
         self.step = 0
         self.ctx = threading.local()
         self.created = False
+        self.in_live_step = False
+        self.step_had_prefill = False
+        self.need_prefill_sync = False
         self.seen_tokens: set = set()
         self.seen_compact: set = set()
         self.noncompact_reported: set = set()
@@ -621,22 +625,55 @@ def _create_tier_if_needed(device: torch.device) -> None:
     ext = S.tier.ext
     n_rec = 0
     tail = S.store is not None and S.store.tail
+    store_uva_mapped = False
     if S.store is not None:
         S.store.attach(S.tier)
         n_rec = S.store.n_records + S.store.n_cold
+        import fcntl
         for base, nbytes, what in ((S.store.base, S.store.nbytes, "the store's arena"),
                                    (S.store.prefill_base, S.store.prefill_sets * S.store.prefill_slots * S.rec, "the prefill arena")):
             if base and nbytes:
-                rc = int(ext.host_register(base, nbytes))
+                # Register in record-aligned ~1 GiB chunks serialized across ranks: registering 155 GB x 8 ranks in one
+                # shot triggers Linux FOLL_LONGTERM CMA migration on ~100 GiB simultaneously and deadlocks in reclaim_throttle.
+                chunk = 512 * S.rec   # exact multiple of 4096 B and S.rec so no record crosses a registered chunk
+                t_reg = time.perf_counter()
+                rc, chunks, off = 0, 0, 0
+                all_uva = hasattr(ext, "try_device_ptr")
+                with open("/tmp/moet_k31_host_register.lock", "w") as lfd:
+                    while off < nbytes:
+                        sz = min(chunk, nbytes - off)
+                        if off + sz == nbytes and (sz % 4096):
+                            sz = ((sz + 4095) // 4096) * 4096
+                        fcntl.flock(lfd, fcntl.LOCK_EX)
+                        try:
+                            rc = int(ext.host_register(base + off, sz))
+                        finally:
+                            fcntl.flock(lfd, fcntl.LOCK_UN)
+                        if rc != 0:
+                            all_uva = False
+                            break
+                        if all_uva and int(ext.try_device_ptr(base + off)) != (base + off):
+                            all_uva = False
+                        off += sz
+                        chunks += 1
                 if rc != 0:
-                    _log(f"WARNING cudaHostRegister of {what} ({nbytes / 1e9:.1f} GB) failed with CUDA error {rc}: host-to-device "
+                    _log(f"WARNING cudaHostRegister of {what} ({nbytes / 1e9:.1f} GB) failed at chunk {chunks} with CUDA error {rc}: host-to-device "
                          f"copies from it are not DMA transfers (promotions and the streamed prefill block the stream's thread)")
+                else:
+                    if what == "the store's arena":
+                        store_uva_mapped = all_uva
+                    _log(f"cudaHostRegister of {what} ({nbytes / 1e9:.1f} GB) in {chunks} chunks took {time.perf_counter() - t_reg:.1f} s"
+                         f" (UVA GPU-mapped={all_uva})")
     else:
+        all_uva = hasattr(ext, "try_device_ptr") and bool(S.arena)
         for li in range(n_layers):
+            if li in S.arena and all_uva and int(ext.try_device_ptr(S.arena[li])) != S.arena[li]:
+                all_uva = False
             for e in range(S.E):
                 if li in S.arena:
                     S.tier.set_record(li, e, _record_ptr(li, e))
                     n_rec += 1
+        store_uva_mapped = all_uva
     promotions = MAX_PROMOTIONS
     if have["b12x_layout_w13.npy"]:
         S.layout = load_layout(TABLES, device)
@@ -658,7 +695,16 @@ def _create_tier_if_needed(device: torch.device) -> None:
     else:
         rec_ptr, rec_rel = _record_ptr, None
     S.manager = PlacementManager(ext, S.layout, S.pools, torch.cuda.Stream(device=device), rec_ptr,
-                                 max_promotions_per_layer=min(promotions, 64), window=PROMOTE_WINDOW, record_release=rec_rel)
+                                 max_promotions_per_layer=min(promotions, 64), window=PROMOTE_WINDOW,
+                                 record_release=rec_rel, gpu_copy_ok=store_uva_mapped)
+    # Eagerly attach every hybrid layer's prepared pool so fast_pol + prefill warming work from the very first prefill
+    for li_a, impl_a in list(S.impls.items()):
+        if li_a not in S.weights and hasattr(impl_a, "_prepared"):
+            try:
+                if impl_a._prepared() is not None:
+                    _attach(impl_a, li_a)
+            except Exception:
+                pass
     if S.compact is None:   # the b12x warmup may have created it already (and compiled its kernels)
         S.compact = _Compact(device)
     S.tier.start(first_step=1)
@@ -680,11 +726,16 @@ def _create_tier_if_needed(device: torch.device) -> None:
             pass
 
     atexit.register(_shutdown)
-    _log(f"tier started: {n_layers} layers x {S.E} experts (TP{S.tp} slices, record {S.rec:,} B), slots "
-         f"{[c.R for c in S.layers][:3]}..., resident {[len(c.residents) for c in S.layers][:3]}..., records {n_rec}, pool CPUs "
+    r_vals = sorted({c.R for c in S.layers})
+    r_desc = f"{r_vals[0]} uniform" if len(r_vals) == 1 else f"buckets {r_vals} (total {sum(c.R for c in S.layers)})"
+    pol_desc = (f"ewma(decay={S.manager.ewma_decay}, hyst={S.manager.ewma_hyst}, cd={S.manager.cooldown})"
+                if S.manager.policy_mode == "ewma" else f"lru(window={PROMOTE_WINDOW}, cd={S.manager.cooldown})")
+    copy_desc = f"gpu_kernel({S.manager.gpu_copy_ctas} CTAs)" if S.manager.use_gpu_copy else "cudaMemcpyAsync"
+    _log(f"tier started: {n_layers} layers x {S.E} experts (TP{S.tp} slices, record {S.rec:,} B), slots {r_desc}, "
+         f"resident {[len(c.residents) for c in S.layers][:3]}..., records {n_rec}, pool CPUs "
          f"{_ranges(layout['pool'])} ({len(layout['pool'])} threads), dispatcher {layout['dispatcher']}, {pin_msg}; {tables_msg}; "
-         f"{layout_msg}; promotions per layer and step {S.manager.policy.max_per_layer}, window {PROMOTE_WINDOW} steps; scratch "
-         f"{SCRATCH_SLOTS} slots")
+         f"{layout_msg}; policy {pol_desc}, max_promotions {S.manager.policy.max_per_layer}, promo_h2d {copy_desc}, prefill_warm {PREFILL_WARM}; "
+         f"scratch {SCRATCH_SLOTS} slots")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -788,6 +839,12 @@ class _Compact:
         self.one = torch.ones(1, dtype=torch.float32, device=device)
         self.topk_sum = None
         self.ready: set = set()      # (tokens, slots) whose kernels are compiled
+        # [vllm-moet] k31 fast sm120
+        self._fused_moe = None
+        if os.environ.get('VLLM_MOET_K31_FUSED_MOE', '0') == '1':
+            import k31_fast_sm120 as _kf
+            self._fused_moe = _kf.FusedMoeK31Runner(device)
+            _log('VLLM_MOET_K31_FUSED_MOE=1: using persistent b12x_moe_fused_k31_sm120 kernel')
 
     def ones(self, rows: int) -> torch.Tensor:
         t = self._ones.get(rows)
@@ -819,6 +876,9 @@ class _Compact:
         """-> the route rows [T * 16, 3584] bf16 (a view of the workspace). `quantize` replaces the rows quant (the
         hybrid's: the same quant, then the publish kernel, which also writes `ids`)."""
         ones = self._ones[W.rows]
+        if self._fused_moe is not None:
+            return self._fused_moe.launch(
+                self.CM, self.scratch[T], T, x, ids, weights, W, ones, self.one, FAST_MATH, quantize)
         kw = {} if quantize is None else {"_prepared_quantize": quantize}
         return self.CM.launch_w4a8_compact_micro(
             scratch=self.scratch[T], a=x, topk_ids=ids, topk_weights=weights, w13=W.w13, w13_scales=W.w13s, w2=W.w2,
@@ -1036,11 +1096,28 @@ def on_apply(experts_impl, hidden_states: torch.Tensor, topk_ids: torch.Tensor, 
     if not S.created:
         with S.lock:
             _create_tier_if_needed(hidden_states.device)
+    if li not in S.weights:
+        with S.lock:
+            _attach(experts_impl, li)
     T = int(hidden_states.shape[0])
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError(f"[moet-k31-cpu-tier] a {T}-token MoE call inside a CUDA graph capture: the hybrid computes missing "
                            f"experts in-graph only for up to {COMPACT_MAX_TOKENS} tokens per step (limit --max-num-seqs or the "
                            f"capture sizes)")
+    if S.in_live_step and not S.step_had_prefill:
+        S.step_had_prefill = True
+        if S.need_prefill_sync and PREFILL_WARM > 0 and not DEBUG_PREFILL and (S.store is None or not S.store.tail):
+            # Flush preceding decode step so all 8 TP ranks hold identical host mirrors and GPU slot tables before prefill warming
+            cstream = torch.cuda.current_stream()
+            cstream.synchronize()
+            fast = None if DEBUG else S.manager.fast_step(S.tier)
+            if fast is not None:
+                pa, pc, n = fast
+                S.kpi["pairs_all"] += pa
+                S.kpi["pairs_cpu"] += pc
+                S.kpi["promotions"] += n
+            cstream.wait_stream(S.manager.copy)
+            S.need_prefill_sync = False
     if T not in S.noncompact_reported:
         S.noncompact_reported.add(T)
         _log(f"{T}-token MoE call: b12x's planned path; missing experts "
@@ -1061,24 +1138,43 @@ class _Scratch:
         from b12x.moe.fused_moe import _impl as b12x_impl
 
         n, ir = SCRATCH_SLOTS, S.I
-        self.n = n
-        w1 = torch.zeros(n, 2 * ir, HID // 2, dtype=torch.uint8, device=device)
-        w2 = torch.zeros(n, HID, ir // 2, dtype=torch.uint8, device=device)
-        w1s = torch.zeros(n, 2 * ir, HID // 32, dtype=torch.uint8, device=device)
-        w2s = torch.zeros(n, HID, ir // 32, dtype=torch.uint8, device=device)
+        # [vllm-moet] k31 512k trellis+dcp+fp4idx: 2-stream ping-pong prefill streaming (2 x n//2 slots = SAME VRAM, overlaps HtoD+repack with MoE!)
+        self.pipe = (os.environ.get('VLLM_MOET_K31_PREFILL_PIPE', '1') == '1' and n >= 64 and (S.store is None or not S.store.tail))
+        n_half = (n // 2) if self.pipe else n
+        self.n = n_half
+        n_bufs = 2 if self.pipe else 1
+        self.prepared_bufs = []
+        self.weights_bufs = []
+        self.pool_bufs = []
+        self.staging_bufs = []
+        self.table_bufs = []
         qc = experts_impl.quant_config
         saved = (qc._w1.scale, qc._w2.scale)
         try:
-            qc._w1.scale, qc._w2.scale = w1s, w2s
-            self.prepared = experts_impl._prepare_experts(w1=w1, w2=w2, activation=layer.activation,
-                                                          params_dtype=experts_impl.moe_config.in_dtype)
+            for _bi in range(n_bufs):
+                w1 = torch.zeros(n_half, 2 * ir, HID // 2, dtype=torch.uint8, device=device)
+                w2 = torch.zeros(n_half, HID, ir // 2, dtype=torch.uint8, device=device)
+                w1s = torch.zeros(n_half, 2 * ir, HID // 32, dtype=torch.uint8, device=device)
+                w2s = torch.zeros(n_half, HID, ir // 32, dtype=torch.uint8, device=device)
+                qc._w1.scale, qc._w2.scale = w1s, w2s
+                prep = experts_impl._prepare_experts(w1=w1, w2=w2, activation=layer.activation,
+                                                     params_dtype=experts_impl.moe_config.in_dtype)
+                W = _Weights(b12x_impl._w4a8_prepared_dict(prep.representation_for('w4a8_mx')), n_half)
+                self.prepared_bufs.append(prep)
+                self.weights_bufs.append(W)
+                self.pool_bufs.append(dict(w13=W.w13.view(n_half, -1), w13s=W.w13s.view(n_half, -1), w2=W.w2.view(n_half, -1), w2s=W.w2s.view(n_half, -1)))
+                self.staging_bufs.append(torch.empty(n_half, S.rec, dtype=torch.uint8, device=device))
+                self.table_bufs.append(torch.full((S.E,), -1, dtype=torch.int32, device=device))
         finally:
             qc._w1.scale, qc._w2.scale = saved
-        self.weights = _Weights(b12x_impl._w4a8_prepared_dict(self.prepared.representation_for("w4a8_mx")), n)
-        W = self.weights
-        self.pool = dict(w13=W.w13.view(n, -1), w13s=W.w13s.view(n, -1), w2=W.w2.view(n, -1), w2s=W.w2s.view(n, -1))
-        self.staging = torch.empty(n, S.rec, dtype=torch.uint8, device=device)
-        self.table = torch.full((S.E,), -1, dtype=torch.int32, device=device)
+        self.prepared = self.prepared_bufs[0]
+        self.weights = self.weights_bufs[0]
+        self.pool = self.pool_bufs[0]
+        self.staging = self.staging_bufs[0]
+        self.table = self.table_bufs[0]
+        self.stage_stream = torch.cuda.Stream(device=device) if self.pipe else None
+        self.ready_ev = [torch.cuda.Event() for _ in range(2)] if self.pipe else None
+        self.done_ev = [torch.cuda.Event() for _ in range(2)] if self.pipe else None
         self.plans: dict = {}
         self.buf = None            # one b12x scratch for every token count (sized for the largest seen)
         self.out = None            # one output buffer [T_max, HID]
@@ -1234,7 +1330,25 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
         return
     T, K = ids.shape
     sc = _scratch_pool(experts_impl, li, hidden_states.device)
-    valid, missing = _missing_experts(li, ids)
+    do_warm = (S.in_live_step and PREFILL_WARM > 0 and not DEBUG_PREFILL
+               and (S.store is None or not S.store.tail)
+               and hasattr(S.tier.ext, "copy_slots_d2d") and hasattr(S.tier.ext, "table_write_many")
+               and S.manager._ensure_fast(S.tier))
+    w_victims: list = []
+    w_experts: list = []
+    w_slots: list = []
+    warm_map: dict = {}
+    if do_warm:
+        valid = ids >= 0
+        pc = torch.bincount(ids[valid].long(), minlength=S.E).cpu().numpy().astype(np.int32)
+        snap = S.manager.policy_snapshot(li)
+        missing = np.nonzero((pc > 0) & (snap < 0))[0].tolist()
+        plan_w = S.manager.prefill_warm_plan(S.tier, li, pc, PREFILL_WARM)
+        if plan_w is not None and plan_w[1]:
+            w_victims, w_experts, w_slots = plan_w
+            warm_map = {int(e): int(s) for e, s in zip(w_experts, w_slots)}
+    else:
+        valid, missing = _missing_experts(li, ids)
     sc.calls += 1
     if not missing:
         return
@@ -1254,28 +1368,98 @@ def on_apply_end(experts_impl, hidden_states: torch.Tensor, topk_weights: torch.
             sc.acc = torch.empty(T, HID, dtype=torch.float32, device=output.device)
         acc = sc.acc[:T]
         acc.copy_(output)
-    for rnd in rounds:
-        if prof is not None:
-            prof.enter("k31: stage + repack of streamed experts")
-        _stage_and_repack(sc, _round_ptrs(sc, li, rnd))
-        if prof is not None:
-            prof.exit()
-            prof.enter("k31: extra run on streamed experts")
-        sc.table.fill_(-1)
-        sc.table[torch.tensor(rnd, dtype=torch.long, device=ids.device)] = torch.arange(len(rnd), dtype=torch.int32, device=ids.device)
-        rids = _scratch_ids(sc, ids, valid)
-        part = tmp
-        if PREFILL_FP32 >= 2 and sc.fp32_rounds is not False:
-            part = _round_fp32(sc, run_plan, plan, buf, hidden_states, weights, rids, tmp, T)
-        else:
-            run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights,
-                     topk_ids=rids, output=tmp, unit_scale_contract=False)
-        if acc is None:
-            output.add_(tmp)
-        else:
-            acc.add_(part)
-        if prof is not None:
-            prof.exit()
+    P_warm = S.pools[li] if warm_map else None
+    if warm_map:
+        vic_list = [int(v) for v in w_victims if v >= 0]
+        if vic_list:
+            S.tier.ext.table_write_many(P_warm.slot_table, vic_list, [-1] * len(vic_list))
+    if sc.pipe and len(rounds) > 1:
+        cstream = torch.cuda.current_stream()
+        sstream = sc.stage_stream
+        ext, lay = S.tier.ext, S.layout
+        def _stage_into(bi, rnd_e):
+            ptrs = [_record_ptr(li, e) for e in rnd_e]
+            stg = sc.staging_bufs[bi]
+            pl = sc.pool_bufs[bi]
+            ext.stage_records(stg, ptrs)
+            slots = list(range(len(ptrs)))
+            ext.repack_batch(stg[:len(ptrs)], lay['w13'], lay['w13s'], lay['w2'], lay['w2s'],
+                             pl['w13'], pl['w13s'], pl['w2'], pl['w2s'], slots)
+        sc.done_ev[0].record(cstream)
+        sc.done_ev[1].record(cstream)
+        with torch.cuda.stream(sstream):
+            sstream.wait_event(sc.done_ev[0])
+            _stage_into(0, rounds[0])
+            sc.ready_ev[0].record(sstream)
+        for r_i, rnd in enumerate(rounds):
+            bi = r_i & 1
+            if r_i + 1 < len(rounds):
+                nbi = (r_i + 1) & 1
+                with torch.cuda.stream(sstream):
+                    sstream.wait_event(sc.done_ev[nbi])
+                    _stage_into(nbi, rounds[r_i + 1])
+                    sc.ready_ev[nbi].record(sstream)
+            cstream.wait_event(sc.ready_ev[bi])
+            tbl = sc.table_bufs[bi]
+            tbl.fill_(-1)
+            tbl[torch.tensor(rnd, dtype=torch.long, device=ids.device)] = torch.arange(len(rnd), dtype=torch.int32, device=ids.device)
+            rids = torch.where(valid, tbl[ids.clamp(min=0).long()], ids.new_full((), -1)).contiguous()
+            part = tmp
+            if PREFILL_FP32 >= 2 and sc.fp32_rounds is not False:
+                sc.prepared = sc.prepared_bufs[bi]
+                part = _round_fp32(sc, run_plan, plan, buf, hidden_states, weights, rids, tmp, T)
+            else:
+                run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared_bufs[bi], topk_weights=weights,
+                         topk_ids=rids, output=tmp, unit_scale_contract=False)
+            if warm_map:
+                src_s = [idx for idx, e in enumerate(rnd) if e in warm_map]
+                if src_s:
+                    dst_s = [warm_map[rnd[idx]] for idx in src_s]
+                    pl = sc.pool_bufs[bi]
+                    ext.copy_slots_d2d(
+                        pl["w13"], pl["w13s"], pl["w2"], pl["w2s"],
+                        P_warm.pool["w13"], P_warm.pool["w13s"], P_warm.pool["w2"], P_warm.pool["w2s"],
+                        src_s, dst_s,
+                    )
+            sc.done_ev[bi].record(cstream)
+            if acc is None:
+                output.add_(tmp)
+            else:
+                acc.add_(part)
+    else:
+        for rnd in rounds:
+            if prof is not None:
+                prof.enter("k31: stage + repack of streamed experts")
+            _stage_and_repack(sc, _round_ptrs(sc, li, rnd))
+            if prof is not None:
+                prof.exit()
+                prof.enter("k31: extra run on streamed experts")
+            sc.table.fill_(-1)
+            sc.table[torch.tensor(rnd, dtype=torch.long, device=ids.device)] = torch.arange(len(rnd), dtype=torch.int32, device=ids.device)
+            rids = _scratch_ids(sc, ids, valid)
+            part = tmp
+            if PREFILL_FP32 >= 2 and sc.fp32_rounds is not False:
+                part = _round_fp32(sc, run_plan, plan, buf, hidden_states, weights, rids, tmp, T)
+            else:
+                run_plan(plan=plan, scratch=buf, hidden_states=hidden_states, prepared=sc.prepared, topk_weights=weights,
+                         topk_ids=rids, output=tmp, unit_scale_contract=False)
+            if warm_map:
+                src_s = [idx for idx, e in enumerate(rnd) if e in warm_map]
+                if src_s:
+                    dst_s = [warm_map[rnd[idx]] for idx in src_s]
+                    S.tier.ext.copy_slots_d2d(
+                        sc.pool["w13"], sc.pool["w13s"], sc.pool["w2"], sc.pool["w2s"],
+                        P_warm.pool["w13"], P_warm.pool["w13s"], P_warm.pool["w2"], P_warm.pool["w2s"],
+                        src_s, dst_s,
+                    )
+            if acc is None:
+                output.add_(tmp)
+            else:
+                acc.add_(part)
+            if prof is not None:
+                prof.exit()
+    if warm_map:
+        S.tier.ext.table_write_many(P_warm.slot_table, w_experts, w_slots)
     if acc is not None:
         output.copy_(acc)
     sc.rounds += len(rounds)
@@ -1549,7 +1733,11 @@ def _profile():
 
 
 def runner_before_step() -> None:
-    if not S.created or torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing():
+        return
+    S.in_live_step = True
+    S.step_had_prefill = False
+    if not S.created:
         return
     sc = S.scratch
     if sc is not None and sc.tail_last is not None:   # pins of a prefill's last round never outlive it
@@ -1595,8 +1783,13 @@ def _hash_step() -> None:
 
 
 def runner_after_step() -> None:
-    if not S.created or torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing():
         return
+    S.in_live_step = False
+    if not S.created:
+        return
+    if not S.step_had_prefill:
+        S.need_prefill_sync = True
     if S.prof is not None:
         S.prof.end()
     if S.kernel_window is not None:
@@ -1608,15 +1801,22 @@ def runner_after_step() -> None:
     err = S.tier.error()
     if err:
         raise RuntimeError(f"[moet-k31-cpu-tier] the CPU tier failed closed (error word {err}, totals {S.tier.totals()})")
-    uses = S.tier.uses()
-    S.manager.note_uses(uses)
-    misses = S.tier.misses()
-    n = S.manager.after_launch(misses)
-    S.kpi["pairs_all"] += sum(int((ids >= 0).sum()) for _, _, ids in uses)
-    S.kpi["pairs_cpu"] += int(misses[:, 3].sum()) if len(misses) else 0
-    S.kpi["promotions"] += n
-    if DEBUG and n:
-        _debug_check_promotions()
+    fast = None if DEBUG else S.manager.fast_step(S.tier)
+    if fast is not None:
+        pa, pc, n = fast
+        S.kpi["pairs_all"] += pa
+        S.kpi["pairs_cpu"] += pc
+        S.kpi["promotions"] += n
+    else:
+        uses = S.tier.uses()
+        S.manager.note_uses(uses)
+        misses = S.tier.misses()
+        n = S.manager.after_launch(misses)
+        S.kpi["pairs_all"] += sum(int((ids >= 0).sum()) for _, _, ids in uses)
+        S.kpi["pairs_cpu"] += int(misses[:, 3].sum()) if len(misses) else 0
+        S.kpi["promotions"] += n
+        if DEBUG and n:
+            _debug_check_promotions()
     S.kpi["hook_s"] = S.kpi.get("hook_s", 0.0) + (time.perf_counter() - t_hook)
     if LOG and (S.step % LOG_EVERY == 0 or S.step <= 3):
         _log_kpis()

@@ -87,6 +87,13 @@ class HostLib:
             "cpu_tier_set_thread_node": (i32, [i32]),
             "cpu_tier_node_of_cpu": (i32, [i32]),
             "cpu_tier_node_of_addr": (i32, [vp]),
+            "cpu_tier_policy_create": (vp, [i32, i32, p32, i32, i32, vp]),
+            "cpu_tier_policy_set_mode": (None, [vp, i32, ctypes.c_float, ctypes.c_float, i32]),
+            "cpu_tier_policy_destroy": (None, [vp]),
+            "cpu_tier_policy_fill": (None, [vp, i32, i32, p32]),
+            "cpu_tier_policy_snapshot": (None, [vp, i32, p32]),
+            "cpu_tier_policy_prefill_warm": (i32, [vp, i32, p32, i32, p32, p32, p32, i32]),
+            "cpu_tier_policy_step": (i32, [vp, vp, p64, p64, p32, p32, p32, p32, p64, i32, p64]),
         }
         for name, (res, args) in proto.items():
             fn = getattr(lib, name)

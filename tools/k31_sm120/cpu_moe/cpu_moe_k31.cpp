@@ -183,6 +183,9 @@ alignas(64) static int32_t g_e2m1_fexp[16];       // field exponent max(E,1)-1; 
 alignas(64) static float g_act_m[65536];          // SiTU's gate factor for every bf16 g: beta * tanh(g / beta) * sigmoid(g)
 alignas(64) static float g_act_u[65536];          // SiTU's up factor for every bf16 u: linear_beta * tanh(u / linear_beta)
 alignas(64) static float g_inv[256];              // ex2.approx(127 - byte), 0 for byte 0
+alignas(64) static float g_pow2[256];             // 2^(byte - 127) for fast bf16 path (0 for byte 255)
+alignas(64) static uint8_t g_e2m1_bf16_lo[32];    // vpshufb low byte of bf16 e2m1 value (replicated in both 128b lanes)
+alignas(64) static uint8_t g_e2m1_bf16_hi[32];    // vpshufb high byte of bf16 e2m1 value (replicated in both 128b lanes)
 static std::atomic<int> g_tables_state{0};        // 0 none, 1 static, 2 static + gpu tables
 
 static void init_static_tables() {
@@ -196,6 +199,7 @@ static void init_static_tables() {
         uint16_t b = bf16_rne(v);
         if (E == 0 && M == 0) b = 0;
         g_e4m3_bf16[c] = b;
+        g_pow2[c] = (c == 255) ? 0.0f : ldexpf(1.0f, c - 127);
     }
     for (int c = 0; c < 16; ++c) {
         int s = c >> 3, E = (c >> 1) & 3, M = c & 1;
@@ -203,16 +207,23 @@ static void init_static_tables() {
         g_e2m1_units16[c] = (int16_t)(s ? -units : units);
         g_e2m1_units16[16 + c] = g_e2m1_units16[c];
         g_e2m1_fexp[c] = (E == 0 && M == 0) ? -1000 : ((E == 0 ? 1 : E) - 1);
+        float v = (float)units * 0.5f;
+        if (s) v = -v;
+        uint16_t b = (E == 0 && M == 0) ? 0 : bf16_rne(v);
+        g_e2m1_bf16_lo[c] = g_e2m1_bf16_lo[16 + c] = (uint8_t)(b & 0xFFu);
+        g_e2m1_bf16_hi[c] = g_e2m1_bf16_hi[16 + c] = (uint8_t)(b >> 8);
     }
 }
 
 // ------------------------------------------------------------------------------------------------------------
 // per-token prepared activations
 // ------------------------------------------------------------------------------------------------------------
-// FC1 operand: x units split into 9-bit halves as int16 lanes in natural k order, plus the per-block scale byte
+// FC1 operand: x units split into 9-bit halves as int16 lanes in natural k order, plus the per-block scale byte;
+// plus bf16[] in vpshufb-matched permuted order with sa folded in (used when MOE_B12X_FAST_BF16=1).
 struct XPrep {
     int16_t hi[K1];
     int16_t lo[K1];
+    alignas(64) uint16_t bf16[K1];
     uint8_t sa[B1];
 };
 // FC2 operand (after the activation): the INTER_R intermediate codes as int32 units (FC2 needs the individual products
@@ -223,6 +234,7 @@ struct YPrep {
     int16_t hi[K2];     // the units split as FC1's operand (9-bit halves): the VNNI dot when no product is truncated
     int16_t lo[K2];
     int16_t fexp[K2];   // field exponent per k (-1000 for zero codes)
+    alignas(64) uint16_t bf16[K2];
     uint8_t sa[B2];
     int8_t ea_max[B2];
 };
@@ -235,7 +247,23 @@ static inline void split_units(int32_t u, int16_t& hi, int16_t& lo) {
     lo = (int16_t)l;
 }
 
+static int g_fast_bf16 = 0;
+
 static void prepare_x(const uint8_t* aq, const uint8_t* as, XPrep& X) {
+    if (g_fast_bf16) {
+        for (int b = 0; b < B1; ++b) {
+            const float sa = g_pow2[as[b]];
+            const uint8_t* src = aq + b * 32;
+            uint16_t* dst = X.bf16 + b * 32;
+            for (int i = 0; i < 8; ++i) {
+                dst[0 + i]  = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[2 * i]]) * sa);
+                dst[8 + i]  = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[2 * i + 1]]) * sa);
+                dst[16 + i] = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[16 + 2 * i]]) * sa);
+                dst[24 + i] = bf16_rne(bf16_to_f32(g_e4m3_bf16[src[16 + 2 * i + 1]]) * sa);
+            }
+        }
+        return;
+    }
     for (int k = 0; k < K1; ++k) split_units(g_e4m3_units[aq[k]], X.hi[k], X.lo[k]);
     memcpy(X.sa, as, B1);
 }
@@ -248,6 +276,12 @@ struct Consts {
     __m512i lut_units;    // vpermw: nibble -> int16 units
     __m512i lut_fexp;     // vpermw: nibble -> int16 field exponent (-1000 for the zero codes)
     __m512i nib_mask;     // 0x000F per word
+    __m128i mask0f_128;   // 0x0F per byte (fast bf16 vpshufb decode)
+    __m256i mask0f_256;   // 0x0F per byte (512-bit dual-block decode)
+    __m256i lut_bf16_lo;  // 16-byte E2M1 BF16 low bytes (x2 lanes)
+    __m256i lut_bf16_hi;  // 16-byte E2M1 BF16 high bytes (x2 lanes)
+    __m512i lut_bf16_lo512; // 16-byte E2M1 BF16 low bytes (x4 lanes)
+    __m512i lut_bf16_hi512; // 16-byte E2M1 BF16 high bytes (x4 lanes)
 };
 
 static Consts make_consts() {
@@ -261,7 +295,41 @@ static Consts make_consts() {
     C.lut_units = _mm512_load_si512(g_e2m1_units16);
     C.lut_fexp = _mm512_load_si512(fx);
     C.nib_mask = _mm512_set1_epi16(0x000F);
+    C.mask0f_128 = _mm_set1_epi8(0x0F);
+    C.mask0f_256 = _mm256_set1_epi8(0x0F);
+    C.lut_bf16_lo = _mm256_load_si256((const __m256i*)g_e2m1_bf16_lo);
+    C.lut_bf16_hi = _mm256_load_si256((const __m256i*)g_e2m1_bf16_hi);
+    C.lut_bf16_lo512 = _mm512_broadcast_i64x4(C.lut_bf16_lo);
+    C.lut_bf16_hi512 = _mm512_broadcast_i64x4(C.lut_bf16_hi);
     return C;
+}
+
+// Fast Zen4 512-bit dual-block E2M1->BF16 decode: 32 B (2 K32 blocks = 64 weights) -> (w0, w1) in 9 ZMM instructions
+static inline void decode_2blocks_bf16(const uint8_t* p, const Consts& C, __m512bh& w0, __m512bh& w1) {
+    const __m256i raw = _mm256_loadu_si256((const __m256i*)p);
+    const __m256i lo = _mm256_and_si256(raw, C.mask0f_256);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), C.mask0f_256);
+    const __m512i idx = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+    const __m512i blo = _mm512_shuffle_epi8(C.lut_bf16_lo512, idx);
+    const __m512i bhi = _mm512_shuffle_epi8(C.lut_bf16_hi512, idx);
+    const __m512i unp_lo = _mm512_unpacklo_epi8(blo, bhi);
+    const __m512i unp_hi = _mm512_unpackhi_epi8(blo, bhi);
+    w0 = (__m512bh)_mm512_shuffle_i32x4(unp_lo, unp_hi, 0x88);
+    w1 = (__m512bh)_mm512_shuffle_i32x4(unp_lo, unp_hi, 0xDD);
+}
+
+static inline float hsum512_ps(__m512 v) {
+    return _mm512_reduce_add_ps(v);
+}
+
+// Horizontal sum of 4 __m512 vectors -> 4 floats in __m128 (compact 4-row epilogue)
+static inline __m128 reduce4_ps(__m512 v0, __m512 v1, __m512 v2, __m512 v3) {
+    const __m512 t01 = _mm512_add_ps(_mm512_unpacklo_ps(v0, v1), _mm512_unpackhi_ps(v0, v1));
+    const __m512 t23 = _mm512_add_ps(_mm512_unpacklo_ps(v2, v3), _mm512_unpackhi_ps(v2, v3));
+    const __m512 u = _mm512_add_ps(_mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t01), _mm512_castps_pd(t23))),
+                                   _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t01), _mm512_castps_pd(t23))));
+    const __m256 h = _mm256_add_ps(_mm512_castps512_ps256(u), _mm512_extractf32x8_ps(u, 1));
+    return _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
 }
 
 // 16 B of nibbles (one K32 block, low nibble = even k) -> 32 int16 lanes of e2m1 units in k order
@@ -702,6 +770,188 @@ static void fc2_rows(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, 
     }
 }
 
+static void run_job(Pool& P, int tid);
+
+// ---- Fast Zen4 AVX-512-BF16 path (MOE_B12X_FAST_BF16=1) --------------------------------------------------------
+// Reuses the exact same checkpoint MXFP4 record bytes without QMMA bit-exact RZ/FP64 emulation:
+//   - E4M3 activations * 2^(sa-127) are exact in BF16 (prepare_x_bf16, permuted to match vpshufb decode)
+//   - E2M1 weights decode via 2x 1-cycle vpshufb -> 32 BF16 lanes in 1 __m512bh
+//   - Per K32 block: vdpbf16ps + vfmadd231ps with weight scale g_pow2[sb]; single horizontal reduction per row!
+//   - 4-row blocked, template-specialized on M=1..4 so all accumulators stay in ZMM registers (0 spills).
+
+template <int M_CONST>
+static void fc1_rows_bf16_m(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m_dyn, uint16_t* proj,
+                            float vs1, const Consts& C, const uint8_t* rec_next) {
+    const int m = M_CONST > 0 ? M_CONST : m_dyn;
+    const __m512 zero = _mm512_setzero_ps();
+    for (int r = r0; r < r1; r += 4) {
+        const int R = std::min(4, r1 - r);
+        const uint8_t* nib[4];
+        const uint8_t* sc[4];
+        const uint8_t* pf_nib[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int j = 0; j < 4; ++j) {
+            const int rr = r + std::min(j, R - 1);
+            const bool up = rr >= INTER_R;
+            const int n = up ? rr - INTER_R : rr;
+            nib[j] = rec + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
+            sc[j]  = rec + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1;
+            if (rec_next) {
+                pf_nib[j] = rec_next + (up ? OFF_W3N : OFF_W1N) + (int64_t)n * (K1 / 2);
+                prefetch_lines(rec_next + (up ? OFF_W3S : OFF_W1S) + (int64_t)n * B1, B1);
+            } else if (g_prefetch > 0) {
+                const int rp = rr + 4 * g_prefetch;
+                if (rp < N13) {
+                    const bool upp = rp >= INTER_R;
+                    const int np = upp ? rp - INTER_R : rp;
+                    pf_nib[j] = rec + (upp ? OFF_W3N : OFF_W1N) + (int64_t)np * (K1 / 2);
+                    prefetch_lines(rec + (upp ? OFF_W3S : OFF_W1S) + (int64_t)np * B1, B1);
+                }
+            }
+        }
+        constexpr int MT = M_CONST > 0 ? M_CONST : 4;
+        for (int t0 = 0; t0 < m; t0 += MT) {
+            const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
+            __m512 acc[4][MT];
+            for (int j = 0; j < 4; ++j)
+                for (int t = 0; t < tm; ++t) acc[j][t] = zero;
+            for (int b = 0; b < B1; b += 2) {
+                if ((b & 3) == 0 && t0 == 0 && pf_nib[0]) {
+                    const int off = b * 16;
+                    prefetch_line(pf_nib[0] + off);
+                    prefetch_line(pf_nib[1] + off);
+                    prefetch_line(pf_nib[2] + off);
+                    prefetch_line(pf_nib[3] + off);
+                }
+                __m512bh xv0[MT], xv1[MT];
+                for (int t = 0; t < tm; ++t) {
+                    xv0[t] = (__m512bh)_mm512_loadu_si512((const void*)(X[t0 + t]->bf16 + b * 32));
+                    xv1[t] = (__m512bh)_mm512_loadu_si512((const void*)(X[t0 + t]->bf16 + (b + 1) * 32));
+                }
+                for (int j = 0; j < 4; ++j) {
+                    __m512bh w0, w1;
+                    decode_2blocks_bf16(nib[j] + b * 16, C, w0, w1);
+                    const __m512 s0 = _mm512_set1_ps(g_pow2[sc[j][b]]);
+                    const __m512 s1 = _mm512_set1_ps(g_pow2[sc[j][b + 1]]);
+                    for (int t = 0; t < tm; ++t) {
+                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, xv0[t]), s0, acc[j][t]);
+                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, xv1[t]), s1, acc[j][t]);
+                    }
+                }
+            }
+            for (int t = 0; t < tm; ++t) {
+                alignas(16) float vals[4];
+                _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+                for (int j = 0; j < R; ++j)
+                    proj[(int64_t)(t0 + t) * N13 + r + j] = bf16_rne(vs1 * vals[j]);
+            }
+        }
+    }
+}
+
+static void fc1_rows_bf16(const uint8_t* rec, int r0, int r1, const XPrep* const* X, int m, uint16_t* proj, float vs1,
+                          const Consts& C, const uint8_t* rec_next) {
+    switch (m) {
+        case 1: fc1_rows_bf16_m<1>(rec, r0, r1, X, 1, proj, vs1, C, rec_next); break;
+        case 2: fc1_rows_bf16_m<2>(rec, r0, r1, X, 2, proj, vs1, C, rec_next); break;
+        case 3: fc1_rows_bf16_m<3>(rec, r0, r1, X, 3, proj, vs1, C, rec_next); break;
+        case 4: fc1_rows_bf16_m<4>(rec, r0, r1, X, 4, proj, vs1, C, rec_next); break;
+        default: fc1_rows_bf16_m<0>(rec, r0, r1, X, m, proj, vs1, C, rec_next); break;
+    }
+}
+
+static void act_group_bf16(const uint16_t* prow, int grp, YPrep& Y) {
+    const int j0 = grp * 32;
+    uint16_t v[32];
+    for (int i = 0; i < 32; ++i) {
+        const float x = g_act_u[prow[INTER_R + j0 + i]] * g_act_m[prow[j0 + i]];
+        v[i] = bf16_rne(x);
+    }
+    uint16_t* dst = Y.bf16 + j0;
+    for (int i = 0; i < 8; ++i) {
+        dst[0 + i]  = v[2 * i];
+        dst[8 + i]  = v[2 * i + 1];
+        dst[16 + i] = v[16 + 2 * i];
+        dst[24 + i] = v[16 + 2 * i + 1];
+    }
+}
+
+template <int M_CONST>
+static void fc2_rows_bf16_m(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, int m_dyn, const float* scales,
+                            uint16_t* const* out_rows, const Consts& C, const uint8_t* rec_next) {
+    const int m = M_CONST > 0 ? M_CONST : m_dyn;
+    const __m512 zero = _mm512_setzero_ps();
+    for (int n0 = r0; n0 < r1; n0 += 4) {
+        const int R = std::min(4, r1 - n0);
+        const uint8_t* nib[4];
+        const uint8_t* sc[4];
+        const uint8_t* pf_nib[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + std::min(j, R - 1);
+            nib[j] = rec + OFF_W2N + (int64_t)n * (K2 / 2);
+            sc[j]  = rec + OFF_W2S + (int64_t)n * B2;
+            if (rec_next) {
+                pf_nib[j] = rec_next + OFF_W2N + (int64_t)n * (K2 / 2);
+                if (j == 0) prefetch_lines(rec_next + OFF_W2S + (int64_t)n0 * B2, 4 * B2);
+            } else if (g_prefetch > 0) {
+                const int np = n0 + 4 * g_prefetch;
+                if (np + 4 <= N2) {
+                    pf_nib[j] = rec + OFF_W2N + (int64_t)(np + j) * (K2 / 2);
+                    if (j == 0) prefetch_lines(rec + OFF_W2S + (int64_t)np * B2, 4 * B2);
+                }
+            }
+        }
+        constexpr int MT = M_CONST > 0 ? M_CONST : 4;
+        for (int t0 = 0; t0 < m; t0 += MT) {
+            const int tm = M_CONST > 0 ? M_CONST : std::min(MT, m - t0);
+            __m512 acc[4][MT];
+            for (int j = 0; j < 4; ++j)
+                for (int t = 0; t < tm; ++t) acc[j][t] = zero;
+            for (int b = 0; b < B2; b += 2) {
+                if ((b & 3) == 0 && t0 == 0 && pf_nib[0]) {
+                    const int off = b * 16;
+                    prefetch_line(pf_nib[0] + off);
+                    prefetch_line(pf_nib[1] + off);
+                    prefetch_line(pf_nib[2] + off);
+                    prefetch_line(pf_nib[3] + off);
+                }
+                __m512bh yv0[MT], yv1[MT];
+                for (int t = 0; t < tm; ++t) {
+                    yv0[t] = (__m512bh)_mm512_loadu_si512((const void*)(Y[t0 + t]->bf16 + b * 32));
+                    yv1[t] = (__m512bh)_mm512_loadu_si512((const void*)(Y[t0 + t]->bf16 + (b + 1) * 32));
+                }
+                for (int j = 0; j < 4; ++j) {
+                    __m512bh w0, w1;
+                    decode_2blocks_bf16(nib[j] + b * 16, C, w0, w1);
+                    const __m512 s0 = _mm512_set1_ps(g_pow2[sc[j][b]]);
+                    const __m512 s1 = _mm512_set1_ps(g_pow2[sc[j][b + 1]]);
+                    for (int t = 0; t < tm; ++t) {
+                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w0, yv0[t]), s0, acc[j][t]);
+                        acc[j][t] = _mm512_fmadd_ps(_mm512_dpbf16_ps(zero, w1, yv1[t]), s1, acc[j][t]);
+                    }
+                }
+            }
+            for (int t = 0; t < tm; ++t) {
+                alignas(16) float vals[4];
+                _mm_store_ps(vals, reduce4_ps(acc[0][t], acc[1][t], acc[2][t], acc[3][t]));
+                const float sc_t = scales[t0 + t];
+                uint16_t* dst = out_rows[t0 + t];
+                for (int j = 0; j < R; ++j) dst[n0 + j] = bf16_rne(sc_t * vals[j]);
+            }
+        }
+    }
+}
+
+static void fc2_rows_bf16(const uint8_t* rec, int r0, int r1, const YPrep* const* Y, int m, const float* scales,
+                          uint16_t* const* out_rows, const Consts& C, const uint8_t* rec_next) {
+    switch (m) {
+        case 1: fc2_rows_bf16_m<1>(rec, r0, r1, Y, 1, scales, out_rows, C, rec_next); break;
+        case 2: fc2_rows_bf16_m<2>(rec, r0, r1, Y, 2, scales, out_rows, C, rec_next); break;
+        case 3: fc2_rows_bf16_m<3>(rec, r0, r1, Y, 3, scales, out_rows, C, rec_next); break;
+        case 4: fc2_rows_bf16_m<4>(rec, r0, r1, Y, 4, scales, out_rows, C, rec_next); break;
+        default: fc2_rows_bf16_m<0>(rec, r0, r1, Y, m, scales, out_rows, C, rec_next); break;
+    }
+}
+
 static void run_job(Pool& P, int tid) {
     const Job& J = P.job;
     const int n = P.nthreads;
@@ -727,14 +977,16 @@ static void run_job(Pool& P, int tid) {
         int r0, r1;
         split_rows(N13, n, tid, r0, r1);
         t0 = rdtsc_now();
-        fc1_rows(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
+        if (g_fast_bf16) fc1_rows_bf16(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
+        else fc1_rows(rec, r0, r1, xptr, m, proj, J.vs1, P.C, rec_next);
         barrier(P);
         t1 = rdtsc_now();
         st.cyc[1] += t1 - t0;
         for (int item = tid; item < m * (K2 / 32); item += n) {
             const int i = item / (K2 / 32), grp = item % (K2 / 32);
-            act_group(proj + (int64_t)i * N13, grp, Yb[i],
-                      J.inter_q_out ? J.inter_q_out + (int64_t)(p0 + i) * K2 : nullptr);
+            if (g_fast_bf16 && !J.inter_q_out) act_group_bf16(proj + (int64_t)i * N13, grp, Yb[i]);
+            else act_group(proj + (int64_t)i * N13, grp, Yb[i],
+                           J.inter_q_out ? J.inter_q_out + (int64_t)(p0 + i) * K2 : nullptr);
         }
         barrier(P);
         t0 = rdtsc_now();
@@ -749,7 +1001,8 @@ static void run_job(Pool& P, int tid) {
             orow[i] = J.out + (int64_t)J.out_row[p0 + i] * J.out_stride;
         }
         split_rows(N2, n, tid, r0, r1);
-        fc2_rows(rec, r0, r1, yptr, m, scales, orow, P.C, st, rec_next);
+        if (g_fast_bf16) fc2_rows_bf16(rec, r0, r1, yptr, m, scales, orow, P.C, rec_next);
+        else fc2_rows(rec, r0, r1, yptr, m, scales, orow, P.C, st, rec_next);
         st.cyc[3] += rdtsc_now() - t0;
         // the next expert's FC1 writes the other proj buffer; its activation the other Y buffer: no barrier needed
         // here beyond the FC1 barrier that follows (all workers pass it before anyone activates)
@@ -1016,6 +1269,7 @@ void* moe_b12x_pool_create(int nthreads, const int* cpu_ids) {
     if (const char* s = getenv("MOE_B12X_PREFETCH")) g_prefetch = std::max(0, std::min(8, atoi(s)));
     if (const char* s = getenv("MOE_B12X_PREFETCH_HINT")) g_prefetch_hint = std::max(0, std::min(2, atoi(s)));
     if (const char* s = getenv("MOE_B12X_PREFETCH_NEXT")) g_prefetch_next = atoi(s) != 0;
+    if (const char* s = getenv("MOE_B12X_FAST_BF16")) g_fast_bf16 = atoi(s) != 0;
     P->x_cap = 256;
     P->X = (XPrep*)big_alloc((int64_t)P->x_cap * sizeof(XPrep));
     for (int b = 0; b < 2; ++b) {

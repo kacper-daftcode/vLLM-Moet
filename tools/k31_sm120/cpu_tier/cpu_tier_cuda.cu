@@ -44,41 +44,43 @@ __global__ void step_begin_kernel(int* step_dev) {
     if (threadIdx.x == 0) step_dev[0] += 1;
 }
 
-// one CTA: remap, compact the misses (thread 0, pair order), copy the tokens, release the request under the layer's
-// next sequence number (seq_dev: one int per layer, bumped here, read by the layer's wait kernel; a layer published
-// twice in one forward - a decoder replay - simply gets two requests)
+// one CTA: remap, compact the misses in shared memory (zero serial PCIe writes!), copy tokens + pairs in parallel,
+// release the request under ONE single __threadfence_system() + st.release.sys
 __global__ void publish_kernel(CpuTierRequest* req, int* seq_dev, const int* ids, const float* wts,
                                const int* slot, int* remapped, int n_pairs, int topk, const uint8_t* a_values,
                                const uint8_t* a_scales, int n_tokens) {
     __shared__ int s_n;
+    __shared__ int s_ids[CPU_TIER_MAX_PAIRS];
+    __shared__ int s_rem[CPU_TIER_MAX_PAIRS];
+    __shared__ CpuTierPair s_pairs[CPU_TIER_MAX_PAIRS];
     const int tid = threadIdx.x;
-    // the slot table is read ONCE per pair: the copy stream may map an expert (slot[e]: -1 -> s) while this kernel
-    // runs (the step after a promotion may or may not see it), and a second read could disagree with the first -
-    // a pair remapped to -1 (the GPU writes a zero row) but absent from the mailbox (no CPU row) would stay zero.
-    // The compaction below therefore uses the remapped ids this CTA just wrote (visible after __syncthreads).
+    // Read slot table ONCE per pair (race-free with concurrent copy-stream promotions)
     for (int p = tid; p < n_pairs; p += blockDim.x) {
         const int e = ids[p];
-        remapped[p] = e >= 0 ? slot[e] : -1;
-        req->ids[p] = (int16_t)e;  // the use log for the placement manager (hits and misses)
+        const int r = e >= 0 ? slot[e] : -1;
+        remapped[p] = r;
+        s_ids[p] = e;
+        s_rem[p] = r;
+        req->ids[p] = (int16_t)e;
     }
     __syncthreads();
     if (tid == 0) {
         int n = 0;
         for (int p = 0; p < n_pairs; ++p) {
-            const int e = ids[p];
-            if (e >= 0 && remapped[p] < 0 && n < CPU_TIER_MAX_PAIRS) {
+            const int e = s_ids[p];
+            if (e >= 0 && s_rem[p] < 0 && n < CPU_TIER_MAX_PAIRS) {
                 CpuTierPair pr;
                 pr.token = (uint16_t)(p / topk);
                 pr.expert = (uint16_t)e;
                 pr.row = (uint16_t)p;
                 pr.pad = 0;
                 pr.weight = wts[p];
-                req->pairs[n++] = pr;
+                s_pairs[n++] = pr;
             }
         }
         s_n = n;
     }
-    // the tokens' quantized activations (16-B vector stores into host memory)
+    // Copy quantized activations in parallel (16-B vector stores) while tid 0 compacts in smem
     {
         const uint4* src = reinterpret_cast<const uint4*>(a_values);
         uint4* dst = reinterpret_cast<uint4*>(&req->a_values[0][0]);
@@ -90,17 +92,21 @@ __global__ void publish_kernel(CpuTierRequest* req, int* seq_dev, const int* ids
         for (int i = tid; i < ns; i += blockDim.x) sdst[i] = ssrc[i];
     }
     __syncthreads();
-    __threadfence_system();
+    // Copy compacted pairs from smem -> mapped host memory in parallel (12 B/pair)
+    const int n_miss = s_n;
+    for (int i = tid; i < n_miss; i += blockDim.x) req->pairs[i] = s_pairs[i];
     if (tid == 0) {
-        req->n_pairs = (uint32_t)s_n;
+        req->n_pairs = (uint32_t)n_miss;
         req->n_tokens = (uint32_t)n_tokens;
         req->n_all = (uint32_t)n_pairs;
         req->flags = 0;
         req->t_publish_ns = gtimer();
-        const int seq = seq_dev[0] + 1;
-        seq_dev[0] = seq;
-        __threadfence_system();
-        st_release_sys(&req->step, (uint32_t)seq);
+        seq_dev[0] = seq_dev[0] + 1;
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0) {
+        st_release_sys(&req->step, (uint32_t)seq_dev[0]);
     }
 }
 
@@ -313,11 +319,371 @@ void promote_batch(torch::Tensor staging, torch::Tensor idx_w13, torch::Tensor i
     }
 }
 
-// pinned (page-locked, portable) host memory for the expert store: H2D promotions DMA from it; not zeroed.
-// Default cudaHostAlloc (4 KB pages). MOET_CPU_TIER_STORE_THP=1: an anonymous mapping advised to transparent huge
-// pages, registered with the driver (2 MB TLB entries instead of 4 KB ones). Opt-in: with the page cache full of
-// the checkpoint the THP faults of the DeepSeek-V4.1 hybrid stalled in direct compaction; a host needs reserved
-// huge pages or dropped caches before the boot for it.
+// slot_table[experts[i]] = values[i] (arbitrary count, chunked in 64-entry launches on current stream)
+void table_write_many(torch::Tensor slot_table, std::vector<int64_t> experts, std::vector<int64_t> values) {
+    TORCH_CHECK(slot_table.scalar_type() == torch::kInt32 && slot_table.is_cuda());
+    TORCH_CHECK(experts.size() == values.size());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    for (size_t base = 0; base < experts.size(); base += 64) {
+        TableWrites w;
+        w.n = (int)std::min<size_t>(64, experts.size() - base);
+        for (int i = 0; i < w.n; ++i) {
+            TORCH_CHECK(experts[base + i] >= 0 && experts[base + i] < slot_table.numel());
+            w.e[i] = (int)experts[base + i];
+            w.v[i] = (int)values[base + i];
+        }
+        table_write_kernel<<<1, 64, 0, stream>>>(slot_table.data_ptr<int>(), w);
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
+// ---- Fast vectorized D2D copy of prepared slots (prefill scratch pool -> resident pool, zero PCIe H2D!) ------
+static_assert((W13_NIB / 2) % 16 == 0 && (W2_NIB / 2) % 16 == 0 && W13S_B % 16 == 0 && W2S_B % 16 == 0,
+              "prepared slot tensors are 16-byte aligned for vectorized D2D copy");
+constexpr int64_t W13_V4  = (W13_NIB / 2) / 16;
+constexpr int64_t W2_V4   = (W2_NIB / 2) / 16;
+constexpr int64_t W13S_V4 = W13S_B / 16;
+constexpr int64_t W2S_V4  = W2S_B / 16;
+constexpr int64_t TOTAL_V4 = W13_V4 + W2_V4 + W13S_V4 + W2S_V4;
+
+struct CopySlotsArgs { int n; int src[64]; int dst[64]; };
+
+__global__ void copy_slots_d2d_kernel(const uint4* src_w13, const uint4* src_w13s, const uint4* src_w2, const uint4* src_w2s,
+                                      uint4* dst_w13, uint4* dst_w13s, uint4* dst_w2, uint4* dst_w2s, CopySlotsArgs a) {
+    const int r = blockIdx.y;
+    if (r >= a.n) return;
+    const int64_t s = a.src[r];
+    const int64_t d = a.dst[r];
+    const int64_t j = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < W13_V4) {
+        dst_w13[d * W13_V4 + j] = src_w13[s * W13_V4 + j];
+    } else if (j < W13_V4 + W2_V4) {
+        const int64_t k = j - W13_V4;
+        dst_w2[d * W2_V4 + k] = src_w2[s * W2_V4 + k];
+    } else if (j < W13_V4 + W2_V4 + W13S_V4) {
+        const int64_t k = j - W13_V4 - W2_V4;
+        dst_w13s[d * W13S_V4 + k] = src_w13s[s * W13S_V4 + k];
+    } else if (j < TOTAL_V4) {
+        const int64_t k = j - W13_V4 - W2_V4 - W13S_V4;
+        dst_w2s[d * W2S_V4 + k] = src_w2s[s * W2S_V4 + k];
+    }
+}
+
+void copy_slots_d2d(torch::Tensor src_w13, torch::Tensor src_w13s, torch::Tensor src_w2, torch::Tensor src_w2s,
+                    torch::Tensor dst_w13, torch::Tensor dst_w13s, torch::Tensor dst_w2, torch::Tensor dst_w2s,
+                    std::vector<int64_t> src_slots, std::vector<int64_t> dst_slots) {
+    TORCH_CHECK(src_slots.size() == dst_slots.size());
+    if (src_slots.empty()) return;
+    TORCH_CHECK(src_w13.is_cuda() && dst_w13.is_cuda());
+    TORCH_CHECK(src_w13.size(1) * (int64_t)src_w13.element_size() == W13_NIB / 2 &&
+                dst_w13.size(1) * (int64_t)dst_w13.element_size() == W13_NIB / 2);
+    TORCH_CHECK(src_w2.size(1) * (int64_t)src_w2.element_size() == W2_NIB / 2 &&
+                dst_w2.size(1) * (int64_t)dst_w2.element_size() == W2_NIB / 2);
+    TORCH_CHECK(src_w13s.size(1) * (int64_t)src_w13s.element_size() == W13S_B &&
+                dst_w13s.size(1) * (int64_t)dst_w13s.element_size() == W13S_B);
+    TORCH_CHECK(src_w2s.size(1) * (int64_t)src_w2s.element_size() == W2S_B &&
+                dst_w2s.size(1) * (int64_t)dst_w2s.element_size() == W2S_B);
+    TORCH_CHECK(((uintptr_t)src_w13.data_ptr() & 15) == 0 && ((uintptr_t)dst_w13.data_ptr() & 15) == 0 &&
+                ((uintptr_t)src_w2.data_ptr() & 15) == 0 && ((uintptr_t)dst_w2.data_ptr() & 15) == 0 &&
+                ((uintptr_t)src_w13s.data_ptr() & 15) == 0 && ((uintptr_t)dst_w13s.data_ptr() & 15) == 0 &&
+                ((uintptr_t)src_w2s.data_ptr() & 15) == 0 && ((uintptr_t)dst_w2s.data_ptr() & 15) == 0);
+    const int threads = 256;
+    const int blocks = (int)((TOTAL_V4 + threads - 1) / threads);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+    for (size_t base = 0; base < src_slots.size(); base += 64) {
+        CopySlotsArgs a;
+        a.n = (int)std::min<size_t>(64, src_slots.size() - base);
+        for (int i = 0; i < a.n; ++i) {
+            TORCH_CHECK(src_slots[base + i] >= 0 && src_slots[base + i] < src_w13.size(0));
+            TORCH_CHECK(dst_slots[base + i] >= 0 && dst_slots[base + i] < dst_w13.size(0));
+            a.src[i] = (int)src_slots[base + i];
+            a.dst[i] = (int)dst_slots[base + i];
+        }
+        dim3 grid((unsigned)blocks, (unsigned)a.n);
+        copy_slots_d2d_kernel<<<grid, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(src_w13.data_ptr()), reinterpret_cast<const uint4*>(src_w13s.data_ptr()),
+            reinterpret_cast<const uint4*>(src_w2.data_ptr()), reinterpret_cast<const uint4*>(src_w2s.data_ptr()),
+            reinterpret_cast<uint4*>(dst_w13.data_ptr()), reinterpret_cast<uint4*>(dst_w13s.data_ptr()),
+            reinterpret_cast<uint4*>(dst_w2.data_ptr()), reinterpret_cast<uint4*>(dst_w2s.data_ptr()), a);
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
+// ---- Fast multi-layer batched promoter (shared staging + batched repack_multi + batched map_all) -------------
+namespace {
+constexpr int FAST_MAX_LAYERS  = 128;
+constexpr int FAST_UNMAP_CAP   = 256;
+constexpr int FAST_STAGE_BATCH = 32;
+
+struct UnmapAllArgs {
+    int n;
+    int* tables[FAST_UNMAP_CAP];
+    int victims[FAST_UNMAP_CAP];
+};
+
+__global__ void unmap_all_kernel(UnmapAllArgs a) {
+    const int i = threadIdx.x;
+    if (i < a.n) a.tables[i][a.victims[i]] = -1;
+}
+
+struct RepackMultiArgs {
+    int n;
+    uint8_t* w13[FAST_STAGE_BATCH];
+    uint8_t* w13s[FAST_STAGE_BATCH];
+    uint8_t* w2[FAST_STAGE_BATCH];
+    uint8_t* w2s[FAST_STAGE_BATCH];
+};
+
+__global__ void repack_multi_kernel(const uint8_t* staging, const int32_t* idx_w13, const int32_t* idx_w13s,
+                                    const int32_t* idx_w2, const int32_t* idx_w2s, RepackMultiArgs a) {
+    const int r = blockIdx.y;
+    if (r >= a.n) return;
+    const uint8_t* rec = staging + (int64_t)r * REC_BYTES;
+    const int64_t j = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < W13_NIB / 2) {
+        a.w13[r][j] = rec_nibble_w13(rec, idx_w13[2 * j]) | (rec_nibble_w13(rec, idx_w13[2 * j + 1]) << 4);
+    } else if (j < W13_NIB / 2 + W2_NIB / 2) {
+        const int64_t k = j - W13_NIB / 2;
+        a.w2[r][k] = rec_nibble_w2(rec, idx_w2[2 * k]) | (rec_nibble_w2(rec, idx_w2[2 * k + 1]) << 4);
+    } else if (j < W13_NIB / 2 + W2_NIB / 2 + W13S_B) {
+        const int64_t k = j - W13_NIB / 2 - W2_NIB / 2;
+        a.w13s[r][k] = rec_scale_w13(rec, idx_w13s[k]);
+    } else if (j < W13_NIB / 2 + W2_NIB / 2 + W13S_B + W2S_B) {
+        const int64_t k = j - W13_NIB / 2 - W2_NIB / 2 - W13S_B;
+        a.w2s[r][k] = rec[REC_W2S + idx_w2s[k]];
+    }
+}
+
+struct MapAllArgs {
+    int n;
+    int* tables[FAST_STAGE_BATCH];
+    int experts[FAST_STAGE_BATCH];
+    int slots[FAST_STAGE_BATCH];
+};
+
+__global__ void map_all_kernel(MapAllArgs a) {
+    const int i = threadIdx.x;
+    if (i < a.n) a.tables[i][a.experts[i]] = a.slots[i];
+}
+
+// Coalesced 128-bit GPU H2D staging kernel over UVA-mapped pinned host memory:
+// replaces N per-record cudaMemcpyAsync driver calls (~1.8-4.4 ms host hook across 8 ranks)
+// with a single lightweight kernel launch using a bounded CTA count (leaves >85% of SMs free for decode).
+static_assert(REC_BYTES % 16 == 0, "record size must be 16-byte aligned for uint4 H2D copy");
+constexpr int64_t REC_V4 = REC_BYTES / 16;
+
+struct StageH2DArgs {
+    int n;
+    const uint4* src[FAST_STAGE_BATCH];
+};
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__global__ void stage_h2d_multi_kernel(uint4* __restrict__ dst_base, StageH2DArgs a) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int64_t stride4 = (int64_t)stride * 4;
+    for (int r = 0; r < a.n; ++r) {
+        const uint4* __restrict__ src = a.src[r];
+        uint4* __restrict__ dst = dst_base + (int64_t)r * REC_V4;
+        int64_t i = tid;
+        for (; i + (int64_t)stride * 3 < REC_V4; i += stride4) {
+            uint4 v0 = ld_cs_u4(src + i);
+            uint4 v1 = ld_cs_u4(src + i + stride);
+            uint4 v2 = ld_cs_u4(src + i + stride * 2);
+            uint4 v3 = ld_cs_u4(src + i + stride * 3);
+            dst[i]              = v0;
+            dst[i + stride]     = v1;
+            dst[i + stride * 2] = v2;
+            dst[i + stride * 3] = v3;
+        }
+        for (; i < REC_V4; i += stride) {
+            dst[i] = ld_cs_u4(src + i);
+        }
+    }
+}
+
+struct FastPromoter {
+    int n_layers = 0;
+    uint8_t* shared_staging = nullptr;
+    int stage_slots = 0;
+    uint8_t* w13[FAST_MAX_LAYERS] = {};
+    uint8_t* w13s[FAST_MAX_LAYERS] = {};
+    uint8_t* w2[FAST_MAX_LAYERS] = {};
+    uint8_t* w2s[FAST_MAX_LAYERS] = {};
+    int* slot_tables[FAST_MAX_LAYERS] = {};
+    const int32_t* idx_w13 = nullptr;
+    const int32_t* idx_w13s = nullptr;
+    const int32_t* idx_w2 = nullptr;
+    const int32_t* idx_w2s = nullptr;
+    cudaEvent_t ev_done = nullptr;
+    cudaEvent_t ev_unmap = nullptr;
+    cudaEvent_t ev_map[2] = {nullptr, nullptr};
+    int cur_map = 0;
+    bool has_unmap = false;
+    bool has_map_last = false;
+    bool has_map_prev = false;
+    bool sync_maps = false;
+    bool use_gpu_copy = false;
+    int copy_ctas = 24;
+};
+}  // namespace
+
+int64_t fast_promoter_create(torch::Tensor idx_w13, torch::Tensor idx_w13s, torch::Tensor idx_w2, torch::Tensor idx_w2s,
+                             torch::Tensor shared_staging, std::vector<torch::Tensor> w13s_p,
+                             std::vector<torch::Tensor> w13ss_p, std::vector<torch::Tensor> w2s_p,
+                             std::vector<torch::Tensor> w2ss_p, std::vector<torch::Tensor> slot_tables,
+                             bool sync_maps, bool use_gpu_copy = false, int64_t copy_ctas = 24) {
+    const int L = (int)w13s_p.size();
+    TORCH_CHECK(L > 0 && L <= FAST_MAX_LAYERS);
+    TORCH_CHECK(shared_staging.scalar_type() == torch::kUInt8 && shared_staging.is_cuda() &&
+                shared_staging.dim() == 2 && shared_staging.size(1) == REC_BYTES && shared_staging.size(0) >= 1);
+    TORCH_CHECK(((uintptr_t)shared_staging.data_ptr() & 15) == 0, "shared_staging must be 16-byte aligned");
+    auto* F = new FastPromoter();
+    F->n_layers = L;
+    F->sync_maps = sync_maps;
+    F->use_gpu_copy = use_gpu_copy;
+    F->copy_ctas = (int)std::max<int64_t>(4, std::min<int64_t>(copy_ctas, 128));
+    F->shared_staging = shared_staging.data_ptr<uint8_t>();
+    F->stage_slots = (int)shared_staging.size(0);
+    F->idx_w13  = idx_w13.data_ptr<int32_t>();
+    F->idx_w13s = idx_w13s.data_ptr<int32_t>();
+    F->idx_w2   = idx_w2.data_ptr<int32_t>();
+    F->idx_w2s  = idx_w2s.data_ptr<int32_t>();
+    for (int i = 0; i < L; ++i) {
+        F->w13[i]         = reinterpret_cast<uint8_t*>(w13s_p[i].data_ptr());
+        F->w13s[i]        = reinterpret_cast<uint8_t*>(w13ss_p[i].data_ptr());
+        F->w2[i]          = reinterpret_cast<uint8_t*>(w2s_p[i].data_ptr());
+        F->w2s[i]         = reinterpret_cast<uint8_t*>(w2ss_p[i].data_ptr());
+        F->slot_tables[i] = slot_tables[i].data_ptr<int>();
+    }
+    TORCH_CHECK(cudaEventCreateWithFlags(&F->ev_done, cudaEventDisableTiming) == cudaSuccess);
+    TORCH_CHECK(cudaEventCreateWithFlags(&F->ev_unmap, cudaEventDisableTiming) == cudaSuccess);
+    TORCH_CHECK(cudaEventCreateWithFlags(&F->ev_map[0], cudaEventDisableTiming) == cudaSuccess);
+    TORCH_CHECK(cudaEventCreateWithFlags(&F->ev_map[1], cudaEventDisableTiming) == cudaSuccess);
+    return (int64_t)(uintptr_t)F;
+}
+
+void fast_promoter_destroy(int64_t handle) {
+    auto* F = (FastPromoter*)(uintptr_t)handle;
+    if (!F) return;
+    cudaEventDestroy(F->ev_done);
+    cudaEventDestroy(F->ev_unmap);
+    cudaEventDestroy(F->ev_map[0]);
+    cudaEventDestroy(F->ev_map[1]);
+    delete F;
+}
+
+void fast_promoter_before_launch(int64_t handle) {
+    auto* F = (FastPromoter*)(uintptr_t)handle;
+    if (!F) return;
+    cudaStream_t ms = c10::cuda::getCurrentCUDAStream();
+    if (F->has_map_prev) {
+        TORCH_CHECK(cudaStreamWaitEvent(ms, F->ev_map[1 - F->cur_map], 0) == cudaSuccess);
+    }
+    if (F->has_unmap) {
+        TORCH_CHECK(cudaStreamWaitEvent(ms, F->ev_unmap, 0) == cudaSuccess);
+        F->has_unmap = false;
+    }
+    if (F->sync_maps && F->has_map_last) {
+        TORCH_CHECK(cudaStreamWaitEvent(ms, F->ev_map[F->cur_map], 0) == cudaSuccess);
+    }
+    F->has_map_prev = F->has_map_last;
+    F->has_map_last = false;
+    F->cur_map ^= 1;
+}
+
+void fast_promoter_after_launch(int64_t handle, int64_t copy_stream_raw, int64_t n_promos,
+                                int64_t layers_ptr, int64_t victims_ptr, int64_t experts_ptr,
+                                int64_t slots_ptr, int64_t host_ptrs_ptr) {
+    auto* F = (FastPromoter*)(uintptr_t)handle;
+    if (!F || n_promos <= 0) return;
+    const int32_t* layers  = (const int32_t*)(uintptr_t)layers_ptr;
+    const int32_t* victims = (const int32_t*)(uintptr_t)victims_ptr;
+    const int32_t* experts = (const int32_t*)(uintptr_t)experts_ptr;
+    const int32_t* slots   = (const int32_t*)(uintptr_t)slots_ptr;
+    const int64_t* ptrs    = (const int64_t*)(uintptr_t)host_ptrs_ptr;
+
+    cudaStream_t ms = c10::cuda::getCurrentCUDAStream();
+    cudaStream_t cs = (cudaStream_t)(uintptr_t)copy_stream_raw;
+    TORCH_CHECK(cudaEventRecord(F->ev_done, ms) == cudaSuccess);
+    TORCH_CHECK(cudaStreamWaitEvent(cs, F->ev_done, 0) == cudaSuccess);
+
+    // Phase 1: unmap ALL victims across ALL layers in batches of 256 (1 launch for <= 256 victims!)
+    UnmapAllArgs u;
+    u.n = 0;
+    for (int64_t i = 0; i < n_promos; ++i) {
+        if (victims[i] >= 0) {
+            u.tables[u.n] = F->slot_tables[layers[i]];
+            u.victims[u.n] = victims[i];
+            if (++u.n == FAST_UNMAP_CAP) {
+                unmap_all_kernel<<<1, FAST_UNMAP_CAP, 0, cs>>>(u);
+                u.n = 0;
+            }
+        }
+    }
+    if (u.n > 0) unmap_all_kernel<<<1, FAST_UNMAP_CAP, 0, cs>>>(u);
+    TORCH_CHECK(cudaEventRecord(F->ev_unmap, cs) == cudaSuccess);
+    F->has_unmap = true;
+
+    // Phase 2: chunked H2D (single GPU kernel over mapped host memory, or cudaMemcpyAsync fallback)
+    // -> batched repack_multi -> batched map_all
+    const int64_t total = W13_NIB / 2 + W2_NIB / 2 + W13S_B + W2S_B;
+    const int threads = 256;
+    const int blocks = (int)((total + threads - 1) / threads);
+    const int chunk_cap = F->stage_slots < FAST_STAGE_BATCH ? F->stage_slots : FAST_STAGE_BATCH;
+    for (int64_t base = 0; base < n_promos; base += chunk_cap) {
+        const int bn = (int)((n_promos - base) < chunk_cap ? (n_promos - base) : chunk_cap);
+        RepackMultiArgs ra;
+        MapAllArgs ma;
+        StageH2DArgs sa;
+        ra.n = bn;
+        ma.n = bn;
+        sa.n = bn;
+        bool chunk_gpu_copy = F->use_gpu_copy;
+        for (int r = 0; r < bn; ++r) {
+            const int64_t i = base + r;
+            const int l = layers[i];
+            const int64_t s = slots[i];
+            const uintptr_t hp = (uintptr_t)ptrs[i];
+            if (chunk_gpu_copy && (hp & 15) != 0) chunk_gpu_copy = false;
+            sa.src[r]     = reinterpret_cast<const uint4*>(hp);
+            ra.w13[r]     = F->w13[l]  + s * (W13_NIB / 2);
+            ra.w13s[r]    = F->w13s[l] + s * W13S_B;
+            ra.w2[r]      = F->w2[l]   + s * (W2_NIB / 2);
+            ra.w2s[r]     = F->w2s[l]  + s * W2S_B;
+            ma.tables[r]  = F->slot_tables[l];
+            ma.experts[r] = experts[i];
+            ma.slots[r]   = (int)s;
+        }
+        if (chunk_gpu_copy) {
+            stage_h2d_multi_kernel<<<F->copy_ctas, 256, 0, cs>>>(
+                reinterpret_cast<uint4*>(F->shared_staging), sa);
+        } else {
+            for (int r = 0; r < bn; ++r) {
+                const int64_t i = base + r;
+                TORCH_CHECK(cudaMemcpyAsync(F->shared_staging + (int64_t)r * REC_BYTES,
+                                            (const void*)(uintptr_t)ptrs[i], REC_BYTES,
+                                            cudaMemcpyHostToDevice, cs) == cudaSuccess, "fast promotion H2D failed");
+            }
+        }
+        dim3 grid((unsigned)blocks, (unsigned)bn);
+        repack_multi_kernel<<<grid, threads, 0, cs>>>(
+            F->shared_staging, F->idx_w13, F->idx_w13s, F->idx_w2, F->idx_w2s, ra);
+        map_all_kernel<<<1, FAST_STAGE_BATCH, 0, cs>>>(ma);
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    TORCH_CHECK(cudaEventRecord(F->ev_map[F->cur_map], cs) == cudaSuccess);
+    F->has_map_last = true;
+}
+
+// pinned (page-locked, portable, device-mapped) host memory for the expert store: H2D promotions DMA or GPU-kernel
+// copy directly from it; not zeroed.
 int64_t alloc_pinned(int64_t nbytes) {
     void* p = nullptr;
     const char* thp = getenv("MOET_CPU_TIER_STORE_THP");
@@ -332,20 +698,39 @@ int64_t alloc_pinned(int64_t nbytes) {
             // touch one byte per huge page so that the faults happen under the THP advice (and in this thread's
             // NUMA policy) before the driver pins the range
             for (size_t off = 0; off < (size_t)nbytes; off += huge) ((volatile char*)p)[off] = 0;
-            if (cudaHostRegister(p, (size_t)nbytes, cudaHostRegisterPortable) == cudaSuccess) return (int64_t)a;
+            if (cudaHostRegister(p, (size_t)nbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess ||
+                cudaHostRegister(p, (size_t)nbytes, cudaHostRegisterPortable) == cudaSuccess) return (int64_t)a;
             munmap(raw, len);
             p = nullptr;
             fprintf(stderr, "[cpu_tier_cuda] cudaHostRegister of the THP store failed; falling back to cudaHostAlloc\n");
         }
     }
-    TORCH_CHECK(cudaHostAlloc(&p, (size_t)nbytes, cudaHostAllocPortable) == cudaSuccess, "cudaHostAlloc (pinned) failed");
+    if (cudaHostAlloc(&p, (size_t)nbytes, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        TORCH_CHECK(cudaHostAlloc(&p, (size_t)nbytes, cudaHostAllocPortable) == cudaSuccess, "cudaHostAlloc (pinned) failed");
+    }
     return (int64_t)(uintptr_t)p;
 }
 
-// Page-lock host memory somebody else allocated (the expert store's arena: anonymous huge pages on the rank's NUMA
-// node) where it lies, so that H2D copies from it are DMA transfers and stream-ordered; returns 0, or the CUDA error.
+// Page-lock and GPU-map host memory somebody else allocated (the expert store's arena: anonymous huge pages on the
+// rank's NUMA node), so both Copy Engine DMA and GPU zero-copy kernels can read it; returns 0, or the CUDA error.
 int64_t host_register(int64_t ptr, int64_t nbytes) {
-    return (int64_t)cudaHostRegister((void*)(uintptr_t)ptr, (size_t)nbytes, cudaHostRegisterPortable);
+    cudaError_t err = cudaHostRegister((void*)(uintptr_t)ptr, (size_t)nbytes,
+                                       cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        err = cudaHostRegister((void*)(uintptr_t)ptr, (size_t)nbytes, cudaHostRegisterPortable);
+    }
+    return (int64_t)err;
+}
+
+int64_t try_device_ptr(int64_t host_ptr) {
+    void* d = nullptr;
+    if (cudaHostGetDevicePointer(&d, (void*)(uintptr_t)host_ptr, 0) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return (int64_t)(uintptr_t)d;
 }
 
 int64_t host_unregister(int64_t ptr) { return (int64_t)cudaHostUnregister((void*)(uintptr_t)ptr); }
@@ -416,14 +801,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("host_view", &host_view);
     m.def("free_mapped", &free_mapped);
     m.def("device_ptr", &device_ptr);
+    m.def("try_device_ptr", &try_device_ptr);
     m.def("step_begin", &step_begin);
     m.def("publish", &publish);
     m.def("wait_inject", &wait_inject);
     m.def("repack_record", &repack_record);
     m.def("table_write", &table_write);
+    m.def("table_write_many", &table_write_many);
+    m.def("copy_slots_d2d", &copy_slots_d2d);
     m.def("promote_batch", &promote_batch);
     m.def("repack_batch", &repack_batch);
     m.def("stage_records", &stage_records);
+    m.def("fast_promoter_create", &fast_promoter_create,
+          py::arg("idx_w13"), py::arg("idx_w13s"), py::arg("idx_w2"), py::arg("idx_w2s"),
+          py::arg("shared_staging"), py::arg("w13s_p"), py::arg("w13ss_p"), py::arg("w2s_p"), py::arg("w2ss_p"),
+          py::arg("slot_tables"), py::arg("sync_maps"),
+          py::arg("use_gpu_copy") = false, py::arg("copy_ctas") = 24);
+    m.def("fast_promoter_destroy", &fast_promoter_destroy);
+    m.def("fast_promoter_before_launch", &fast_promoter_before_launch);
+    m.def("fast_promoter_after_launch", &fast_promoter_after_launch);
     m.def("request_bytes", &request_bytes);
     m.def("ack_bytes", &ack_bytes);
     m.def("staging_bytes", &staging_bytes);
