@@ -97,6 +97,32 @@ the release tag that points at it.
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
+### 2026-12-04 — `-r37` (`1501da5`, served on reference host)
+- Zero-BAR1, 100 % bit-exact SM120 Mega-Stack on top of `-r36` (Dockerfile steps 46g, 59, 60 + `docker/sm120/run-dsv41.sh`
+  `SERVED=1` defaults, every optimization independently gated via opt-in runtime switches):
+  - **GDDR7 VMM scale compression (`VLLM_MOET_VMM_COMPRESS=1`, step 59):** re-homes all `344/344` b12x W4A8 UE8M0
+    expert scale tensors (`w13_sfb`, `w2_sfb`, `4.15 GiB`/rank) into device-private `CU_MEM_ALLOCATION_COMP_GENERIC=1`
+    via GPU-SM L2-ROP writeback (`non_grants=0`, `1.74–1.75×` read bandwidth, zero BAR1 cost).
+  - **2 MiB GMMU host PTEs for Engram (`VLLM_MOET_HOST_2M_PTE=uvm`, step 60):** stock driver (`610.43.02`) 2 MiB UVM
+    PTEs on the `188.83 GiB` TP4 host Engram tables (`12,086–12,087` vs `6.19M` 4 KiB PTEs/layer/rank, fail-closed
+    `zero_mig=True` with one-time eager-map startup telemetry). Frees `~124 MiB/GPU` of page-table VRAM
+    (**`+53,988…+53,989` free extra GPU KV tokens**), cuts Engram allocation `2.1×–9.0×`, and eliminates cold-TLB stalls.
+  - **`sparse_mla_prefill_v45.cubin` (step 46g):** verified `LDCU.128` (`0x77ac`) cubin (`sha256 8f3b79c4dbb4c420`),
+    hoisting all `37` `LDC` into `8` prologue `LDCU.128` instructions (`0` hot-loop `LDC`, `regcount=136`, `0` hazards).
+  - **Dynamic `fc2_sum_item` skip-neg (`VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=auto`):** per-call zero-sync
+    `ForwardContext` dispatch using `TX=3` (`−2.53…−7.21 %` on `50–87.5 %` padded chunks) when `0 <= n_valid < T_padded`,
+    preserving `TX=1` `fc2_Nl2r` pinned text (`0.00 %` overhead) on full unpadded chunks (`10,065/10,065` live TP4 calls).
+- **Measured:** 4-boot paired `ABBA` on 4× Server Edition (400 W, `128 GiB` BAR1): **+53,988 free KV tokens** (`10.72 → 10.81 GiB`),
+  boot `−31.1 s`, `20/20` greedy parity exact, `C=1` **−45.1 µs/step (+0.54 % raw / +0.46 % per MHz, 2/2 pairs)**,
+  `C=4` **−0.099 ms/step (+0.46 %, 2/2)**, `C=8` **−0.359 ms/step (+1.07 % raw / +1.16 % per MHz, 2/2)**, prefill
+  **12/12 pairs won** (`64K` 6/6 non-overlapping; `128K` **−21.4 ms `HYBRID=4` / −31.5 ms `V2_ring_K4=1`**). Reference host
+  (4× Workstation Edition, 425 W, `256 MiB` BAR1, `HYBRID=4`): **`6,303,998` GPU KV tokens (+53,989)**, `344/344` VMM grants,
+  **4/4 greedy prompts bit-identical vs `-r36`/`-r35`**, `0` Xids; prefill `20K/64K/128K/171K` **`35.8K / 35.8K / 34.6K / 33.4K tok/s`**
+  (`642 / 2,055 / 4,255 / 5,875 ms`); `C=1` Fraser hot (`80 °C`) `139.1 steps/s` (`772.0` best / `730.6` med tok/s,
+  **`0.05095–0.05152 steps/s/MHz`**, `+0.59…+1.34 %` clock-normalized vs `-r36`); `C=8` Fraser **`30.34 batch steps/s`
+  (`1,006.9 tok/s`, +4.80 % steps/s vs `-r36`)**; `C=8` `8×512` `40.11 steps/s` (`1,008.8 tok/s`); mixed `C=4` + `512`/`2048`
+  `1,007.4 tok/s` (`ITL p50/p95 2.45/8.73 ms`) ([record](docs/benchmarks/dsv41-sm120-r37-2026-12-04.md)).
+
 ### 2026-12-04 — `-r36` (`9d6b297`, served on reference host)
 - Verified SM120 prefill & decode reserves (Dockerfile step 58 + `docker/sm120/run-dsv41.sh` `SERVED=1` defaults,
   all runtime switches opt-in, 100 % bit-exact):
