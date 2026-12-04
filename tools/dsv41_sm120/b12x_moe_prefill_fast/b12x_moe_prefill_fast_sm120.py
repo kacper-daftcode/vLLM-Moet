@@ -158,6 +158,18 @@ def route_rows_consumed() -> bool:
     return bool(e.route_rows_consumed()) if hasattr(e, "route_rows_consumed") else False
 
 
+def sum_skip_neg_supported() -> bool:
+    """Whether the built extension supports opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=1)."""
+    return hasattr(_ext(), "set_sum_skip_neg")
+
+
+def set_sum_skip_neg(mode: int) -> None:
+    """Runtime override for fc2_sum_item id < 0 read-skip (-1 = env default, 0 = off, 1 = on)."""
+    e = _ext()
+    if hasattr(e, "set_sum_skip_neg"):
+        e.set_sum_skip_neg(int(mode))
+
+
 # ----------------------------------------------------------------------------------------------------------------------------------
 # The runtime A/B switch and the activation counters of this module (both off by default):
 #   VLLM_MOET_RUNTIME_AB=1          the runtime A/B switch for this module's level-B paths: a flat JSON object switch -> value in the

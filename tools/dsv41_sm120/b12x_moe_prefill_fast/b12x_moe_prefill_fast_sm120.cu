@@ -1011,6 +1011,7 @@ struct Fc2Args {
 // add.f32 of the bf16 route value of slot 0, 1, ... (ids < 0 skipped), cvt.rn.bf16. The route rows were published by the FC2 items of
 // tile n (release) - lane 0 of every warp acquires tile_done[n] >= need first. After a token's sum (every lane's loads returned: the
 // chain consumed them, then __syncwarp) the lanes at the two 128-B line starts discard the six rows' lines of this tile (sum_discard).
+template <bool SKIP_NEG = false>
 __device__ __forceinline__ void fc2_sum_item(const Fc2Args& a, int token0, int ntok, int n, int lane, int tid, int item) {
   if (lane == 0) {
     const int need = __ldg(a.sum_need);
@@ -1041,7 +1042,15 @@ __device__ __forceinline__ void fc2_sum_item(const Fc2Args& a, int token0, int n
 #pragma unroll
     for (int r = 0; r < kSumMaxTopk; ++r) {
       id[r] = (on && r < topk) ? __ldg(a.ids + t * topk + r) : -1;
-      v[r] = (on && r < topk) ? __ldcg(rows + (size_t)r * cols8) : make_uint4(0u, 0u, 0u, 0u);
+      if constexpr (!SKIP_NEG) {
+        v[r] = (on && r < topk) ? __ldcg(rows + (size_t)r * cols8) : make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    if constexpr (SKIP_NEG) {
+#pragma unroll
+      for (int r = 0; r < kSumMaxTopk; ++r) {
+        v[r] = (id[r] >= 0) ? __ldcg(rows + (size_t)r * cols8) : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
     uint32_t smask = 0u;
     if (on) {
@@ -2459,7 +2468,7 @@ __global__ void __launch_bounds__(kWsThreads, MINB) fc2_kernel_ws(Fc2Args a) {
         if (lane == 0) mbar_arrive(smem_addr(&bar_empty[pos.buf]));
         pos.advance<STAGES>();
       }
-      fc2_sum_item(a, it.x, it.y, tile & 0xFF, lane, tid, k);
+      fc2_sum_item<TX == 3>(a, it.x, it.y, tile & 0xFF, lane, tid, k);
       ++k;
       continue;
     }
@@ -3546,6 +3555,14 @@ static void occ_check(const char* kernel_name, Kernel kernel, bool& noted, int s
 // at the first call, as before; the switched paths are bit-identical alternatives of the same compiled kernels, so a flip between two
 // calls changes no bits). Plain ints: written by the Python thread between forwards, read by the same thread at the next call.
 static int g_rt_ws1 = -1, g_rt_sum_items = -1, g_rt_sum_discard = -1, g_rt_sum_route_hint = -1;
+// Opt-in id < 0 read-skip in fc2_sum_item (VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG=1, default 0):
+// skips issuing __ldcg on unwritten padded route slots (id[r] < 0) via TX=3 instantiation, preserving
+// TX=0/1/2 compiler_sha256 byte-for-byte.
+static int g_rt_sum_skip_neg = -1;
+static int sum_skip_neg_mode() {
+  static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG") >= 1 ? 1 : 0;
+  return g_rt_sum_skip_neg >= 0 ? g_rt_sum_skip_neg : m;
+}
 static int ws1_mode() { static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_WS1"); return g_rt_ws1 >= 0 ? g_rt_ws1 : m; }
 static int ws2_mode() { static const int m = ws_env("VLLM_MOET_B12X_MOE_PREFILL_FAST_WS2"); return m; }
 // The m-tile loops (VLLM_MOET_B12X_MOE_PREFILL_FAST_MT_LOOPS=1; run-time override set_mt_loops, -1 = the env value): the served FC1 mode
@@ -3815,7 +3832,8 @@ struct WsLaunch2 {  // TX = 1 / 2: a twin of the same kernel, see FC_TEXT
     // on record: <4, 1> (the served mode) and <3, 2> two CTAs per SM - at 96 registers per thread, the most two CTAs of 9 warps get;
     // the m-tile loops' <4, 2, 1> two as well (92 registers); the first-claim kernels <4, 2, MT, 1> are built for two
     static bool noted = false;
-    occ_check(TX == 1 ? (MT == 1 ? "fc2_kernel_ws_mt_text" : "fc2_kernel_ws_text") : TX == 2 ? (MT == 1 ? "fc2_kernel_ws_mt_twin" : "fc2_kernel_ws_twin")
+    occ_check(TX == 3 ? (MT == 1 ? "fc2_kernel_ws_mt_skipneg" : "fc2_kernel_ws_skipneg")
+              : TX == 1 ? (MT == 1 ? "fc2_kernel_ws_mt_text" : "fc2_kernel_ws_text") : TX == 2 ? (MT == 1 ? "fc2_kernel_ws_mt_twin" : "fc2_kernel_ws_twin")
               : FC == 1 ? (MT == 1 ? "fc2_kernel_ws_mt_fc" : "fc2_kernel_ws_fc") : (MT == 1 ? "fc2_kernel_ws_mt" : "fc2_kernel_ws"),
               fc2_kernel_ws<S, MB, MT, FC, TX>, noted, S, MB, occ,
               occ_expect("VLLM_MOET_B12X_MOE_PREFILL_FAST_OCC_EXPECT_FC2",
@@ -3867,8 +3885,14 @@ static void with_ws2(int mode, Fn fn) {
     case 2: fn(WsLaunch2<6, 1>{}); break;
     case 3:
       if (g_fc_call) {
-        if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 1>{});
+        if (sum_skip_neg_mode() >= 1) {
+          if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 1, 3>{});
+          else fn(WsLaunch2<4, 2, 0, 1, 3>{});
+        } else if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 1>{});
         else fn(WsLaunch2<4, 2, 0, 1>{});
+      } else if (sum_skip_neg_mode() >= 1) {
+        if (mt_loops_mode() >= 1) fn(WsLaunch2<4, 2, 1, 0, 3>{});
+        else fn(WsLaunch2<4, 1, 0, 0, 3>{});
       } else if (mt_loops_mode() >= 1) {
         if (g_tx_fc2 == 1) fn(WsLaunch2<4, 2, 1, 0, 1>{});  // FC_TEXT = 1: the twin that carries the pinned text
         else if (g_tx_fc2 == 2) fn(WsLaunch2<4, 2, 1, 0, 2>{});  // FC_TEXT = 2: the twin with the compiler's text
@@ -4470,6 +4494,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("strided_rows_supported", &strided_rows_supported);
   m.def("persistent_mode", &persistent_mode);
   m.def("sum_items_mode", &sum_items_mode);
+  m.def("set_sum_skip_neg", [](int64_t v) { g_rt_sum_skip_neg = (v < 0) ? -1 : (v >= 1 ? 1 : 0); });
+  m.def("get_sum_skip_neg", []() -> int64_t { return sum_skip_neg_mode(); });
   m.def("route_rows_consumed", &route_rows_consumed);
   m.def("set_runtime_switches", &set_runtime_switches);
   m.def("get_runtime_switches", &get_runtime_switches);

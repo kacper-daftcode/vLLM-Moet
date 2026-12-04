@@ -570,6 +570,17 @@ RUN if [ "$VLLM_MOET_CE_COMM_V2_PATCH" = "1" ] && [ "$VLLM_MOET_PREFILL_PIPE_PAT
     && python3 -c "from vllm.v1.worker import moet_ce_comm_v2 as c; e = c._ext(); assert hasattr(e, 'rs_run') and hasattr(e, 'ag_run') and hasattr(e, 'reset_region'); print('ce_comm_v2 extension built')" \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sm120_gemv'); import mxfp8_gemv_sm120 as g; e = g._ext(); assert hasattr(e, 'mxfp8_gemv_grouped_quant') and hasattr(e, 'woa_prealloc_scratch'); print('woa_fused_quant verified')"; fi
 
+# 59. r37 SM120 hardware GDDR7 compression on b12x W4A8 UE8M0 expert scales (opt-in, default off, bit-exact):
+#     VLLM_MOET_VMM_COMPRESS=1 re-homes w13_sfb + w2_sfb (4.15 GiB/rank across 43 layers) at model load time
+#     into device-private CUDA VMM CU_MEM_ALLOCATION_COMP_GENERIC=1 via GPU-SM writeback (L2-ROP 1.74x READ).
+ARG VLLM_MOET_VMM_COMPRESS_PATCH=1
+RUN if [ "$VLLM_MOET_VMM_COMPRESS_PATCH" = "1" ]; then \
+       gcc -O2 -Wall -Wextra -shared -fPIC \
+           /opt/vllm-moet/dsv41_sm120/moe_l2/vmm_comp_alloc_sm120.c -ldl -pthread \
+           -o /opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_flashinfer_b12x_vmm_compress_sm120.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/patch_flashinfer_b12x_vmm_compress_sm120.py --check; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -622,6 +633,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.dflash-prep-par-pad="${VLLM_MOET_DFLASH_PREP_PAR_PAD_PATCH}" \
       com.vllm-moet.mhc-mxfp8-rm="${VLLM_MOET_MHC_MXFP8_RM_PATCH}" \
       com.vllm-moet.ce-comm-v2="${VLLM_MOET_CE_COMM_V2_PATCH}" \
+      com.vllm-moet.vmm-compress-b12x-scales="${VLLM_MOET_VMM_COMPRESS_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"

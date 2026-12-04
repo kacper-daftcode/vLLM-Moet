@@ -107,6 +107,33 @@ def init_tables(lib, tables_dir: str):
 RECORD_BYTES = 4700160
 
 
+def _moet_host_2m_mod():
+    """Opt-in (`VLLM_MOET_HOST_2M_PTE=vmm`, default off): 2 MiB VMM pinned arena for ExpertStore.
+
+    Intentionally does NOT activate for `mode=uvm`: silicon ABBA on sm_120 proved bulk Copy-Engine
+    H2D DMA (`cudaMemcpyAsync` of 4.48 MiB expert records) drops from 57.11 to 35.59 GB/s on UVM,
+    whereas `mode=vmm` (`cuMemCreate(HOST_NUMA)`) matches full 57.10 GB/s wire speed (+0.01%) and
+    unlocks 2 MiB pinned GMMU PTEs + 2.95x faster alloc/map under RmEnableLargePageSizeSysmemDefault=1.
+    """
+    if os.environ.get("VLLM_MOET_HOST_2M_PTE", "off").strip().lower() != "vmm":
+        return None
+    import sys
+
+    for cand in (
+        os.environ.get("VLLM_MOET_HOST_2M_PTE_DIR", ""),
+        "/opt/vllm-moet/dsv41_sm120/engram_2m_pte",
+        os.path.normpath(os.path.join(_HERE, "../../dsv41_sm120/engram_2m_pte")),
+    ):
+        if cand and os.path.isdir(cand) and cand not in sys.path:
+            sys.path.insert(0, cand)
+    try:
+        import host_2m_pte_sm120 as _h2m
+
+        return _h2m
+    except Exception:
+        return None
+
+
 class ExpertStore:
     """A rank's expert records in one host arena (pinned through the extension, or a plain allocation), loaded
     from build_store.py's files for the (layer, expert) pairs of `mask` ([n_layers, n_experts] bool; None = all).
@@ -148,11 +175,31 @@ class ExpertStore:
         if self.n_slots == 0:   # nothing to pin (e.g. every expert resident): an empty store
             self.base = 0
             return
+        self._host_2m_mod = None
+        self._host_2m_ptrs: list[int] = []
         if pinned:
             self.ext = ext or cuda_ext()
-            self.base = int(self.ext.alloc_pinned(self.nbytes))
-            if self.prefill_sets * self.prefill_slots:
-                self.prefill_base = int(self.ext.alloc_pinned(self.prefill_sets * self.prefill_slots * RECORD_BYTES))
+            _h2m = _moet_host_2m_mod()
+            if _h2m is not None:
+                try:
+                    _dev_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+                    self.base = int(_h2m.alloc_raw(self.nbytes, devices=[_dev_idx], prefault=0))
+                    self._host_2m_ptrs.append(self.base)
+                    if self.prefill_sets * self.prefill_slots:
+                        self.prefill_base = int(
+                            _h2m.alloc_raw(self.prefill_sets * self.prefill_slots * RECORD_BYTES, devices=[_dev_idx], prefault=0)
+                        )
+                        self._host_2m_ptrs.append(self.prefill_base)
+                    self._host_2m_mod = _h2m
+                except Exception:
+                    for _p in self._host_2m_ptrs:
+                        _h2m.free_raw(_p)
+                    self._host_2m_ptrs.clear()
+                    self._host_2m_mod = None
+            if self._host_2m_mod is None:
+                self.base = int(self.ext.alloc_pinned(self.nbytes))
+                if self.prefill_sets * self.prefill_slots:
+                    self.prefill_base = int(self.ext.alloc_pinned(self.prefill_sets * self.prefill_slots * RECORD_BYTES))
         else:
             # plain memory, 4 KB-aligned (the tail's O_DIRECT reads land in the arena)
             self._buf = np.empty(self.nbytes + 4096, dtype=np.uint8)
@@ -167,6 +214,10 @@ class ExpertStore:
             if rc != self.n_records:
                 raise RuntimeError(f"store load failed: rc={rc} (dir {store_dir}, rank {rank}, {self.n_records} records)")
         self.load_seconds = time.perf_counter() - t0
+        if self._host_2m_mod is not None:
+            _dev_idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+            for _p in self._host_2m_ptrs:
+                self._host_2m_mod.eager_map_devices(_p, [_dev_idx])
 
     def ptr(self, layer: int, expert: int) -> int:
         s = int(self.slot_of[layer, expert])
@@ -198,6 +249,20 @@ class ExpertStore:
                 for e in np.nonzero(self.cold[layer])[0]:
                     tier.set_record_cold(li, int(e))
             tier.store_tail_adopt()
+
+    def close(self) -> None:
+        if getattr(self, "_host_2m_mod", None) is not None and getattr(self, "_host_2m_ptrs", None):
+            for _p in self._host_2m_ptrs:
+                self._host_2m_mod.free_raw(_p)
+            self._host_2m_ptrs.clear()
+            self.base = 0
+            self.prefill_base = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class CpuTier:
