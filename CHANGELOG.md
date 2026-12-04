@@ -6,6 +6,25 @@ the release tag that points at it.
 
 ## GLM-5.3 (EXL3 3.24 bpw) on 4× or 8× RTX PRO 6000
 
+### 2026-12-04 — EXL3 MUL1 decode `L2::evict_first` (`m8_l2ef`) + 4×/8× silicon certification
+- Ported SM120 `L2::evict_first` (`UR6:UR7 = 0x12f00000` on streaming weight `LDGSTS.E.64` loads,
+  `.regcount 64`, activation `LDGSTS.E` kept on `UR4`, normal `STG.E.U16` so `c_up`/`c_down` stay
+  warm in L2) to all 4 active GLM-5.3 EXL3-3.24 decode canons via `kernels/gen/gen_exl3_m8_l2ef.py`
+  and `kernels/cubins-sm120/exl3-m8-l2ef/` (assembled with `cubit` `56f9c3ac`, `0` RAW/WAR/`b112`
+  deficits, 100 % bit-exact on CPU emulator and SM120 silicon). Single-GPU: `uk3`/`uk4` −5.30 % /
+  −5.48 % solo, all 4 kernels −2.31…−3.57 % under KV and −53.15…−55.77 % on 48 MiB KV re-read.
+- Wired `M8_L2EF=1` (default on; opt-out `M8_L2EF=0`) into `docker/sm120/run-glm53-exl3.sh` and
+  `tools/glm53_sm120/test_glm53_4gpu_launcher.py`.
+- Completed paired E2E A/B (`docs/benchmarks/glm53-exl3-sm120-2026-12-04.md`):
+  - **8× RTX PRO 6000 (`TP4×PP2`, 1M, `FAIR_SHARE=0.5`, `+200/+5000` OC):** decode step time
+    `C=8` −8.0/−7.1 % (`467–471 → 527–529 tok/s`), `C=16` −7.4/−7.9 % (`695–699 → 744–750`),
+    `C=32` −6.4/−5.8 % (`1 014–1 039 → 1 104–1 122`); `TQ_FAIR` `others=1`/`4` +2.9…+3.3 % prefill
+    and +3.9…+5.0 % decoders simultaneously (`lp_probe` `pl`/`mix` `mean|dlp| = 0.0000`, `top1 = 1.000`).
+  - **4× RTX PRO 6000 (`TP4×PP1, DCP=2`, 512K, `FAIR_SHARE=0.5/512`):** certified on silicon
+    (`64K/131K/262K` cold prefill `2 697 / 2 649 / 2 507 tok/s`, 229K 3/3 needle exact, `DCP=2`
+    `IDX_SPLIT` active, `0` errors); `m8_l2ef` cuts decode step time across `C=1..32` by −3.1…−7.8 %
+    (`C=1` `117.6`, `C=8` `340–360`, `C=16` `487–489`, `C=32` `621–657 tok/s`).
+
 ### 2026-12-03 — 4-GPU lean profile (`TP4×PP1, DCP=2`, 512K) + `DCP=2` replica-pair indexer split
 - Generalized `tools/glm53_sm120/sparse_attn_indexer_l78.py` to support `DCP > 1` with contiguous
   DCP rank blocks inside TP (`TP=4, DCP=2`: replica pairs `[0, 1]` and `[2, 3]` each score half of

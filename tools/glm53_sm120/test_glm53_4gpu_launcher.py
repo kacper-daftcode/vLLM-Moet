@@ -44,9 +44,17 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=512", out)
         self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", out)
         self.assertIn("uk3_m16x4cf_k6144_n512.cubin", out)
+        self.assertIn("exl3-m8-l2ef/uk3_m8w_k6144_n512.cubin", out)
+        self.assertIn("exl3-m8-l2ef/dk4_m8g_k512_n6144.cubin", out)
         self.assertIn("gpu_worker_single_mmap.py", out)
         self.assertIn("kv_offload=72GiB", out)  # 112 - 40 spare = 72 GiB (~1.2M tok at 60 KiB/tok)
         self.assertIn("--ipc private", out)
+
+    def test_m8_l2ef_opt_out(self):
+        r = run_dry({"GPUS": "0,1,2,3", "M8_L2EF": "0", "MEM_AVAIL_GB_OVERRIDE": "235"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("m8l2ef=0", r.stdout)
+        self.assertNotIn("exl3-m8-l2ef/", r.stdout)
 
     def test_4gpu_ram_tiers(self):
         # 64 GiB host (~55 GiB avail) -> offload auto-disabled cleanly
@@ -116,6 +124,7 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertNotEqual(run_dry({"GPUS": "0,1"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MAX_SEQS": "64"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "FAIR_SHARE": "1.5"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "M8_L2EF": "2"}).returncode, 0)
 
 
 if __name__ == "__main__":

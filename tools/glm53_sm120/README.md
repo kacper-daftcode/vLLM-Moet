@@ -19,10 +19,13 @@ silicon measurements: [`docs/benchmarks/glm53-exl3-sm120-2026-12-03.md`](../../d
 | `probe_clockbench_exl3_sm120.py` | builds 32 SM120 `cubit` microbenchmark cubins probing EXL3 ALU op pairs (`SGXT`, `PRMT`, `IDP`, `HFMA2`, `IADD3`, `IMAD`) | `CUBIT_ROOT`, `BARRACUDA_ROOT` |
 | `probe_t3_quadrant_sm120.py` | builds SM120 `cubit` microbenchmark cubins measuring `HMMA.16816.F32` × EXL3-ALU quadrant interference (`(0,4)` vs `(0,1)`) and yield-flag (`Y`) scheduling across warp mixes (`4+4`, `8+4`, `8+8`, `12+4`) | `CUBIT_ROOT` |
 
-The companion warp-specialized prefill SASS generator and verified SM120 cubins live in
-[`kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`](../../kernels/gen/gen_exl3_wave_x4c_ws8_v3.py) and
-[`kernels/cubins-sm120/exl3-ws8-v3/`](../../kernels/cubins-sm120/exl3-ws8-v3/SHA256SUMS)
-([manifest](../../kernels/MANIFEST.md)).
+The companion SM120 SASS generators and verified cubins live in
+[`kernels/gen/gen_exl3_wave_x4c_ws8_v3.py`](../../kernels/gen/gen_exl3_wave_x4c_ws8_v3.py),
+[`kernels/cubins-sm120/exl3-ws8-v3/`](../../kernels/cubins-sm120/exl3-ws8-v3/SHA256SUMS),
+[`kernels/gen/gen_exl3_m8_l2ef.py`](../../kernels/gen/gen_exl3_m8_l2ef.py) and
+[`kernels/cubins-sm120/exl3-m8-l2ef/`](../../kernels/cubins-sm120/exl3-m8-l2ef/SHA256SUMS)
+([manifest](../../kernels/MANIFEST.md),
+[2026-12-04 4×/8× record](../../docs/benchmarks/glm53-exl3-sm120-2026-12-04.md)).
 
 ## Building `libexl3_x4c_fast.so`
 

@@ -30,6 +30,7 @@
 #   FAIR_SHARE (0.5)           "" = image scheduler; 0.05..0.95 = TQ_FAIR slice time share
 #   FAIR_CHUNK (512 on 4c, 1024 on 8c)  prefill tokens per TQ_FAIR slice step (>= 512 hits x4c-ws8-v3)
 #   WS8_V3 (1)                 1 = mount kernels/cubins-sm120/exl3-ws8-v3/*.cubin over the 4 active x4cf cubins
+#   M8_L2EF (1)                1 = mount kernels/cubins-sm120/exl3-m8-l2ef/*.cubin over the 4 active m8w/m8g decode cubins
 #   X4C_FAST_SO ("")           path to compiled libexl3_x4c_fast.so (enables deterministic x4c_out gather)
 #   IPC (private on 4c, host on 8c)  SHM_SIZE (16g on 4c, 32g on 8c)  CPUS ("")  CPUSET_MEMS ("")
 #   CACHE_DIR ($PWD/cache-$NAME)   GPU_CHECK (1)   GPU_BUSY_MIB (1024)   DRY (0)   DETACH (1)
@@ -39,6 +40,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
 TOOLS_DIR="$REPO_ROOT/tools/glm53_sm120"
 WS8V3_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-ws8-v3"
+M8L2EF_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-m8-l2ef"
 
 : "${MODEL_DIR:?MODEL_DIR (hybrid base model directory) is required}"
 : "${EXL3_CKPT_DIR:?EXL3_CKPT_DIR (EXL3 3.24 checkpoint directory) is required}"
@@ -99,6 +101,7 @@ KV_OFFLOAD_GB="${KV_OFFLOAD_GB:-auto}"
 SPARE_RAM_GB="${SPARE_RAM_GB:-auto}"
 MAX_OFFLOAD_GB="${MAX_OFFLOAD_GB:-540}"
 WS8_V3="${WS8_V3:-1}"
+M8_L2EF="${M8_L2EF:-1}"
 X4C_FAST_SO="${X4C_FAST_SO:-}"
 IPC="${IPC:-$D_IPC}"
 SHM_SIZE="${SHM_SIZE:-$D_SHM}"
@@ -117,9 +120,9 @@ MEM_AVAIL_GB_OVERRIDE="${MEM_AVAIL_GB_OVERRIDE:-}"
 for v in PORT MAX_MODEL_LEN MAX_SEQS BATCHED X4C_CHUNK IDX_FACTOR LONG_PREFILL GPU_BUSY_MIB MAX_OFFLOAD_GB; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v must be a non-negative integer, got ${!v}" >&2; exit 1; }
 done
-case "$GPU_CHECK$PROMPT_LOGPROBS_SAFE$OFFLOAD_SINGLE_BUF$WS8_V3$DETACH$DRY" in
-  [01][01][01][01][01][01]) ;;
-  *) echo "boolean knobs (GPU_CHECK, PROMPT_LOGPROBS_SAFE, OFFLOAD_SINGLE_BUF, WS8_V3, DETACH, DRY) must be 0 or 1" >&2; exit 1 ;;
+case "$GPU_CHECK$PROMPT_LOGPROBS_SAFE$OFFLOAD_SINGLE_BUF$WS8_V3$M8_L2EF$DETACH$DRY" in
+  [01][01][01][01][01][01][01]) ;;
+  *) echo "boolean knobs (GPU_CHECK, PROMPT_LOGPROBS_SAFE, OFFLOAD_SINGLE_BUF, WS8_V3, M8_L2EF, DETACH, DRY) must be 0 or 1" >&2; exit 1 ;;
 esac
 case "$IPC" in host | private) ;; *) echo "IPC must be host or private, got $IPC" >&2; exit 1 ;; esac
 [[ $(( MAX_SEQS * 4 * 2 )) -le 256 ]] || { echo "MAX_SEQS=$MAX_SEQS with MTP=3 exceeds 256-row EXL3 CUDA-graph envelope" >&2; exit 1; }
@@ -249,6 +252,14 @@ if [[ "$WS8_V3" == "1" ]]; then
   done
 fi
 
+# Overlay m8_l2ef decode cubins (just the 4 active K=3/K=4 m8w/m8g files over /opt/exl3/cubins/)
+if [[ "$M8_L2EF" == "1" ]]; then
+  for cb in uk3_m8w_k6144_n512.cubin dk3_m8g_k512_n6144.cubin \
+            uk4_m8w_k6144_n512.cubin dk4_m8g_k512_n6144.cubin; do
+    DOCKER_CMD+=(-v "$M8L2EF_DIR/$cb":"/opt/exl3/cubins/$cb":ro)
+  done
+fi
+
 # Overlay T2.2 deterministic x4c_out library + exl3_tier.py hook
 if [[ -n "$X4C_FAST_SO" ]]; then
   DOCKER_CMD+=(
@@ -332,7 +343,7 @@ fi
 
 DOCKER_CMD+=("$IMAGE" "${VLLM_ARGS[@]}")
 
-echo "[glm53-exl3-${CARDS}c] TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 x4c_fast=$([[ -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
+echo "[glm53-exl3-${CARDS}c] TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 m8l2ef=$M8_L2EF x4c_fast=$([[ -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
 if [[ "$DRY" == "1" ]]; then
   printf '%q ' "${DOCKER_CMD[@]}"
   echo

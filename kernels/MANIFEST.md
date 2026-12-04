@@ -584,3 +584,20 @@ Companion CUDA C++ prefill auxiliary library: `tools/glm53_sm120/exl3_x4c_fast.c
 `x4c_stage_in_cs_kernel`, deterministic sorted token-major gather `x4c_out_det_gather_kernel`:
 −47.6 % on `x4c_out`, −9.2…−9.4 % full layer on top of `x4c-ws8-v3`, `rel 6.41e-8`, bitwise
 deterministic).
+
+## EXL3 MUL1 decode `L2::evict_first` (`exl3-m8-l2ef`, SM120)
+
+Drop-in cubins for the TP4-sliced guarded EXL3 MUL1 decode canons (`H=6144`, `I=512`, `REG:64`),
+produced by [`kernels/gen/gen_exl3_m8_l2ef.py`](gen/gen_exl3_m8_l2ef.py) and assembled with
+`cubit` `56f9c3ac` (`0` RAW/WAR/recycle-stale/`b112` deficits). Synthesizes `UR6:UR7 = 0x12f00000`
+after the empty-expert `@P0 EXIT` guard and redirects only weight `LDGSTS.E.64` loads (`24×` `uk`,
+`4×` `dk`) to `desc[UR6]` while keeping activation `LDGSTS.E` on `desc[UR4]` and normal `STG.E.U16`
+so `c_up`/`c_down` stay warm in L2. Full silicon record (single-GPU + 4×/8× E2E A/B):
+[record](../docs/benchmarks/glm53-exl3-sm120-2026-12-04.md).
+
+| file | sha256 | entry · regs | solo / under-KV / 48 MiB KV re-read | parity |
+|---|---|---|---|---|
+| `cubins-sm120/exl3-m8-l2ef/uk3_m8w_k6144_n512.cubin` | `4bcebc72707cf650fa660c5ddfa68d75217156fa3a25704483f774a46c3123cd` | `exl3_wave_uk3cb2` · 64 | −5.30 % / −3.57 % / **−54.06 %** | 100 % bit-exact (CPU + GPU) |
+| `cubins-sm120/exl3-m8-l2ef/dk3_m8g_k512_n6144.cubin` | `bd776cb8201f66fb74d109609606234dc76578977caa2b1c60c218df901b0212` | `exl3_wave_dk3cb2` · 64 | +0.48 % / −2.33 % / **−54.51 %** | 100 % bit-exact (CPU + GPU) |
+| `cubins-sm120/exl3-m8-l2ef/uk4_m8w_k6144_n512.cubin` | `1360116157186e6fa8ece6ad03fc021e75ec37fb8ff8a39465e6d2e679b821d0` | `exl3_wave_uk4cb2` · 64 | −5.48 % / −3.55 % / **−55.77 %** | 100 % bit-exact (CPU + GPU) |
+| `cubins-sm120/exl3-m8-l2ef/dk4_m8g_k512_n6144.cubin` | `e7d75b0f448aa0212a65e84ff9314ff3c7f1c3c5482a81f11ad0e998c463e6da` | `exl3_wave_dk4cb2` · 64 | −4.61 % / −2.31 % / **−53.15 %** | 100 % bit-exact (CPU + GPU) |
