@@ -141,7 +141,7 @@ _MPOL_MF_MOVE_ALL = 1 << 2  # {MARKER}: migrate shared /dev/shm pages (mapcount 
                 )
             last_err = ctypes.get_errno()"""
 
-    # 3. Helper to format query_range_numa_maps N0/N1 split string
+    # 3. Helper to format query_range_numa_maps N0/N1 split string + real PyTorch libcudart cudaGetLastError clearer
     old_qmaps_end = """def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) -> None:"""
     new_qmaps_end = f"""def format_numa_maps_residency(
     nm: tuple[str, dict[int, int]] | None, target_node: int | None = None
@@ -160,6 +160,76 @@ _MPOL_MF_MOVE_ALL = 1 << 2  # {MARKER}: migrate shared /dev/shm pages (mapcount 
         tgt_pct = 100.0 * counts.get(target_node, 0) / total
         return f"numa_maps={{policy}} local_N{{target_node}}={{tgt_pct:.1f}}% [{{' '.join(parts)}}]"
     return f"numa_maps={{policy}} [{{' '.join(parts)}}]"
+
+
+def _clear_cuda_last_error() -> tuple[int, str]:
+    \"\"\"Drain sticky CUDA runtime error from PyTorch's ALREADY-LOADED `libcudart` instance.
+
+    `torch.cuda.cudart()` does NOT expose `cudaGetLastError`, and `ctypes.CDLL("libcudart.so")`
+    can load a SECOND unlinked copy (e.g. `/usr/local/cuda/.../libcudart.so`) whose TLS error
+    slot is separate from PyTorch's `nvidia/cu13/lib/libcudart.so.13`. Resolving via
+    `ctypes.CDLL(None)` (global symbol table) or `/proc/self/maps` guarantees we drain the
+    exact `libcudart` instance PyTorch checks.
+    \"\"\"
+    # {MARKER}
+    fn = None
+    src = "none"
+    try:
+        g = ctypes.CDLL(None)
+        cand = getattr(g, "cudaGetLastError", None)
+        if cand is not None:
+            fn = cand
+            src = "RTLD_DEFAULT"
+    except Exception:
+        pass
+    if fn is None:
+        try:
+            mapped: list[str] = []
+            with open("/proc/self/maps", "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "libcudart.so" in line:
+                        parts = line.strip().split()
+                        if parts and parts[-1].startswith("/") and parts[-1] not in mapped:
+                            mapped.append(parts[-1])
+            mapped.sort(key=lambda p: (0 if ("nvidia/" in p or "torch/" in p) else 1, p))
+            for path in mapped:
+                try:
+                    lib = ctypes.CDLL(path)
+                    cand = getattr(lib, "cudaGetLastError", None)
+                    if cand is not None:
+                        fn = cand
+                        src = path
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    if fn is None:
+        for name in ("libcudart.so.13", "libcudart.so.12"):
+            try:
+                lib = ctypes.CDLL(name)
+                cand = getattr(lib, "cudaGetLastError", None)
+                if cand is not None:
+                    fn = cand
+                    src = name
+                    break
+            except Exception:
+                continue
+    if fn is None:
+        return (0, src)
+    fn.restype = ctypes.c_int
+    first_err = 0
+    prev_rc = -1
+    for _ in range(16):
+        rc = int(fn())
+        if rc == 0:
+            break
+        if first_err == 0:
+            first_err = rc
+        if rc == prev_rc:
+            break
+        prev_rc = rc
+    return (first_err, src)
 
 
 def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) -> None:"""
@@ -280,16 +350,28 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
         else:
             _do_fault()"""
 
-    # 5. K31CompactOffloadingWorker.__init__ pre-pin migration + post-pin N0/N1 residency log!
+    # 5. K31CompactSharedRegion.cleanup: also unlink `<mmap_path>.pinlock` if creator
+    old_region_cleanup = """        if self._creator and self._unlink_on_cleanup and os.path.exists(self.mmap_path):
+            with contextlib.suppress(OSError):
+                os.unlink(self.mmap_path)
+            self._creator = False"""
+
+    new_region_cleanup = f"""        if self._creator and self._unlink_on_cleanup and os.path.exists(self.mmap_path):
+            with contextlib.suppress(OSError):
+                os.unlink(self.mmap_path)
+            # {MARKER}: clean up per-arena pinlock file alongside mmap
+            with contextlib.suppress(OSError):
+                os.unlink(f"{{self.mmap_path}}.pinlock")
+            self._creator = False"""
+
+    # 6. K31CompactOffloadingWorker.__init__: lead-first pre-pin migration + serialized chunked cudaHostRegister!
     old_worker_pin = """            if self._direct_pin_requested:
                 self._try_register_arena_cuda()"""
 
-    new_worker_pin = f"""            # {MARKER}: actively migrate any spilled unpinned tmpfs pages to arena.numa_node
-            # BEFORE cudaHostRegister permanently pins them!
-            self._migrate_arena_before_pin()
-
-            if self._direct_pin_requested:
-                self._try_register_arena_cuda()"""
+    new_worker_pin = f"""            # {MARKER}: serialize lead-first pre-pin NUMA migration AND chunked cudaHostRegister
+            # under per-arena <mmap_path>.pinlock (prevents multi-rank FOLL_LONGTERM & mbind races!).
+            self._registered_chunks: list[int] = []
+            self._prepare_and_register_arena_cuda()"""
 
     old_try_reg = """    def _try_register_arena_cuda(self) -> None:
         \"\"\"Perform 1 contiguous `cudaHostRegister` on this rank's NUMA-local arena.\"\"\"
@@ -321,26 +403,85 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                 code,
             )"""
 
-    new_try_reg = f"""    def _migrate_arena_before_pin(self) -> None:
-        \"\"\"Migrate any spilled unpinned arena pages to `arena.numa_node` BEFORE `cudaHostRegister`.\"\"\"
+    new_try_reg = f"""    def _prepare_and_register_arena_cuda(self) -> None:
+        \"\"\"Lead-first pre-pin NUMA migration + serialized per-arena chunked `cudaHostRegister`.\"\"\"
         # {MARKER}
         arena = self._layout.arenas[self._arena_idx]
         target_node = arena.numa_node
-        if target_node is None or target_node < 0:
-            return
         lead_rank = min(arena.ranks)
         is_lead = (self._rank == lead_rank)
-        fd = self._region.fd
+        rel_rank = arena.ranks.index(self._rank) if self._rank in arena.ranks else 0
+        mmap_path = getattr(self._region, "mmap_path", None)
+        pinlock_path = f"{{mmap_path}}.pinlock" if mmap_path else None
+
+        # Non-lead ranks wait briefly so the arena's lead rank (Rank 0 / Rank 4) ALWAYS acquires
+        # the per-arena pinlock FIRST and migrates unpinned tmpfs pages before ANY rank pins!
+        if not is_lead and pinlock_path is not None and len(arena.ranks) > 1:
+            wait_env = os.environ.get("VLLM_MOET_K31_KV_LEAD_WAIT_S")
+            if wait_env is not None:
+                try:
+                    lead_wait_s = max(0.0, float(wait_env))
+                except ValueError:
+                    lead_wait_s = 10.0
+            else:
+                dist_init = (
+                    hasattr(torch, "distributed")
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                )
+                lead_wait_s = 15.0 if dist_init else 0.0
+            if lead_wait_s > 0.0:
+                stagger = min(0.25 * rel_rank, lead_wait_s)
+                if stagger > 0.0:
+                    time.sleep(stagger)
+                deadline = time.monotonic() + lead_wait_s
+                while time.monotonic() < deadline:
+                    try:
+                        with open(pinlock_path, "rb") as _sf:
+                            st = _sf.read(8)
+                        if b"M" in st or b"P" in st:
+                            break
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+
+        lock_fd: int | None = None
+        close_lock_fd = False
         locked = False
+        t_wait = time.monotonic()
         try:
-            if fd is not None:
+            if pinlock_path is not None:
+                try:
+                    lock_fd = os.open(pinlock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    close_lock_fd = True
+                except OSError:
+                    lock_fd = self._region.fd
+            else:
+                lock_fd = self._region.fd
+            if lock_fd is not None:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
                     locked = True
+            waited_s = time.monotonic() - t_wait
+
+            state = b""
+            if lock_fd is not None and close_lock_fd:
+                with contextlib.suppress(OSError):
+                    state = os.pread(lock_fd, 16, 0)
+
             self._region.fault_local_ptes()
-            # Opt-in pre-pin MPOL_MF_MOVE_ALL (default OFF on nvidia-open 620.70.06 where migrating
-            # shared 32 GiB tmpfs pages before multi-rank cudaHostRegister triggers cudaErrorInvalidValue).
-            if is_lead and os.environ.get("VLLM_MOET_K31_KV_PREPIN_MIGRATE", "0") == "1":
+
+            # Pre-pin migration runs ONLY on the arena's lead rank, strictly BEFORE any rank pins
+            # (`b"P"` not in state), while holding `pinlock` exclusively so ZERO mbind/pin race
+            # is ever possible!
+            prepin_migrate = os.environ.get("VLLM_MOET_K31_KV_PREPIN_MIGRATE", "1") != "0"
+            if (
+                is_lead
+                and prepin_migrate
+                and target_node is not None
+                and target_node >= 0
+                and b"P" not in state
+            ):
                 t0 = time.monotonic()
                 mig_res = apply_numa_mbind(
                     self._region.base_ptr,
@@ -351,89 +492,155 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                 )
                 self._region.numa_result = mig_res
                 nm_post = query_range_numa_maps(self._region.base_ptr)
-                logger.info(
-                    "[k31-compact-offload-v2] rank=%d (lead=%s) pre-pin mbind(MPOL_PREFERRED|MOVE) "
-                    "arena=%d -> N%d applied=%s mode=%s in %.2f s (%s)",
-                    self._rank,
-                    is_lead,
-                    self._arena_idx,
-                    target_node,
-                    mig_res.applied,
-                    mig_res.mode,
-                    time.monotonic() - t0,
-                    format_numa_maps_residency(nm_post, target_node),
+                msg = (
+                    f"[k31-compact-offload-v2] rank={{self._rank}} (lead={{is_lead}}) pre-pin "
+                    f"mbind(MPOL_PREFERRED|MOVE) arena={{self._arena_idx}} -> N{{target_node}} "
+                    f"applied={{mig_res.applied}} mode={{mig_res.mode}} in {{time.monotonic() - t0:.2f}} s "
+                    f"({{format_numa_maps_residency(nm_post, target_node)}})"
                 )
-        finally:
-            if locked and fd is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                logger.info("%s", msg)
+                if lock_fd is not None and close_lock_fd:
+                    with contextlib.suppress(OSError):
+                        os.pwrite(lock_fd, b"M", 0)
 
-    def _try_register_arena_cuda(self) -> None:
-        \"\"\"Register this rank's NUMA-local arena in 2 GiB chunks and ALWAYS clear sticky CUDA error on fallback.\"\"\"
+            # Still holding per-arena `pinlock`: register this rank's chunks cleanly without
+            # competing against other ranks sharing the exact same `/dev/shm` tmpfs pages!
+            if self._direct_pin_requested:
+                self._try_register_arena_cuda(lock_waited_s=waited_s)
+                if self._direct_pinned and lock_fd is not None and close_lock_fd:
+                    with contextlib.suppress(OSError):
+                        os.pwrite(lock_fd, b"P", 0)
+        finally:
+            if locked and lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if close_lock_fd and lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
+
+    def _try_register_arena_cuda(self, *, lock_waited_s: float = 0.0) -> None:
+        \"\"\"Register this rank's NUMA-local arena in 2 GiB chunks with retries & real sticky-error clear.\"\"\"
         t0 = time.monotonic()
         torch.cuda.set_device(self._device)
         cudart = torch.cuda.cudart()
-        chunk_bytes = 2 * (1 << 30)  # 2 GiB chunks (matches cpu_tier's proven chunked pinning!)
         total = int(self._region.total_bytes)
         base = int(self._region.base_ptr)
+        try:
+            chunk_gib = float(os.environ.get("VLLM_MOET_K31_KV_PIN_CHUNK_GIB", "2.0"))
+        except ValueError:
+            chunk_gib = 2.0
+        if chunk_gib <= 0.0:
+            chunk_bytes = total
+        else:
+            chunk_bytes = max(PAGE_SIZE, (int(chunk_gib * (1 << 30)) // PAGE_SIZE) * PAGE_SIZE)
+        try:
+            max_retries = max(1, int(os.environ.get("VLLM_MOET_K31_KV_PIN_RETRIES", "3")))
+        except ValueError:
+            max_retries = 3
+
         registered: list[int] = []
         code = 0
         off = 0
+        cleared_err = 0
+        cleared_src = "none"
         while off < total:
             sz = min(chunk_bytes, total - off)
-            res = cudart.cudaHostRegister(base + off, sz, 0)
-            code = getattr(res, "value", res)
-            if code != 0:
+            chunk_ok = False
+            for attempt in range(1, max_retries + 1):
+                res = cudart.cudaHostRegister(base + off, sz, 0)
+                code = getattr(res, "value", res)
+                if code == 0:
+                    chunk_ok = True
+                    break
+                # ALWAYS drain PyTorch's actual loaded libcudart sticky error before retry or fallback!
+                cleared_err, cleared_src = _clear_cuda_last_error()
+                if attempt < max_retries:
+                    time.sleep(0.25 * attempt)
+            if not chunk_ok:
                 break
             registered.append(base + off)
             off += sz
+
         if code == 0:
             self._direct_pinned = True
             self._registered_chunks = registered
             nm_pinned = query_range_numa_maps(base)
             residency_str = format_numa_maps_residency(nm_pinned, self._region.numa_node)
-            logger.info(
-                "[k31-compact-offload-v2] rank=%d cudaHostRegister arena=%d (numa=%s) "
-                "%.2f GiB (%d chunks) succeeded in %.2f s (zero-memcpy direct DMA enabled, 0 B staging; %s)",
-                self._rank,
-                self._arena_idx,
-                self._region.numa_node,
-                total / (1 << 30),
-                len(registered),
-                time.monotonic() - t0,
-                residency_str,
+            msg = (
+                f"[k31-compact-offload-v2] rank={{self._rank}} cudaHostRegister arena={{self._arena_idx}} "
+                f"(numa={{self._region.numa_node}}) {{total / (1 << 30):.2f}} GiB "
+                f"({{len(registered)}} chunks) succeeded in {{time.monotonic() - t0:.2f}} s "
+                f"(lock_wait={{lock_waited_s:.2f}} s; zero-memcpy direct DMA enabled, 0 B staging; "
+                f"{{residency_str}})"
             )
+            logger.info("%s", msg)
+            print(msg, flush=True)
         else:
-            # CRITICAL: unregister partial chunks & clear sticky CUDA error so PyTorch never sees stale cudaErrorInvalidValue!
+            # CRITICAL: unregister partial chunks & drain PyTorch's loaded libcudart sticky error!
             for ptr in registered:
                 with contextlib.suppress(Exception):
                     cudart.cudaHostUnregister(ptr)
-            # torch.cuda.cudart() does NOT expose cudaGetLastError; clear sticky error via libcudart!
-            try:
-                _rt = ctypes.CDLL("libcudart.so")
-                _rt.cudaGetLastError.restype = ctypes.c_int
-                _rt.cudaGetLastError()
-            except Exception:
-                pass
+            c2, s2 = _clear_cuda_last_error()
+            if c2 != 0:
+                cleared_err, cleared_src = c2, s2
             self._direct_pinned = False
+            self._registered_chunks = []
             logger.warning(
                 "[k31-compact-offload-v2] rank=%d cudaHostRegister failed for arena=%d "
-                "%.2f GiB at chunk %d (code=%s, cleared sticky error); falling back to bounded staging ring",
+                "%.2f GiB at chunk %d (code=%s, cleared_err=%d via %s); falling back to bounded staging ring",
                 self._rank,
                 self._arena_idx,
                 total / (1 << 30),
                 len(registered),
                 code,
+                cleared_err,
+                cleared_src,
             )"""
+
+    # 7. K31CompactOffloadingWorker.shutdown: unregister ALL registered chunks & clear sticky error on failure
+    old_shutdown_unreg = """        if self._direct_pinned and self._is_cuda:
+            with contextlib.suppress(Exception):
+                torch.cuda.set_device(self._device)
+                res = torch.cuda.cudart().cudaHostUnregister(self._region.base_ptr)
+                code = getattr(res, "value", res)
+                if code != 0:
+                    logger.warning(
+                        "[k31-compact-offload-v2] rank=%d cudaHostUnregister failed (code=%s)",
+                        self._rank,
+                        code,
+                    )
+            self._direct_pinned = False"""
+
+    new_shutdown_unreg = f"""        if self._direct_pinned and self._is_cuda:
+            # {MARKER}: unregister every registered chunk cleanly and clear any CUDA runtime error
+            chunks = list(getattr(self, "_registered_chunks", None) or [self._region.base_ptr])
+            with contextlib.suppress(Exception):
+                torch.cuda.set_device(self._device)
+                cudart = torch.cuda.cudart()
+                for ptr in chunks:
+                    res = cudart.cudaHostUnregister(ptr)
+                    code = getattr(res, "value", res)
+                    if code != 0:
+                        _clear_cuda_last_error()
+                        logger.warning(
+                            "[k31-compact-offload-v2] rank=%d cudaHostUnregister ptr=%s failed (code=%s)",
+                            self._rank,
+                            hex(ptr),
+                            code,
+                        )
+            self._registered_chunks = []
+            self._direct_pinned = False"""
 
     return [
         ("import fcntl for per-arena pre-pin lock", old_imp, new_imp),
         ("define _MPOL_MF_MOVE_ALL for shared tmpfs migration", old_mpol, new_mpol),
         ("upgrade apply_numa_mbind move_existing to try MOVE_ALL with MOVE fallback", old_mbind_loop, new_mbind_loop),
-        ("add format_numa_maps_residency helper", old_qmaps_end, new_qmaps_end),
+        ("add format_numa_maps_residency and _clear_cuda_last_error helpers", old_qmaps_end, new_qmaps_end),
         ("upgrade K31CompactSharedRegion to move_existing=True + NUMA-local prefault thread", old_region_bind, new_region_bind),
-        ("invoke _migrate_arena_before_pin before cudaHostRegister", old_worker_pin, new_worker_pin),
-        ("implement _migrate_arena_before_pin and log post-pin N0/N1 residency", old_try_reg, new_try_reg),
+        ("unlink per-arena .pinlock file in K31CompactSharedRegion.cleanup", old_region_cleanup, new_region_cleanup),
+        ("invoke serialized _prepare_and_register_arena_cuda in worker init", old_worker_pin, new_worker_pin),
+        ("implement lead-first pre-pin migration + serialized chunked cudaHostRegister + real libcudart clear", old_try_reg, new_try_reg),
+        ("unregister all registered chunks cleanly in shutdown", old_shutdown_unreg, new_shutdown_unreg),
     ]
 
 

@@ -195,6 +195,225 @@ def test_8_r13_n1_migration_before_pin(v2, make_config, test_groups) -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_9_r13_pinlock_chunks_retry_and_libcudart(v2, make_config, test_groups) -> None:
+    print("[TEST 9] R13 real libcudart clear + chunked register/unregister + retry/fallback + lead-first pinlock...")
+    # 9a. _clear_cuda_last_error MUST resolve PyTorch's already-loaded libcudart (ZERO duplicate .so mapped!)
+    maps_before = sorted(set(l.split()[-1] for l in open("/proc/self/maps") if "libcudart.so" in l))
+    err_rc, err_src = v2._clear_cuda_last_error()
+    maps_after = sorted(set(l.split()[-1] for l in open("/proc/self/maps") if "libcudart.so" in l))
+    assert maps_before == maps_after, f"_clear_cuda_last_error loaded extra libcudart! {maps_before} -> {maps_after}"
+    assert err_src == "RTLD_DEFAULT" or ("nvidia/" in err_src or "torch/" in err_src), f"Unexpected src: {err_src}"
+    print(f"  9a PASS: _clear_cuda_last_error() -> rc={err_rc} src={err_src} (0 duplicate libcudart mapped)")
+
+    tmp_dir = tempfile.mkdtemp(prefix="k31_kv_r13_pinlock_", dir="/tmp")
+    try:
+        shm_dir = os.path.join(tmp_dir, "shm")
+        ec = {
+            "cpu_bytes_to_use": 16 * (1 << 20),  # 8+8 MiB
+            "numa_mode": "auto_local",
+            "direct_pin_mmap": True,
+            "shm_dir": shm_dir,
+            "rank_numa_map": [0, 0, 0, 0, 1, 1, 1, 1],
+        }
+        mgr_cfg = make_config(
+            engine_id="r13_pinlock_test",
+            rank=0,
+            world_size=8,
+            group_specs=test_groups,
+            tokens_per_hash=1024,
+            extra_config=ec,
+        )
+        mgr = v2.K31CompactTieringSpec(mgr_cfg).get_manager()
+
+        class _Ret:
+            def __init__(self, v: int):
+                self.value = v
+
+        class _FakeStream:
+            def __init__(self, device=None):
+                self.device = device
+
+        class _FakeTensor:
+            def __init__(self, dev):
+                self.device = dev
+
+        # 9b. Chunked register (2 MiB chunks on 8 MiB arena = 4 chunks), transient fail on chunk 2 -> retry succeeds,
+        # and shutdown() unregisters ALL 4 chunks!
+        reg_log: list[tuple[int, int]] = []
+        unreg_log: list[int] = []
+        clear_calls: list[int] = []
+        fail_once = {"chunk2": True}
+
+        class _RetryCudart:
+            def cudaHostRegister(self, ptr, sz, flags):
+                reg_log.append((ptr, sz))
+                if len(reg_log) == 3 and fail_once["chunk2"]:
+                    fail_once["chunk2"] = False
+                    return _Ret(1)
+                return _Ret(0)
+
+            def cudaHostUnregister(self, ptr):
+                unreg_log.append(ptr)
+                return _Ret(0)
+
+        w_cfg4 = make_config(
+            engine_id="r13_pinlock_test",
+            rank=4,
+            world_size=8,
+            group_specs=test_groups,
+            tokens_per_hash=1024,
+            extra_config=ec,
+        )
+        fake_kv4 = SimpleNamespace(tensors=[SimpleNamespace(tensor=_FakeTensor(torch.device("cuda:4")))])
+        with (
+            mock.patch.dict(os.environ, {"VLLM_MOET_K31_KV_PIN_CHUNK_GIB": str(2.0 / 1024.0), "VLLM_MOET_K31_KV_PIN_RETRIES": "3"}),
+            mock.patch.object(torch.cuda, "set_device", lambda _d: None),
+            mock.patch.object(torch.cuda, "cudart", return_value=_RetryCudart()),
+            mock.patch.object(torch.cuda, "Stream", _FakeStream),
+            mock.patch.object(v2, "detect_cuda_device_numa_node", return_value=1),
+            mock.patch.object(v2, "_clear_cuda_last_error", side_effect=lambda: (clear_calls.append(1) or (1, "RTLD_DEFAULT"))),
+        ):
+            w4 = v2.K31CompactTieringSpec(w_cfg4).get_worker(fake_kv4)
+            assert w4.is_direct_pinned is True
+            assert len(w4._registered_chunks) == 4, f"Expected 4 chunks, got {len(w4._registered_chunks)}"
+            assert len(clear_calls) == 1, f"Expected 1 sticky-error clear on transient fail, got {len(clear_calls)}"
+            w4.shutdown()
+            assert len(unreg_log) == 4, f"Expected shutdown to unregister all 4 chunks, got {len(unreg_log)}"
+        print("  9b PASS: 4-chunk register + transient retry + sticky clear + 4-chunk shutdown unregister verified!")
+
+        # 9c. Hard failure on chunk 2 -> partial chunks 0..1 unregistered, sticky error cleared, fallback staging ring active!
+        unreg_fail_log: list[int] = []
+        clear_fail_calls: list[int] = []
+        calls_seen = {"n": 0}
+
+        class _HardFailCudart:
+            def cudaHostRegister(self, ptr, sz, flags):
+                calls_seen["n"] += 1
+                if calls_seen["n"] >= 3:
+                    return _Ret(1)
+                return _Ret(0)
+
+            def cudaHostUnregister(self, ptr):
+                unreg_fail_log.append(ptr)
+                return _Ret(0)
+
+        _orig_torch_empty = torch.empty
+
+        def _fake_empty_no_pin(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return _orig_torch_empty(*args, **kwargs)
+
+        w_cfg5 = make_config(
+            engine_id="r13_pinlock_test",
+            rank=5,
+            world_size=8,
+            group_specs=test_groups,
+            tokens_per_hash=1024,
+            extra_config=ec,
+        )
+        fake_kv5 = SimpleNamespace(tensors=[SimpleNamespace(tensor=_FakeTensor(torch.device("cuda:5")))])
+        with (
+            mock.patch.dict(os.environ, {"VLLM_MOET_K31_KV_PIN_CHUNK_GIB": str(2.0 / 1024.0), "VLLM_MOET_K31_KV_PIN_RETRIES": "2"}),
+            mock.patch.object(torch.cuda, "set_device", lambda _d: None),
+            mock.patch.object(torch.cuda, "cudart", return_value=_HardFailCudart()),
+            mock.patch.object(torch.cuda, "Stream", _FakeStream),
+            mock.patch.object(torch, "empty", side_effect=_fake_empty_no_pin),
+            mock.patch.object(v2, "detect_cuda_device_numa_node", return_value=1),
+            mock.patch.object(v2, "_clear_cuda_last_error", side_effect=lambda: (clear_fail_calls.append(1) or (1, "RTLD_DEFAULT"))),
+        ):
+            w5 = v2.K31CompactTieringSpec(w_cfg5).get_worker(fake_kv5)
+            assert w5.is_direct_pinned is False
+            assert len(unreg_fail_log) == 2, f"Expected 2 partial chunks unregistered, got {len(unreg_fail_log)}"
+            assert len(clear_fail_calls) >= 2, f"Expected sticky clear on retries+fallback, got {len(clear_fail_calls)}"
+            assert w5.staging_bytes_allocated > 0, "Expected fallback staging ring allocated!"
+            w5.shutdown()
+        print("  9c PASS: hard-fail fallback unregistered 2 partial chunks + cleared sticky error + enabled staging ring!")
+
+        # 9d. Lead-first pinlock barrier: start Rank 5 BEFORE Rank 4 (in threads) with VLLM_MOET_K31_KV_LEAD_WAIT_S=5.0
+        # and verify Rank 4 ALWAYS finishes mbind + cudaHostRegister BEFORE Rank 5 starts cudaHostRegister!
+        pinlock_file = f"{mgr.shared_regions.regions[1].mmap_path}.pinlock"
+        if os.path.exists(pinlock_file):
+            os.unlink(pinlock_file)
+        import threading as _th
+        import time as _tm
+
+        timeline: list[tuple[str, int, float]] = []
+        tl_lock = _th.Lock()
+
+        class _TimedCudart:
+            def __init__(self, r: int):
+                self.r = r
+
+            def cudaHostRegister(self, ptr, sz, flags):
+                with tl_lock:
+                    timeline.append(("pin_start", self.r, _tm.monotonic()))
+                _tm.sleep(0.15)
+                with tl_lock:
+                    timeline.append(("pin_end", self.r, _tm.monotonic()))
+                return _Ret(0)
+
+            def cudaHostUnregister(self, ptr):
+                return _Ret(0)
+
+        errs: list[BaseException] = []
+        workers_box: list[object] = []
+
+        def _run_rank(r: int, delay: float) -> None:
+            try:
+                if delay > 0:
+                    _tm.sleep(delay)
+                cfg_r = make_config(
+                    engine_id="r13_pinlock_test",
+                    rank=r,
+                    world_size=8,
+                    group_specs=test_groups,
+                    tokens_per_hash=1024,
+                    extra_config=ec,
+                )
+                fk = SimpleNamespace(tensors=[SimpleNamespace(tensor=_FakeTensor(torch.device(f"cuda:{r}")))])
+                # Note: mock cudart per-thread via thread-local dispatch
+                tls.rank = r
+                w = v2.K31CompactTieringSpec(cfg_r).get_worker(fk)
+                assert w.is_direct_pinned is True
+                workers_box.append(w)
+            except BaseException as exc:
+                errs.append(exc)
+
+        tls = _th.local()
+
+        def _cudart_factory():
+            return _TimedCudart(getattr(tls, "rank", -1))
+
+        with (
+            mock.patch.dict(os.environ, {"VLLM_MOET_K31_KV_LEAD_WAIT_S": "5.0"}),
+            mock.patch.object(torch.cuda, "set_device", lambda _d: None),
+            mock.patch.object(torch.cuda, "cudart", side_effect=_cudart_factory),
+            mock.patch.object(torch.cuda, "Stream", _FakeStream),
+            mock.patch.object(v2, "detect_cuda_device_numa_node", return_value=1),
+        ):
+            t5 = _th.Thread(target=_run_rank, args=(5, 0.0))
+            t4 = _th.Thread(target=_run_rank, args=(4, 0.1))
+            t5.start()
+            t4.start()
+            t5.join(timeout=15)
+            t4.join(timeout=15)
+            for w in workers_box:
+                w.shutdown()
+
+        assert not errs, f"Threaded lead-first test raised: {errs}"
+        seq = [(ev, r) for ev, r, _ in timeline]
+        assert seq == [("pin_start", 4), ("pin_end", 4), ("pin_start", 5), ("pin_end", 5)], (
+            f"Expected strict non-overlapping lead-first sequence (4 then 5), got {seq}"
+        )
+        print(f"  9d PASS: strict non-overlapping lead-first pinlock sequence verified: {seq}!")
+
+        mgr.shutdown()
+        assert not os.path.exists(pinlock_file), f"Expected .pinlock cleaned up on mgr.shutdown(): {pinlock_file}"
+        print("  9e PASS: .pinlock cleaned up on K31CompactSharedRegion.cleanup()!")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def test_7_r13_patcher_idempotent() -> None:
     print("[TEST 7] Testing idempotent patch_r13_kv_offload_n1_fix.py in /tmp...")
     v2_orig = Path("/opt/vllm-moet/r12_stage/l2/k31_compact_kv_offload_v2.py")
@@ -241,7 +460,8 @@ def main() -> int:
     orig_suite.test_6_cuda_direct_pin_mock()
     test_7_r13_patcher_idempotent()
     test_8_r13_n1_migration_before_pin(installed_v2, orig_suite._make_config, orig_suite.CPU_TEST_8_GROUPS)
-    print("=== ALL 8/8 TESTS PASSED ===", flush=True)
+    test_9_r13_pinlock_chunks_retry_and_libcudart(installed_v2, orig_suite._make_config, orig_suite.CPU_TEST_8_GROUPS)
+    print("=== ALL 9/9 TESTS PASSED ===", flush=True)
     return 0
 
 
