@@ -1,0 +1,72 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r11:
+#   1. L1 Tail, Slope & DSA Direct Top-K (patch_r12_tail_and_slope.py):
+#      - FAST_ATTN_RES_MAX_M=65535 (eliminates +8.8 s cold Triton _attn_res_kernel JIT cliff on T=17..255)
+#      - PREFILL_CPU_TAIL_MIN_T=32 (eliminates +400-810 ms steady-state cliff on T=32..127)
+#      - Specialized M=5..8 in k31_fast_ops_sm120.cu (eliminates STACK:72 spills on lm_head & router gate)
+#      - Uniform T<=8 wave split in k31_exl3_linear_sm120.cu (eliminates T=4->5 wave drop)
+#      - Monotone regime-aware cost_ms estimator in k31_adaptive_dspark.py (eliminates k=3->4 cliff & k=5>k=6 inversion)
+#      - VLLM_MOET_K31_DSA_DIRECT_TOPK=1 (enables SM120 DirectDCPTopKWorkspace symmetric mem, -3-5 ms/step decode!)
+#      - Buffer readiness for MAX_NUM_BATCHED_TOKENS=5760 / 6912
+#   2. L2a K31CompactTieringSpec v2 (patch_kv_offload_v2.py):
+#      - Dual-NUMA 32+32 GiB single-mmap zero-memmove RAM KV offload (Ranks 0-3 N0, Ranks 4-7 N1),
+#        1 contiguous cudaHostRegister/rank, 100% backward-compatible with v1 /data/kvcache .bin files
+#   3. L2b Fused PCIe IPC TP8 AllReduce + Residual + RMSNorm / AttnRes (patch_ar_rmsnorm_fusion.py):
+#      - VLLM_MOET_K31_FUSED_AR_RMSNORM=1 fusing 334 sites/step (92 latent 3584 + 60 DSpark 7168 + 182 AttnRes 7168),
+#        0 extra IPC VRAM, all 14 fused SM120 kernels STACK:0 LOCAL:0
+#   4. L2c CUBIT_VERIFY=1 SM120 Direct-SASS EXL3 K=6 cubins + offline A/B bench staged in /opt/vllm-moet/r12_stage/exl3_k6_sass/
+#   5. Companion decode profiler hook (profile_decode_r11.py)
+FROM vllm-moet-sm120:k31-hybrid-r11
+
+COPY l1 /opt/vllm-moet/r12_stage/l1
+COPY l2 /opt/vllm-moet/r12_stage/l2
+COPY exl3_k6_sass /opt/vllm-moet/r12_stage/exl3_k6_sass
+
+# 1. L1: tail JIT/CPU-tail fix, M=5..8 0-spill fix, adaptive cost_ms fix, DSA Direct TopK, 5760/6912 readiness
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r12_stage/l1/patch_r12_tail_and_slope.py --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/r12_stage/l1/patch_r12_tail_and_slope.py --check \
+ && ln -sf /opt/vllm-moet/r12_stage/l1/profile_decode_r11.py \
+           /usr/local/lib/python3.14/dist-packages/profile_decode_r11.py
+
+# 2. L2a: K31CompactTieringSpec v2 Dual-NUMA 32+32 GiB single-mmap offload
+RUN python3 -B /opt/vllm-moet/r12_stage/l2/patch_kv_offload_v2.py \
+ && python3 -B /opt/vllm-moet/r12_stage/l2/patch_kv_offload_v2.py --check
+
+# 3. L2b: Fused PCIe IPC TP8 AllReduce + Residual + RMSNorm / AttnRes (334 sites/step, opt-in default=1)
+RUN python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py \
+ && python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py --check
+
+# 3b. Rebuild FlashInfer pcie_ipc_comm.so into flashinfer_jit_cache (sm120f) so the stale prebuilt Dec 2 wheel .so cannot shadow our fused AR+RMSNorm/AttnRes symbols!
+RUN rm -rf /usr/local/lib/python3.14/dist-packages/flashinfer_jit_cache/providers/*/jit_cache/pcie_ipc_comm  && FLASHINFER_CUDA_ARCH_LIST="12.0f" TORCH_CUDA_ARCH_LIST="12.0" MAX_JOBS=8     python3 -B - <<'EOF'
+import os, shutil, subprocess
+from pathlib import Path
+from flashinfer.jit.comm import gen_pcie_ipc_comm_module
+spec = gen_pcie_ipc_comm_module()
+spec.build(verbose=True)
+built_so = spec.aot_path if spec.aot_path.is_file() else (spec.build_dir / f"{spec.name}.so")
+if not built_so.is_file():
+    cands = list(spec.build_dir.rglob("*.so"))
+    assert cands, f"No .so found in {spec.build_dir}"
+    built_so = cands[0]
+print(f"[r12] Built fused pcie_ipc_comm.so: {built_so} ({built_so.stat().st_size} B)")
+out_dir = Path("/usr/local/lib/python3.14/dist-packages/flashinfer_jit_cache/providers/sm120f/jit_cache/pcie_ipc_comm")
+out_dir.mkdir(parents=True, exist_ok=True)
+dst = out_dir / "pcie_ipc_comm.so"
+shutil.copy2(built_so, dst)
+# Verify tvm_ffi exports both fused symbols AND cuobjdump shows 0 spills!
+nm = subprocess.check_output(["nm", "-D", str(dst)], text=True)
+for sym in ("pcie_ipc_all_reduce", "pcie_ipc_all_reduce_rmsnorm", "pcie_ipc_all_reduce_attn_res"):
+    assert sym in nm, f"Missing exported symbol {sym} in {dst}!"
+print("[r12] Verified nm -D exports: pcie_ipc_all_reduce, pcie_ipc_all_reduce_rmsnorm, pcie_ipc_all_reduce_attn_res")
+res = subprocess.check_output(["cuobjdump", "-res-usage", str(dst)], text=True)
+spills = [ln for ln in res.splitlines() if "STACK:" in ln and "STACK:0" not in ln]
+assert not spills, f"Spills detected in {dst}: {spills}"
+print("[r12] Verified cuobjdump STACK:0 across all kernels in pcie_ipc_comm.so!")
+EOF
+
+LABEL com.vllm-moet.k31.hybrid="12" \
+      com.vllm-moet.k31.fast_attn_res_65k="1" \
+      com.vllm-moet.k31.dsa_direct_topk="1" \
+      com.vllm-moet.k31.kv_offload_v2_dual_numa="1" \
+      com.vllm-moet.k31.fused_ar_rmsnorm_attnres="1" \
+      com.vllm-moet.k31.batch_5760_ready="1"
