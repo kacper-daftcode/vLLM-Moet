@@ -88,18 +88,19 @@ def _device_state(device: torch.device) -> dict[str, torch.Tensor]:
         return st
     cb_np = load_codebook_np()
     tbl_np = build_engine_table_np(cb_np)
-    # 2048 tiles = 64 MiB traceback scratch (saturates RTX 5090's 170 SMs at 12 CTAs/SM)
-    max_chunk_tiles = int(os.environ.get("VLLM_QWEN4_TRELLIS_ENC_CHUNK", "2048"))
     # Split-K scratch for decode/verify up to 256 rows x 16 heads x 8 splits = ~8 MiB
+    # (k_store_fused_smem uses 36 KB on-chip SMEM only -> 0 global traceback scratch!)
     max_split_rows = int(os.environ.get("VLLM_QWEN4_TRELLIS_SPLIT_ROWS", "256"))
     max_splits = 8
     max_heads = 16
+    empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
+    empty_i16 = torch.empty((0,), dtype=torch.int16, device=device)
     st = {
         "cb": torch.from_numpy(cb_np).to(device=device, dtype=torch.float32).contiguous(),
         "table": torch.from_numpy(tbl_np).to(device=device, dtype=torch.float16).contiguous(),
-        "tb": torch.empty((max_chunk_tiles * 256 * 32,), dtype=torch.int32, device=device),
-        "best": torch.empty((max_chunk_tiles,), dtype=torch.int32, device=device),
-        "scale": torch.empty((max_chunk_tiles,), dtype=torch.int16, device=device),
+        "tb": empty_i32,
+        "best": empty_i32,
+        "scale": empty_i16,
         "partial_o": torch.empty((max_splits, max_split_rows, max_heads, TRELLIS_HEAD_DIM),
                                  dtype=torch.float32, device=device),
         "partial_lse": torch.empty((max_splits, max_split_rows, max_heads),
@@ -124,6 +125,23 @@ def qsa_store_trellis_cache(
     ext.store_trellis_cache(
         cache, slot_mapping, rows, st["cb"], st["tb"], st["best"], st["scale"], do_rotate
     )
+
+
+def qsa_store_trellis_kv_cache(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_rows: torch.Tensor,
+    v_rows: torch.Tensor,
+    *,
+    do_rotate: bool = True,
+) -> None:
+    """Single-launch fused SMEM K+V trellis-kv encode into paged caches."""
+    if slot_mapping.numel() == 0:
+        return
+    ext = _load_ext()
+    st = _device_state(k_cache.device)
+    ext.store_trellis_kv_cache(k_cache, v_cache, slot_mapping, k_rows, v_rows, st["cb"], do_rotate)
 
 
 def qsa_trellis_paged_attention(
@@ -200,6 +218,7 @@ __all__ = [
     "decode_trellis_rows",
     "load_codebook_np",
     "qsa_store_trellis_cache",
+    "qsa_store_trellis_kv_cache",
     "qsa_trellis_paged_attention",
     "trellis_kv_cache_full_dim",
 ]

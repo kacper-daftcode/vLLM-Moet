@@ -163,8 +163,7 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
                 '            return',
                 '        if self.is_trellis:\n'
                 '            tkv = _trellis_kv_mod()\n'
-                '            tkv.qsa_store_trellis_cache(key_cache, slot_mapping, key)\n'
-                '            tkv.qsa_store_trellis_cache(value_cache, slot_mapping, value)\n'
+                '            tkv.qsa_store_trellis_kv_cache(key_cache, value_cache, slot_mapping, key, value)\n'
                 '            return\n'
                 '        if self.is_nvfp4:\n'
                 '            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)\n'

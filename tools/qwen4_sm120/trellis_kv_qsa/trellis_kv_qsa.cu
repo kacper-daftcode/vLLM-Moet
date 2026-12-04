@@ -116,50 +116,59 @@ __device__ __forceinline__ float load_as_fp32<float>(const float* p) {
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 1a: Fused FWHT-256 + RMS scale + exact L=12 K=4 Viterbi forward pass
+// Kernel 1 (FUSED SMEM): FWHT-256 + RMS + exact L=12 K=4 Viterbi + SMEM
+// traceback + coalesced 132 B paged store — ZERO global scratch, ONE launch.
+// Supports single-tensor (K or V) AND fused dual-tensor (K + V in one grid).
 // ---------------------------------------------------------------------------
-template <typename scalar_t>
-__global__ void __launch_bounds__(NT, KTC_MINB12)
-k_store_forward(
-    const scalar_t* __restrict__ rows,
+template <typename scalar_t, bool DUAL_KV>
+__global__ void __launch_bounds__(NT, 2)
+k_store_fused_smem(
+    const scalar_t* __restrict__ k_rows,
+    const scalar_t* __restrict__ v_rows,
     const int64_t* __restrict__ slot_mapping,
     const float* __restrict__ cb,
-    uint32_t* __restrict__ tb,
-    int32_t* __restrict__ best_out,
-    uint16_t* __restrict__ scale_bits_out,
-    int64_t row_offset,
+    uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ v_cache,
+    int n_tiles_per_tensor,
     int num_kv_heads,
-    int64_t stride_row,
-    int64_t stride_row_head,
-    int64_t stride_row_dim,
-    int64_t page_size,
-    int64_t num_blocks,
+    int64_t k_stride_row, int64_t k_stride_head, int64_t k_stride_dim,
+    int64_t v_stride_row, int64_t v_stride_head, int64_t v_stride_dim,
+    int64_t page_size, int64_t num_blocks,
+    int64_t kc_stride_blk, int64_t kc_stride_tok, int64_t kc_stride_head,
+    int64_t vc_stride_blk, int64_t vc_stride_tok, int64_t vc_stride_head,
     bool do_rotate)
 {
-    __shared__ float xs[HEAD_DIM];
-    __shared__ __align__(16) float ms[2][MBUF];
-    __shared__ float rv[NW];
-    __shared__ int rs[NW];
+    __shared__ float xs[HEAD_DIM];              // 1,024 B (also reused for 132 B output staging)
+    __shared__ __align__(16) float ms[2][MBUF]; // 2,560 B
+    __shared__ float rv[NW];                    //    32 B
+    __shared__ int rs[NW];                      //    32 B
+    __shared__ uint16_t s_scale_bits;           //     2 B
+    __shared__ uint32_t s_tb[(HEAD_DIM - 1) * TBW]; // 32,640 B (total ~36.3 KB <= 48 KB)
 
-    const int tile = blockIdx.x;
+    const int raw_tile = blockIdx.x;
+    const bool is_v = DUAL_KV && (raw_tile >= n_tiles_per_tensor);
+    const int tile = is_v ? (raw_tile - n_tiles_per_tensor) : raw_tile;
     const int i = threadIdx.x;
     const int lane = i & 31;
     const int warp = i >> 5;
     const int g = i >> KB;
 
-    const int64_t global_tile = row_offset * num_kv_heads + tile;
-    const int64_t row_idx = global_tile / num_kv_heads;
-    const int head_idx = (int)(global_tile % num_kv_heads);
+    const int64_t row_idx = tile / num_kv_heads;
+    const int head_idx = tile % num_kv_heads;
 
     const int64_t slot = slot_mapping[row_idx];
     if (slot < 0 || (slot / page_size) >= num_blocks) {
-        if (i == 0) best_out[tile] = -1;
         return;
     }
 
+    const scalar_t* rows = is_v ? v_rows : k_rows;
+    const int64_t stride_row = is_v ? v_stride_row : k_stride_row;
+    const int64_t stride_head = is_v ? v_stride_head : k_stride_head;
+    const int64_t stride_dim = is_v ? v_stride_dim : k_stride_dim;
+
     // 1. Load element i and apply FWHT-256 (if requested)
-    const scalar_t* rptr = rows + row_idx * stride_row + (int64_t)head_idx * stride_row_head;
-    float y = load_as_fp32(rptr + (int64_t)i * stride_row_dim);
+    const scalar_t* rptr = rows + row_idx * stride_row + (int64_t)head_idx * stride_head;
+    float y = load_as_fp32(rptr + (int64_t)i * stride_dim);
     if (do_rotate) {
         y = fwht256_thread(y, xs, i);
     }
@@ -179,7 +188,7 @@ k_store_forward(
         __half rms_h = __float2half(sqrtf(tot * (1.0f / 256.0f)));
         float rms_f = fmaxf(__half2float(rms_h), 1e-12f);
         __half rms_clamped = __float2half(rms_f);
-        scale_bits_out[tile] = *reinterpret_cast<const uint16_t*>(&rms_clamped);
+        s_scale_bits = *reinterpret_cast<const uint16_t*>(&rms_clamped);
         rv[0] = rms_f;
     }
     __syncthreads();
@@ -201,8 +210,8 @@ k_store_forward(
         }
     }
 
-    uint32_t* tbt = tb + (size_t)tile * HEAD_DIM * TBW + (i >> 3);
     const int mslot = (i & (NG - 1)) * MROW + (i >> (L_BITS - 2 * KB));
+    const int tb_col = i >> 3;
     const float4* mrow0 = reinterpret_cast<const float4*>(&ms[0][g * MROW]);
     const float4* mrow1 = reinterpret_cast<const float4*>(&ms[1][g * MROW]);
 
@@ -217,7 +226,7 @@ k_store_forward(
         w |= __shfl_down_sync(0xffffffffu, w, 1) << 4;
         w |= __shfl_down_sync(0xffffffffu, w, 2) << 8;
         w |= __shfl_down_sync(0xffffffffu, w, 4) << 16;
-        if ((lane & 7) == 0) tbt[(size_t)t * TBW] = w;
+        if ((lane & 7) == 0) s_tb[(t - 1) * TBW + tb_col] = w;
         __syncthreads();
         const float xt = xs[t];
         const float4* mr = par ? mrow1 : mrow0;
@@ -233,7 +242,7 @@ k_store_forward(
         }
     }
 
-    // Argmin over all 4096 states, first occurrence on ties
+    // 4. Argmin over all 4096 states (first occurrence on ties)
     float v;
     int a;
     min16(cost, v, a);
@@ -246,75 +255,56 @@ k_store_forward(
     }
     if (lane == 0) { rv[warp] = v; rs[warp] = s; }
     __syncthreads();
+
+    // 5. In-SMEM traceback by thread 0 into xs[0..32] (132 B), then coalesced store
     if (i == 0) {
+        const uint16_t sc_bits = s_scale_bits;
         for (int k = 1; k < NW; ++k) {
             const float v2 = rv[k];
             const int s2 = rs[k];
             if (v2 < v || (v2 == v && s2 < s)) { v = v2; s = s2; }
         }
-        best_out[tile] = s;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernel 1b: Traceback walk & pack directly into vLLM paged cache (132 B/vec)
-// ---------------------------------------------------------------------------
-__global__ void k_store_walk_paged(
-    const uint32_t* __restrict__ tb,
-    const int32_t* __restrict__ best_in,
-    const uint16_t* __restrict__ scale_bits_in,
-    const int64_t* __restrict__ slot_mapping,
-    uint8_t* __restrict__ cache,
-    int64_t row_offset,
-    int n_tiles,
-    int num_kv_heads,
-    int64_t page_size,
-    int64_t stride_blk,
-    int64_t stride_tok,
-    int64_t stride_head)
-{
-    const int tile = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tile >= n_tiles) return;
-    int s = best_in[tile];
-    if (s < 0) return;
-
-    const int64_t global_tile = row_offset * num_kv_heads + tile;
-    const int64_t row_idx = global_tile / num_kv_heads;
-    const int head_idx = (int)(global_tile % num_kv_heads);
-    const int64_t slot = slot_mapping[row_idx];
-    const int64_t page = slot / page_size;
-    const int64_t tok_off = slot % page_size;
-
-    uint8_t* dst = cache + page * stride_blk + tok_off * stride_tok + (int64_t)head_idx * stride_head;
-    const uint32_t* tbt = tb + (size_t)tile * HEAD_DIM * TBW;
-
-    // Walk backward from t = 255 down to 0, packing two nibbles per byte (low nibble = even t)
-    uint8_t hi_nib = 0;
-    for (int t = HEAD_DIM - 1; t > 0; --t) {
-        uint8_t sym = (uint8_t)(s & 15);
-        if (t & 1) {
-            hi_nib = sym;
-        } else {
-            dst[t >> 1] = (uint8_t)(sym | (hi_nib << 4));
+        uint8_t* ob = reinterpret_cast<uint8_t*>(xs);
+        uint8_t hi_nib = 0;
+#pragma unroll 1
+        for (int t = HEAD_DIM - 1; t > 0; --t) {
+            const uint8_t sym = (uint8_t)(s & 15);
+            if (t & 1) {
+                hi_nib = sym;
+            } else {
+                ob[t >> 1] = (uint8_t)(sym | (hi_nib << 4));
+            }
+            const int c = s >> KB;
+            const uint32_t w = s_tb[(t - 1) * TBW + (c >> 3)];
+            const int nib = (int)((w >> ((c & 7) * 4)) & 15u);
+            s = c | (nib << SH);
         }
-        const int c = s >> KB;
-        const uint32_t w = tbt[(size_t)t * TBW + (c >> 3)];
-        const int nib = (int)((w >> ((c & 7) * 4)) & 15u);
-        s = c | (nib << SH);
+        ob[0] = (uint8_t)((s & 15) | (hi_nib << 4));
+        const uint8_t p0 = (uint8_t)((s >> 8) & 15);
+        const uint8_t p1 = (uint8_t)((s >> 4) & 15);
+        ob[128] = (uint8_t)(p0 | (p1 << 4));
+        ob[129] = (uint8_t)(sc_bits & 0xFFu);
+        ob[130] = (uint8_t)((sc_bits >> 8) & 0xFFu);
+        ob[131] = 0;
     }
-    // t = 0 (even) pairs with t = 1 (hi_nib)
-    dst[0] = (uint8_t)((s & 15) | (hi_nib << 4));
+    __syncthreads();
 
-    // Side word at bytes [128..131]: [prefix_byte, scale_lo, scale_hi, 0]
-    // prefix_byte = p0 | (p1 << 4), where p0 = (s_0 >> 8) & 15, p1 = (s_0 >> 4) & 15
-    const uint8_t p0 = (uint8_t)((s >> 8) & 15);
-    const uint8_t p1 = (uint8_t)((s >> 4) & 15);
-    const uint8_t prefix = (uint8_t)(p0 | (p1 << 4));
-    const uint16_t sc = scale_bits_in[tile];
-    dst[128] = prefix;
-    dst[129] = (uint8_t)(sc & 0xFFu);
-    dst[130] = (uint8_t)((sc >> 8) & 0xFFu);
-    dst[131] = 0;
+    if (i < 33) {
+        const int64_t page = slot / page_size;
+        const int64_t tok_off = slot % page_size;
+        uint8_t* dst = is_v
+            ? (v_cache + page * vc_stride_blk + tok_off * vc_stride_tok + (int64_t)head_idx * vc_stride_head)
+            : (k_cache + page * kc_stride_blk + tok_off * kc_stride_tok + (int64_t)head_idx * kc_stride_head);
+        if ((((uintptr_t)dst) & 3u) == 0u) {
+            reinterpret_cast<uint32_t*>(dst)[i] = reinterpret_cast<const uint32_t*>(xs)[i];
+        } else {
+            const uint8_t* ob = reinterpret_cast<const uint8_t*>(xs);
+            dst[4 * i + 0] = ob[4 * i + 0];
+            dst[4 * i + 1] = ob[4 * i + 1];
+            dst[4 * i + 2] = ob[4 * i + 2];
+            dst[4 * i + 3] = ob[4 * i + 3];
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -775,50 +765,123 @@ void store_trellis_cache(
     const c10::cuda::OptionalCUDAGuard guard(cache.device());
     auto stream = c10::cuda::getCurrentCUDAStream();
 
-    const int64_t max_chunk_tiles = best_scratch.numel();
-    const int64_t max_chunk_rows = std::max<int64_t>(1, max_chunk_tiles / num_kv_heads);
-    TORCH_CHECK(tb_scratch.numel() >= max_chunk_rows * num_kv_heads * HEAD_DIM * TBW,
-                "tb_scratch too small");
-    TORCH_CHECK(scale_scratch.numel() >= max_chunk_rows * num_kv_heads,
-                "scale_scratch too small");
+    const int n_tiles = (int)(T * num_kv_heads);
+    const float* cbp = cb.data_ptr<float>();
+    if (rows.scalar_type() == torch::kBFloat16) {
+        k_store_fused_smem<at::BFloat16, false><<<n_tiles, NT, 0, stream>>>(
+            rows.data_ptr<at::BFloat16>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
+            cache.data_ptr<uint8_t>(), nullptr,
+            n_tiles, num_kv_heads,
+            rows.stride(0), rows.stride(1), rows.stride(2),
+            0, 0, 0,
+            cache.size(1), cache.size(0),
+            cache.stride(0), cache.stride(1), cache.stride(2),
+            0, 0, 0,
+            do_rotate);
+    } else if (rows.scalar_type() == torch::kHalf) {
+        k_store_fused_smem<at::Half, false><<<n_tiles, NT, 0, stream>>>(
+            rows.data_ptr<at::Half>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
+            cache.data_ptr<uint8_t>(), nullptr,
+            n_tiles, num_kv_heads,
+            rows.stride(0), rows.stride(1), rows.stride(2),
+            0, 0, 0,
+            cache.size(1), cache.size(0),
+            cache.stride(0), cache.stride(1), cache.stride(2),
+            0, 0, 0,
+            do_rotate);
+    } else if (rows.scalar_type() == torch::kFloat32) {
+        k_store_fused_smem<float, false><<<n_tiles, NT, 0, stream>>>(
+            rows.data_ptr<float>(), nullptr, slot_mapping.data_ptr<int64_t>(), cbp,
+            cache.data_ptr<uint8_t>(), nullptr,
+            n_tiles, num_kv_heads,
+            rows.stride(0), rows.stride(1), rows.stride(2),
+            0, 0, 0,
+            cache.size(1), cache.size(0),
+            cache.stride(0), cache.stride(1), cache.stride(2),
+            0, 0, 0,
+            do_rotate);
+    } else {
+        TORCH_CHECK(false, "unsupported rows dtype for store_trellis_cache");
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
-    uint32_t* tbp = reinterpret_cast<uint32_t*>(tb_scratch.data_ptr<int32_t>());
-    int32_t* bp = best_scratch.data_ptr<int32_t>();
-    uint16_t* sp = reinterpret_cast<uint16_t*>(scale_scratch.data_ptr<int16_t>());
+void store_trellis_kv_cache(
+    torch::Tensor k_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8
+    torch::Tensor v_cache,      // [num_blocks, page_size, num_kv_heads, 132] uint8
+    torch::Tensor slot_mapping, // [T] int64
+    torch::Tensor k_rows,       // [T, num_kv_heads, 256] bf16/fp16/fp32
+    torch::Tensor v_rows,       // [T, num_kv_heads, 256] bf16/fp16/fp32
+    torch::Tensor cb,           // [4096] fp32
+    bool do_rotate)
+{
+    TORCH_CHECK(k_cache.is_cuda() && v_cache.is_cuda() &&
+                k_cache.scalar_type() == torch::kUInt8 && v_cache.scalar_type() == torch::kUInt8 &&
+                k_cache.dim() == 4 && v_cache.dim() == 4,
+                "k_cache/v_cache must be CUDA uint8 [B, page, H_kv, 132]");
+    TORCH_CHECK(k_cache.size(3) == CACHE_BYTES && v_cache.size(3) == CACHE_BYTES &&
+                k_cache.stride(3) == 1 && v_cache.stride(3) == 1,
+                "cache last dim must be 132 contiguous");
+    TORCH_CHECK(k_rows.is_cuda() && v_rows.is_cuda() && k_rows.dim() == 3 && v_rows.dim() == 3 &&
+                k_rows.size(2) == HEAD_DIM && v_rows.size(2) == HEAD_DIM &&
+                k_rows.scalar_type() == v_rows.scalar_type(),
+                "k_rows/v_rows must be matching CUDA [T, H_kv, 256]");
+    TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.scalar_type() == torch::kInt64,
+                "slot_mapping must be CUDA int64");
+    TORCH_CHECK(cb.is_cuda() && cb.scalar_type() == torch::kFloat32 && cb.numel() == 4096 && cb.is_contiguous(),
+                "cb must be contiguous CUDA fp32 [4096]");
+
+    const int64_t T = slot_mapping.size(0);
+    if (T == 0) return;
+    const int num_kv_heads = (int)k_rows.size(1);
+    TORCH_CHECK(k_cache.size(2) == num_kv_heads && v_cache.size(2) == num_kv_heads &&
+                k_rows.size(0) >= T && v_rows.size(0) >= T, "rows/cache shape mismatch");
+
+    const c10::cuda::OptionalCUDAGuard guard(k_cache.device());
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    const int n_tiles = (int)(T * num_kv_heads);
     const float* cbp = cb.data_ptr<float>();
 
-    for (int64_t r0 = 0; r0 < T; r0 += max_chunk_rows) {
-        const int64_t nr = std::min<int64_t>(max_chunk_rows, T - r0);
-        const int n_tiles = (int)(nr * num_kv_heads);
-
-        if (rows.scalar_type() == torch::kBFloat16) {
-            k_store_forward<at::BFloat16><<<n_tiles, NT, 0, stream>>>(
-                rows.data_ptr<at::BFloat16>(), slot_mapping.data_ptr<int64_t>(), cbp,
-                tbp, bp, sp, r0, num_kv_heads,
-                rows.stride(0), rows.stride(1), rows.stride(2),
-                cache.size(1), cache.size(0), do_rotate);
-        } else if (rows.scalar_type() == torch::kHalf) {
-            k_store_forward<at::Half><<<n_tiles, NT, 0, stream>>>(
-                rows.data_ptr<at::Half>(), slot_mapping.data_ptr<int64_t>(), cbp,
-                tbp, bp, sp, r0, num_kv_heads,
-                rows.stride(0), rows.stride(1), rows.stride(2),
-                cache.size(1), cache.size(0), do_rotate);
-        } else if (rows.scalar_type() == torch::kFloat32) {
-            k_store_forward<float><<<n_tiles, NT, 0, stream>>>(
-                rows.data_ptr<float>(), slot_mapping.data_ptr<int64_t>(), cbp,
-                tbp, bp, sp, r0, num_kv_heads,
-                rows.stride(0), rows.stride(1), rows.stride(2),
-                cache.size(1), cache.size(0), do_rotate);
-        } else {
-            TORCH_CHECK(false, "unsupported rows dtype for store_trellis_cache");
-        }
-
-        k_store_walk_paged<<<(n_tiles + 127) / 128, 128, 0, stream>>>(
-            tbp, bp, sp, slot_mapping.data_ptr<int64_t>(), cache.data_ptr<uint8_t>(),
-            r0, n_tiles, num_kv_heads, cache.size(1),
-            cache.stride(0), cache.stride(1), cache.stride(2));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (k_rows.scalar_type() == torch::kBFloat16) {
+        k_store_fused_smem<at::BFloat16, true><<<2 * n_tiles, NT, 0, stream>>>(
+            k_rows.data_ptr<at::BFloat16>(), v_rows.data_ptr<at::BFloat16>(),
+            slot_mapping.data_ptr<int64_t>(), cbp,
+            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            n_tiles, num_kv_heads,
+            k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
+            v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
+            k_cache.size(1), k_cache.size(0),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            do_rotate);
+    } else if (k_rows.scalar_type() == torch::kHalf) {
+        k_store_fused_smem<at::Half, true><<<2 * n_tiles, NT, 0, stream>>>(
+            k_rows.data_ptr<at::Half>(), v_rows.data_ptr<at::Half>(),
+            slot_mapping.data_ptr<int64_t>(), cbp,
+            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            n_tiles, num_kv_heads,
+            k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
+            v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
+            k_cache.size(1), k_cache.size(0),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            do_rotate);
+    } else if (k_rows.scalar_type() == torch::kFloat32) {
+        k_store_fused_smem<float, true><<<2 * n_tiles, NT, 0, stream>>>(
+            k_rows.data_ptr<float>(), v_rows.data_ptr<float>(),
+            slot_mapping.data_ptr<int64_t>(), cbp,
+            k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
+            n_tiles, num_kv_heads,
+            k_rows.stride(0), k_rows.stride(1), k_rows.stride(2),
+            v_rows.stride(0), v_rows.stride(1), v_rows.stride(2),
+            k_cache.size(1), k_cache.size(0),
+            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+            do_rotate);
+    } else {
+        TORCH_CHECK(false, "unsupported rows dtype for store_trellis_kv_cache");
     }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void qsa_trellis_attention(
@@ -955,7 +1018,9 @@ torch::Tensor decode_trellis_rows(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("store_trellis_cache", &store_trellis_cache,
-          "FWHT-256 + RMS + L=12 K=4 Viterbi encode directly into vLLM paged cache (132 B/vec)");
+          "Fused SMEM FWHT-256 + RMS + L=12 K=4 Viterbi encode directly into vLLM paged cache (132 B/vec)");
+    m.def("store_trellis_kv_cache", &store_trellis_kv_cache,
+          "Single-launch fused SMEM K+V trellis-kv encode directly into paged caches (132 B/vec)");
     m.def("qsa_trellis_attention", &qsa_trellis_attention,
           "QSA sparse paged attention over 4-bit trellis-coded KV cache with fused FWHT + sigmoid gate");
     m.def("decode_trellis_rows", &decode_trellis_rows,

@@ -60,6 +60,8 @@ RUST_FRONTEND="${RUST_FRONTEND:-1}"
 GPU_CHECK="${GPU_CHECK:-1}"
 GPU_BUSY_MIB="${GPU_BUSY_MIB:-1024}"
 CACHE_DIR="${CACHE_DIR:-$PWD/cache-${NAME}}"
+FLASHINFER_CACHE_DIR="${FLASHINFER_CACHE_DIR:-${CACHE_DIR}/flashinfer}"
+RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 DOCKER="${DOCKER:-sudo -n docker}"
 DRY="${DRY:-0}"
 DETACH="${DETACH:-1}"
@@ -72,7 +74,7 @@ if [[ "$GPU_CHECK" == "1" && "$DRY" != "1" ]]; then
   fi
 fi
 
-mkdir -p "$CACHE_DIR"
+mkdir -p "$CACHE_DIR" "$FLASHINFER_CACHE_DIR"
 
 MODEL_DIR="$(readlink -f "$MODEL_DIR")"
 EXL3_CKPT_DIR="$(readlink -f "$EXL3_CKPT_DIR")"
@@ -117,7 +119,7 @@ read -r -a DOCKER_CMD <<< "$DOCKER"
 
 DOCKER_ARGS=(
   run
-  $( [[ "$DETACH" == "1" ]] && echo "-d" || echo "--rm -it" )
+  $( [[ "$DETACH" == "1" ]] && echo "-d --restart=${RESTART_POLICY}" || echo "--rm -it" )
   --name "$NAME"
   --gpus "device=${GPUS}"
   --ipc=host
@@ -128,6 +130,7 @@ DOCKER_ARGS=(
   -v "$EXL3_CKPT_DIR":/exl3-ckpt:ro
   -v "$EXL3_REPO":/opt/exllamav3:ro
   -v "$CACHE_DIR":/root/.cache/vllm
+  -v "$FLASHINFER_CACHE_DIR":/root/.cache/flashinfer
   -e VLLM_MOET_EXL3_CKPT=/exl3-ckpt
   -e VLLM_MOET_EXL3_REPO=/opt/exllamav3
   -e VLLM_USE_RUST_FRONTEND="$RUST_FRONTEND"

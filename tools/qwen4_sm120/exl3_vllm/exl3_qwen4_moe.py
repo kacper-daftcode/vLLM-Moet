@@ -2,9 +2,12 @@
 """EXL3 routed-expert tier for Qwen4-35B-A3B (H=2048, I=512, E=256, topk=8) on 1x RTX 5090.
 
 Routes:
-  - Decode / MTP verify (T * topk <= 256, i.e. T <= 32 tokens with topk=8):
-      `exllamav3_ext.exl3_moe_coop` — single-call, ZERO host sync, 100% CUDA-graph capture-safe,
-      with native SM120 fp32 K=5/6 and dp4a K=4 kernels, <5 MiB shared scratch across all 41 layers.
+  - Decode / MTP verify (T <= 32, CUDA-graph capture-safe):
+      1. Primary (`VLLM_MOET_QWEN4_SASS_MOE=1`, default): cubit SM120 direct SASS L2::evict_first
+         decode-wave canons (`uk{5,6}_m8w_wk8_k2048_n512` + `dk{5,6}_m8g_k512_n2048`,
+         .regcount 64, UR6:UR7=0x12f00000 weight LDGSTS.E.BYPASS.128) with BF16-native stage_in
+         and deterministic token-major BF16 gather_out (1.5-2.1x faster than exl3_moe_coop).
+      2. Fallback (`VLLM_MOET_QWEN4_SASS_MOE=0` or non-5/6 K): `exllamav3_ext.exl3_moe_coop`.
   - Prefill / large batch (T * topk > 256, eager):
       `exllamav3_ext.exl3_moe` — fused EXL3 MoE with 16/32/64 row tiles and recursive halving
       when any single expert exceeds 128 rows.
@@ -18,9 +21,17 @@ import torch
 
 from .exl3_ckpt_qwen4 import Exl3Qwen4Checkpoint, Exl3Qwen4MoELayerStore
 from .exl3_qwen4_linear import load_exl3_ext
+from .sm120_ext import default_cubin_dir, load_sm120_ext
 
-COOP_MAX_SLOTS = 256   # exl3_moe_coop hard cap: 32 tokens x topk=8
+COOP_MAX_SLOTS = 256   # 32 tokens x topk=8
+WIDE_MAX_ROWS = 32     # CUDA-graph decode cap (n_cap = 256 slots at T=32, k=8, E=256)
 GENERIC_MAX_ROWS = 128 # exl3_moe max rows per expert per launch
+
+
+def _slot_cap(tokens: int, topk: int, reach: int) -> int:
+    pairs = tokens * topk
+    u = min(pairs, reach)
+    return u + (pairs - u) // 8
 
 
 def _exl3_moe_coop_ctr_len(slots_max: int, bsz_max: int, I: int, Ho: int) -> int:
@@ -40,7 +51,14 @@ class Exl3Qwen4MoETier:
         self.I: int | None = None
         self.E: int | None = None
         self._coop: dict[str, torch.Tensor] | None = None
+        self._wide: dict[str, torch.Tensor] | None = None
         self._gen: tuple[torch.Tensor, ...] | None = None
+
+        self._use_sass = os.environ.get("VLLM_MOET_QWEN4_SASS_MOE", "1") != "0"
+        self._sass_up_wk = int(os.environ.get("VLLM_MOET_QWEN4_SASS_UP_WK", "8"))
+        self._cubin_dir = default_cubin_dir()
+        self._sm120 = load_sm120_ext() if self._use_sass else None
+        self._sass_ready_k: set[int] = set()
 
     def add_layer(self, layer_id: int) -> Exl3Qwen4MoELayerStore:
         if layer_id not in self.stores:
@@ -52,10 +70,42 @@ class Exl3Qwen4MoETier:
                     f"layer {layer_id}: shape {(st.H, st.I, st.E)} != {(self.H, self.I, self.E)}"
                 )
             self.stores[layer_id] = st
+            if (
+                self._use_sass
+                and self._sm120 is not None
+                and st.mul1
+                and st.H == 2048
+                and st.I == 512
+                and st.bits in (5, 6)
+            ):
+                if st.bits not in self._sass_ready_k:
+                    dev_idx = self.dev.index if self.dev.index is not None else torch.cuda.current_device()
+                    rc = self._sm120.qwen4_moe_wide_init(
+                        int(dev_idx), int(st.bits), int(self._sass_up_wk), self._cubin_dir
+                    )
+                    if rc == 0:
+                        self._sass_ready_k.add(int(st.bits))
+                self._wide_bufs(8)
         return self.stores[layer_id]
 
     def weight_bytes(self) -> int:
         return sum(st.nbytes for st in self.stores.values())
+
+    def _wide_bufs(self, topk: int) -> dict[str, torch.Tensor]:
+        if self._wide is None:
+            assert self.H is not None and self.I is not None and self.E is not None
+            n_max = _slot_cap(WIDE_MAX_ROWS, topk, self.E)
+            self._wide = {
+                "rm": torch.full((n_max, 8), -1, dtype=torch.int32, device=self.dev),
+                "stab": torch.zeros((9 * n_max,), dtype=torch.int64, device=self.dev),
+                "tslots": torch.full((WIDE_MAX_ROWS, topk), -1, dtype=torch.int32, device=self.dev),
+                "twts": torch.zeros((WIDE_MAX_ROWS, topk), dtype=torch.float32, device=self.dev),
+                "a_had": torch.empty((2 * n_max, 8, self.H), dtype=torch.float16, device=self.dev),
+                "c_up": torch.empty((2 * n_max, 8, self.I), dtype=torch.float16, device=self.dev),
+                "d_in": torch.empty((n_max, 8, self.I), dtype=torch.float16, device=self.dev),
+                "c_dn": torch.empty((n_max, 8, self.H), dtype=torch.float16, device=self.dev),
+            }
+        return self._wide
 
     def _coop_bufs(self, topk: int) -> dict[str, torch.Tensor]:
         if self._coop is None:
@@ -100,10 +150,35 @@ class Exl3Qwen4MoETier:
         if T == 0:
             return torch.empty((0, st.H), dtype=x.dtype, device=self.dev)
 
+        # Primary CUDA-graph-safe decode/verify route: cubit SM120 direct SASS L2::evict_first WIDE
+        if (
+            self._use_sass
+            and T <= WIDE_MAX_ROWS
+            and k == 8
+            and int(st.bits) in self._sass_ready_k
+            and x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            xc = x if x.is_contiguous() else x.contiguous()
+            idc = topk_ids if topk_ids.is_contiguous() else topk_ids.contiguous()
+            wtc = topk_weights if topk_weights.is_contiguous() else topk_weights.contiguous()
+            nc = _slot_cap(T, k, st.E)
+            wb = self._wide_bufs(k)
+            out = torch.empty((T, st.H), dtype=xc.dtype, device=self.dev)
+            self._sm120.qwen4_moe_wide_forward(
+                xc, idc, wtc, st.ptab, out,
+                wb["rm"][:nc], wb["stab"][: 9 * nc],
+                wb["tslots"][:T], wb["twts"][:T],
+                wb["a_had"][: 2 * nc], wb["c_up"][: 2 * nc],
+                wb["d_in"][:nc], wb["c_dn"][:nc],
+                int(st.bits), int(nc), int(self._sass_up_wk),
+                float(self.act_limit), self._cubin_dir,
+            )
+            return out
+
         xh = x.to(torch.float16).contiguous()
         p = st.ptab
 
-        # Fast CUDA-graph-safe decode/verify route: exl3_moe_coop
+        # Fallback CUDA-graph-safe decode/verify route: exl3_moe_coop
         if T * k <= COOP_MAX_SLOTS:
             bufs = self._coop_bufs(k)
             out_view = bufs["out"][:T]

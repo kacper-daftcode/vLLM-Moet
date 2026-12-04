@@ -23,11 +23,15 @@ import torch
 import torch.nn.functional as F
 
 from .exl3_ckpt_qwen4 import Exl3LinearPayload, Exl3Qwen4Checkpoint
+from .sm120_ext import get_dense_workspace, load_sm120_ext
 
 _EXL3_EXT = None
 _RECON_THRESHOLD = int(os.environ.get("VLLM_MOET_EXL3_RECON_THRESHOLD", "144"))
 _INT8_PREFILL = os.environ.get("VLLM_MOET_EXL3_INT8_PREFILL", "1") != "0"
 _INT8_MAX_K = float(os.environ.get("VLLM_MOET_EXL3_INT8_MAX_K", "5"))
+_SM120_DENSE = os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE", "1") != "0"
+_SM120_DENSE_MAX_M = int(os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE_MAX_M", "32"))
+_SM120_DENSE_LD_MODE = int(os.environ.get("VLLM_MOET_QWEN4_SM120_DENSE_LD", "-1"))
 
 
 def load_exl3_ext():
@@ -184,6 +188,9 @@ def build_exl3_linear_method_cls():
             self.shard_keys = shard_keys
             self._runners: list[_Exl3ShardRunner] = []
             self._ext = None
+            self._sm120 = None
+            self._sm120_ws = None
+            self._fast_meta = None
 
         def create_weights(
             self,
@@ -260,6 +267,36 @@ def build_exl3_linear_method_cls():
                     p.trellis.numel() * 2 + p.suh.numel() * 2 + p.svh.numel() * 2
                 )
 
+            # Check eligibility for single-launch SM120 fused multi-shard BF16-native EXL3 dense kernel
+            if _SM120_DENSE and 1 <= len(self._runners) <= 4:
+                r0 = self._runners[0]
+                K0 = int(round(r0.payload.K))
+                ok = (
+                    K0 in (6, 7)
+                    and abs(r0.payload.K - K0) < 1e-6
+                    and all(
+                        r.payload.mul1
+                        and abs(r.payload.K - K0) < 1e-6
+                        and r.in_slice == r.payload.in_features
+                        and r.out_slice == r.payload.out_features
+                        and (r.payload.in_features % 128 == 0)
+                        and (r.payload.out_features % 128 == 0)
+                        for r in self._runners
+                    )
+                )
+                if ok:
+                    self._sm120 = load_sm120_ext()
+                    self._sm120_ws = get_dense_workspace(dev)
+                    b_ptrs = [r.payload.trellis.data_ptr() for r in self._runners]
+                    suh_ptrs = [r.payload.suh.data_ptr() for r in self._runners]
+                    svh_ptrs = [r.payload.svh.data_ptr() for r in self._runners]
+                    out_w = [r.payload.out_features for r in self._runners]
+                    tot_out = sum(out_w)
+                    # lm_head (N>=65536): M<=2 uses SM120 scalar (1683 GB/s), M>=3 uses HMMA exl3_gemm;
+                    # all trunk/MTP dense Linears use SM120 HMMA.16816 + L2EF fused multi-shard up to M<=32!
+                    max_m = 2 if tot_out >= 65536 else _SM120_DENSE_MAX_M
+                    self._fast_meta = (b_ptrs, suh_ptrs, svh_ptrs, out_w, K0, tot_out, max_m)
+
         def apply(
             self,
             layer: torch.nn.Module,
@@ -268,7 +305,26 @@ def build_exl3_linear_method_cls():
         ) -> torch.Tensor:
             orig_shape = x.shape[:-1]
             orig_dtype = x.dtype
-            x_h = x.reshape(-1, x.shape[-1]).to(torch.float16).contiguous()
+            x2d = x.reshape(-1, x.shape[-1])
+            M = x2d.shape[0]
+
+            # Fast path: single-launch SM120 fused multi-shard BF16-native EXL3 GEMV/GEMM
+            fm = self._fast_meta
+            if fm is not None and orig_dtype == torch.bfloat16 and 0 < M <= fm[6]:
+                b_ptrs, suh_ptrs, svh_ptrs, out_w, K0, tot_out, _ = fm
+                xc = x2d if x2d.is_contiguous() else x2d.contiguous()
+                y2d = torch.empty((M, tot_out), dtype=torch.bfloat16, device=xc.device)
+                counters, partials = self._sm120_ws
+                self._sm120.qwen4_exl3_dense_bf16(
+                    xc, y2d, b_ptrs, suh_ptrs, svh_ptrs, out_w,
+                    counters, partials, K0, 0, _SM120_DENSE_LD_MODE,
+                )
+                y = y2d.reshape(*orig_shape, tot_out)
+                if bias is not None:
+                    y = y + bias
+                return y
+
+            x_h = x2d.to(torch.float16).contiguous()
             ext = self._ext
             if len(self._runners) == 1:
                 y_h = self._runners[0].forward_fp16(x_h, ext)

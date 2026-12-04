@@ -39,9 +39,47 @@ def register_exl3_quant_config():
         UnquantizedEmbeddingMethod,
     )
 
+    from .sm120_ext import load_sm120_ext
+
     logger = init_logger(__name__)
     Exl3LinearMethod = build_exl3_linear_method_cls()
     Exl3MoEMethod = build_exl3_moe_method_cls()
+    use_sm120_bf16 = os.environ.get("VLLM_MOET_QWEN4_SM120_BF16", "1") != "0"
+
+    class Sm120FastBf16LinearMethod(UnquantizedLinearMethod):
+        """Replaces cutlass_80_wmma / gemvx on tiny & skinny BF16 Linears (M <= 16) with
+        SM120 zero-reg LDG.E.NA.128 warp-GEMV (~3-6x faster on HC up, router, in_proj_ba, shared_gate)."""
+
+        def __init__(self):
+            super().__init__()
+            self._sm120 = load_sm120_ext()
+
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            w = layer.weight
+            if (
+                x.dtype == torch.bfloat16
+                and w.dtype == torch.bfloat16
+                and w.ndim == 2
+                and w.is_contiguous()
+            ):
+                x2d = x.reshape(-1, x.shape[-1])
+                M, K = int(x2d.shape[0]), int(x2d.shape[1])
+                N = int(w.shape[0])
+                if 0 < M <= 32 and (K & 7) == 0 and ((N >= 1024 and K <= 2048) or (N <= 512 and K <= 4096)):
+                    xc = x2d if x2d.is_contiguous() else x2d.contiguous()
+                    y2d = torch.empty((M, N), dtype=torch.bfloat16, device=xc.device)
+                    b = bias if (bias is not None and bias.dtype == torch.bfloat16 and bias.is_contiguous()) else None
+                    self._sm120.qwen4_bf16_gemv_sm120(xc, w, b, y2d)
+                    y = y2d.reshape(*x.shape[:-1], N)
+                    if bias is not None and b is None:
+                        y = y + bias
+                    return y
+            return super().apply(layer, x, bias)
 
     @register_quantization_config("exl3")
     class Exl3QuantConfig(QuantizationConfig):
@@ -125,7 +163,7 @@ def register_exl3_quant_config():
                 )
                 if shard_keys is not None:
                     return Exl3LinearMethod(self, prefix, shard_keys)
-                return UnquantizedLinearMethod()
+                return Sm120FastBf16LinearMethod() if use_sm120_bf16 else UnquantizedLinearMethod()
 
             return None
 
