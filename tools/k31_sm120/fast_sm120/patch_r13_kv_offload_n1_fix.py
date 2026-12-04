@@ -338,9 +338,9 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     locked = True
             self._region.fault_local_ptes()
-            # Only the lead rank migrates pages before ANY rank pins; non-lead ranks must
-            # NEVER invoke mbind(MPOL_MF_MOVE_ALL) concurrently with another rank's cudaHostRegister!
-            if is_lead:
+            # Opt-in pre-pin MPOL_MF_MOVE_ALL (default OFF on nvidia-open 620.70.06 where migrating
+            # shared 32 GiB tmpfs pages before multi-rank cudaHostRegister triggers cudaErrorInvalidValue).
+            if is_lead and os.environ.get("VLLM_MOET_K31_KV_PREPIN_MIGRATE", "0") == "1":
                 t0 = time.monotonic()
                 mig_res = apply_numa_mbind(
                     self._region.base_ptr,
@@ -408,8 +408,13 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
             for ptr in registered:
                 with contextlib.suppress(Exception):
                     cudart.cudaHostUnregister(ptr)
-            with contextlib.suppress(Exception):
-                cudart.cudaGetLastError()
+            # torch.cuda.cudart() does NOT expose cudaGetLastError; clear sticky error via libcudart!
+            try:
+                _rt = ctypes.CDLL("libcudart.so")
+                _rt.cudaGetLastError.restype = ctypes.c_int
+                _rt.cudaGetLastError()
+            except Exception:
+                pass
             self._direct_pinned = False
             logger.warning(
                 "[k31-compact-offload-v2] rank=%d cudaHostRegister failed for arena=%d "
