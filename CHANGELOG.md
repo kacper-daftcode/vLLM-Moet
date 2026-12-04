@@ -4,7 +4,26 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
-## GLM-5.3 (EXL3 3.24 bpw) on 4× or 8× RTX PRO 6000
+## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
+
+### 2026-12-04 — EXL3 3.08 per-expert mixed `K=3`/`K=4` loader, CUDA-graph WIDE & mixed `x4c` dispatch
+- Added per-expert mixed-K support across `tools/glm53_sm120/exl3_ckpt.py`, `exl3_tier.py`, and
+  `exl3_x4c_fast.cu` together with the frozen 1 536-expert K4 allocation map
+  (`glm53_exl3_3.08_k4_map.json`), zero-copy hardlink checkpoint mixer (`build_exl3_mixed_ckpt.py`),
+  and CPU unit tests (`test_exl3_mixed_ckpt.py`). Reads K per expert directly from `.trellis`
+  headers into zero-padding per-K arenas (`−13.5 GiB` total: `−4.17 GiB/card` on 8× PP1,
+  `−3.375 GiB/card` on 4×), runs partitioned CUDA-graph WIDE decode (`exl3_wide_layer_mixed_c`)
+  and bitwise-deterministic mixed `x4c` prefill (`exl3_x4c_layer_mixed_fast_c`) on unchanged
+  `m8_l2ef` / `ws8-v3` cubins, and keeps uniform-K checkpoints (`3.24`) on the exact prior path.
+- Wired `exl3_ckpt.py` overlay and `MIXED_WIDE_PAR` (`0` default) into `docker/sm120/run-glm53-exl3.sh`
+  and `tools/glm53_sm120/test_glm53_4gpu_launcher.py`.
+- Verified on SM120 silicon (`docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md`): GPU 0 WIDE
+  eager + CUDAGraph (`par=0/1`) and deterministic `x4c` PASS; 8× (`TP4×PP2`, 1M): GPU KV
+  `2.81M → 2.91M` (+101K), cold prefill `64K/131K/262K` `5 938 / 5 943 / 5 731 tok/s`, decode
+  `C=1/8/16/32` `166 / 512 / 728 / 1 087 tok/s`, `TQ_FAIR o=1` old `65.1 tok/s` (p95 `46 ms`),
+  229K 3/3 needle (`41.7 s`); 4× (`TP4×PP1, DCP=2`, 512K): GPU KV `559K → 705K` (**+26.0 %**),
+  cold prefill `2 727 / 2 658 / 2 518 tok/s` (+0.3…+1.1 % vs `3.24`), 229K 3/3 needle (`94.0 s`),
+  `0` errors, `0` Xids.
 
 ### 2026-12-04 — EXL3 MUL1 decode `L2::evict_first` (`m8_l2ef`) + 4×/8× silicon certification
 - Ported SM120 `L2::evict_first` (`UR6:UR7 = 0x12f00000` on streaming weight `LDGSTS.E.64` loads,

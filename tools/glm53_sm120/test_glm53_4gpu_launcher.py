@@ -43,6 +43,8 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("VLLM_TQ_FAIR_PREFILL_SHARE=0.5", out)
         self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=512", out)
         self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", out)
+        self.assertIn("VLLM_TQ_EXL3_MIXED_WIDE_PAR=0", out)
+        self.assertIn("tools/glm53_sm120/exl3_ckpt.py:/opt/exl3/exl3_ckpt.py:ro", out)
         self.assertIn("uk3_m16x4cf_k6144_n512.cubin", out)
         self.assertIn("exl3-m8-l2ef/uk3_m8w_k6144_n512.cubin", out)
         self.assertIn("exl3-m8-l2ef/dk4_m8g_k512_n6144.cubin", out)
@@ -125,6 +127,7 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MAX_SEQS": "64"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "FAIR_SHARE": "1.5"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "M8_L2EF": "2"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MIXED_WIDE_PAR": "2"}).returncode, 0)
 
 
 if __name__ == "__main__":

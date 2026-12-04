@@ -2,51 +2,27 @@
 # SPDX-License-Identifier: Apache-2.0
 """exl3_tier — the routed-expert tier of GLM-5.3 served from an EXL3 (MUL1) checkpoint.
 
-A generalisation of vLLM-MoeT's `moe_w2_exl3.py::Exl3BaseTier` to what the GLM-5.3 checkpoints need:
-
-  * K per LAYER, read from the checkpoint (3.0: K=3 in layers 3-77, K=4 in the MTP draft layer 78; 5.75: K=6 in
-    layers 3-28 and 49-78, K=5 in 29-48). Nothing about K is configured.
-  * the MUL1 base (the codebook of our checkpoints; the MoeT tier's fast routes are 3INST (2,2,1) only).
-  * the WIDE route of the patched fork (`exl3_decode_wave_wide_topk`: device-side slot builder + guarded M8 canons,
-    six launches per MoE layer call, capture-safe) as the decode route, canons by name
-    `uk{K}_m8w_k6144[_n512]` / `dk{K}_m8g[_k512]_n6144`.
-  * two layouts: the TP rank slice I/TP of every expert (our production stack: `tp=4, rank=r`) and whole experts
-    with per-rank ownership (the MoeT stack: `experts=<global ids this rank owns>`).
-  * the HYBRID checkpoint (ADDENDUM item 8): this tier serves ONLY the routed experts of layers 3-77 and the experts
-    of the MTP draft layer 78; attention, shared experts, dense MLPs, lm_head and embeddings stay with the serving
-    stack as it loads them today. The draft layer lives on the last pipeline stage (`stage_layers`).
-
-Like `moe_w2_exl3.py` this module imports nothing of vLLM, so it is parity-tested standalone on one card
-(`tests/tier_layer.py`) and can be dropped into either stack (`STACKS.md`).
-
-    tier = Exl3Tier("/models/GLM-5.3-exl3-3.0", layers=stage_layers(78, (41, 37), stage=1), device="cuda:0",
-                    tp=4, rank=2)
-    y = tier.forward_topk(li, x, topk_ids, topk_weights)        # (T, H) float32 = this rank's share
+Supports both per-layer K (e.g. EXL3 3.24: K=4 in L50-67 & L78, K=3 elsewhere) and per-expert
+mixed-K layers (e.g. EXL3 3.08: K=3 and K=4 mixed inside the same MoE layer), reading K directly
+from each expert's `.trellis` shape in the checkpoint.
 
 Routes of `forward_topk` (rows T of one MoE layer call):
-  T <= max_rows (256)   WIDE: one fixed grid per T, sized `slot_cap(T, k, reach)`; no host sync, no host decision
-                        from device data, every buffer at a stable address -> legal inside CUDA-graph capture and
-                        identical in eager mode. Rows beyond 8 per expert take further slots of that expert.
-  T >  max_rows         eager only (never inside capture; the caller's graph envelope must end at max_rows):
-       "generic"        the fork's fused `exl3_moe` (any K 3..6, MUL1, any geometry; host-built expert lists).
-                        The existing fallback for the TP slice, where no prefill canon exists.
-       "wide"           the WIDE route over chunks of max_rows rows (only canons verified on silicon).
-       "x4"             the fork's group-of-6 x4 driver with the MUL1 canon pair of this K
-                        (`exl3_decode_wave_x4_layer_mul1`), whole experts only.
-       "x4c"            the column-split x4c canons (64 rows per expert slot, TP slice AND whole experts) in wide
-                        launch sets of `x4c_chunk` slots (`exl3_decode_wave_x4c_layer`), for calls of at least
-                        `x4c_min_rows` rows; fewer rows, or no x4c canon / launcher for the layer -> generic.
-                        The cost of x4c follows the SLOTS (about 8.7 us per slot of one TP4 rank; 250 .. 410
-                        slots per call), the cost of generic the ROWS and the SKEW of the routing (it takes at
-                        most 128 rows per expert and call and halves the token range until that holds: 3 .. 16
-                        sub-calls for a 2048-row chunk of real routing). Measured on real routing (session
-                        X4C-REAL): x4c is the cheaper route from 512 rows at every layer, 0.18 .. 0.37 x at 2048.
-       "auto"           x4 for whole experts when its canons are loaded, else generic.
-
-Contract (as in the MoeT tier): a (token, expert) pair with weight 0 contributes nothing and is never decoded;
-`mask` (True = served elsewhere) and pairs of experts this rank does not own are zeroed on the weight side.
-The returned tensor of the WIDE route is a view of a tier-owned buffer: consume it before the next call.
-`act_limit` 0.0 = no clamp (every parity number of this project; the MoeT default is 10.0 — see STACKS.md).
+  T <= max_rows (256)   WIDE (CUDA-graph capture-safe):
+                        - uniform-K layer: `exllamav3_ext.exl3_decode_wave_wide_topk` (6 launches)
+                        - mixed-K layer: `libexl3_x4c_fast.so::exl3_wide_layer_mixed_c` (single
+                          partitioned slot builder, shared stage_in/act/out, separate guarded
+                          uk{K}_m8w + dk{K}_m8g launches per K; optional concurrent CUDA-graph
+                          fork/join stream via `VLLM_TQ_EXL3_MIXED_WIDE_PAR=1`)
+  T >  max_rows         eager only (never inside capture):
+       "x4c"            column-split x4c canons (64 rows per expert slot) via
+                        `libexl3_x4c_fast.so` (`exl3_x4c_layer_fast_c` for uniform-K layers,
+                        `exl3_x4c_layer_mixed_fast_c` for mixed-K layers — single shared
+                        stage_in/act/deterministic-gather, splitting only the up/dn cubins at
+                        the K boundary chunk)
+       "generic"        fused `exl3_moe` fallback (for mixed layers, dispatches once per K)
+       "wide"           chunks of `max_rows` through the WIDE route
+       "x4"             group-of-6 x4 driver (uniform-K whole experts)
+       "auto"           x4 for whole experts when loaded, else generic
 """
 from __future__ import annotations
 
@@ -59,6 +35,7 @@ import torch
 
 _X4C_FAST_LIB = None
 _X4C_FAST_CHECKED = False
+
 
 def _get_x4c_fast_lib():
     global _X4C_FAST_LIB, _X4C_FAST_CHECKED
@@ -79,24 +56,58 @@ def _get_x4c_fast_lib():
             ctypes.c_int, ctypes.c_int,
         ]
         lib.exl3_x4c_layer_fast_c.restype = ctypes.c_int
+
+        if hasattr(lib, "exl3_x4c_layer_mixed_fast_c"):
+            lib.exl3_x4c_layer_mixed_fast_c.argtypes = [
+                ctypes.c_int, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.exl3_x4c_layer_mixed_fast_c.restype = ctypes.c_int
+
+        if hasattr(lib, "exl3_wide_mixed_init_c"):
+            lib.exl3_wide_mixed_init_c.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.exl3_wide_mixed_init_c.restype = ctypes.c_int
+
+        if hasattr(lib, "exl3_wide_layer_mixed_c"):
+            lib.exl3_wide_layer_mixed_c.argtypes = [
+                ctypes.c_int, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_float,
+            ]
+            lib.exl3_wide_layer_mixed_c.restype = ctypes.c_int
+
         _X4C_FAST_LIB = lib
     return _X4C_FAST_LIB
 
 
-try:                                    # as a package member or as a plain module next to exl3_ckpt.py
+try:
     from .exl3_ckpt import Exl3Checkpoint, Exl3LayerStore
-except ImportError:                     # pragma: no cover
+except ImportError:  # pragma: no cover
     from exl3_ckpt import Exl3Checkpoint, Exl3LayerStore
 
 _EXT = None
-WIDE_MAX_ROWS = 256                     # token rows of one device-side slot build (the builder's limit)
-GENERIC_MAX_ROWS = 128                  # rows per expert the fused exl3_moe stages per call
+WIDE_MAX_ROWS = 256
+GENERIC_MAX_ROWS = 128
 
 
 def load_ext(repo: str | None = None):
-    """the patched fork's CUDA extension without the heavy package __init__ (the MoeT tier's `_load_ext`).
-    repo = a checkout of Flying Dutchman with the glm53-wide patches (env VLLM_MOE_W2_EXL3_REPO, default /fd).
-    The canon directory (VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR) must be set before the first probe."""
+    """Load the patched fork's CUDA extension without the heavy package __init__."""
     global _EXT
     if _EXT is not None:
         return _EXT
@@ -113,23 +124,27 @@ def load_ext(repo: str | None = None):
         sys.modules["exllamav3"] = m
     _EXT = importlib.import_module("exllamav3.ext").exllamav3_ext
     if not hasattr(_EXT, "exl3_decode_wave_wide_topk"):
-        raise RuntimeError(f"the extension of {repo} has no wide launcher: it is not the patched fork "
-                           "(integration/patches/0001-*.patch)")
+        raise RuntimeError(f"the extension of {repo} has no wide launcher: it is not the patched fork")
     return _EXT
 
 
 def slot_cap(tokens: int, topk: int, reach: int) -> int:
-    """worst-case expert slots of a step (8 rows per slot): `exl3_wave_wide_slot_cap` of the extension."""
+    """Worst-case expert slots of a step (8 rows per slot): `exl3_wave_wide_slot_cap`."""
     pairs = tokens * topk
     u = min(pairs, reach)
     return u + (pairs - u) // 8
 
 
+def slot_cap_tight(tokens: int, topk: int, reach: int) -> int:
+    """Tight worst-case slots for a subset of `reach` experts (each expert has at most `tokens` distinct rows)."""
+    if reach <= 0:
+        return 0
+    return min(slot_cap(tokens, topk, reach), reach * ((tokens + 7) // 8))
+
+
 def stage_layers(num_hidden_layers: int = 78, partition=(41, 37), stage: int = 0, first_moe: int = 3,
                  draft: bool = True) -> list[int]:
-    """layers whose routed experts ONE pipeline stage serves: its share of the partition (production:
-    VLLM_PP_LAYER_PARTITION=41,37) from the first MoE layer on, plus — on the LAST stage only — the MTP draft
-    layer (index num_hidden_layers; the drafter exists only there: REPORT-k4-mtp section 3.1)."""
+    """Layers whose routed experts ONE pipeline stage serves."""
     assert sum(partition) == num_hidden_layers and 0 <= stage < len(partition), (partition, num_hidden_layers)
     lo = sum(partition[:stage])
     out = [li for li in range(lo, lo + partition[stage]) if li >= first_moe]
@@ -139,9 +154,7 @@ def stage_layers(num_hidden_layers: int = 78, partition=(41, 37), stage: int = 0
 
 
 def x4_slots(counts: torch.Tensor, tok_sorted: torch.Tensor, wts_sorted: torch.Tensor, group: int = 6):
-    """expert-major slots of <= 64 rows, in groups of `group` (6 = the contract of the fork's x4 driver, the same
-    construction as moe_w2_exl3.py::build_x4_slots; 1 = exactly the live slots, what the x4c canons want: a dead
-    slot must not be launched). -> row_map (S, 64) int32, row_w (S, 64) half, slot_expert (S,), G; S = group * G"""
+    """Expert-major slots of <= 64 rows, in groups of `group`."""
     E, dev = counts.shape[0], counts.device
     seg = (counts + 63) // 64
     n = int(seg.sum().item())
@@ -166,25 +179,20 @@ def x4_slots(counts: torch.Tensor, tok_sorted: torch.Tensor, wts_sorted: torch.T
 
 
 class Exl3Tier:
-    """Routed experts of the layers ONE rank serves, on one device, with K per layer."""
+    """Routed experts of the layers ONE rank serves, on one device, with per-layer or per-expert K."""
 
     def __init__(self, ckpt, layers=(), device: str = "cuda:0", *, tp: int = 1, rank: int = 0, experts=None,
                  topk: int = 8, max_rows: int = WIDE_MAX_ROWS, act_limit: float = 0.0, prefill: str = "auto",
                  ext=None, repo: str | None = None, workers: int = 4, drop_cache: bool = False,
                  verify_mul1: bool = True, log=None, x4c_min_rows: int | None = None,
-                 x4c_chunk: int | None = None):
-        """ckpt: an Exl3Checkpoint or its directory. layers: the layer indices this rank serves (stage_layers).
-        tp / rank: the TP rank slice (production layout); experts: None = all, a sequence of global ids, or
-        {layer: sequence} = ownership (MoeT layout; non-owned pairs get weight 0 here).
-        max_rows: the largest row count of the WIDE route = the largest CUDA-graph size the caller captures
-        (<= 256). drop_cache: release the page cache of every layer after it is on the device (whole-model loads
-        on a serving host)."""
+                 x4c_chunk: int | None = None, mixed_wide_par: int | None = None):
         assert 1 <= max_rows <= WIDE_MAX_ROWS, f"max_rows {max_rows}: the slot builder takes at most {WIDE_MAX_ROWS}"
         assert prefill in ("auto", "generic", "wide", "x4", "x4c"), prefill
-        # x4c route: its two knobs default from the environment so that a serving stack sets them without a patch
         self.x4c_min_rows = int(os.environ.get("VLLM_TQ_EXL3_X4C_MIN_ROWS", "512")) if x4c_min_rows is None \
             else int(x4c_min_rows)
         self.x4c_chunk = int(os.environ.get("VLLM_TQ_EXL3_X4C_CHUNK", "128")) if x4c_chunk is None else int(x4c_chunk)
+        self.mixed_wide_par = int(os.environ.get("VLLM_TQ_EXL3_MIXED_WIDE_PAR", "0")) if mixed_wide_par is None \
+            else int(mixed_wide_par)
         assert self.x4c_chunk >= 1
         self._x4c = None
         self.ckpt = ckpt if isinstance(ckpt, Exl3Checkpoint) else Exl3Checkpoint(ckpt)
@@ -208,21 +216,38 @@ class Exl3Tier:
             self._ensure_work()
 
     def add_layer(self, li: int) -> None:
-        """place the routed experts of layer `li` on the device (a serving stack calls this once per MoE layer
-        from its weight post-processing hook; the work buffers are sized at the first forward, i.e. in the
-        stack's warm-up run, before any CUDA-graph capture)."""
         if li in self.stores:
             return
         experts = self._experts
         own = experts.get(li) if isinstance(experts, dict) else experts
         st = Exl3LayerStore(self.ckpt, li, self.dev, tp=self.tp, rank=self.rank, experts=own, **self._load_kw)
-        if not self.ext.exl3_wave_wide_available(st.bits, st.H, st.I, True):
-            raise RuntimeError(
-                f"layer {li}: no guarded wide canon pair for K={st.bits} H={st.H} I={st.I} "
-                f"(uk{st.bits}_m8w_k6144{'_n512' if st.I == 512 else ''} + dk{st.bits}_m8g_"
-                f"{'k512_' if st.I == 512 else ''}n6144 in VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
-                f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')}): "
-                + self.ext.exl3_wave_wide_describe().strip())
+        bits_set = getattr(st, "bits_set", (st.bits,))
+        is_mixed = bool(getattr(st, "is_mixed", False))
+
+        for b in bits_set:
+            if not self.ext.exl3_wave_wide_available(b, st.H, st.I, True):
+                raise RuntimeError(
+                    f"layer {li}: no guarded wide canon pair for K={b} H={st.H} I={st.I} "
+                    f"(uk{b}_m8w_k6144{'_n512' if st.I == 512 else ''} + dk{b}_m8g_"
+                    f"{'k512_' if st.I == 512 else ''}n6144 in VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
+                    f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')}): "
+                    + self.ext.exl3_wave_wide_describe().strip())
+
+        if is_mixed:
+            fast_lib = _get_x4c_fast_lib()
+            if fast_lib is None or not hasattr(fast_lib, "exl3_wide_layer_mixed_c"):
+                raise RuntimeError(
+                    f"layer {li}: mixed per-expert K={bits_set} requires VLLM_TQ_EXL3_X4C_FAST_SO "
+                    "built with exl3_wide_layer_mixed_c + exl3_x4c_layer_mixed_fast_c"
+                )
+            dev_idx = self.dev.index or 0
+            for b in bits_set:
+                rc = fast_lib.exl3_wide_mixed_init_c(dev_idx, int(b), int(st.H), int(st.I))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"layer {li}: exl3_wide_mixed_init_c(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
+                    )
+
         if self.layers:
             assert (st.H, st.I, st.E) == (self.H, self.I, self.E), "one geometry per tier"
         else:
@@ -233,17 +258,29 @@ class Exl3Tier:
         self.reach[li] = len(st.owned)
         self.own[li] = None if len(st.owned) == st.E else st.owned_mask().to(torch.float32)
         if self._log:
-            self._log(f"exl3 tier: layer {li} K={st.bits} I={st.I} experts {len(st.owned)}/{st.E} "
+            k_desc = (
+                "+".join(f"{b}({st.counts_by_k[b]})" for b in bits_set)
+                if is_mixed
+                else str(st.bits)
+            )
+            self._log(f"exl3 tier: layer {li} K={k_desc} I={st.I} experts {len(st.owned)}/{st.E} "
                       f"{st.nbytes / 2**30:.2f} GiB in {st.load_s:.1f} s"
                       + (f", prefill {self.prefill_route(li, 1 << 30)} from {self.x4c_min_rows} rows"
                          if self.prefill == "x4c" else ""))
 
+    def _layer_wide_caps(self, li: int, T: int) -> tuple[int, int]:
+        st = self.stores[li]
+        if not getattr(st, "is_mixed", False):
+            return slot_cap(T, self.topk, self.reach[li]), 0
+        ba, bb = st.bits_set
+        return (
+            slot_cap_tight(T, self.topk, st.counts_by_k[ba]),
+            slot_cap_tight(T, self.topk, st.counts_by_k[bb]),
+        )
+
     def _ensure_work(self) -> None:
-        """work tables + scratch of the WIDE route: ONE set for the largest grid, shared by all layers and all
-        T (a smaller T launches a prefix of the same buffers; the slot-table view keeps its own stride), and
-        the persistent i/o buffers (launch arguments are frozen into a captured graph by address)."""
         self._work_dirty = False
-        n = max(slot_cap(self.max_rows, self.topk, r) for r in self.reach.values())
+        n = max(sum(self._layer_wide_caps(li, self.max_rows)) for li in self.layers)
         if n <= self.n_cap:
             return
         assert not torch.cuda.is_current_stream_capturing(), "tier work buffers must exist before graph capture"
@@ -252,7 +289,7 @@ class Exl3Tier:
         self.rm = torch.full((n, 8), -1, dtype=torch.int32, device=dv)
         self.rw = torch.zeros((n, 8), dtype=torch.float32, device=dv)
         self.st = torch.zeros((9 * n,), dtype=torch.int64, device=dv)
-        self.nl = torch.zeros((2,), dtype=torch.int32, device=dv)
+        self.nl = torch.zeros((4,), dtype=torch.int32, device=dv)
         self.a_had = torch.zeros((2 * n, 8, self.H), dtype=hv, device=dv)
         self.c_up = torch.zeros((2 * n, 8, self.I), dtype=hv, device=dv)
         self.d_in = torch.zeros((n, 8, self.I), dtype=hv, device=dv)
@@ -275,17 +312,21 @@ class Exl3Tier:
         return sum(t.numel() * t.element_size() for t in ts)
 
     def grid(self, li: int, T: int) -> int:
-        return slot_cap(T, self.topk, self.reach[li])
+        return sum(self._layer_wide_caps(li, T))
 
     def x4c_ok(self, li: int) -> bool:
-        """x4c canons of this layer's K and geometry are loaded, the launcher is in the extension, whole experts
-        or a TP slice (not the ownership layout: its non-owned pairs carry weight 0 and are dropped anyway)."""
         st = self.stores[li]
         av = getattr(self.ext, "exl3_wave_x4c_available", None)
-        return av is not None and bool(av(st.bits, st.H, st.I))
+        if av is None:
+            return False
+        bits_set = getattr(st, "bits_set", (st.bits,))
+        if getattr(st, "is_mixed", False):
+            fl = _get_x4c_fast_lib()
+            if fl is None or not hasattr(fl, "exl3_x4c_layer_mixed_fast_c"):
+                return False
+        return all(bool(av(b, st.H, st.I)) for b in bits_set)
 
     def prefill_route(self, li: int, rows: int | None = None) -> str:
-        """the eager route of a call of `rows` rows (None = the configured one, whatever the rows)"""
         if self.prefill == "x4c":
             if (rows is None or rows >= self.x4c_min_rows) and self.x4c_ok(li):
                 return "x4c"
@@ -293,6 +334,8 @@ class Exl3Tier:
         if self.prefill != "auto":
             return self.prefill
         st = self.stores[li]
+        if getattr(st, "is_mixed", False):
+            return "generic"
         x4 = getattr(self.ext, "exl3_wave_x4_mul1_available", None)
         if self.tp == 1 and st.I == 2048 and x4 is not None and x4(st.bits, st.H):
             return "x4"
@@ -323,10 +366,7 @@ class Exl3Tier:
     def _wide(self, li: int, x: torch.Tensor, ids: torch.Tensor, wz: torch.Tensor) -> torch.Tensor:
         T = ids.shape[0]
         st = self.stores[li]
-        n = slot_cap(T, self.topk, self.reach[li])
         out = self.out[:T]
-        # inputs that already have a type the launcher takes are passed by address (inside a captured graph the
-        # caller's tensors live at stable addresses too); anything else goes through the tier's own buffers
         if x.dtype == torch.half and x.is_contiguous():
             xh = x
         else:
@@ -337,6 +377,33 @@ class Exl3Tier:
         else:
             idb = self.idb[:T]
             idb.copy_(ids)
+
+        if getattr(st, "is_mixed", False):
+            ba, bb = st.bits_set
+            na, nb = self._layer_wide_caps(li, T)
+            fast_lib = _get_x4c_fast_lib()
+            rc = fast_lib.exl3_wide_layer_mixed_c(
+                self.dev.index or 0,
+                torch.cuda.current_stream(self.dev).cuda_stream,
+                xh.data_ptr(), out.data_ptr(),
+                idb.data_ptr(), wz.data_ptr(),
+                st.ptab.data_ptr(), st.expert_bits_dev.data_ptr(),
+                self.rm.data_ptr(), self.rw.data_ptr(), self.st.data_ptr(), self.nl.data_ptr(),
+                self.a_had.data_ptr(), self.c_up.data_ptr(), self.d_in.data_ptr(), self.c_down.data_ptr(),
+                int(T), int(self.topk), int(st.E), int(self.H), int(self.I),
+                int(ba), int(bb), int(na), int(nb),
+                int(st.anchors[ba]), int(st.anchors[bb]),
+                1 if idb.dtype == torch.int32 else 0,
+                1 if wz.dtype == torch.half else 0,
+                1,
+                int(self.mixed_wide_par),
+                float(self.act_limit),
+            )
+            if rc != 0:
+                raise RuntimeError(f"exl3_wide_layer_mixed_c failed rc={rc} at layer {li}")
+            return out
+
+        n = slot_cap(T, self.topk, self.reach[li])
         self.ext.exl3_decode_wave_wide_topk(
             xh, out, idb, wz, st.ptab, self.rm[:n], self.rw[:n], self.st[:9 * n], self.nl,
             self.a_had, self.c_up, self.d_in, self.c_down, st.bits, st.anchor, True, self.act_limit)
@@ -345,8 +412,6 @@ class Exl3Tier:
     @torch.inference_mode()
     def forward_topk(self, li: int, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor,
                      mask: torch.Tensor | None = None) -> torch.Tensor:
-        """x (T, H) any float dtype; topk_ids (T, k) integer; topk_weights (T, k) float; mask (T, k) bool,
-        True = not served here. -> y (T, H) float32: this rank's share of sum_j w[t, j] expert_j(x[t])."""
         T, k = topk_ids.shape
         assert k == self.topk and x.shape == (T, self.H), (tuple(x.shape), tuple(topk_ids.shape))
         if self._work_dirty:
@@ -354,7 +419,7 @@ class Exl3Tier:
         if T <= self.max_rows:
             if (mask is None and self.own[li] is None and topk_weights.is_contiguous()
                     and topk_weights.dtype in (torch.float32, torch.half)):
-                wz = topk_weights                       # nothing to zero: the router's weights as they are
+                wz = topk_weights
             else:
                 wz = self._weights(li, topk_ids, topk_weights, mask, self.wz[:T])
             return self._wide(li, x, topk_ids, wz)
@@ -380,11 +445,12 @@ class Exl3Tier:
             self._generic_route(li, x, topk_ids, w, y)
         return y
 
-    # ---- x4c: column-split prefill canons, wide launch sets (eager; TP slice and whole experts) ----
+    # ---- x4c: column-split prefill canons, wide launch sets (eager; uniform & mixed K) ----
     def _x4c_route(self, li, x, ids, w, y):
         fast_lib = _get_x4c_fast_lib()
         st = self.stores[li]
         E, k, p, dev = st.E, ids.shape[1], st.ptab, self.dev
+        is_mixed = bool(getattr(st, "is_mixed", False))
         fw = w.reshape(-1)
         fe_all = ids.reshape(-1).to(torch.long)
         live = (fw != 0) & (fe_all >= 0) & (fe_all < E)
@@ -394,13 +460,28 @@ class Exl3Tier:
                 y.zero_()
             return
         tok = torch.arange(x.shape[0], device=dev).repeat_interleave(k)[live]
-        order = torch.argsort(fe, stable=True)
-        built = x4_slots(torch.bincount(fe, minlength=E)[:E], tok[order], fw[live][order], group=1)
-        if built is None:
-            if fast_lib is not None:
+        if is_mixed:
+            fe_key = st.x4c_perm[fe]
+            order = torch.argsort(fe_key, stable=True)
+            cnt = torch.bincount(fe_key, minlength=E)[:E]
+            built = x4_slots(cnt, tok[order], fw[live][order], group=1)
+            if built is None:
                 y.zero_()
-            return
-        rm, rw, se, n = built
+                return
+            rm, rw, se_p, n = built
+            n_a = int(((cnt[:st.x4c_e_a] + 63) // 64).sum().item())
+            n_b = n - n_a
+            se = st.x4c_inv_perm[se_p]
+        else:
+            order = torch.argsort(fe, stable=True)
+            built = x4_slots(torch.bincount(fe, minlength=E)[:E], tok[order], fw[live][order], group=1)
+            if built is None:
+                if fast_lib is not None:
+                    y.zero_()
+                return
+            rm, rw, se, n = built
+            n_a, n_b = n, 0
+
         c = min(self.x4c_chunk, n)
         if self._x4c is None or self._x4c[3].shape[0] < c:
             hv, cc = torch.half, self.x4c_chunk
@@ -414,15 +495,27 @@ class Exl3Tier:
         dn_tr, dn_suh, dn_svh = p[6][se].contiguous(), p[7][se].contiguous(), p[8][se].contiguous()
         if fast_lib is not None:
             a16x4, c_up, di16x4, c_down = self._x4c
-            rc = fast_lib.exl3_x4c_layer_fast_c(
-                dev.index or 0, torch.cuda.current_stream(dev).cuda_stream,
-                xh.data_ptr(), y.data_ptr(), rm.data_ptr(), rw.data_ptr(),
-                up_tr.data_ptr(), up_suh.data_ptr(), up_svh.data_ptr(),
-                dn_tr.data_ptr(), dn_suh.data_ptr(), dn_svh.data_ptr(),
-                a16x4.data_ptr(), c_up.data_ptr(), di16x4.data_ptr(), c_down.data_ptr(),
-                xh.shape[0], self.H, self.I, n, st.bits, self.x4c_chunk, float(self.act_limit),
-                1, int(k),
-            )
+            if is_mixed:
+                ba, bb = st.bits_set
+                rc = fast_lib.exl3_x4c_layer_mixed_fast_c(
+                    dev.index or 0, torch.cuda.current_stream(dev).cuda_stream,
+                    xh.data_ptr(), y.data_ptr(), rm.data_ptr(), rw.data_ptr(),
+                    up_tr.data_ptr(), up_suh.data_ptr(), up_svh.data_ptr(),
+                    dn_tr.data_ptr(), dn_suh.data_ptr(), dn_svh.data_ptr(),
+                    a16x4.data_ptr(), c_up.data_ptr(), di16x4.data_ptr(), c_down.data_ptr(),
+                    xh.shape[0], self.H, self.I, n_a, n_b, int(ba), int(bb),
+                    self.x4c_chunk, float(self.act_limit), 1, int(k),
+                )
+            else:
+                rc = fast_lib.exl3_x4c_layer_fast_c(
+                    dev.index or 0, torch.cuda.current_stream(dev).cuda_stream,
+                    xh.data_ptr(), y.data_ptr(), rm.data_ptr(), rw.data_ptr(),
+                    up_tr.data_ptr(), up_suh.data_ptr(), up_svh.data_ptr(),
+                    dn_tr.data_ptr(), dn_suh.data_ptr(), dn_svh.data_ptr(),
+                    a16x4.data_ptr(), c_up.data_ptr(), di16x4.data_ptr(), c_down.data_ptr(),
+                    xh.shape[0], self.H, self.I, n, st.bits, self.x4c_chunk, float(self.act_limit),
+                    1, int(k),
+                )
             if rc != 0:
                 raise RuntimeError(f"exl3_x4c_layer_fast_c failed rc={rc}")
             return
@@ -431,7 +524,7 @@ class Exl3Tier:
             dn_tr, dn_suh, dn_svh,
             *self._x4c, st.bits, self.x4c_chunk, self.act_limit)
 
-    # ---- generic fused kernel (eager): the fallback for geometries without a prefill canon ----
+    # ---- generic fused kernel (eager): fallback for 256 < T < 512 or missing prefill canon ----
     def _generic_bufs(self):
         if self._gen is None:
             conc = int(self.ext.exl3_moe_max_concurrency(self.dev.index or 0))
@@ -442,27 +535,20 @@ class Exl3Tier:
                          torch.empty((conc, GENERIC_MAX_ROWS, self.I), dtype=hv, device=self.dev))
         return self._gen
 
-    def _generic_route(self, li, x, ids, w, y):
-        st = self.stores[li]
-        E, k, K, p = st.E, ids.shape[1], st.bits, st.ptab
-        xh = x.to(torch.half).contiguous()
+    def _generic_single_k(self, st, xh, ids, w, y, K: int):
+        E, k, p = st.E, ids.shape[1], st.ptab
         bufs = self._generic_bufs()
-        # An explicit stack, NOT a nested function that calls itself: such a function sits in a reference cycle with
-        # its own closure cell, and every tensor the closure holds (the fp32 output of this call, T x H x 4 B, and
-        # the fp16 copy of the input) would stay allocated until Python's cyclic collector runs - 72 MiB per
-        # 2048-row call (integration/tests/generic_cycle_cpu.py); vLLM's profile run counts such garbage as peak
-        # activation and takes it from the KV cache. Same sub-calls, same order (lower half first), same arguments.
-        stack = [(0, x.shape[0])]
+        stack = [(0, xh.shape[0])]
         while stack:
             t0, t1 = stack.pop()
             n = t1 - t0
             fe = ids[t0:t1].reshape(-1).to(torch.long).clone()
             fw = w[t0:t1].reshape(-1)
-            fe[(fw == 0) | (fe < 0) | (fe >= E)] = E               # dropped pairs ride the ignored last bin
+            fe[(fw == 0) | (fe < 0) | (fe >= E)] = E
             cnt = torch.bincount(fe, minlength=E + 1)
-            if n > 1 and int(cnt[:E].max()) > GENERIC_MAX_ROWS:    # the kernel skips denser experts: split rows
+            if n > 1 and int(cnt[:E].max()) > GENERIC_MAX_ROWS:
                 mid = (t0 + t1) // 2
-                stack.append((mid, t1))                            # popped after the lower half and all its pieces
+                stack.append((mid, t1))
                 stack.append((t0, mid))
                 continue
             na = int((cnt[:E] > 0).sum())
@@ -475,10 +561,23 @@ class Exl3Tier:
                               p[0], p[2], p[4], p[1], p[3], p[5], p[6], p[7], p[8],
                               False, True, False, True, False, True, self.act_limit, na)
 
-    # ---- x4 MUL1 driver of patch 0002 (eager, whole experts) ----
+    def _generic_route(self, li, x, ids, w, y):
+        st = self.stores[li]
+        xh = x.to(torch.half).contiguous()
+        if not getattr(st, "is_mixed", False):
+            self._generic_single_k(st, xh, ids, w, y, st.bits)
+            return
+        ids_clamped = ids.to(torch.long).clamp(0, st.E - 1)
+        eb = st.expert_bits_dev[ids_clamped]
+        for b in st.bits_set:
+            wk = torch.where(eb == b, w, torch.zeros((), dtype=w.dtype, device=w.device))
+            self._generic_single_k(st, xh, ids, wk, y, int(b))
+
+    # ---- x4 MUL1 driver (eager, whole experts, uniform K) ----
     def _x4_route(self, li, x, ids, w, y):
         st = self.stores[li]
-        assert st.I == 2048 and self.tp == 1, "the x4 canons exist for whole experts only"
+        assert st.I == 2048 and self.tp == 1 and not getattr(st, "is_mixed", False), \
+            "the x4 canons exist for uniform-K whole experts only"
         E, k, p, dev = st.E, ids.shape[1], st.ptab, self.dev
         fw = w.reshape(-1)
         live = fw != 0
