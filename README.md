@@ -21,17 +21,17 @@ behind a runtime switch.
 
 ### 4× RTX PRO 6000: DeepSeek-V4.1-Flash native
 
-DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r35`
+DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r36`
 (TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk;
-[full `-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
+[`-r36` record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md), [`-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
 
 | | vLLM-Moet | official vLLM image on the same cards |
 |---|---|---|
-| decode, 1 stream | **Fraser bench (best of 20): 794.3 tok/s best, 761.6 median** (740.2 series 1) at **140.4–141.4 steps/s** (`7.07–7.12 ms/step`, TTFT 121–122 ms; `-r34`: 757.0 / 719.0 @ 133.2, `-r32`: 724.5 / 671.5 @ 128.4); same-server ABAB (4× SE 400 W): **+2.14 % (`−185.7 µs/step`, 20/20 wins)** at C=1, **+2.95 %** at C=8 | 60 steps/s with only the fixes it needs to start |
-| decode, 8 streams | prose ~721, code ~2,258 tok/s aggregate (`-r33`; `-r35` unlocks persistent `sharded_markov` for `16 < M <= 64`, `−890 µs/step` at C=8) | — |
-| fresh prefill | **171K in 5.19 s (33.0K tok/s, best 5.15 s / 33.3K), 20K in 0.60 s (33.4K tok/s)** (`v44`, `GRID2=128`, `WOA_DEQUANT_FUSED=1`, `MT_LOOPS=1`, spliced `fc1_BrP_w1_ur4_ef + fc2_Nl2r`); same-server ABAB (4× SE 400 W): **−4.58 % (`−214 ms` @ 155K)** and **−40.9 % comm wait** vs `-r34` (`-r33`: 163K in 5.12 s / 31.8K tok/s) | 163K in ~15.5 s |
+| decode, 1 stream | **Fraser bench (best of 20): 794.3 tok/s best, 761.6 median** (`-r35` @ 140.4–141.4 steps/s, 67–71 °C; `-r36` heat-soaked @ 76–77 °C: 788.4 best, 139.4 steps/s, identical 0.0506 steps/s/MHz); same-server ABAB (4× SE 400 W): **+2.14 % (`−185.7 µs/step`, 20/20 wins)** at C=1 | 60 steps/s with only the fixes it needs to start |
+| decode, 8 streams | **1,022.6 tok/s agg** at **40.66 batch steps/s** (`8×512` code, `WOA_FUSED_QUANT=1` `MIN_T=33`); same-server ABAB (4× SE 400 W): **+10.02 % decode-window step rate (3/3 wins, 175.8 vs 159.8 steps/s)** on top of `-r35` (`−890 µs/step` vs `-r34`) | — |
+| fresh prefill | **64K in 1.85 s (34.6K tok/s, −2.05 %), 128K in 3.89 s (32.9K, −1.00 %), 171K in 5.25 s (32.6K, −1.43 %)** via BAR1-safe `ce_comm_v2` `HYBRID` (`48.3 MiB` IPC, **9/9 clean ABBA wins** vs NCCL); 4× SE 400 W (`128 GiB` BAR1 `V2_ring_K4`): **64K 35.4K tok/s (−1.89 %), 128K −91.3 ms (−1.96 %), comm wait −15.9 %** | 163K in ~15.5 s |
 | KV cache | **6.25M tokens on the GPUs** (11.92× concurrency at 512K; 9.62M with the one-group prefill) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
-| quality | **4/4 greedy prompts bit-identical (`-r35` == `-r34` == `-r33`)**, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass; isolated repeats return identical logits, batch-shared steps can differ ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
+| quality | **4/4 greedy prompts bit-identical (`-r36` == `-r35` == `-r34` == `-r33`)**, 20K prefill `HYBRID` == NCCL identical, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
 
 ### 4× RTX PRO 6000: Ripple-65B Preview
 

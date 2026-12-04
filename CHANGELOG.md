@@ -88,6 +88,28 @@ the release tag that points at it.
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
+### 2026-12-04 — `-r36` (`9d6b297`, served on reference host)
+- Verified SM120 prefill & decode reserves (Dockerfile step 58 + `docker/sm120/run-dsv41.sh` `SERVED=1` defaults,
+  all runtime switches opt-in, 100 % bit-exact):
+  - **Prefill (`PREFILL_PIPE=2`, `moet_ce_comm_v2`):** skew-tolerant true-ring chunked Copy-Engine collectives
+    (`VLLM_MOET_PREFILL_PIPE_DEVICE_COMM=ce_v2`, `VLLM_MOET_PREFILL_PIPE_CE_COMM_V2=1` `V2_ring_K4` RS+0-SM AG
+    or `=4` `HYBRID` NCCL RS + 0-SM Ring AG). Eliminates 2-to-1 PCIe fan-in collisions (`r → ring_next` only),
+    keeps RS `ring_tx` local (non-IPC), defaults `HYBRID` (`=4`) to `ag_only` single-parity (`n_par=1`,
+    `VLLM_MOET_CE_COMM_V2_ARENA_MB=24` → **`48.3 MiB` IPC/rank** fitting `256 MiB` BAR1 GPUs), and enforces
+    deadlock-free 4-rank collective `cudaIpcOpenMemHandle` error handling with clean NCCL fallback.
+  - **Decode (`C=8`, `mxfp8_gemv_grouped_quant`):** fused `wo_a` MXFP8 grouped GEMV + FlashInfer-bit-exact
+    `128×4` swizzled quant (`VLLM_MOET_WOA_FUSED_QUANT=1`, strictly gated to `VLLM_MOET_WOA_FUSED_QUANT_MIN_T=33`
+    so `C=1`/`C=4` keep exact `-r35` PDL overlap, with eager pre-graph scratch preallocation).
+- **Measured:** reference host (4× RTX PRO 6000 Workstation, 425 W, `256 MiB` BAR1, tight interleaved ABBA
+  `0→4→4→0`): **9/9 clean quartets won** across `20K` (`−0.39…−0.90 %`), `64K` (**−38.7 ms / −2.05 %**,
+  34.6K tok/s), `128K` (**−39.4 ms / −1.00…−1.26 %**, 32.9K tok/s), and `171K` (**−76.0 ms / −1.43 %**,
+  32.6K tok/s, 0 overlap); `C=1` Fraser 788.4 best / 139.4 steps/s heat-soaked (identical `0.0506 steps/s/MHz`
+  as `-r35`); `C=8` `40.66 batch steps/s` (`1,022.6 tok/s` agg); **4/4 greedy prompts bit-identical vs `-r35`** +
+  20K prefill `HYBRID` == NCCL identical, 0 Xids. Same-server ABAB on 4× Server Edition (400 W, `128 GiB` BAR1):
+  `V2_ring_K4` `16K −2.82 %`, `32K −1.96 %`, `64K −1.89 %` (35.4K tok/s), `128K −91.3 ms (−1.96 %)`, Prefix-Hit
+  `−2.67 %`, Mixed PF+Dec `−1.9…−3.8 %` (3/3), exposed comm wait `−15.9 %` (`−52.5 %` vs `-r34`); `WOA_FUSED_QUANT`
+  at `C=8` **+10.02 % live decode-window step rate (3/3 wins)** ([record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md)).
+
 ### 2026-12-04 — `-r35` (`00ff2b4`, served on reference host)
 - Profiler-driven bit-exact decode & prefill squeeze (Dockerfile step 57 + `docker/sm120/run-dsv41.sh` `SERVED=1`
   defaults, all runtime switches opt-in):
