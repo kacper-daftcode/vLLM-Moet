@@ -240,10 +240,19 @@ def emit_k64(j):
     L(f"    {_SC_LDG8} R57, desc[UR4][R74.64+{hex(soff + 0x18)}] ;  // S[8+g, k32b]")
     if AFRAG:
         # fragment-major A: the lane's whole m16k32 A-fragment (4 words = rows
-        # g/g+8 x 2 K-quads) is contiguous -> 1 LDG.128 per k32 (no per-row pred;
-        # pad rows are zero in the buffer and masked at store).
-        L(f"    LDG.E.128 R4, desc[UR4][R64.64+{hex(0x400 * j)}] ;        // A-frag k32a rows0-15 -> R4-7")
-        L(f"    LDG.E.128 R20, desc[UR4][R64.64+{hex(0x400 * j + 0x10)}] ;  // A-frag k32b rows0-15 -> R20-23")
+        # g/g+8 x 2 K-quads) is contiguous; base R64 = d_a + wid*(16*KSLICE) + lane*32 is
+        # provably 32-B aligned, offsets 0x400*j are 32-B aligned, R4 & R20 are R(4k)-aligned.
+        # Opt-in MOEW2_LDG256=ell2|enl2|efl2 (default "" = unchanged 2x LDG.E.128):
+        # SM120 dual-dest order: R20 (first, hi bytes 16..31), R4 (second, lo bytes 0..15).
+        # Silicon verified on RTX PRO 6000 SM120: ell2/enl2 wins -1.79%..-5.36% across k4096..k7168
+        # with 0 regressions (use ell2/enl2 rather than efl2 since A-frag is L2-shared across N-blocks).
+        _a256 = os.environ.get("MOEW2_LDG256", "").strip().lower()
+        _a256_mnem = {"efl2": "LDG.E.EF.EFL2.256", "ell2": "LDG.E.ELL2.256", "enl2": "LDG.E.ENL2.256"}.get(_a256, "")
+        if _a256_mnem:
+            L(f"    {_a256_mnem} R20, R4, desc[UR4][R64.64+{hex(0x400 * j)}] ;  // widened A-frag k32a+b (R4=lo, R20=hi)")
+        else:
+            L(f"    LDG.E.128 R4, desc[UR4][R64.64+{hex(0x400 * j)}] ;        // A-frag k32a rows0-15 -> R4-7")
+            L(f"    LDG.E.128 R20, desc[UR4][R64.64+{hex(0x400 * j + 0x10)}] ;  // A-frag k32b rows0-15 -> R20-23")
     else:
         L(f"    @P2 LDG.E R4, desc[UR4][R64.64+{hex(aoff)}] ;         // A w0 lo (a0 row g)")
         L(f"    @P2 LDG.E R6, desc[UR4][R64.64+{hex(aoff + 0x10)}] ;  // A w2 (a2 row g)")
