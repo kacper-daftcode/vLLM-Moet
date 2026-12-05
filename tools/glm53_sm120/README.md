@@ -5,13 +5,14 @@ Components for serving GLM-5.3 (753B MoE, 78 layers + MTP3 draft) with EXL3 MUL1
 NVFP4 KV cache). Line reference: [`docs/glm53-sm120.md`](../../docs/glm53-sm120.md); silicon
 measurements: [`2026-12-03`](../../docs/benchmarks/glm53-exl3-sm120-2026-12-03.md),
 [`2026-12-04 (m8_l2ef)`](../../docs/benchmarks/glm53-exl3-sm120-2026-12-04.md),
-[`2026-12-04 (EXL3 3.08)`](../../docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md).
+[`2026-12-04 (EXL3 3.08)`](../../docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md),
+[`2026-12-05 (Exl3Arena + 4× 750K)`](../../docs/benchmarks/glm53-exl3-sm120-2026-12-05-4x750k.md).
 
 ## Files
 
 | file | role | runtime switch |
 |---|---|---|
-| `exl3_ckpt.py` | EXL3 checkpoint reader & `Exl3LayerStore` supporting both uniform-K and per-expert mixed-K layers (auto-detected from `.trellis` shapes; zero-padding per-K device arenas, precomputed `x4c` K-grouped permutation) | mounted automatically with `X4C_FAST_SO` |
+| `exl3_ckpt.py` | EXL3 checkpoint reader, `Exl3Arena` (128 MiB power-of-2 best-fit slab pool eliminating PyTorch `roundup_power2_divisions` waste on mixed-K layers), and `Exl3LayerStore` supporting uniform-K and per-expert mixed-K layers | mounted automatically with `X4C_FAST_SO`, `VLLM_TQ_EXL3_SLAB_MB=128` |
 | `build_exl3_mixed_ckpt.py` | zero-copy (hardlink, or `--copy`) checkpoint builder combining a base EXL3 checkpoint (`3.24`) with `K=3` (`3.0`) and `K=4` (`d4`) sources from a per-expert K4 JSON map, with full header verification | CLI tool |
 | `glm53_exl3_3.08_k4_map.json` | frozen sensitivity-selected per-expert K4 map (`1 536 / 19 200` trunk experts across 70 mixed layers + L78 `K=4`; `3.08 bpw`, −13.5 GiB vs `3.24`) | input to `build_exl3_mixed_ckpt.py` |
 | `test_exl3_mixed_ckpt.py` | CPU unit tests for `glm53_exl3_3.08_k4_map.json`, tight mixed WIDE slot capacity proofs, and `build_exl3_mixed_ckpt.py` + `exl3_ckpt.py` provenance roundtrip | — |

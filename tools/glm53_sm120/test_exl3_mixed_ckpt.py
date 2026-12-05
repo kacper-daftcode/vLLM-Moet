@@ -159,6 +159,50 @@ class TestExl3MixedCkpt(unittest.TestCase):
                 tr, sc = model_bytes(ck)
                 self.assertGreater(tr, 0)
                 self.assertGreater(sc, 0)
+
+                try:
+                    import ctypes
+                    import torch
+                except ImportError:
+                    return
+
+                from exl3_ckpt import Exl3Arena, Exl3LayerStore
+
+                # Compare arena-backed store against legacy store byte-for-byte via ptab addresses
+                arena = Exl3Arena(device="cpu", slab_bytes=262144, align=256)
+                for layer_id in (3, 4, 5):
+                    for owned in (None, [0, 1], [1, 2]):
+                        ref = Exl3LayerStore(ck, layer_id, device="cpu", tp=1, rank=0, experts=owned, workers=2)
+                        packed = Exl3LayerStore(
+                            ck, layer_id, device="cpu", tp=1, rank=0, experts=owned, workers=2, arena=arena
+                        )
+                        self.assertEqual(packed.nbytes, ref.nbytes)
+                        self.assertEqual(packed.bits, ref.bits)
+                        self.assertEqual(packed.bits_set, ref.bits_set)
+                        self.assertEqual(packed.counts_by_k, ref.counts_by_k)
+                        self.assertTrue(torch.equal(packed.expert_bits_dev, ref.expert_bits_dev))
+                        if ref.x4c_perm is None:
+                            self.assertIsNone(packed.x4c_perm)
+                        else:
+                            self.assertTrue(torch.equal(packed.x4c_perm, ref.x4c_perm))
+                            self.assertTrue(torch.equal(packed.x4c_inv_perm, ref.x4c_inv_perm))
+
+                        # Byte-exact check of every pointer in ptab[0..8, e]
+                        H, I = ref.H, ref.I
+                        for e in range(ref.E):
+                            b = int(ref.expert_bits_dev[e].item())
+                            tr_nb = (H // 16) * (I // 16) * 16 * b * 2
+                            row_nbytes = (tr_nb, tr_nb, H * 2, H * 2, I * 2, I * 2, tr_nb, I * 2, H * 2)
+                            for r, nb in enumerate(row_nbytes):
+                                p_ref = int(ref.ptab[r, e].item())
+                                p_pak = int(packed.ptab[r, e].item())
+                                if r in (0, 1, 6):
+                                    self.assertEqual(p_pak % 16, 0)
+                                b_ref = ctypes.string_at(p_ref, nb)
+                                b_pak = ctypes.string_at(p_pak, nb)
+                                self.assertEqual(b_pak, b_ref, f"mismatch L={layer_id} e={e} row={r}")
+                self.assertGreater(arena.num_slabs, 0)
+                self.assertGreaterEqual(arena.reserved_bytes, arena.logical_bytes)
             finally:
                 ck.close()
 

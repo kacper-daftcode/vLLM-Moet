@@ -141,9 +141,9 @@ def _get_x4c_fast_lib():
 
 
 try:
-    from .exl3_ckpt import Exl3Checkpoint, Exl3LayerStore
+    from .exl3_ckpt import Exl3Arena, Exl3Checkpoint, Exl3LayerStore
 except ImportError:  # pragma: no cover
-    from exl3_ckpt import Exl3Checkpoint, Exl3LayerStore
+    from exl3_ckpt import Exl3Arena, Exl3Checkpoint, Exl3LayerStore
 
 _EXT = None
 WIDE_MAX_ROWS = 256
@@ -245,6 +245,9 @@ class Exl3Tier:
         self.max_rows, self.act_limit, self.prefill = max_rows, float(act_limit), prefill
         self.ext = ext if ext is not None else load_ext(repo)
         self._load_kw = dict(workers=workers, drop_cache=drop_cache, verify_mul1=verify_mul1)
+        default_slab_mb = "128" if self.dev.type == "cuda" else "0"
+        slab_mb = int(os.environ.get("VLLM_TQ_EXL3_SLAB_MB", default_slab_mb))
+        self.arena = Exl3Arena(self.dev, slab_bytes=slab_mb * 1024 * 1024) if slab_mb > 0 else None
         self._experts, self._log = experts, log
         self.layers: list[int] = []
         self.stores: dict[int, Exl3LayerStore] = {}
@@ -265,7 +268,10 @@ class Exl3Tier:
             return
         experts = self._experts
         own = experts.get(li) if isinstance(experts, dict) else experts
-        st = Exl3LayerStore(self.ckpt, li, self.dev, tp=self.tp, rank=self.rank, experts=own, **self._load_kw)
+        st = Exl3LayerStore(
+            self.ckpt, li, self.dev, tp=self.tp, rank=self.rank, experts=own,
+            arena=self.arena, **self._load_kw,
+        )
         bits_set = getattr(st, "bits_set", (st.bits,))
         is_mixed = bool(getattr(st, "is_mixed", False))
 
@@ -308,10 +314,16 @@ class Exl3Tier:
                 if is_mixed
                 else str(st.bits)
             )
+            arena_desc = (
+                f", arena {self.arena.reserved_bytes / 2**30:.2f} GiB "
+                f"({self.arena.num_slabs} slabs, +{self.arena.slack_bytes / 2**20:.1f} MiB slack)"
+                if self.arena is not None else ""
+            )
             self._log(f"exl3 tier: layer {li} K={k_desc} I={st.I} experts {len(st.owned)}/{st.E} "
                       f"{st.nbytes / 2**30:.2f} GiB in {st.load_s:.1f} s"
                       + (f", prefill {self.prefill_route(li, 1 << 30)} from {self.x4c_min_rows} rows"
-                         if self.prefill == "x4c" else ""))
+                         if self.prefill == "x4c" else "")
+                      + arena_desc)
 
     def _layer_wide_caps(self, li: int, T: int) -> tuple[int, int]:
         st = self.stores[li]

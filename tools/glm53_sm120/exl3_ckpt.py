@@ -271,6 +271,84 @@ def _proc_read_bytes() -> int:
     return 0
 
 
+class Exl3Arena:
+    """Best-fit exact-power-of-2 slab pool for EXL3 per-expert trellis and scale tensors.
+
+    PyTorch's CUDACachingAllocator rounds odd-sized large allocations via `roundup_power2_divisions`
+    and counts the rounded block size in `torch.cuda.memory_allocated()`. In mixed-K checkpoints
+    (e.g. EXL3 3.08: 70 mixed layers x 6 odd-sized per-K trellis tensors), that adds ~1.18 GiB/card
+    on 4x (~0.46/0.59 GiB on 8x PP0/PP1) over the logical tensor bytes.
+
+    Packing per-expert trellis (1.125 / 1.5 MiB) and scale (12 / 1 KiB) slices into exact
+    power-of-2 slabs (default 128 MiB = 2^27 B) eliminates caching-allocator rounding completely
+    while per-expert scales backfill the sub-1.125 MiB tail of every slab (< 60 MiB slack across
+    66.8 GiB = < 0.09 % overhead). Every returned view is contiguous and aligned to `align` bytes.
+    """
+
+    def __init__(self, device="cuda:0", slab_bytes: int = 128 * 1024 * 1024, align: int = 256):
+        import torch
+        if slab_bytes <= 0 or (slab_bytes & (slab_bytes - 1)) != 0:
+            raise ValueError(f"slab_bytes must be a positive power of 2, got {slab_bytes}")
+        if align < 16 or (align & (align - 1)) != 0:
+            raise ValueError(f"align must be a power of 2 >= 16, got {align}")
+        self.device = torch.device(device)
+        self.slab_bytes = int(slab_bytes)
+        self.align = int(align)
+        self._slabs: list[torch.Tensor] = []
+        self._used: list[int] = []
+        self._logical_bytes = 0
+
+    def alloc(self, shape: tuple[int, ...], dtype):
+        import torch
+        numel = 1
+        for d in shape:
+            numel *= int(d)
+        elem_sz = torch.empty((), dtype=dtype).element_size()
+        nbytes = numel * elem_sz
+        asz = (nbytes + self.align - 1) & ~(self.align - 1)
+
+        best_i = -1
+        best_rem = 1 << 62
+        for i, buf in enumerate(self._slabs):
+            rem = buf.numel() - self._used[i]
+            if rem >= asz and rem < best_rem:
+                best_i = i
+                best_rem = rem
+
+        if best_i < 0:
+            sz = self.slab_bytes
+            while sz < asz:
+                sz <<= 1
+            buf = torch.empty((sz,), dtype=torch.uint8, device=self.device)
+            assert buf.data_ptr() % 16 == 0, f"slab base ptr {buf.data_ptr():#x} not 16-byte aligned"
+            best_i = len(self._slabs)
+            self._slabs.append(buf)
+            self._used.append(0)
+
+        off = self._used[best_i]
+        self._used[best_i] = off + asz
+        self._logical_bytes += nbytes
+        view = self._slabs[best_i][off : off + nbytes].view(dtype).reshape(shape)
+        assert view.data_ptr() % 16 == 0, f"arena tensor ptr {view.data_ptr():#x} not 16-byte aligned"
+        return view
+
+    @property
+    def reserved_bytes(self) -> int:
+        return sum(s.numel() for s in self._slabs)
+
+    @property
+    def logical_bytes(self) -> int:
+        return self._logical_bytes
+
+    @property
+    def slack_bytes(self) -> int:
+        return self.reserved_bytes - self._logical_bytes
+
+    @property
+    def num_slabs(self) -> int:
+        return len(self._slabs)
+
+
 class Exl3LayerStore:
     """The routed experts of ONE layer on one device, in the layout the canons take, plus the layer's
     pointer table. Supports both uniform-K and per-expert mixed-K layers with zero padding waste.
@@ -278,7 +356,7 @@ class Exl3LayerStore:
 
     def __init__(self, ckpt: Exl3Checkpoint, layer: int, device="cuda:0", tp: int = 1, rank: int = 0,
                  experts=None, workers: int = 4, pin: bool = True, drop_cache: bool = False,
-                 verify_mul1: bool = True):
+                 verify_mul1: bool = True, arena: Exl3Arena | None = None):
         import torch
         m = ckpt.layer_meta(layer)
         self.layer, self.H, self.E = layer, m["H"], m["E"]
@@ -303,7 +381,7 @@ class Exl3LayerStore:
         io0 = _proc_read_bytes()
         i16, f16 = torch.int16, torch.float16
 
-        # Group owned experts by K for compact contiguous trellis arenas (zero padding waste).
+        # Group owned experts by K for counts/anchors (and legacy contiguous per-K arenas if arena=None).
         own_by_k: dict[int, list[int]] = {b: [] for b in owned_bits_set}
         k_slot_of: dict[int, tuple[int, int]] = {}  # expert_id -> (k, index inside k's arena)
         for e in own:
@@ -314,26 +392,57 @@ class Exl3LayerStore:
         self.counts_by_k: dict[int, int] = {b: len(es) for b, es in own_by_k.items()}
         self.anchors: dict[int, int] = {b: es[0] for b, es in own_by_k.items()}
 
-        self.trellis_by_k: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-        for b, es in own_by_k.items():
-            nb = len(es)
-            gb = torch.empty((nb, H // 16, I // 16, 16 * b), dtype=i16, device=dev)
-            ub = torch.empty((nb, H // 16, I // 16, 16 * b), dtype=i16, device=dev)
-            db = torch.empty((nb, I // 16, H // 16, 16 * b), dtype=i16, device=dev)
-            self.trellis_by_k[b] = (gb, ub, db)
-
-        if not self.is_mixed:
-            self.g, self.u, self.d = self.trellis_by_k[owned_bits_set[0]]
-        else:
-            self.g = self.u = self.d = None
-
-        self.g_suh = torch.empty((n, H), dtype=f16, device=dev)
-        self.u_suh = torch.empty((n, H), dtype=f16, device=dev)
-        self.g_svh = torch.empty((n, I), dtype=f16, device=dev)
-        self.u_svh = torch.empty((n, I), dtype=f16, device=dev)
-        self.d_suh = torch.empty((n, I), dtype=f16, device=dev)
-        self.d_svh = torch.empty((n, H), dtype=f16, device=dev)
         scale_names = ("g_suh", "u_suh", "g_svh", "u_svh", "d_suh", "d_svh")
+        self._arena = arena
+        self._expert_views = None
+
+        if arena is not None:
+            assert arena.device == dev, f"arena device {arena.device} != layer device {dev}"
+            self.trellis_by_k = {}
+            self.g = self.u = self.d = None
+            # Allocate all trellis planes first, then per-expert scales so scales backfill slab tails.
+            tr_views = []
+            for e in own:
+                b = all_ebits[e]
+                tr_views.append((
+                    arena.alloc((H // 16, I // 16, 16 * b), i16),
+                    arena.alloc((H // 16, I // 16, 16 * b), i16),
+                    arena.alloc((I // 16, H // 16, 16 * b), i16),
+                ))
+            sc_views = []
+            for _ in own:
+                sc_views.append((
+                    arena.alloc((H,), f16),
+                    arena.alloc((H,), f16),
+                    arena.alloc((I,), f16),
+                    arena.alloc((I,), f16),
+                    arena.alloc((I,), f16),
+                    arena.alloc((H,), f16),
+                ))
+            self._expert_views = [
+                (tr_views[j][0], tr_views[j][1], tr_views[j][2], *sc_views[j])
+                for j in range(n)
+            ]
+        else:
+            self.trellis_by_k: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+            for b, es in own_by_k.items():
+                nb = len(es)
+                gb = torch.empty((nb, H // 16, I // 16, 16 * b), dtype=i16, device=dev)
+                ub = torch.empty((nb, H // 16, I // 16, 16 * b), dtype=i16, device=dev)
+                db = torch.empty((nb, I // 16, H // 16, 16 * b), dtype=i16, device=dev)
+                self.trellis_by_k[b] = (gb, ub, db)
+
+            if not self.is_mixed:
+                self.g, self.u, self.d = self.trellis_by_k[owned_bits_set[0]]
+            else:
+                self.g = self.u = self.d = None
+
+            self.g_suh = torch.empty((n, H), dtype=f16, device=dev)
+            self.u_suh = torch.empty((n, H), dtype=f16, device=dev)
+            self.g_svh = torch.empty((n, I), dtype=f16, device=dev)
+            self.u_svh = torch.empty((n, I), dtype=f16, device=dev)
+            self.d_suh = torch.empty((n, I), dtype=f16, device=dev)
+            self.d_svh = torch.empty((n, H), dtype=f16, device=dev)
 
         cuda = dev.type == "cuda"
         ts, sl = slice(rank * I // 16, (rank + 1) * I // 16), slice(rank * I, (rank + 1) * I)
@@ -355,6 +464,25 @@ class Exl3LayerStore:
             if verify_mul1:
                 ckpt.check_mul1(layer, e)
             b, kj = k_slot_of[e]
+            if self._expert_views is not None:
+                gv, uv, dv, g_suh_v, u_suh_v, g_svh_v, u_svh_v, d_suh_v, d_svh_v = self._expert_views[j]
+                items = (
+                    (f"g_{b}", gv, v(p + f"{e}.gate_proj.trellis")[:, ts]),
+                    (f"u_{b}", uv, v(p + f"{e}.up_proj.trellis")[:, ts]),
+                    (f"d_{b}", dv, v(p + f"{e}.down_proj.trellis")[ts]),
+                    ("g_suh", g_suh_v, v(p + f"{e}.gate_proj.suh")),
+                    ("u_suh", u_suh_v, v(p + f"{e}.up_proj.suh")),
+                    ("g_svh", g_svh_v, v(p + f"{e}.gate_proj.svh")[sl]),
+                    ("u_svh", u_svh_v, v(p + f"{e}.up_proj.svh")[sl]),
+                    ("d_suh", d_suh_v, v(p + f"{e}.down_proj.suh")[sl]),
+                    ("d_svh", d_svh_v, v(p + f"{e}.down_proj.svh")),
+                )
+                for key, dst, a in items:
+                    st = stage(tuple(a.shape), dst.dtype, key)
+                    np.copyto(st.numpy(), a)
+                    dst.copy_(st, non_blocking=False)
+                return
+
             gb, ub, db = self.trellis_by_k[b]
             tr_src = (
                 (f"g_{b}", gb, v(p + f"{e}.gate_proj.trellis")[:, ts]),
@@ -395,53 +523,80 @@ class Exl3LayerStore:
         # Pointer table over ALL E experts; non-owned experts alias an owned anchor of matching K
         # (falling back to self.anchor if no owned expert has that K).
         slot_of = {e: j for j, e in enumerate(own)}
-        scale_cols = []
-        trellis_ptrs: dict[int, tuple[int, int, int, int, int, int]] = {}
-        for b, (gb, ub, db) in self.trellis_by_k.items():
-            g_per = gb[0].numel() * gb.element_size()
-            u_per = ub[0].numel() * ub.element_size()
-            d_per = db[0].numel() * db.element_size()
-            g_base, u_base, d_base = gb.data_ptr(), ub.data_ptr(), db.data_ptr()
-            assert g_base % 16 == 0 and g_per % 16 == 0, "g trellis plane must be 16-byte aligned"
-            assert u_base % 16 == 0 and u_per % 16 == 0, "u trellis plane must be 16-byte aligned"
-            assert d_base % 16 == 0 and d_per % 16 == 0, "d trellis plane must be 16-byte aligned"
-            trellis_ptrs[b] = (g_base, g_per, u_base, u_per, d_base, d_per)
-
-        row_g, row_u, row_d = [], [], []
         effective_ebits = []
-        for e in range(self.E):
-            if e in k_slot_of:
-                b, kj = k_slot_of[e]
-                scale_cols.append(slot_of[e])
-            else:
-                b_want = all_ebits[e]
-                anc = self.anchors.get(b_want, self.anchor)
-                b, kj = k_slot_of[anc]
-                scale_cols.append(slot_of[anc])
-            effective_ebits.append(b)
-            g_base, g_per, u_base, u_per, d_base, d_per = trellis_ptrs[b]
-            row_g.append(g_base + kj * g_per)
-            row_u.append(u_base + kj * u_per)
-            row_d.append(d_base + kj * d_per)
+        if self._expert_views is not None:
+            # PTAB_ROWS order: g, u, g_suh, u_suh, g_svh, u_svh, d, d_suh, d_svh
+            # _expert_views[j]: (g, u, d, g_suh, u_suh, g_svh, u_svh, d_suh, d_svh)
+            ptab_idx = (0, 1, 3, 4, 5, 6, 2, 7, 8)
+            rows = [[] for _ in range(9)]
+            for e in range(self.E):
+                if e in slot_of:
+                    j = slot_of[e]
+                    b = all_ebits[e]
+                else:
+                    b_want = all_ebits[e]
+                    anc = self.anchors.get(b_want, self.anchor)
+                    j = slot_of[anc]
+                    b = all_ebits[anc]
+                effective_ebits.append(b)
+                vs = self._expert_views[j]
+                for r, vi in enumerate(ptab_idx):
+                    ptr = vs[vi].data_ptr()
+                    if r in (0, 1, 6):
+                        assert ptr % 16 == 0, f"expert {e} row {r} trellis ptr {ptr:#x} not 16-byte aligned"
+                    rows[r].append(ptr)
+            tr_bytes = sum(vs[i].numel() * vs[i].element_size() for vs in self._expert_views for i in (0, 1, 2))
+            sc_bytes = sum(vs[i].numel() * vs[i].element_size() for vs in self._expert_views for i in (3, 4, 5, 6, 7, 8))
+        else:
+            scale_cols = []
+            trellis_ptrs: dict[int, tuple[int, int, int, int, int, int]] = {}
+            for b, (gb, ub, db) in self.trellis_by_k.items():
+                g_per = gb[0].numel() * gb.element_size()
+                u_per = ub[0].numel() * ub.element_size()
+                d_per = db[0].numel() * db.element_size()
+                g_base, u_base, d_base = gb.data_ptr(), ub.data_ptr(), db.data_ptr()
+                assert g_base % 16 == 0 and g_per % 16 == 0, "g trellis plane must be 16-byte aligned"
+                assert u_base % 16 == 0 and u_per % 16 == 0, "u trellis plane must be 16-byte aligned"
+                assert d_base % 16 == 0 and d_per % 16 == 0, "d trellis plane must be 16-byte aligned"
+                trellis_ptrs[b] = (g_base, g_per, u_base, u_per, d_base, d_per)
 
-        scale_rows = {}
-        for name in scale_names:
-            t = getattr(self, name)
-            per = t[0].numel() * t.element_size()
-            base = t.data_ptr()
-            scale_rows[name] = [base + c * per for c in scale_cols]
+            row_g, row_u, row_d = [], [], []
+            for e in range(self.E):
+                if e in k_slot_of:
+                    b, kj = k_slot_of[e]
+                    scale_cols.append(slot_of[e])
+                else:
+                    b_want = all_ebits[e]
+                    anc = self.anchors.get(b_want, self.anchor)
+                    b, kj = k_slot_of[anc]
+                    scale_cols.append(slot_of[anc])
+                effective_ebits.append(b)
+                g_base, g_per, u_base, u_per, d_base, d_per = trellis_ptrs[b]
+                row_g.append(g_base + kj * g_per)
+                row_u.append(u_base + kj * u_per)
+                row_d.append(d_base + kj * d_per)
 
-        rows = [
-            row_g,
-            row_u,
-            scale_rows["g_suh"],
-            scale_rows["u_suh"],
-            scale_rows["g_svh"],
-            scale_rows["u_svh"],
-            row_d,
-            scale_rows["d_suh"],
-            scale_rows["d_svh"],
-        ]
+            scale_rows = {}
+            for name in scale_names:
+                t = getattr(self, name)
+                per = t[0].numel() * t.element_size()
+                base = t.data_ptr()
+                scale_rows[name] = [base + c * per for c in scale_cols]
+
+            rows = [
+                row_g,
+                row_u,
+                scale_rows["g_suh"],
+                scale_rows["u_suh"],
+                scale_rows["g_svh"],
+                scale_rows["u_svh"],
+                row_d,
+                scale_rows["d_suh"],
+                scale_rows["d_svh"],
+            ]
+            tr_bytes = sum(t.numel() * t.element_size() for grp in self.trellis_by_k.values() for t in grp)
+            sc_bytes = sum(getattr(self, k).numel() * getattr(self, k).element_size() for k in scale_names)
+
         self.ptab = torch.tensor(rows, dtype=torch.int64, device=dev)
         self.expert_bits_dev = torch.tensor(effective_ebits, dtype=torch.uint8, device=dev)
 
@@ -463,8 +618,6 @@ class Exl3LayerStore:
             self.x4c_perm = None
             self.x4c_inv_perm = None
 
-        tr_bytes = sum(t.numel() * t.element_size() for grp in self.trellis_by_k.values() for t in grp)
-        sc_bytes = sum(getattr(self, k).numel() * getattr(self, k).element_size() for k in scale_names)
         self.nbytes = tr_bytes + sc_bytes
         self.load_s = time.time() - t0
 

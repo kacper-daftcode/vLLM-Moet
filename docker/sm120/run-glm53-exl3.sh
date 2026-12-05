@@ -3,11 +3,13 @@
 # Reference doc: docs/glm53-sm120.md
 #
 # Supports two hardware profiles selected automatically from the number of cards in GPUS:
-#   4 cards (lean setup): TP=4, PP=1, DCP=2, 512K context, GPU_UTIL=0.96, BATCHED=4096, X4C_CHUNK=128,
-#                         IDX_SPLIT=32768 (replica-pair DCP=2 split + L78 draft guard),
-#                         FAIR_SHARE=0.5, FAIR_CHUNK=512, single-mmap CPU KV offload (60 KiB/tok).
-#                         Two independent 4-card instances (DP=2) can share one 8-card host using
-#                         distinct GPUS, PORT, NAME, IPC=private, CPUS/CPUSET_MEMS, and KV_OFFLOAD_GB.
+#   4 cards (lean setup): TP=4, PP=1, DCP=2, 512K context (768K / 750K verified with EXL3 3.08 +
+#                         Exl3Arena via GPU_UTIL=0.97 MAX_MODEL_LEN=768000), GPU_UTIL=0.96,
+#                         BATCHED=4096, X4C_CHUNK=128, IDX_SPLIT=32768 (replica-pair DCP=2 split +
+#                         L78 draft guard), FAIR_SHARE=0.5, FAIR_CHUNK=512, single-mmap CPU KV
+#                         offload (60 KiB/tok). Two independent 4-card instances (DP=2) can share
+#                         one 8-card host using distinct GPUS, PORT, NAME, IPC=private,
+#                         CPUS/CPUSET_MEMS, and KV_OFFLOAD_GB.
 #   8 cards (full setup): TP=4, PP=2 (41/37), DCP=1, 1M context, GPU_UTIL=0.90, BATCHED=4096,
 #                         X4C_CHUNK=188, IDX_SPLIT=32768, FAIR_SHARE=0.5, FAIR_CHUNK=1024,
 #                         single-mmap CPU KV offload (120 KiB/tok).
@@ -33,6 +35,7 @@
 #   M8_L2EF (1)                1 = mount kernels/cubins-sm120/exl3-m8-l2ef/*.cubin over the 4 active m8w/m8g decode cubins
 #   X4C_FAST_SO ("")           path to compiled libexl3_x4c_fast.so (det x4c_out gather + per-expert mixed K3/K4 wide/x4c)
 #   MIXED_WIDE_PAR (0)         0 = sequential K3->K4 wide launches, 1 = concurrent CUDA-graph fork/join stream
+#   EXL3_SLAB_MB (128)         power-of-2 GPU slab size in MiB for Exl3Arena (0 = legacy per-K tensors)
 #   IPC (private on 4c, host on 8c)  SHM_SIZE (16g on 4c, 32g on 8c)  CPUS ("")  CPUSET_MEMS ("")
 #   CACHE_DIR ($PWD/cache-$NAME)   GPU_CHECK (1)   GPU_BUSY_MIB (1024)   DRY (0)   DETACH (1)
 #   EXTRA_ARGS / EXTRA_DOCKER_ARGS
@@ -105,6 +108,7 @@ WS8_V3="${WS8_V3:-1}"
 M8_L2EF="${M8_L2EF:-1}"
 X4C_FAST_SO="${X4C_FAST_SO:-}"
 MIXED_WIDE_PAR="${MIXED_WIDE_PAR:-0}"
+EXL3_SLAB_MB="${EXL3_SLAB_MB:-128}"
 IPC="${IPC:-$D_IPC}"
 SHM_SIZE="${SHM_SIZE:-$D_SHM}"
 CPUS="${CPUS:-}"
@@ -119,9 +123,13 @@ EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
 DOCKER="${DOCKER:-docker}"
 MEM_AVAIL_GB_OVERRIDE="${MEM_AVAIL_GB_OVERRIDE:-}"
 
-for v in PORT MAX_MODEL_LEN MAX_SEQS BATCHED X4C_CHUNK IDX_FACTOR LONG_PREFILL GPU_BUSY_MIB MAX_OFFLOAD_GB; do
+for v in PORT MAX_MODEL_LEN MAX_SEQS BATCHED X4C_CHUNK IDX_FACTOR LONG_PREFILL GPU_BUSY_MIB MAX_OFFLOAD_GB EXL3_SLAB_MB; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "$v must be a non-negative integer, got ${!v}" >&2; exit 1; }
 done
+if (( EXL3_SLAB_MB > 0 && (EXL3_SLAB_MB & (EXL3_SLAB_MB - 1)) != 0 )); then
+  echo "EXL3_SLAB_MB must be 0 or a positive power of 2, got $EXL3_SLAB_MB" >&2
+  exit 1
+fi
 case "$GPU_CHECK$PROMPT_LOGPROBS_SAFE$OFFLOAD_SINGLE_BUF$WS8_V3$M8_L2EF$MIXED_WIDE_PAR$DETACH$DRY" in
   [01][01][01][01][01][01][01][01]) ;;
   *) echo "boolean knobs (GPU_CHECK, PROMPT_LOGPROBS_SAFE, OFFLOAD_SINGLE_BUF, WS8_V3, M8_L2EF, MIXED_WIDE_PAR, DETACH, DRY) must be 0 or 1" >&2; exit 1 ;;
@@ -267,6 +275,7 @@ if [[ -n "$X4C_FAST_SO" ]]; then
   DOCKER_CMD+=(
     -e VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so
     -e VLLM_TQ_EXL3_MIXED_WIDE_PAR="$MIXED_WIDE_PAR"
+    -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
     -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
     -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
     -v "$X4C_FAST_SO":/opt/x4c-fast/libexl3_x4c_fast.so:ro

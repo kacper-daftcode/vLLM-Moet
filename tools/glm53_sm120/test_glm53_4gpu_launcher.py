@@ -44,6 +44,7 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=512", out)
         self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", out)
         self.assertIn("VLLM_TQ_EXL3_MIXED_WIDE_PAR=0", out)
+        self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", out)
         self.assertIn("tools/glm53_sm120/exl3_ckpt.py:/opt/exl3/exl3_ckpt.py:ro", out)
         self.assertIn("uk3_m16x4cf_k6144_n512.cubin", out)
         self.assertIn("exl3-m8-l2ef/uk3_m8w_k6144_n512.cubin", out)
@@ -121,6 +122,23 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("VLLM_TQ_FAIR_PREFILL_CHUNK=1024", argv)
         self.assertEqual(argv[argv.index("--ipc") + 1], "host")
 
+    def test_4gpu_750k_exl3_308_override(self):
+        r = run_dry(
+            {
+                "GPUS": "0,1,2,3",
+                "EXL3_CKPT_DIR": "/srv/models/glm53-exl3-3.08",
+                "X4C_FAST_SO": "/srv/libexl3_x4c_fast.so",
+                "GPU_UTIL": "0.97",
+                "MAX_MODEL_LEN": "768000",
+                "EXL3_SLAB_MB": "128",
+                "MEM_AVAIL_GB_OVERRIDE": "700",
+            }
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--max-model-len 768000", r.stdout)
+        self.assertIn("--gpu-memory-utilization 0.97", r.stdout)
+        self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", r.stdout)
+
     def test_fail_closed_inputs(self):
         self.assertNotEqual(run_dry({"GPUS": "all"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1"}).returncode, 0)
@@ -128,6 +146,7 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "FAIR_SHARE": "1.5"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "M8_L2EF": "2"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MIXED_WIDE_PAR": "2"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "EXL3_SLAB_MB": "96"}).returncode, 0)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,22 @@ the release tag that points at it.
 
 ## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
 
+### 2026-12-05 — `Exl3Arena` 128 MiB power-of-2 slab pool & 4× 750K context certification
+- Added `Exl3Arena` in `tools/glm53_sm120/exl3_ckpt.py` and wired `VLLM_TQ_EXL3_SLAB_MB` (default
+  `128` MiB on CUDA, `0` = legacy per-K tensors) through `tools/glm53_sm120/exl3_tier.py` and
+  `docker/sm120/run-glm53-exl3.sh` (`EXL3_SLAB_MB=128`). Packing per-expert trellis (`1.125/1.5 MiB`)
+  and scale (`12/1 KiB`) slices via best-fit into exact `128 MiB` power-of-2 slabs eliminates
+  PyTorch `CUDACachingAllocator` `roundup_power2_divisions` waste on mixed-K checkpoints
+  (`66.88 GiB` in `535` slabs = `+59.0 MiB` slack over `66.82 GiB` raw bytes; `Model loading took`
+  drops `75.65 → 74.51 GiB` = `−1.14 GiB/card` on 4×).
+- Verified byte-exact `ptab` equivalence on CPU (`test_exl3_mixed_ckpt.py`) and certified 750K
+  context (`MAX_MODEL_LEN=768000`, `GPU_UTIL=0.97`) on 4× RTX PRO 6000
+  (`docs/benchmarks/glm53-exl3-sm120-2026-12-05-4x750k.md`): **`838 912` GPU KV tokens** (`1.09×`
+  @ `768K`, `+50.0 %` vs `3.24`), `270 GiB` NUMA-0 single-mmap (`4.72M` CPU KV), **500K** 3-fact
+  chat needle **3/3 exact** (`215.9 s`, `2 315 tok/s`), **750K (`750 135` tok)** 3-fact chat needle
+  **3/3 exact** (`340.9 s`, `2 200 tok/s`, `0` preemptions, `2.07 GiB` min free VRAM), decode
+  `C=32` **`137.0 ms/step` (`646.0 tok/s`, −7.9 %)**, `0` errors, `0` Xids.
+
 ### 2026-12-04 — NUMA-local single-mmap CPU KV offload (`gpu_worker_single_mmap.py`)
 - Updated `tools/glm53_sm120/gpu_worker_single_mmap.py` (`VLLM_TQ_OFFLOAD_NUMA_BIND=1`, default on)
   to read each GPU's PCIe NUMA node from `/sys/bus/pci/devices/<bdf>/numa_node` and temporarily pin
