@@ -155,6 +155,15 @@ FUSE_DSA_KV_WKV="${FUSE_DSA_KV_WKV:-1}"
 DECODE_PCIE_SPLIT_REPACK_CTAS="${DECODE_PCIE_SPLIT_REPACK_CTAS:-160}"
 PROMOTE_REPACK_CTAS="${PROMOTE_REPACK_CTAS:-32}"
 
+# r17 Full-Stack Turbo toggles (100% lossless, zero weight repack)
+PCIE_IPC_AG="${PCIE_IPC_AG:-0}" # 1: 3-stage 4+4 PCIe IPC AllGather replacing 26+ NCCL AllGather_RING
+PCIE_IPC_AG_MAX_KB="${PCIE_IPC_AG_MAX_KB:-512}"
+DCP_HYPERCUBE="${DCP_HYPERCUBE:-0}" # 1: 1-launch 3-level hypercube PIX->PHB->SYS DCP LSE reduce-scatter
+EXL3_FUSED1="${EXL3_FUSED1:-0}" # 1: 1-launch fused SM120 EXL3 K=6 (1962->654 launches) + scatter-zero
+EXL3_DUAL="${EXL3_DUAL:-0}" # 1: zero-requant dual-weight 1-launch for DSA q_a+g & q_b+wq_index
+VRAM_RECLAIM="${VRAM_RECLAIM:-1}" # 1: triton_mla + Trellis flat scratch + warmup max-split (+0.83 GiB)
+EXL3_MOE_FUSED3="${EXL3_MOE_FUSED3:-0}" # 1: 6->3 launches/layer EXL3 MoE fusion (-276 launches/step)
+
 # KV / EXL3 / DCP / Speculative decoding toggles
 TRELLIS_KV="${TRELLIS_KV:-1}"
 DRAFT_TRELLIS_KV="${DRAFT_TRELLIS_KV:-$TRELLIS_KV}"
@@ -395,6 +404,14 @@ ENVS=(
   -e "VLLM_MOET_K31_FUSE_DSA_KV_WKV=$FUSE_DSA_KV_WKV"
   -e "VLLM_MOET_K31_DECODE_PCIE_SPLIT_REPACK_CTAS=$DECODE_PCIE_SPLIT_REPACK_CTAS"
   -e "VLLM_MOET_K31_CPU_TIER_PROMOTE_REPACK_CTAS=$PROMOTE_REPACK_CTAS"
+  # r17 Upgrade 7: PCIe IPC AllGather + DCP Hypercube + 1-Launch EXL3 K=6/Dual + VRAM Reclaim + EXL3 MoE 6->3
+  -e "VLLM_MOET_K31_PCIE_IPC_AG=$PCIE_IPC_AG"
+  -e "VLLM_MOET_K31_PCIE_IPC_AG_MAX_KB=$PCIE_IPC_AG_MAX_KB"
+  -e "VLLM_MOET_K31_DCP_HYPERCUBE=$DCP_HYPERCUBE"
+  -e "VLLM_MOET_K31_EXL3_FUSED1=$EXL3_FUSED1"
+  -e "VLLM_MOET_K31_EXL3_DUAL=$EXL3_DUAL"
+  -e "VLLM_MOET_K31_VRAM_RECLAIM=$VRAM_RECLAIM"
+  -e "VLLM_MOET_K31_EXL3_MOE_FUSED3=$EXL3_MOE_FUSED3"
 )
 
 if [[ -n "$DRAFT_KV_BLOCK_SIZE" ]]; then

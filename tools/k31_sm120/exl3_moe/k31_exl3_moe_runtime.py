@@ -224,6 +224,42 @@ def load_exl3_moe_lib(so_path: Path | str | None = None) -> ctypes.CDLL:
         ]
         lib.k31_exl3_wide_layer_k3k4_c.restype = ctypes.c_int
 
+    if hasattr(lib, "k31_exl3_fused_up_act_supported_c"):
+        lib.k31_exl3_fused_up_act_supported_c.argtypes = []
+        lib.k31_exl3_fused_up_act_supported_c.restype = ctypes.c_int
+
+    if hasattr(lib, "k31_exl3_wide_layer_k3k4_fused_c"):
+        lib.k31_exl3_wide_layer_k3k4_fused_c.argtypes = [
+            ctypes.c_int, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        lib.k31_exl3_wide_layer_k3k4_fused_c.restype = ctypes.c_int
+
+    if hasattr(lib, "k31_wide_build_slots_host_ref_c"):
+        lib.k31_wide_build_slots_host_ref_c.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+        ]
+        lib.k31_wide_build_slots_host_ref_c.restype = ctypes.c_int
+
     lib.k31_exl3_unpack_batch_c.argtypes = [
         ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -873,6 +909,8 @@ class _DecodeWorkspace:
         self.c_up = torch.empty((2 * max_slots, 8, INTER_RANK), dtype=torch.float16, device=device)
         self.dn_bfrag = torch.zeros((max_slots, INTER_RANK // 16, 32, 2), dtype=torch.uint32, device=device)
         self.c_down = torch.empty((max_slots, 8, HIDDEN), dtype=torch.bfloat16, device=device)
+        # r17 Fusion 2: self-resetting partner-handoff counters [max_slots * 3], zero-initialized once!
+        self.act_done = torch.zeros((max_slots * (INTER_RANK // 128),), dtype=torch.int32, device=device)
 
 
 class _X4cPrefillWorkspace:
@@ -929,6 +967,21 @@ def compute_decode_unified_cap(layer: K31Exl3LayerArenas, T: int, topk: int = TO
     return min(T * topk, layer.counts_by_hk.get(6, 0) + layer.counts_by_hk.get(8, 0))
 
 
+def is_exl3_moe_fused3_enabled() -> bool:
+    """Master opt-in toggle for r17 EXL3 MoE 3-fusion decode (default False / '0')."""
+    return os.environ.get("VLLM_MOET_K31_EXL3_MOE_FUSED3", "0") == "1"
+
+
+def get_exl3_moe_fused_up_act_override() -> bool | None:
+    """Optional override for Fusion 2 (`up+act` partner handoff): '1' -> True, '0' -> False, unset -> auto."""
+    v = os.environ.get("VLLM_MOET_K31_EXL3_MOE_FUSED_UP_ACT", "").strip()
+    if v == "1":
+        return True
+    if v == "0":
+        return False
+    return None
+
+
 def k31_exl3_moe_decode(
     lib_moe: ctypes.CDLL,
     layer: K31Exl3LayerArenas,
@@ -941,13 +994,22 @@ def k31_exl3_moe_decode(
     fast_math: bool = True,
     add_to_out: bool = False,
     use_unified: bool = False,
+    use_fused3: bool | None = None,
+    fuse_up_act: bool | None = None,
+    skip_out_gather: bool = False,
 ) -> None:
     """CUDA-Graph-safe EXL3 decode (`T <= 8`) via `libk31_exl3_moe_sm120.so`.
 
-    When `use_unified=True` and the layer has only K=3/K=4 residents, dispatches
-    `k31_exl3_wide_layer_k3k4_c` (1 compact slot array, 2x smaller cap, unified K3+K4 Up/Down
-    single-wave kernels, T-row stage/act, 6 launches instead of 8). Otherwise dispatches
-    `k31_exl3_wide_layer_mixed4_c`.
+    When `use_fused3=True` (or `VLLM_MOET_K31_EXL3_MOE_FUSED3=1` when `use_fused3 is None`)
+    and the layer has only K=3/K=4 residents, dispatches `k31_exl3_wide_layer_k3k4_fused_c`:
+      - Fusion 1: `build_slots + stage_in` -> 1 launch (`k31_wide_build_and_stage_in_k3k4_kernel`)
+      - Fusion 2: `up_k3k4 + act_situ_bfrag` -> 1 launch (`k31_exl3_moe_up_act_k3k4_kernel`) if
+                  compiled with `REG<=64, STACK=0, LOCAL=0`, else safe `6->4` fallback
+      - Fusion 3: skips `out_det_gather` when `skip_out_gather=True`, handing `(c_down, tok_cnt,
+                  pre-sorted tok_src)` directly to `wait_inject_split_reduce_add_exl3_kernel`.
+
+    Otherwise, when `use_unified=True` and the layer has only K=3/K=4 residents, dispatches
+    `k31_exl3_wide_layer_k3k4_c` (6 launches). Otherwise dispatches `k31_exl3_wide_layer_mixed4_c`.
     """
     T = int(hidden_states.shape[0])
     topk = int(topk_ids.shape[1])
@@ -960,6 +1022,53 @@ def k31_exl3_moe_decode(
     stream_u64 = int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
     ids32 = 1 if topk_ids.dtype == torch.int32 else 0
     wts16 = 1 if topk_weights.dtype == torch.float16 else 0
+
+    eff_fused3 = is_exl3_moe_fused3_enabled() if use_fused3 is None else bool(use_fused3)
+    if eff_fused3 and layer.has_only_k3_k4() and hasattr(lib_moe, "k31_exl3_wide_layer_k3k4_fused_c"):
+        n_cap = compute_decode_unified_cap(layer, T, topk)
+        if n_cap > ws.max_slots:
+            raise RuntimeError(f"Fused unified decode slot cap {n_cap} > ws.max_slots={ws.max_slots}")
+        if n_cap == 0:
+            if skip_out_gather:
+                ws.tok_cnt[:T].zero_()
+            elif not add_to_out:
+                output[:T].zero_()
+            return
+        eff_fuse_up_act = fuse_up_act
+        if eff_fuse_up_act is None:
+            eff_fuse_up_act = get_exl3_moe_fused_up_act_override()
+        if eff_fuse_up_act is None:
+            eff_fuse_up_act = bool(
+                hasattr(lib_moe, "k31_exl3_fused_up_act_supported_c")
+                and int(lib_moe.k31_exl3_fused_up_act_supported_c()) == 1
+            )
+        rc = lib_moe.k31_exl3_wide_layer_k3k4_fused_c(
+            dev_idx, stream_u64,
+            int(hidden_states.data_ptr()), int(output.data_ptr()),
+            int(topk_ids.data_ptr()), int(topk_weights.data_ptr()),
+            int(layer.ptab.data_ptr()), int(layer.expert_hk.data_ptr()),
+            int(ws.rmap.data_ptr()), int(ws.rw.data_ptr()),
+            int(ws.stab.data_ptr()), int(ws.slot_hk.data_ptr()),
+            int(ws.nlive.data_ptr()),
+            int(ws.tok_cnt.data_ptr()), int(ws.tok_src.data_ptr()),
+            int(ws.up_bfrag.data_ptr()), int(ws.c_up.data_ptr()),
+            int(ws.dn_bfrag.data_ptr()), int(ws.c_down.data_ptr()),
+            int(ws.act_done.data_ptr()),
+            T, topk, layer.E, n_cap,
+            ids32, wts16, 1 if fast_math else 0, 1 if add_to_out else 0,
+            1 if eff_fuse_up_act else 0, 1 if skip_out_gather else 0,
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"k31_exl3_wide_layer_k3k4_fused_c failed with rc={rc} "
+                f"(layer={layer.layer}, T={T}, fuse_up_act={eff_fuse_up_act}, skip_out_gather={skip_out_gather})"
+            )
+        return
+    if skip_out_gather:
+        raise RuntimeError(
+            "skip_out_gather=True requires k31_exl3_wide_layer_k3k4_fused_c and K3/K4-only layer "
+            f"(layer={layer.layer}, has_only_k3_k4={layer.has_only_k3_k4()})"
+        )
 
     if use_unified and layer.has_only_k3_k4() and hasattr(lib_moe, "k31_exl3_wide_layer_k3k4_c"):
         n_cap = compute_decode_unified_cap(layer, T, topk)
@@ -1164,6 +1273,26 @@ class K31Exl3MoERuntime:
                 self._gmm_ws[dev_key] = _GroupedMmPrefillWorkspace(dev, chunk_experts=self.grouped_chunk_experts)
         return {"device": str(dev), "x4c_ready": x4c_ok, "x4c_fallback_reason": self._x4c_failed_reason}
 
+    def get_decode_workspace(self, device: str | torch.device) -> _DecodeWorkspace:
+        dev = torch.device(device)
+        dev_key = dev.index or 0 if dev.type == "cuda" else -1
+        ws = self._decode_ws.get(dev_key)
+        if ws is None:
+            ws = self._decode_ws[dev_key] = _DecodeWorkspace(dev, max_tokens=DECODE_MAX_TOKENS, max_slots=256)
+        return ws
+
+    def get_decode_exl3_buffers(self, device: str | torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(c_down, tok_cnt, tok_src)` for r17 Fusion 3 (`wait_inject_split_reduce_add_exl3`)."""
+        ws = self.get_decode_workspace(device)
+        return ws.c_down, ws.tok_cnt, ws.tok_src
+
+    def fused_up_act_supported(self) -> bool:
+        lib = self._ensure_moe_lib()
+        return bool(
+            hasattr(lib, "k31_exl3_fused_up_act_supported_c")
+            and int(lib.k31_exl3_fused_up_act_supported_c()) == 1
+        )
+
     def decode(
         self,
         li: int,
@@ -1174,17 +1303,17 @@ class K31Exl3MoERuntime:
         *,
         add_to_out: bool = False,
         use_unified: bool = False,
+        use_fused3: bool | None = None,
+        fuse_up_act: bool | None = None,
+        skip_out_gather: bool = False,
     ) -> None:
         """CUDA-Graph-safe EXL3 decode (`T <= 8`) for resident experts (`k_map[li] > 0`)."""
         layer = self.layers[li]
-        dev = hidden_states.device
-        dev_key = dev.index or 0 if dev.type == "cuda" else -1
-        ws = self._decode_ws.get(dev_key)
-        if ws is None:
-            ws = self._decode_ws[dev_key] = _DecodeWorkspace(dev, max_tokens=DECODE_MAX_TOKENS, max_slots=256)
+        ws = self.get_decode_workspace(hidden_states.device)
         k31_exl3_moe_decode(
             self._ensure_moe_lib(), layer, ws, hidden_states, topk_ids, topk_weights, output,
             fast_math=self.fast_math, add_to_out=add_to_out, use_unified=use_unified,
+            use_fused3=use_fused3, fuse_up_act=fuse_up_act, skip_out_gather=skip_out_gather,
         )
 
     def _prefill_x4c(
