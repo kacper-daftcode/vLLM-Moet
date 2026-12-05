@@ -29,6 +29,13 @@ Silicon-verified B300 (NVIDIA B300 SXM6 AC, sm_103a, 148 SMs, driver 580.126.09)
           - K=3584, M=4 (N=3072/3584): EF OFF (normal LDG.E.128; EF regresses solo BW
             -2.66..-4.68% and yields 0.00% combined wall gain).
           - Unverified shapes default to EF OFF (no blanket global EF).
+  - OPT Q12 co-residency cap (`Q12_B300_SAFE_L2_PERSIST_MB = 48`):
+      * When `VLLM_MOET_B300_VMM_COMPRESS=1` (or explicit `q12_co_resident=True`) runs
+        alongside heavy zero-padded MoE scratch writes (448 MiB/layer) on B300 (126.5 MiB L2),
+        reserving 64 MiB (> 50% L2) triggers a +40.9% L2 write-partition cliff (+8.83% 12-layer
+        prefill regression). Capping persisting L2 to <= 48 MiB eliminates the write cliff
+        (+0.0%) while preserving the full -25.0% KDA re-read speedup on both decode and prefill.
+      * Legacy default (`VLLM_MOET_B300_VMM_COMPRESS` unset / `0`) stays 100% untouched.
   - sm_120 (RTX PRO 6000 Blackwell Server, stock 610.43.02):
       * LIVE VERIFIED: 64 MiB KDA state pool under 128 MiB MoE FC1 weight streaming drops
         51.20 -> 18.43 us (-64.0%, 2.78x). Opt-in via VLLM_MOET_K3_L2_PERSIST_MB=<int>.
@@ -42,7 +49,10 @@ import os
 from typing import Iterator
 import warnings
 
-import torch
+try:
+    import torch
+except ImportError:  # Allow policy/driver-API use in torch-free environments
+    torch = None  # type: ignore[assignment]
 
 CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
 CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1
@@ -50,14 +60,20 @@ CU_ACCESS_PROPERTY_NORMAL = 0
 CU_ACCESS_PROPERTY_PERSISTING = 2
 CU_STREAM_CAPTURE_STATUS_NONE = 0
 CU_STREAM_CAPTURE_STATUS_ACTIVE = 1
+_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75
+_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
 
-# Verified NVIDIA B300 SXM6 AC (sm_103a) hardware constants (OPT Q5 / Q7 / Q9).
+# Verified NVIDIA B300 SXM6 AC (sm_103a) hardware constants (OPT Q5 / Q7 / Q9 / Q12).
 B300_COMPUTE_CAPABILITY: tuple[int, int] = (10, 3)
 B300_SM_COUNT: int = 148
 B300_L2_CACHE_BYTES: int = 132_644_864          # 126.5 MiB
 B300_MAX_PERSISTING_L2_BYTES: int = 82_903_040  # 79.0625 MiB (79.06 MiB)
 B300_MAX_WINDOW_BYTES: int = 134_217_728        # 128 MiB
 B300_DEFAULT_PERSIST_MB: int = 64               # OPT Q5 frozen selection (64 MiB)
+Q12_B300_SAFE_L2_PERSIST_MB: int = 48           # OPT Q12 co-resident cap (<= 48 MiB)
+
+ENV_B300_VMM_COMPRESS: str = "VLLM_MOET_B300_VMM_COMPRESS"
+ENV_B300_Q12_L2_PERSIST_MB: str = "VLLM_MOET_B300_Q12_L2_PERSIST_MB"
 
 _CU: ctypes.CDLL | None = None
 _LIMITS: dict[int, int] = {}
@@ -74,6 +90,7 @@ class B300L2HardwareProfile:
     max_window_bytes: int = B300_MAX_WINDOW_BYTES
     default_persist_mb: int = B300_DEFAULT_PERSIST_MB
     cctl_pf2_allowed: bool = False
+    q12_safe_persist_mb: int = Q12_B300_SAFE_L2_PERSIST_MB
 
     @property
     def l2_cache_mib(self) -> float:
@@ -105,6 +122,7 @@ class K3B300MemoryPolicy:
     pf2_distance_lines: int
     require_capture_baked: bool
     reason: str
+    q12_co_resident: bool = False
 
 
 class _CuAccessPolicyWindow(ctypes.Structure):
@@ -137,6 +155,14 @@ def _chk(rc: int, what: str) -> None:
         raise RuntimeError(f"l2_persist_k3: {what} failed (CUresult={rc})")
 
 
+def _resolve_device_index(device: int | None = None) -> int:
+    if device is not None:
+        return int(device)
+    if torch is not None and torch.cuda.is_available():
+        return int(torch.cuda.current_device())
+    return 0
+
+
 def _detect_compute_capability(
     device: int | None = None,
     compute_capability: tuple[int, int] | None = None,
@@ -144,11 +170,31 @@ def _detect_compute_capability(
     if compute_capability is not None:
         return (int(compute_capability[0]), int(compute_capability[1]))
     try:
-        if not torch.cuda.is_available():
+        if torch is not None:
+            if not torch.cuda.is_available():
+                return None
+            dev = torch.cuda.current_device() if device is None else int(device)
+            cc = torch.cuda.get_device_capability(dev)
+            return (int(cc[0]), int(cc[1]))
+        if os.environ.get("CUDA_VISIBLE_DEVICES") == "":
             return None
-        dev = torch.cuda.current_device() if device is None else int(device)
-        cc = torch.cuda.get_device_capability(dev)
-        return (int(cc[0]), int(cc[1]))
+        cu = _driver()
+        dev = 0 if device is None else int(device)
+        maj = ctypes.c_int(0)
+        min_v = ctypes.c_int(0)
+        rc1 = cu.cuDeviceGetAttribute(
+            ctypes.byref(maj),
+            ctypes.c_int(_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
+            ctypes.c_int(dev),
+        )
+        rc2 = cu.cuDeviceGetAttribute(
+            ctypes.byref(min_v),
+            ctypes.c_int(_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+            ctypes.c_int(dev),
+        )
+        if rc1 == 0 and rc2 == 0:
+            return (int(maj.value), int(min_v.value))
+        return None
     except Exception:
         return None
 
@@ -162,28 +208,107 @@ def is_sm103a(
     return _detect_compute_capability(device, compute_capability) == B300_COMPUTE_CAPABILITY
 
 
+def is_q12_vmm_compress_enabled() -> bool:
+    """Return True iff OPT Q12 B300 VMM compression is enabled via VLLM_MOET_B300_VMM_COMPRESS=1."""
+    val = os.environ.get(ENV_B300_VMM_COMPRESS, "0").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def is_q12_co_resident(q12_co_resident: bool | None = None) -> bool:
+    """Resolve whether persisting L2 is co-resident with Q12 VMM compressed MoE arenas.
+
+    - Explicit `q12_co_resident=True` forces Q12 co-residency capping (`<= 48 MiB` on sm_103a).
+    - Explicit `q12_co_resident=False` disables Q12 co-residency capping even if the env var is set.
+    - Default `q12_co_resident=None` automatically tracks `VLLM_MOET_B300_VMM_COMPRESS=1`.
+    """
+    if q12_co_resident is not None:
+        return bool(q12_co_resident)
+    return is_q12_vmm_compress_enabled()
+
+
+def apply_q12_co_residency_cap(
+    limit_mb: int,
+    *,
+    device: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    q12_co_resident: bool | None = None,
+    warn_on_clamp: bool = True,
+) -> int:
+    """Clamp persisting L2 budget to `<= Q12_B300_SAFE_L2_PERSIST_MB` (48 MiB) when Q12-active on B300.
+
+    On B300 (sm_103a, 126.5 MiB L2), reserving 64 MiB (> 50% L2) alongside Q12 compressed
+    zero-padded MoE scratch writes (448 MiB/layer) hits a +40.9% L2 write-partition cliff
+    (+8.83% 12-layer prefill regression). Capping to 48 MiB avoids the cliff (+0.0%) while
+    preserving the full -25.0% KDA re-read gain. Non-sm_103a devices and legacy default
+    (`VLLM_MOET_B300_VMM_COMPRESS` unset / `0` and `q12_co_resident` not True) pass through
+    untouched.
+    """
+    mb = max(0, int(limit_mb))
+    if mb <= 0:
+        return 0
+    if not is_q12_co_resident(q12_co_resident):
+        return mb
+    if not is_sm103a(device, compute_capability=compute_capability):
+        return mb
+
+    cap_mb = Q12_B300_SAFE_L2_PERSIST_MB
+    raw_q12 = os.environ.get(ENV_B300_Q12_L2_PERSIST_MB)
+    if raw_q12 is not None and raw_q12.strip() != "":
+        try:
+            cap_mb = max(0, int(raw_q12.strip()))
+        except ValueError:
+            cap_mb = 0
+
+    if mb > cap_mb:
+        if warn_on_clamp:
+            warnings.warn(
+                f"l2_persist_k3: capping persisting L2 from {mb} MiB to {cap_mb} MiB for "
+                "Q12 VMM compression co-residency on B300 (sm_103a, 126.5 MiB L2): "
+                "64 MiB (>50% L2) triggers a +40.9% MoE scratch write-partition cliff "
+                "(+8.83% 12-layer prefill regression), whereas 48 MiB eliminates the cliff "
+                "while preserving the full -25.0% KDA re-read speedup.",
+                UserWarning,
+                stacklevel=3,
+            )
+        return cap_mb
+    return mb
+
+
 def configured_persist_mb(
     device: int | None = None,
     *,
     compute_capability: tuple[int, int] | None = None,
+    q12_co_resident: bool | None = None,
 ) -> int:
     """Configured persisting L2 budget in MiB from VLLM_MOET_K3_L2_PERSIST_MB.
 
-    - If VLLM_MOET_K3_L2_PERSIST_MB is explicitly set, returns max(0, int(val))
+    - If VLLM_MOET_K3_L2_PERSIST_MB is explicitly set, starts from max(0, int(val))
       ("0" explicitly disables persisting L2 on every architecture).
     - If unset, defaults to 64 MiB on sm_103a B300 (OPT Q5 frozen optimum: -27.74%
       capture-baked KDA re-read vs 126.5 MiB L2 / 79.06 MiB persisting cap) and 0 (off)
       on other architectures.
+    - When `VLLM_MOET_B300_VMM_COMPRESS=1` or explicit `q12_co_resident=True` on sm_103a,
+      automatically caps persisting L2 to `<= Q12_B300_SAFE_L2_PERSIST_MB` (48 MiB) unless
+      tuned via `VLLM_MOET_B300_Q12_L2_PERSIST_MB` (explicit "0" still stays 0).
     """
     raw = os.environ.get("VLLM_MOET_K3_L2_PERSIST_MB")
     if raw is not None and raw.strip() != "":
         try:
-            return max(0, int(raw.strip()))
+            base_mb = max(0, int(raw.strip()))
         except ValueError:
-            return 0
-    if is_sm103a(device, compute_capability=compute_capability):
-        return B300_DEFAULT_PERSIST_MB
-    return 0
+            base_mb = 0
+    elif is_sm103a(device, compute_capability=compute_capability):
+        base_mb = B300_DEFAULT_PERSIST_MB
+    else:
+        base_mb = 0
+
+    return apply_q12_co_residency_cap(
+        base_mb,
+        device=device,
+        compute_capability=compute_capability,
+        q12_co_resident=q12_co_resident,
+        warn_on_clamp=False,
+    )
 
 
 def allow_cctl_pf2(
@@ -287,17 +412,28 @@ def select_k3_b300_memory_policy(
     ef_override: str | None = None,
     request_pf2: bool = False,
     raise_on_sm103a_pf2: bool = False,
+    q12_co_resident: bool | None = None,
 ) -> K3B300MemoryPolicy:
-    """Resolve the complete Q5 + Q7 memory policy for a Kimi K3.1 shape on sm_103a / sm_120."""
+    """Resolve the complete Q5 + Q7 + Q12 memory policy for a Kimi K3.1 shape on sm_103a / sm_120."""
     cc = _detect_compute_capability(device, compute_capability)
     if cc is None and compute_capability is None:
         cc = B300_COMPUTE_CAPABILITY
 
-    mb = (
-        configured_persist_mb(device=device, compute_capability=cc)
-        if persist_mb is None
-        else max(0, int(persist_mb))
-    )
+    co_res = is_q12_co_resident(q12_co_resident)
+    if persist_mb is None:
+        mb = configured_persist_mb(
+            device=device,
+            compute_capability=cc,
+            q12_co_resident=co_res,
+        )
+    else:
+        mb = apply_q12_co_residency_cap(
+            persist_mb,
+            device=device,
+            compute_capability=cc,
+            q12_co_resident=co_res,
+            warn_on_clamp=True,
+        )
     use_ef = select_ldg_ef(m, k, n, compute_capability=cc, device=device, env_override=ef_override)
     use_pf2 = allow_cctl_pf2(
         compute_capability=cc,
@@ -305,6 +441,7 @@ def select_k3_b300_memory_policy(
         requested=request_pf2,
         raise_on_sm103a=raise_on_sm103a_pf2,
     )
+    q12_active_b300 = bool(co_res and cc == B300_COMPUTE_CAPABILITY)
 
     if cc == B300_COMPUTE_CAPABILITY:
         if m == 1:
@@ -315,8 +452,13 @@ def select_k3_b300_memory_policy(
             ef_reason = "Q7 K=3584 M=4 EF OFF (normal LDG.E.128; avoids -3.8..-4.7% solo BW tax)"
         else:
             ef_reason = f"Q7 unverified shape (M={m}, K={k}) conservative EF OFF"
+        q12_tag = (
+            f", Q12-co-resident cap<={Q12_B300_SAFE_L2_PERSIST_MB}MiB"
+            if q12_active_b300
+            else ""
+        )
         reason = (
-            f"sm_103a B300: persist={mb}MiB (capture-baked, cap=79.06MiB/126.5MiB L2), "
+            f"sm_103a B300: persist={mb}MiB (capture-baked, cap=79.06MiB/126.5MiB L2{q12_tag}), "
             f"{ef_reason}, CCTL.E.PF2=OFF"
         )
     else:
@@ -333,29 +475,42 @@ def select_k3_b300_memory_policy(
         pf2_distance_lines=2 if use_pf2 else 0,
         require_capture_baked=mb > 0,
         reason=reason,
+        q12_co_resident=q12_active_b300,
     )
 
 
-def is_stream_capturing(stream: torch.cuda.Stream | None = None) -> bool:
-    """Return True if `stream` (or current CUDA stream) is actively capturing a CUDA Graph."""
-    if not torch.cuda.is_available():
-        return False
+def _stream_handle(stream: torch.cuda.Stream | int | None) -> int:
     if stream is None:
+        if torch is not None and torch.cuda.is_available():
+            return int(torch.cuda.current_stream().cuda_stream)
+        return 0
+    if hasattr(stream, "cuda_stream"):
+        return int(stream.cuda_stream)
+    return int(stream)
+
+
+def is_stream_capturing(stream: torch.cuda.Stream | int | None = None) -> bool:
+    """Return True if `stream` (or current CUDA stream) is actively capturing a CUDA Graph."""
+    if stream is None:
+        if torch is None or not torch.cuda.is_available():
+            return False
         return bool(torch.cuda.is_current_stream_capturing())
     status = ctypes.c_int(CU_STREAM_CAPTURE_STATUS_NONE)
     rc = _driver().cuStreamIsCapturing(
-        ctypes.c_void_p(int(stream.cuda_stream)),
+        ctypes.c_void_p(_stream_handle(stream)),
         ctypes.byref(status),
     )
     if rc != 0:
-        return bool(torch.cuda.is_current_stream_capturing())
+        if torch is not None and torch.cuda.is_available():
+            return bool(torch.cuda.is_current_stream_capturing())
+        return False
     return int(status.value) == CU_STREAM_CAPTURE_STATUS_ACTIVE
 
 
 def query_device_l2(device: int | None = None) -> dict[str, int]:
     """Query L2 cache total, max persisting L2, and max access-policy window bytes."""
     cu = _driver()
-    dev = torch.cuda.current_device() if device is None else int(device)
+    dev = _resolve_device_index(device)
     out: dict[str, int] = {}
     for k, aid in (
         ("l2_cache_bytes", 38),
@@ -378,12 +533,12 @@ def set_persisting_l2_limit(limit_bytes: int, device: int | None = None) -> int:
 
     Must be invoked outside CUDA Graph capture (before `cudaStreamBeginCapture`).
     """
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+    if torch is not None and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
             "l2_persist_k3: set_persisting_l2_limit() cannot be called during CUDA Graph capture; "
             "call prepare_capture_persisting_l2() before entering capture."
         )
-    dev = torch.cuda.current_device() if device is None else int(device)
+    dev = _resolve_device_index(device)
     max_b = query_device_l2(dev)["max_persisting_l2_bytes"]
     target = min(max(0, int(limit_bytes)), max_b) if max_b > 0 else 0
     if _LIMITS.get(dev) == target:
@@ -408,12 +563,16 @@ def prepare_capture_persisting_l2(
     reset_lines: bool = True,
     compute_capability: tuple[int, int] | None = None,
     is_capturing: bool | None = None,
+    q12_co_resident: bool | None = None,
 ) -> int:
     """Reserve persisting L2 cache limit BEFORE CUDA Graph capture begins.
 
     OPT Q5 showed that on B300 (L2=126.5 MiB, maxPersist=79.06 MiB), reserving the 64 MiB
     limit before capture and binding the accessPolicyWindow inside capture yields -27.74%
-    KDA re-read vs -3.85% for replay-only.
+    KDA re-read vs -3.85% for replay-only. When co-resident with OPT Q12 compressed MoE
+    arenas (`VLLM_MOET_B300_VMM_COMPRESS=1` or `q12_co_resident=True`), automatically caps
+    the reservation at `<= 48 MiB` (`Q12_B300_SAFE_L2_PERSIST_MB`) to avoid B300's half-L2
+    prefill scratch write cliff.
     """
     capturing = is_stream_capturing(None) if is_capturing is None else bool(is_capturing)
     if capturing:
@@ -421,14 +580,23 @@ def prepare_capture_persisting_l2(
             "l2_persist_k3: prepare_capture_persisting_l2() MUST be called BEFORE CUDA Graph "
             "capture begins (cuCtxSetLimit / cuCtxResetPersistingL2Cache cannot run inside capture)."
         )
-    mb = (
-        configured_persist_mb(device=device, compute_capability=compute_capability)
-        if limit_mb is None
-        else max(0, int(limit_mb))
-    )
+    if limit_mb is None:
+        mb = configured_persist_mb(
+            device=device,
+            compute_capability=compute_capability,
+            q12_co_resident=q12_co_resident,
+        )
+    else:
+        mb = apply_q12_co_residency_cap(
+            limit_mb,
+            device=device,
+            compute_capability=compute_capability,
+            q12_co_resident=q12_co_resident,
+            warn_on_clamp=True,
+        )
     if mb <= 0:
         return 0
-    dev = torch.cuda.current_device() if device is None else int(device)
+    dev = _resolve_device_index(device)
     caps = query_device_l2(dev)
     req_bytes = mb << 20
     if caps["max_persisting_l2_bytes"] > 0 and req_bytes > caps["max_persisting_l2_bytes"]:
@@ -478,12 +646,31 @@ def pin_kda_or_kv(
     stream: torch.cuda.Stream | None = None,
     hit_ratio: float = 1.0,
     warn_if_exceeds_persist: bool = True,
+    q12_co_resident: bool | None = None,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int:
     """Pin a KDA recurrent state cache, MLA KV cache, or shared-expert buffer in persisting L2."""
     if not tensor.is_cuda or tensor.nbytes == 0:
         return 0
-    dev = tensor.device.index if tensor.device.index is not None else torch.cuda.current_device()
-    mb = configured_persist_mb(device=dev) if limit_mb is None else int(limit_mb)
+    dev = (
+        tensor.device.index
+        if tensor.device.index is not None
+        else _resolve_device_index(None)
+    )
+    if limit_mb is None:
+        mb = configured_persist_mb(
+            device=dev,
+            compute_capability=compute_capability,
+            q12_co_resident=q12_co_resident,
+        )
+    else:
+        mb = apply_q12_co_residency_cap(
+            limit_mb,
+            device=dev,
+            compute_capability=compute_capability,
+            q12_co_resident=q12_co_resident,
+            warn_on_clamp=warn_if_exceeds_persist,
+        )
     if mb <= 0:
         return 0
     caps = query_device_l2(dev)
@@ -497,8 +684,8 @@ def pin_kda_or_kv(
             UserWarning,
             stacklevel=2,
         )
-    st = torch.cuda.current_stream() if stream is None else stream
-    if not is_stream_capturing(st):
+    st_h = _stream_handle(stream)
+    if not is_stream_capturing(stream):
         set_persisting_l2_limit(req_bytes, device=dev)
     win = min(int(tensor.nbytes), req_bytes, caps["max_window_bytes"])
     val = _CuStreamAttrValue()
@@ -509,7 +696,7 @@ def pin_kda_or_kv(
     val.accessPolicyWindow.missProp = ctypes.c_int(CU_ACCESS_PROPERTY_NORMAL)
     _chk(
         _driver().cuStreamSetAttribute(
-            ctypes.c_void_p(int(st.cuda_stream)),
+            ctypes.c_void_p(st_h),
             ctypes.c_int(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW),
             ctypes.byref(val),
         ),
@@ -518,21 +705,21 @@ def pin_kda_or_kv(
     return win
 
 
-def clear_window(*, stream: torch.cuda.Stream | None = None, reset_lines: bool = False) -> None:
+def clear_window(*, stream: torch.cuda.Stream | int | None = None, reset_lines: bool = False) -> None:
     """Clear the access-policy window on `stream` and optionally reset persisting lines."""
-    st = torch.cuda.current_stream() if stream is None else stream
+    st_h = _stream_handle(stream)
     val = _CuStreamAttrValue()
     val.accessPolicyWindow.num_bytes = 0
     _chk(
         _driver().cuStreamSetAttribute(
-            ctypes.c_void_p(int(st.cuda_stream)),
+            ctypes.c_void_p(st_h),
             ctypes.c_int(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW),
             ctypes.byref(val),
         ),
         "cuStreamSetAttribute(clear)",
     )
     if reset_lines:
-        if is_stream_capturing(st):
+        if is_stream_capturing(stream):
             raise RuntimeError(
                 "l2_persist_k3: clear_window(reset_lines=True) cannot call "
                 "cuCtxResetPersistingL2Cache while stream is capturing."
@@ -548,10 +735,17 @@ def k3_l2_persist_window(
     stream: torch.cuda.Stream | None = None,
     hit_ratio: float = 1.0,
     clear_on_exit: bool = True,
+    q12_co_resident: bool | None = None,
 ) -> Iterator[int]:
     """Context manager pinning a Kimi K3 KDA/MLA tensor in hardware persisting L2."""
     pinned = (
-        pin_kda_or_kv(tensor, limit_mb=limit_mb, stream=stream, hit_ratio=hit_ratio)
+        pin_kda_or_kv(
+            tensor,
+            limit_mb=limit_mb,
+            stream=stream,
+            hit_ratio=hit_ratio,
+            q12_co_resident=q12_co_resident,
+        )
         if tensor is not None
         else 0
     )
@@ -573,13 +767,15 @@ def k3_capture_baked_l2_persist_window(
     require_capturing: bool = False,
     warn_on_non_capturing: bool = True,
     is_capturing: bool | None = None,
+    q12_co_resident: bool | None = None,
 ) -> Iterator[int]:
     """Capture-baked CUDA Graph persisting L2 context manager with replay-only guardrail.
 
     Call `prepare_capture_persisting_l2()` BEFORE `torch.cuda.graph(...)` /
     `cudaStreamBeginCapture`, then enter this context INSIDE capture before the first
-    captured KDA warmup/work kernel node so the 64 MiB persisting window is baked into
-    the graph executable (OPT Q5: -27.74% vs -3.85% replay-only).
+    captured KDA warmup/work kernel node so the persisting window is baked into
+    the graph executable (OPT Q5: -27.74% vs -3.85% replay-only; automatically capped
+    at <= 48 MiB when Q12 VMM compression is co-resident on sm_103a).
 
     If entered outside CUDA Graph capture:
       - `require_capturing=True`: raises RuntimeError (blocks accidental replay-only use).
@@ -599,7 +795,13 @@ def k3_capture_baked_l2_persist_window(
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
     pinned = (
-        pin_kda_or_kv(tensor, limit_mb=limit_mb, stream=stream, hit_ratio=hit_ratio)
+        pin_kda_or_kv(
+            tensor,
+            limit_mb=limit_mb,
+            stream=stream,
+            hit_ratio=hit_ratio,
+            q12_co_resident=q12_co_resident,
+        )
         if tensor is not None
         else 0
     )
