@@ -82,7 +82,13 @@ def edits_vllm_moet_k31_cpu_tier() -> list[tuple[str, str, str]]:
         'EXL3_MOE_SO = os.environ.get("VLLM_MOET_K31_EXL3_MOE_SO", "").strip()\n'
         'EXL3_MOE_X4C_SO = os.environ.get("VLLM_MOET_K31_EXL3_X4C_SO", "").strip()\n'
         'EXL3_MOE_FAST_MATH = os.environ.get("VLLM_MOET_K31_EXL3_FAST_MATH", "1") != "0"\n'
-        'EXL3_MOE_DYN_SLOTS = max(0, int(os.environ.get("VLLM_MOET_K31_EXL3_MOE_DYN_SLOTS", "0") or "0"))'
+        'EXL3_MOE_DYN_SLOTS = max(0, int(os.environ.get("VLLM_MOET_K31_EXL3_MOE_DYN_SLOTS", "0") or "0"))\n'
+        '# [vllm-moet] k31 r14 decode-fast opt-in levers (default 0 = untouched r13/r14 baseline!)\n'
+        'EXL3_DECODE_FAST = os.environ.get("VLLM_MOET_K31_EXL3_DECODE_FAST", "0") == "1"\n'
+        '_EXL3_DF_DEF = "1" if EXL3_DECODE_FAST else "0"\n'
+        'EXL3_DECODE_STREAMS = os.environ.get("VLLM_MOET_K31_EXL3_DECODE_STREAMS", _EXL3_DF_DEF) == "1"\n'
+        'EXL3_DECODE_UNIFIED = os.environ.get("VLLM_MOET_K31_EXL3_DECODE_UNIFIED", _EXL3_DF_DEF) == "1"\n'
+        'EXL3_DECODE_FUSED_REDUCE = os.environ.get("VLLM_MOET_K31_EXL3_DECODE_FUSED_REDUCE", _EXL3_DF_DEF) == "1"'
     )
 
     # 1b. _LayerCfg: record separate exl3_ids & dyn_init_ids for hybrid EXL3 + dynamic EWMA MXFP4 mode
@@ -111,7 +117,12 @@ def edits_vllm_moet_k31_cpu_tier() -> list[tuple[str, str, str]]:
         self.exl3_rt = None                         # K31Exl3MoERuntime when EXL3_MOE_ENABLED
         self.exl3_cpu_route = None                  # [COMPACT_MAX_TOKENS * TOPK, HID] bf16 cold-miss inject buf
         self.exl3_cpu_out = None                    # [COMPACT_MAX_TOKENS, HID] bf16 cold-miss reduced buf
-        self.exl3_quant_bufs: dict = {{}}             # T -> (a_values, a_scales, a_mma) for CUDA-graph publish"""
+        self.exl3_quant_bufs: dict = {{}}             # T -> (a_values, a_scales, a_mma) for CUDA-graph publish
+        self.exl3_stream = None                     # dedicated side stream for concurrent EXL3 decode (L1)
+        self.exl3_ready_ev: list = []               # per-layer fork events (used when pcie_split=0)
+        self.exl3_done_ev: list = []                # per-layer join events for S.exl3_stream
+        self.pcie_overlay_proj = None               # disjoint [128, 2*I] bf16 scratch for pcie_stream overlay
+        self.pcie_overlay_inter = None              # disjoint intermediate scratch for pcie_stream overlay"""
 
     # 3. _residents_of: when EXL3_MOE_ENABLED, read exact resident_ids from layerXX.exl3 header
     old_res = """def _residents_of(model_layer: int, E: int) -> list:
@@ -308,10 +319,22 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if EXL3_MOE_ENABLED:
         S.exl3_cpu_route = torch.zeros((COMPACT_MAX_TOKENS * TOPK, HID), dtype=torch.bfloat16, device=device)
         S.exl3_cpu_out = torch.empty((COMPACT_MAX_TOKENS, HID), dtype=torch.bfloat16, device=device)
+        if EXL3_DECODE_STREAMS and device.type == 'cuda':
+            S.exl3_stream = torch.cuda.Stream(device=device)
+            S.exl3_ready_ev = [torch.cuda.Event() for _ in range(n_layers)]
+            S.exl3_done_ev = [torch.cuda.Event() for _ in range(n_layers)]
         _exl3_info = _exl3_runtime().warmup(device, max_decode_tokens=COMPACT_MAX_TOKENS)
-        _log(f"EXL3 MoE runtime ready: {{_exl3_runtime().summary()}} | dyn_mxfp4_slots={{EXL3_MOE_DYN_SLOTS}} | warmup={{_exl3_info}}")
+        _log(
+            f"EXL3 MoE runtime ready: {{_exl3_runtime().summary()}} | dyn_mxfp4_slots={{EXL3_MOE_DYN_SLOTS}} | "
+            f"decode_fast=(streams={{EXL3_DECODE_STREAMS}},unified={{EXL3_DECODE_UNIFIED}},fused_reduce={{EXL3_DECODE_FUSED_REDUCE}}) | "
+            f"warmup={{_exl3_info}}"
+        )
     if S.compact is None:   # the b12x warmup may have created it already (and compiled its kernels)
         S.compact = _Compact(device)
+    if EXL3_MOE_ENABLED and EXL3_DECODE_STREAMS and device.type == 'cuda' and S.I > 0:
+        _ovl_lay = S.compact.CM._layout(COMPACT_MAX_TOKENS, TOPK, HID, S.I)
+        S.pcie_overlay_proj = torch.empty((COMPACT_MAX_TOKENS * TOPK, 2 * S.I), dtype=torch.bfloat16, device=device)
+        S.pcie_overlay_inter = torch.empty((_ovl_lay['intermediate'][1],), dtype=torch.uint8, device=device)
     if (DECODE_PCIE_SPLIT and store_uva_mapped and S.layout is not None and SCRATCH_SLOTS > 0
             and not tail and device.type == 'cuda' and hasattr(ext, 'publish_split')):"""
 
@@ -484,7 +507,98 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if WARM_ALL_TILES:
         _warm_dynamic_all_tiles(experts_impl, layer, li, token_counts)"""
 
-    # 8. apply_compact: CUDA-graph-safe EXL3 (+ optional dynamic MXFP4 + DECODE_PCIE_SPLIT) decode (T<=8) & prefill (T>8)
+    # 7b. _Compact.launch & launch_overlay: optional max_ctas, zero_pad, and disjoint scratch/ctrl for concurrent pcie_stream
+    old_compact_launch = """    def launch(self, T: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, W: _Weights, quantize=None) -> torch.Tensor:
+        \"\"\"-> the route rows [T * 16, 3584] bf16 (a view of the workspace). `quantize` replaces the rows quant (the
+        hybrid's: the same quant, then the publish kernel, which also writes `ids`).\"\"\"
+        ones = self._ones[W.rows]
+        if self._fused_moe is not None and S.I == 384 and W.rows <= getattr(self._fused_moe, 'max_experts', 1024):
+            return self._fused_moe.launch(
+                self.CM, self.scratch[T], T, x, ids, weights, W, ones, self.one, FAST_MATH, quantize)
+        kw = {} if quantize is None else {"_prepared_quantize": quantize}
+        return self.CM.launch_w4a8_compact_micro(
+            scratch=self.scratch[T], a=x, topk_ids=ids, topk_weights=weights, w13=W.w13, w13_scales=W.w13s, w2=W.w2,
+            w2_scales=W.w2s, alpha1=ones, alpha2=ones, input_scale=self.one, down_scale=self.one, max_tokens=T,
+            num_topk=TOPK, swiglu_limit=None, fast_math=FAST_MATH, activation="situ", **kw)
+
+    def launch_overlay(self, T: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                       W: _Weights, pcie_route_buf: torch.Tensor) -> torch.Tensor:
+        \"\"\"Run PCIe-split overlay MoE on sc.weights_bufs[0] reusing already-quantized a_values/a_scales.\"\"\"
+        ones = self._ones[W.rows]
+        if self._fused_moe is not None and S.I == 384 and W.rows <= getattr(self._fused_moe, 'max_experts', 1024):
+            layout = self.CM._layout(T, TOPK, HID, 384)
+            scr = self.scratch[T]
+            def _reg(name, dtype, shape):
+                o, sz = layout[name]
+                return scr[o:o + sz].view(dtype).view(*shape)
+            a_val = _reg('a_values', torch.uint8, (T, HID))
+            a_sf = _reg('a_scales', torch.uint8, (T, HID // 32))
+            proj = _reg('projections', torch.bfloat16, (T * TOPK, 2 * 384))
+            inter = _reg('intermediate', torch.uint8, (layout['intermediate'][1],))
+            out = pcie_route_buf[:T * TOPK]
+            self._fused_moe.ext.moe_fused_k31(
+                a_val, a_sf, W.w13, W.w13s, proj, inter, W.w2, W.w2s,
+                ids.reshape(-1), weights.reshape(-1), ones, self.one, ones, self.one,
+                out, self._fused_moe.ctrl, T * TOPK, TOPK, T * TOPK,
+                self._fused_moe.ctas_per_sm, self._fused_moe.pf_depth, bool(FAST_MATH), 1024,
+            )
+            return out"""
+
+    new_compact_launch = """    def launch(self, T: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, W: _Weights, quantize=None,
+               max_ctas: int = 0, zero_pad: bool = True) -> torch.Tensor:
+        \"\"\"-> the route rows [T * 16, 3584] bf16 (a view of the workspace). `quantize` replaces the rows quant (the
+        hybrid's: the same quant, then the publish kernel, which also writes `ids`).\"\"\"
+        ones = self._ones[W.rows]
+        if self._fused_moe is not None and S.I == 384 and W.rows <= getattr(self._fused_moe, 'max_experts', 1024):
+            if (max_ctas > 0 or not zero_pad) and getattr(self._fused_moe, 'supports_fast_args', False):
+                return self._fused_moe.launch(
+                    self.CM, self.scratch[T], T, x, ids, weights, W, ones, self.one, FAST_MATH, quantize,
+                    max_ctas=max_ctas, zero_pad=zero_pad)
+            return self._fused_moe.launch(
+                self.CM, self.scratch[T], T, x, ids, weights, W, ones, self.one, FAST_MATH, quantize)
+        kw = {} if quantize is None else {"_prepared_quantize": quantize}
+        return self.CM.launch_w4a8_compact_micro(
+            scratch=self.scratch[T], a=x, topk_ids=ids, topk_weights=weights, w13=W.w13, w13_scales=W.w13s, w2=W.w2,
+            w2_scales=W.w2s, alpha1=ones, alpha2=ones, input_scale=self.one, down_scale=self.one, max_tokens=T,
+            num_topk=TOPK, swiglu_limit=None, fast_math=FAST_MATH, activation="situ", **kw)
+
+    def launch_overlay(self, T: int, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor,
+                       W: _Weights, pcie_route_buf: torch.Tensor,
+                       max_ctas: int = 0, zero_pad: bool = True,
+                       proj_buf: torch.Tensor | None = None, inter_buf: torch.Tensor | None = None,
+                       ctrl_buf: torch.Tensor | None = None) -> torch.Tensor:
+        \"\"\"Run PCIe-split overlay MoE on sc.weights_bufs[0] reusing already-quantized a_values/a_scales.\"\"\"
+        ones = self._ones[W.rows]
+        if self._fused_moe is not None and S.I == 384 and W.rows <= getattr(self._fused_moe, 'max_experts', 1024):
+            layout = self.CM._layout(T, TOPK, HID, 384)
+            scr = self.scratch[T]
+            def _reg(name, dtype, shape):
+                o, sz = layout[name]
+                return scr[o:o + sz].view(dtype).view(*shape)
+            a_val = _reg('a_values', torch.uint8, (T, HID))
+            a_sf = _reg('a_scales', torch.uint8, (T, HID // 32))
+            proj = proj_buf[:T * TOPK] if proj_buf is not None else _reg('projections', torch.bfloat16, (T * TOPK, 2 * 384))
+            inter = inter_buf[:layout['intermediate'][1]] if inter_buf is not None else _reg('intermediate', torch.uint8, (layout['intermediate'][1],))
+            ctrl = ctrl_buf if ctrl_buf is not None else self._fused_moe.ctrl
+            out = pcie_route_buf[:T * TOPK]
+            if getattr(self._fused_moe, 'supports_fast_args', False):
+                self._fused_moe.ext.moe_fused_k31(
+                    a_val, a_sf, W.w13, W.w13s, proj, inter, W.w2, W.w2s,
+                    ids.reshape(-1), weights.reshape(-1), ones, self.one, ones, self.one,
+                    out, ctrl, T * TOPK, TOPK, T * TOPK,
+                    self._fused_moe.ctas_per_sm, self._fused_moe.pf_depth, bool(FAST_MATH), 1024,
+                    bool(getattr(self._fused_moe, 'l2_evict_first', True)), int(max_ctas), bool(zero_pad),
+                )
+            else:
+                self._fused_moe.ext.moe_fused_k31(
+                    a_val, a_sf, W.w13, W.w13s, proj, inter, W.w2, W.w2s,
+                    ids.reshape(-1), weights.reshape(-1), ones, self.one, ones, self.one,
+                    out, ctrl, T * TOPK, TOPK, T * TOPK,
+                    self._fused_moe.ctas_per_sm, self._fused_moe.pf_depth, bool(FAST_MATH), 1024,
+                )
+            return out"""
+
+    # 8. apply_compact: CUDA-graph-safe EXL3 (+ optional dynamic MXFP4 + DECODE_PCIE_SPLIT + r14 decode-fast L1/L2/L3/L4)
     old_apply_compact = """    li = getattr(experts_impl, "_moet_k31_layer", None)
     if li is None:
         return False
@@ -496,7 +610,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if li is None:
         return False
     T = int(hidden_states.shape[0])
-    if EXL3_MOE_ENABLED:  # {MARKER}: opt-in EXL3 (+ optional dynamic EWMA MXFP4 + DECODE_PCIE_SPLIT)
+    if EXL3_MOE_ENABLED:  # {MARKER}: opt-in EXL3 (+ optional dynamic EWMA MXFP4 + DECODE_PCIE_SPLIT + decode-fast)
         if not S.created:
             with S.lock:
                 _create_tier_if_needed(hidden_states.device)
@@ -516,22 +630,43 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
                         route_ids_dtype=torch.int32, float32_output=False,
                     )
             use_pcie_split = bool(S.pcie_split_ready and S.scratch is not None and not TAIL_SKIP_ACTIVE)
+            use_streams = bool(EXL3_DECODE_STREAMS and S.exl3_stream is not None)
+            use_unified = bool(EXL3_DECODE_UNIFIED)
+            use_fused_reduce = bool(
+                EXL3_DECODE_FUSED_REDUCE
+                and hasattr(S.tier, "wait_inject_split_reduce_add")
+                and (W_dyn is None or C._fused_moe is not None)
+            )
+            dyn_max_ctas = int(getattr(C._fused_moe, "dyn_max_ctas", 0)) if (use_streams and C._fused_moe is not None) else 0
+            ovl_max_ctas = int(getattr(C._fused_moe, "overlay_max_ctas", 0)) if (use_streams and C._fused_moe is not None) else 0
+            ovl_on_pcie = bool(
+                use_streams and use_pcie_split and C._fused_moe is not None
+                and S.pcie_overlay_proj is not None and S.pcie_overlay_inter is not None
+                and getattr(C._fused_moe, "ctrl_overlay", None) is not None
+            )
             if T not in S.seen_compact:
                 S.seen_compact.add(T)
                 _log(
                     f"EXL3 decode path with {{T}} tokens, layer {{li}} (CUDA-graph safe, "
-                    f"dyn_mxfp4={{EXL3_MOE_DYN_SLOTS}}, pcie_split={{use_pcie_split}})"
+                    f"dyn_mxfp4={{EXL3_MOE_DYN_SLOTS}}, pcie_split={{use_pcie_split}}, "
+                    f"streams={{use_streams}}, unified={{use_unified}}, fused_reduce={{use_fused_reduce}}, "
+                    f"ovl_on_pcie={{ovl_on_pcie}}, dyn_ctas={{dyn_max_ctas}}, ovl_ctas={{ovl_max_ctas}})"
                 )
             if li == 0:
                 S.tier.step_begin()
+            prof = S.prof if S.prof is not None and S.prof.on else None
+            if prof is not None:
+                prof.note_tokens(T)
+                prof.enter("k31: exl3 decode quant + publish + gpu moe")
             remapped = S.remapped[li][: T * TOPK].view(T, TOPK)
+            cstream = torch.cuda.current_stream()
+            pcie_route_ref = [None]
             if use_pcie_split:
                 sc = S.scratch
                 split_max = min(DECODE_PCIE_SPLIT_MAX, int(sc.n))
                 C.prepare(T, sc.weights_bufs[0])
                 pcie_remapped = S.pcie_remapped[li][: T * TOPK].view(T, TOPK)
                 plan = S.split_plans[li]
-                cstream = torch.cuda.current_stream()
 
                 def _exl3_q_and_pub(a, values, scale_rows, scale_mma):
                     C.quantize_rows(a, values, scale_rows, scale_mma, expected_m=T)
@@ -550,31 +685,83 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
                             plan, sc.staging_bufs[0], S.layout, sc.pool_bufs[0],
                             split_max, DECODE_PCIE_SPLIT_CTAS,
                         )
+                        if ovl_on_pcie:
+                            pcie_route_ref[0] = C.launch_overlay(
+                                T, hidden_states, pcie_remapped, topk_weights, sc.weights_bufs[0], S.pcie_route,
+                                max_ctas=ovl_max_ctas, zero_pad=False,
+                                proj_buf=S.pcie_overlay_proj, inter_buf=S.pcie_overlay_inter,
+                                ctrl_buf=C._fused_moe.ctrl_overlay,
+                            )
                         S.pcie_done_ev[li].record(S.pcie_stream)
+                    if use_streams:
+                        with torch.cuda.stream(S.exl3_stream):
+                            S.exl3_stream.wait_event(S.pcie_ready_ev[li])
+                            _exl3_runtime().decode(
+                                li, hidden_states, topk_ids, topk_weights, output,
+                                add_to_out=False, use_unified=use_unified,
+                            )
+                            S.exl3_done_ev[li].record(S.exl3_stream)
             else:
                 def _exl3_q_and_pub(a, values, scale_rows, scale_mma):
                     C.quantize_rows(a, values, scale_rows, scale_mma, expected_m=T)
                     S.tier.publish(li, topk_ids, topk_weights, P.slot_table, values, scale_rows, T, remapped)
                     if W_dyn is not None and C._fused_moe is None:
                         remapped.masked_fill_(remapped >= EXL3_MOE_DYN_SLOTS, -1)
+                    if use_streams:
+                        S.exl3_ready_ev[li].record(cstream)
+                        with torch.cuda.stream(S.exl3_stream):
+                            S.exl3_stream.wait_event(S.exl3_ready_ev[li])
+                            _exl3_runtime().decode(
+                                li, hidden_states, topk_ids, topk_weights, output,
+                                add_to_out=False, use_unified=use_unified,
+                            )
+                            S.exl3_done_ev[li].record(S.exl3_stream)
 
             if W_dyn is not None:
-                route = C.launch(T, hidden_states, remapped, topk_weights, W_dyn, _exl3_q_and_pub)
+                route = C.launch(
+                    T, hidden_states, remapped, topk_weights, W_dyn, _exl3_q_and_pub,
+                    max_ctas=dyn_max_ctas, zero_pad=(not use_fused_reduce),
+                )
             else:
                 _exl3_q_and_pub(hidden_states, a_val, a_sf, a_mma)
                 route = S.exl3_cpu_route[: T * TOPK]
-                route.zero_()
+                if not use_fused_reduce:
+                    route.zero_()
 
-            _exl3_runtime().decode(li, hidden_states, topk_ids, topk_weights, output, add_to_out=False)
+            if not use_streams:
+                _exl3_runtime().decode(
+                    li, hidden_states, topk_ids, topk_weights, output,
+                    add_to_out=False, use_unified=use_unified,
+                )
             if use_pcie_split:
                 cstream.wait_event(S.pcie_done_ev[li])
-                pcie_route = C.launch_overlay(T, hidden_states, pcie_remapped, topk_weights, sc.weights_bufs[0], S.pcie_route)
-                S.tier.wait_inject_split(li, route, pcie_route, pcie_remapped, plan, T * TOPK)
+                if pcie_route_ref[0] is None:
+                    pcie_route_ref[0] = C.launch_overlay(
+                        T, hidden_states, pcie_remapped, topk_weights, sc.weights_bufs[0], S.pcie_route,
+                        max_ctas=ovl_max_ctas, zero_pad=(not (use_fused_reduce or EXL3_DECODE_STREAMS)),
+                    )
+            if use_streams:
+                cstream.wait_event(S.exl3_done_ev[li])
+            if prof is not None:
+                prof.exit()
+                prof.enter("k31: exl3 decode wait + inject + reduce")
+            if use_fused_reduce:
+                S.tier.wait_inject_split_reduce_add(
+                    li, output, route, remapped, EXL3_MOE_DYN_SLOTS, T,
+                    pcie_route_ref[0] if use_pcie_split else None,
+                    pcie_remapped if use_pcie_split else None,
+                    plan if use_pcie_split else None,
+                )
             else:
-                S.tier.wait_inject(li, route)
-            cpu_out = S.exl3_cpu_out[:T]
-            C.reduce(route, cpu_out, T, topk_ids)
-            output.add_(cpu_out)
+                if use_pcie_split:
+                    S.tier.wait_inject_split(li, route, pcie_route_ref[0], pcie_remapped, plan, T * TOPK)
+                else:
+                    S.tier.wait_inject(li, route)
+                cpu_out = S.exl3_cpu_out[:T]
+                C.reduce(route, cpu_out, T, topk_ids)
+                output.add_(cpu_out)
+            if prof is not None:
+                prof.exit()
             return True
         if EXL3_MOE_DYN_SLOTS > 0:
             # Hybrid prefill (T > 8): run b12x on dynamic MXFP4 [0..D-1], then add EXL3 x4c + stream cold + PREFILL_WARM in on_apply_end
@@ -712,6 +899,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
         ("mark static EXL3 non-evictable in ResidentPool", old_pool_init, new_pool_init),
         ("attach D-row dynamic MXFP4 pool in _attach", old_attach_fn, new_attach_fn),
         ("wire on_warmup for EXL3 + dynamic MXFP4 + DECODE_PCIE_SPLIT + x4c cubins", old_warmup, new_warmup),
+        ("add optional max_ctas/zero_pad/disjoint scratch to _Compact.launch & launch_overlay", old_compact_launch, new_compact_launch),
         ("wire apply_compact for EXL3 + dynamic MXFP4 + DECODE_PCIE_SPLIT decode & prefill", old_apply_compact, new_apply_compact),
         ("guard _attach and reset resident_acc in on_apply", old_on_apply, new_on_apply),
         ("mask EXL3 slots (>= D) on on_apply return for dynamic b12x prefill", old_on_apply_ret, new_on_apply_ret),

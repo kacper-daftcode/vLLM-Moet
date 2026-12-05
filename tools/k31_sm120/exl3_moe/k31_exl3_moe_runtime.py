@@ -207,6 +207,23 @@ def load_exl3_moe_lib(so_path: Path | str | None = None) -> ctypes.CDLL:
     ]
     lib.k31_exl3_wide_layer_mixed4_c.restype = ctypes.c_int
 
+    if hasattr(lib, "k31_exl3_wide_layer_k3k4_c"):
+        lib.k31_exl3_wide_layer_k3k4_c.argtypes = [
+            ctypes.c_int, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.k31_exl3_wide_layer_k3k4_c.restype = ctypes.c_int
+
     lib.k31_exl3_unpack_batch_c.argtypes = [
         ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -848,12 +865,13 @@ class _DecodeWorkspace:
         self.rmap = torch.full((max_slots, 8), -1, dtype=torch.int32, device=device)
         self.rw = torch.zeros((max_slots, 8), dtype=torch.float32, device=device)
         self.stab = torch.zeros((9 * max_slots,), dtype=torch.int64, device=device)
+        self.slot_hk = torch.zeros((max_slots,), dtype=torch.uint8, device=device)
         self.nlive = torch.zeros((5,), dtype=torch.int32, device=device)
         self.tok_cnt = torch.zeros((max_tokens,), dtype=torch.int32, device=device)
         self.tok_src = torch.zeros((max_tokens, TOPK), dtype=torch.int32, device=device)
-        self.up_bfrag = torch.empty((2 * max_slots, HIDDEN // 16, 32, 2), dtype=torch.uint32, device=device)
+        self.up_bfrag = torch.zeros((2 * max_slots, HIDDEN // 16, 32, 2), dtype=torch.uint32, device=device)
         self.c_up = torch.empty((2 * max_slots, 8, INTER_RANK), dtype=torch.float16, device=device)
-        self.dn_bfrag = torch.empty((max_slots, INTER_RANK // 16, 32, 2), dtype=torch.uint32, device=device)
+        self.dn_bfrag = torch.zeros((max_slots, INTER_RANK // 16, 32, 2), dtype=torch.uint32, device=device)
         self.c_down = torch.empty((max_slots, 8, HIDDEN), dtype=torch.bfloat16, device=device)
 
 
@@ -906,6 +924,11 @@ def compute_decode_slot_caps(layer: K31Exl3LayerArenas, T: int, topk: int = TOPK
     return (c2, c25, c3, c4)
 
 
+def compute_decode_unified_cap(layer: K31Exl3LayerArenas, T: int, topk: int = TOPK) -> int:
+    """Exact worst-case unified K=3/K=4 slot cap for `T <= 8` (`min(T * topk, n_k3 + n_k4)`)."""
+    return min(T * topk, layer.counts_by_hk.get(6, 0) + layer.counts_by_hk.get(8, 0))
+
+
 def k31_exl3_moe_decode(
     lib_moe: ctypes.CDLL,
     layer: K31Exl3LayerArenas,
@@ -917,11 +940,14 @@ def k31_exl3_moe_decode(
     *,
     fast_math: bool = True,
     add_to_out: bool = False,
+    use_unified: bool = False,
 ) -> None:
-    """CUDA-Graph-safe EXL3 decode (`T <= 8`) via `libk31_exl3_moe_sm120.so::k31_exl3_wide_layer_mixed4_c`.
+    """CUDA-Graph-safe EXL3 decode (`T <= 8`) via `libk31_exl3_moe_sm120.so`.
 
-    Computes ONLY resident EXL3 experts (`expert_hk > 0`) and skips cold experts (`expert_hk == 0`),
-    running fully in parallel with `cpu_tier` on cold misses!
+    When `use_unified=True` and the layer has only K=3/K=4 residents, dispatches
+    `k31_exl3_wide_layer_k3k4_c` (1 compact slot array, 2x smaller cap, unified K3+K4 Up/Down
+    single-wave kernels, T-row stage/act, 6 launches instead of 8). Otherwise dispatches
+    `k31_exl3_wide_layer_mixed4_c`.
     """
     T = int(hidden_states.shape[0])
     topk = int(topk_ids.shape[1])
@@ -929,6 +955,37 @@ def k31_exl3_moe_decode(
         return
     if T > ws.max_tokens:
         raise ValueError(f"Decode T={T} exceeds workspace max_tokens={ws.max_tokens}")
+
+    dev_idx = hidden_states.device.index or 0
+    stream_u64 = int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
+    ids32 = 1 if topk_ids.dtype == torch.int32 else 0
+    wts16 = 1 if topk_weights.dtype == torch.float16 else 0
+
+    if use_unified and layer.has_only_k3_k4() and hasattr(lib_moe, "k31_exl3_wide_layer_k3k4_c"):
+        n_cap = compute_decode_unified_cap(layer, T, topk)
+        if n_cap > ws.max_slots:
+            raise RuntimeError(f"Unified decode slot cap {n_cap} > ws.max_slots={ws.max_slots}")
+        if n_cap == 0:
+            if not add_to_out:
+                output[:T].zero_()
+            return
+        rc = lib_moe.k31_exl3_wide_layer_k3k4_c(
+            dev_idx, stream_u64,
+            int(hidden_states.data_ptr()), int(output.data_ptr()),
+            int(topk_ids.data_ptr()), int(topk_weights.data_ptr()),
+            int(layer.ptab.data_ptr()), int(layer.expert_hk.data_ptr()),
+            int(ws.rmap.data_ptr()), int(ws.rw.data_ptr()),
+            int(ws.stab.data_ptr()), int(ws.slot_hk.data_ptr()),
+            int(ws.nlive.data_ptr()),
+            int(ws.tok_cnt.data_ptr()), int(ws.tok_src.data_ptr()),
+            int(ws.up_bfrag.data_ptr()), int(ws.c_up.data_ptr()),
+            int(ws.dn_bfrag.data_ptr()), int(ws.c_down.data_ptr()),
+            T, topk, layer.E, n_cap,
+            ids32, wts16, 1 if fast_math else 0, 1 if add_to_out else 0,
+        )
+        if rc != 0:
+            raise RuntimeError(f"k31_exl3_wide_layer_k3k4_c failed with rc={rc} (layer={layer.layer}, T={T})")
+        return
 
     c2, c25, c3, c4 = compute_decode_slot_caps(layer, T, topk)
     n_tot = c2 + c25 + c3 + c4
@@ -939,10 +996,6 @@ def k31_exl3_moe_decode(
             output[:T].zero_()
         return
 
-    dev_idx = hidden_states.device.index or 0
-    stream_u64 = int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
-    ids32 = 1 if topk_ids.dtype == torch.int32 else 0
-    wts16 = 1 if topk_weights.dtype == torch.float16 else 0
     a2, a25, a3, a4 = layer.anchors
 
     rc = lib_moe.k31_exl3_wide_layer_mixed4_c(
@@ -1120,6 +1173,7 @@ class K31Exl3MoERuntime:
         output: torch.Tensor,
         *,
         add_to_out: bool = False,
+        use_unified: bool = False,
     ) -> None:
         """CUDA-Graph-safe EXL3 decode (`T <= 8`) for resident experts (`k_map[li] > 0`)."""
         layer = self.layers[li]
@@ -1130,7 +1184,7 @@ class K31Exl3MoERuntime:
             ws = self._decode_ws[dev_key] = _DecodeWorkspace(dev, max_tokens=DECODE_MAX_TOKENS, max_slots=256)
         k31_exl3_moe_decode(
             self._ensure_moe_lib(), layer, ws, hidden_states, topk_ids, topk_weights, output,
-            fast_math=self.fast_math, add_to_out=add_to_out,
+            fast_math=self.fast_math, add_to_out=add_to_out, use_unified=use_unified,
         )
 
     def _prefill_x4c(

@@ -52,6 +52,7 @@ from typing import Any
 
 DECODE_SUBSYSTEM_ORDER = [
     "resident_moe",
+    "exl3_moe_decode",
     "pcie_split_h2d_repack",
     "pcie_split_overlay_moe",
     "cpu_tier_wait_inject",
@@ -285,6 +286,21 @@ class DecodeStepProfiler:
                     installed.append("cpu_tier._Compact.launch_overlay")
                 if self._wrap_attr(_ct._Compact, "reduce", "cpu_tier_wait_inject"):
                     installed.append("cpu_tier._Compact.reduce")
+            except Exception:
+                pass
+            try:
+                import cpu_tier_gpu as _ctg
+                if self._wrap_attr(_ctg.CpuTier, "stage_and_repack_split", "pcie_split_h2d_repack"):
+                    installed.append("cpu_tier_gpu.CpuTier.stage_and_repack_split")
+                for fn in ("wait_inject_split_reduce_add", "wait_inject_split", "wait_inject"):
+                    if self._wrap_attr(_ctg.CpuTier, fn, "cpu_tier_wait_inject"):
+                        installed.append(f"cpu_tier_gpu.CpuTier.{fn}")
+            except Exception:
+                pass
+            try:
+                import k31_exl3_moe_runtime as _exm
+                if self._wrap_attr(_exm.K31Exl3MoERuntime, "decode", "exl3_moe_decode"):
+                    installed.append("k31_exl3_moe_runtime.K31Exl3MoERuntime.decode")
             except Exception:
                 pass
             try:

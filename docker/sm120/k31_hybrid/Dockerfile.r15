@@ -1,0 +1,71 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r12:
+#   1. Upgrade 1 (patch_r13_exl3_sass_k6.py):
+#      - Installs 8 V2 CUBIT_VERIFY=1 SM120 direct-SASS EXL3 K=6 cubins + SHA256SUMS into
+#        /opt/vllm-moet/k31_fast_sm120/cubins_k31_exl3_k6/
+#      - Native C++ dynamic dlopen("libcuda.so.1") Driver-API dispatch in k31_exl3_linear_sm120.cu
+#      - CPU-only sm_120 rebuild + cuobjdump STACK:0 LOCAL:0 + readelf 0 libcuda.so link check
+#   2. Upgrade 2 (patch_r13_kv_offload_n1_fix.py):
+#      - True ~100% NUMA-1 page residency fix + RTLD_DEFAULT cudaGetLastError + lead-first pinlock +
+#        chunked 16x2GiB register/unregister + _split_registered_chunk_boundaries() 2 GiB DMA split fix
+#   3. Upgrade 3 (patch_vllm_k31_exl3_moe.py):
+#      - 100% opt-in Plan M3d / M3a Hybrid EXL3 + dynamic EWMA MXFP4 + DECODE_PCIE_SPLIT runtime
+#        + opt-in Decode-Fast orchestration (VLLM_MOET_K31_EXL3_DECODE_FAST=0 default)
+#      - Bundled 34-kernel libk31_exl3_moe_sm120.so (incl. unified single-pass K3+K4 k31_exl3_wide_layer_k3k4_c,
+#        REG=64 4 CTAs/SM, STACK=0 LOCAL=0), libk31_exl3_x4c_bridge.so, and 4 x4c SASS cubins
+#   4. Upgrade 4 (patch_r14_decode_fast.py):
+#      - L1: b12x_moe_fused_k31_sm120.cu (sm_120a) backward-compatible max_ctas & zero_pad=false U==0 instant exit
+#            + disjoint ctrl_overlay and DYN/OVERLAY CTA caps in k31_fast_sm120.py
+#      - L3: cpu_tier_cuda.cu (sm_120) fused wait_inject_split_reduce_add_kernel<<<T, 256>>> + host_ref
+#      - L4: profile_decode_r11.py Hybrid48 instrumentation (exl3_moe_decode + wait_inject_split_reduce_add)
+FROM vllm-moet-sm120:k31-hybrid-r12
+
+COPY u1 /opt/vllm-moet/r15_stage/u1
+COPY u2 /opt/vllm-moet/r15_stage/u2
+COPY u3 /opt/vllm-moet/r15_stage/u3
+COPY u4 /opt/vllm-moet/r15_stage/u4
+
+# Upgrade 1: Native C++ Driver-API dispatch of 8 V2 SM120 direct-SASS EXL3 K=6 cubins
+RUN CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r15_stage/u1/patch_r13_exl3_sass_k6.py --max-jobs 4 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u1/patch_r13_exl3_sass_k6.py --check
+
+# Upgrade 2: NUMA-1 pre-pin residency + chunked register + 2 GiB chunk-boundary split fix
+RUN python3 -B /opt/vllm-moet/r15_stage/u2/patch_r13_kv_offload_n1_fix.py \
+ && python3 -B /opt/vllm-moet/r15_stage/u2/patch_r13_kv_offload_n1_fix.py --check
+
+# Upgrade 3: 100% opt-in Plan M3 Hybrid EXL3 + EWMA MXFP4 + unified K3+K4 runtime & Decode-Fast wiring
+RUN python3 -B /opt/vllm-moet/r15_stage/u3/patch_vllm_k31_exl3_moe.py \
+      --cpu-tier-dir /opt/vllm-moet/k31/cpu_tier \
+      --runtime-src-dir /opt/vllm-moet/r15_stage/u3 \
+      --exl3-moe-so /opt/vllm-moet/r15_stage/u3/libk31_exl3_moe_sm120.so \
+ && python3 -B /opt/vllm-moet/r15_stage/u3/patch_vllm_k31_exl3_moe.py \
+      --cpu-tier-dir /opt/vllm-moet/k31/cpu_tier \
+      --runtime-src-dir /opt/vllm-moet/r15_stage/u3 \
+      --exl3-moe-so /opt/vllm-moet/r15_stage/u3/libk31_exl3_moe_sm120.so \
+      --check
+
+# Upgrade 4: Hybrid48 Decode-Fast (L1 max_ctas/zero_pad + L3 fused reduce-add + L4 Hybrid48 decode profiler)
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u4/patch_r14_decode_fast.py \
+      --profile-src /opt/vllm-moet/r15_stage/u4/profile_decode_r11.py \
+      --max-jobs 4 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u4/patch_r14_decode_fast.py \
+      --profile-src /opt/vllm-moet/r15_stage/u4/profile_decode_r11.py \
+      --check
+
+# Regression gate: verify prior r12 --check anchors remain 100% intact
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l1/patch_r12_tail_and_slope.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py --check
+
+LABEL com.vllm-moet.k31.hybrid="15" \
+      com.vllm-moet.k31.exl3_sass_k6_cpp="1" \
+      com.vllm-moet.k31.exl3_sass_k6_v2="1" \
+      com.vllm-moet.k31.kv_offload_n1_prepin_fix="1" \
+      com.vllm-moet.k31.kv_offload_2gib_split_fix="1" \
+      com.vllm-moet.k31.plan_m3_exl3_moe_optin="1" \
+      com.vllm-moet.k31.hybrid_ewma_mxfp4="1" \
+      com.vllm-moet.k31.exl3_decode_fast_optin="1"

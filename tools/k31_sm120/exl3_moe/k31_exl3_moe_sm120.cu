@@ -854,6 +854,492 @@ void k31_wide_out_det_gather_kernel(
 }
 
 // ============================================================================
+// UNIFIED SINGLE-PASS K=3 + K=4 DECODE PATH (r14 fast decode: L2)
+//   - Packs all active K=3 (hk=6) & K=4 (hk=8) experts into ONE compact array
+//     [0 .. n_live-1] with n_cap = min(T * topk, N_exl3) (2x fewer slots!)
+//   - Unified Up & Down kernels run K=3 and K=4 in ONE single GPU wave each
+//     (6 launches/layer instead of 8, 0 serial K3->K4 drain, REG<=64, 4 CTAs/SM)
+//   - Stage-in & Act-SiTU iterate over T_rows = min(T, 8) and bound on n_live[0]
+//     (8x fewer warps at T=2, zero wasted empty-slot iterations)
+// ============================================================================
+struct Exl3WinK3K4 {
+    int nw, kb, ia, ib, s2;
+
+    __device__ __forceinline__ void init(int lane, int hk) {
+        nw = hk * 4;       // 24 (K=3) or 32 (K=4), CTA-uniform
+        kb = hk >> 1;      // 3 or 4, CTA-uniform
+        const int b0 = (lane * 8 + 257) * kb - 16;
+        const int b2 = b0 + 7 * kb + 16;
+        const int i0 = b0 >> 5;
+        const int i2 = (b2 - 1) >> 5;
+        s2 = ((i2 + 1) << 5) - b2;
+        // Exact mod without division: for both nw=24 & nw=32 and lane in [0..31],
+        // i0 in [nw-1 .. 2*nw-2] and i2 in [nw .. 2*nw-1].
+        ia = (i0 >= nw) ? (i0 - nw) : i0;
+        ib = i2 - nw;
+    }
+
+    __device__ __forceinline__ void load_l2ef(const uint32_t* tile, uint32_t r[2], uint64_t pol) const {
+        r[0] = ld_global_l2ef_u32(tile + ia, pol);
+        r[1] = ld_global_l2ef_u32(tile + ib, pol);
+    }
+
+    __device__ __forceinline__ void frag(const uint32_t r[2],
+                                         uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3) const {
+        const uint64_t m = (static_cast<uint64_t>(r[0]) << 32) | static_cast<uint64_t>(r[1]);
+        uint32_t cw[8];
+        int sh = s2 + 7 * kb;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            cw[j] = static_cast<uint32_t>(m >> sh) & 0xFFFFu;
+            sh -= kb;
+        }
+        a0 = mul1x2(cw[0], cw[1]);
+        a2 = mul1x2(cw[2], cw[3]);
+        a1 = mul1x2(cw[4], cw[5]);
+        a3 = mul1x2(cw[6], cw[7]);
+    }
+};
+
+__global__ __launch_bounds__(256, 1)
+void k31_wide_build_slots_k3k4_kernel(
+    const void* __restrict__ ids_v,          // [T, k] int32 or int64
+    const void* __restrict__ wts_v,          // [T, k] fp32 or fp16
+    const int64_t* __restrict__ ptab,        // [9, E] device pointer table
+    const uint8_t* __restrict__ expert_hk,   // [E] in {0, 6 (K=3), 8 (K=4)}
+    int* __restrict__ row_map,               // [n_cap, 8]
+    float* __restrict__ row_w,               // [n_cap, 8]
+    int64_t* __restrict__ stab,              // [9 * n_cap]
+    uint8_t* __restrict__ slot_hk,           // [n_cap]
+    int* __restrict__ n_live_out,            // [2]: {clamped_live, overflow_flag}
+    int* __restrict__ tok_cnt,               // [T]
+    int* __restrict__ tok_src,               // [T, 16] slot*8 + row
+    const int T, const int k, const int E,
+    const int n_cap,
+    const int ids32, const int wts16
+) {
+    extern __shared__ uint32_t sm_raw[];
+    const int W = (T + 31) >> 5;
+    uint32_t* mask = sm_raw;
+    int* nsl       = reinterpret_cast<int*>(mask + static_cast<size_t>(E) * W);
+    int* base      = nsl + E;
+    uint8_t* eb_sm = reinterpret_cast<uint8_t*>(base + (E + 1));
+
+    __shared__ int s_chunk_tot[8];
+    __shared__ int s_chunk_off[8];
+
+    const int tid  = threadIdx.x;
+    const int nt   = blockDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int N    = T * k;
+    const size_t nc = static_cast<size_t>(n_cap);
+
+    auto id_of = [&](int i) -> int {
+        return ids32 ? reinterpret_cast<const int*>(ids_v)[i]
+                     : static_cast<int>(reinterpret_cast<const int64_t*>(ids_v)[i]);
+    };
+    auto w_of = [&](int i) -> float {
+        return wts16 ? __half2float(reinterpret_cast<const half*>(wts_v)[i])
+                     : reinterpret_cast<const float*>(wts_v)[i];
+    };
+
+    for (int t = tid; t < T; t += nt) tok_cnt[t] = 0;
+    for (int e = tid; e < E; e += nt) eb_sm[e] = expert_hk[e];
+    for (int i = tid; i < E * W; i += nt) mask[i] = 0u;
+    __syncthreads();
+
+    for (int i = tid; i < N; i += nt) {
+        const int e = id_of(i);
+        if (e < 0 || e >= E) continue;
+        const uint8_t hk = eb_sm[e];
+        if ((hk != 6u && hk != 8u) || w_of(i) == 0.0f) continue;
+        const int t = i / k;
+        atomicOr(&mask[e * W + (t >> 5)], 1u << (t & 31));
+    }
+    __syncthreads();
+
+    for (int e = tid; e < E; e += nt) {
+        int c = 0;
+        for (int w = 0; w < W; ++w) c += __popc(mask[e * W + w]);
+        nsl[e] = (c + 7) >> 3;
+    }
+    __syncthreads();
+
+    int running = 0;
+    for (int blk = 0; blk < E; blk += 256) {
+        const int e = blk + tid;
+        const int v = (e < E) ? nsl[e] : 0;
+        int inc = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) inc += up;
+        }
+        if (lane == 31) s_chunk_tot[warp] = inc;
+        __syncthreads();
+        if (warp == 0 && lane < 8) {
+            int wv = s_chunk_tot[lane];
+            int ex = wv;
+            for (int off = 1; off < 8; off <<= 1) {
+                const int up = __shfl_up_sync(0xFFu, ex, off);
+                if (lane >= off) ex += up;
+            }
+            s_chunk_off[lane] = ex - wv;
+        }
+        __syncthreads();
+        if (e < E) base[e] = running + s_chunk_off[warp] + inc - v;
+        running += s_chunk_off[7] + s_chunk_tot[7];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        base[E] = running;
+        n_live_out[0] = min(running, n_cap);
+        n_live_out[1] = (running > n_cap) ? 1 : 0;
+    }
+    __syncthreads();
+
+    for (int e = tid; e < E; e += nt) {
+        const int ns = nsl[e];
+        if (ns == 0) continue;
+        const uint8_t hk = eb_sm[e];
+        const int s0 = base[e];
+
+        const int64_t* pt_e = ptab + e;
+        const size_t Es = static_cast<size_t>(E);
+        for (int j = 0; j < ns; ++j) {
+            const int s = s0 + j;
+            if (s >= n_cap) break;
+            const size_t ss = static_cast<size_t>(s);
+            slot_hk[s]                   = hk;
+            stab[2 * ss]                 = pt_e[0 * Es];
+            stab[2 * ss + 1]             = pt_e[1 * Es];
+            stab[2 * nc + 2 * ss]        = pt_e[2 * Es];
+            stab[2 * nc + 2 * ss + 1]    = pt_e[3 * Es];
+            stab[4 * nc + 2 * ss]        = pt_e[4 * Es];
+            stab[4 * nc + 2 * ss + 1]    = pt_e[5 * Es];
+            stab[6 * nc + ss]            = pt_e[6 * Es];
+            stab[7 * nc + ss]            = pt_e[7 * Es];
+            stab[8 * nc + ss]            = pt_e[8 * Es];
+        }
+
+        int r = 0;
+        for (int w = 0; w < W; ++w) {
+            uint32_t m = mask[e * W + w];
+            while (m) {
+                const int t = w * 32 + (__ffs(static_cast<int>(m)) - 1);
+                m &= m - 1u;
+                float acc = 0.0f;
+                for (int j = 0; j < k; ++j) {
+                    if (id_of(t * k + j) == e) acc += w_of(t * k + j);
+                }
+                const int s = s0 + (r >> 3);
+                const int rr = r & 7;
+                if (s < n_cap) {
+                    const int slot_row = s * 8 + rr;
+                    row_map[slot_row] = t;
+                    row_w[slot_row]   = acc;
+                    const int pos = atomicAdd(tok_cnt + t, 1);
+                    if (pos < kTopKMax) {
+                        tok_src[t * kTopKMax + pos] = slot_row;
+                    }
+                }
+                ++r;
+            }
+        }
+        for (; r < ns * 8; ++r) {
+            const int s = s0 + (r >> 3);
+            if (s < n_cap) {
+                row_map[s * 8 + (r & 7)] = -1;
+                row_w[s * 8 + (r & 7)]   = 0.0f;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(128)
+void k31_wide_stage_in_bfrag_k3k4_kernel(
+    const __nv_bfloat16* __restrict__ xs,
+    const int* __restrict__ row_map,
+    const uintptr_t* __restrict__ up_suh,
+    const int* __restrict__ n_live,
+    uint32_t* __restrict__ up_bfrag,
+    const int T_rows
+) {
+    constexpr int nblk = kHidden >> 7;        // 28
+    constexpr int Kt16 = kHidden >> 4;        // 224
+    const int n_live_e = n_live[0];
+    const int total = (2 * n_live_e) * T_rows * nblk;
+    const int warps_grid = (gridDim.x * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kt_local = lane >> 2;
+    const int w_off = (lane & 2) ? 1 : 0;
+    const int tig = (lane & 1) * 2;
+    const int stride_s = T_rows * nblk;
+
+    for (int task = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+         task < total; task += warps_grid) {
+        const int slot = task / stride_s;
+        const int e = slot >> 1;
+        const int rem = task - slot * stride_s;
+        const int row = rem / nblk;
+        const int bk  = rem - row * nblk;
+        const int tok = row_map[e * kSlotRows + row];
+
+        uint32_t p0 = 0u, p1 = 0u;
+        if (tok >= 0) {
+            const int col = bk * 128 + lane * 4;
+            const __nv_bfloat16* xp = xs + static_cast<size_t>(tok) * kHidden + col;
+            const uint16_t* sp = reinterpret_cast<const uint16_t*>(up_suh[slot]) + col;
+            float v0 = __bfloat162float(xp[0]) * fp16_bits_to_f32(sp[0]);
+            float v1 = __bfloat162float(xp[1]) * fp16_bits_to_f32(sp[1]);
+            float v2 = __bfloat162float(xp[2]) * fp16_bits_to_f32(sp[2]);
+            float v3 = __bfloat162float(xp[3]) * fp16_bits_to_f32(sp[3]);
+            had128_warp(v0, v1, v2, v3, lane);
+            p0 = pack_f16x2(__float2half_rn(v0 * kRScale), __float2half_rn(v1 * kRScale));
+            p1 = pack_f16x2(__float2half_rn(v2 * kRScale), __float2half_rn(v3 * kRScale));
+        }
+
+        const int kt = bk * 8 + kt_local;
+        uint32_t* dst = up_bfrag + (((static_cast<size_t>(slot) * Kt16 + kt) * 32) + row * 4 + tig) * 2 + w_off;
+        dst[0] = p0;
+        dst[2] = p1;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k31_exl3_moe_up_k3k4_kernel(
+    const uintptr_t* __restrict__ up_tr,
+    const uintptr_t* __restrict__ up_svh,
+    const uint32_t* __restrict__ up_bfrag,
+    const int* __restrict__ row_map,
+    const uint8_t* __restrict__ slot_hk,
+    const int* __restrict__ n_live,
+    half* __restrict__ c_up
+) {
+    constexpr int PF   = 4;
+    constexpr int Kt16 = kHidden >> 4;      // 224
+    constexpr int MB   = kInter >> 7;       // 3
+
+    const int blk  = blockIdx.x;
+    const int slot = blk / MB;
+    const int bm   = blk - slot * MB;
+    const int e    = slot >> 1;
+    if (e >= n_live[0]) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int nt   = bm * 8 + warp;
+
+    Exl3WinK3K4 win;
+    win.init(lane, static_cast<int>(slot_hk[e]));
+
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(up_tr[slot]) +
+                         static_cast<size_t>(nt) * Kt16 * win.nw;
+    const uint32_t* bf_slot = up_bfrag + static_cast<size_t>(slot) * Kt16 * 32 * 2;
+    const uint64_t pol = create_l2_evict_first_policy();
+
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    uint32_t pf[PF][2];
+#pragma unroll
+    for (int d = 0; d < PF; ++d) {
+        win.load_l2ef(tr + static_cast<size_t>(d) * win.nw, pf[d], pol);
+    }
+
+    for (int kt = 0; kt < Kt16; kt += PF) {
+#pragma unroll
+        for (int d = 0; d < PF; ++d) {
+            const uint32_t r[2] = {pf[d][0], pf[d][1]};
+            if (kt + d + PF < Kt16) {
+                win.load_l2ef(tr + static_cast<size_t>(kt + d + PF) * win.nw, pf[d], pol);
+            }
+            uint32_t a0, a1, a2, a3;
+            win.frag(r, a0, a1, a2, a3);
+            const uint2 q = __ldg(reinterpret_cast<const uint2*>(
+                bf_slot + (static_cast<size_t>(kt + d) * 32 + lane) * 2));
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(q.x), "r"(q.y));
+        }
+    }
+
+    __shared__ __align__(16) float s_red[kSlotRows][128];
+    const int f0 = warp * 16 + gid;
+    const int f1 = f0 + 8;
+    s_red[2 * tig][f0]     = c0;
+    s_red[2 * tig + 1][f0] = c1;
+    s_red[2 * tig][f1]     = c2;
+    s_red[2 * tig + 1][f1] = c3;
+    __syncthreads();
+
+    if (row_map[e * kSlotRows + warp] >= 0) {
+        float4 v = *reinterpret_cast<const float4*>(&s_red[warp][lane * 4]);
+        had128_warp(v.x, v.y, v.z, v.w, lane);
+        const int m_base = bm * 128 + lane * 4;
+        const uint16_t* sv = reinterpret_cast<const uint16_t*>(up_svh[slot]) + m_base;
+        const uint32_t h01 = pack_f16x2(
+            __float2half_rn(v.x * kRScale * fp16_bits_to_f32(sv[0])),
+            __float2half_rn(v.y * kRScale * fp16_bits_to_f32(sv[1])));
+        const uint32_t h23 = pack_f16x2(
+            __float2half_rn(v.z * kRScale * fp16_bits_to_f32(sv[2])),
+            __float2half_rn(v.w * kRScale * fp16_bits_to_f32(sv[3])));
+        uint2* dst = reinterpret_cast<uint2*>(
+            c_up + (static_cast<size_t>(slot) * kSlotRows + warp) * kInter + m_base);
+        *dst = make_uint2(h01, h23);
+    }
+}
+
+template <bool FAST_MATH>
+__global__ __launch_bounds__(128)
+void k31_wide_act_situ_bfrag_k3k4_kernel(
+    const half* __restrict__ c_up,
+    const int* __restrict__ row_map,
+    const uintptr_t* __restrict__ dn_suh,
+    const int* __restrict__ n_live,
+    uint32_t* __restrict__ dn_bfrag,
+    const int T_rows
+) {
+    constexpr int nblk = kInter >> 7;
+    constexpr int Kt16 = kInter >> 4;
+    const int total = n_live[0] * T_rows * nblk;
+    const int warps_grid = (gridDim.x * blockDim.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kt_local = lane >> 2;
+    const int w_off = (lane & 2) ? 1 : 0;
+    const int tig = (lane & 1) * 2;
+    const int stride_e = T_rows * nblk;
+
+    for (int task = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+         task < total; task += warps_grid) {
+        const int e = task / stride_e;
+        const int rem = task - e * stride_e;
+        const int row = rem / nblk;
+        const int bk  = rem - row * nblk;
+
+        uint32_t p0 = 0u, p1 = 0u;
+        if (row_map[e * kSlotRows + row] >= 0) {
+            const int col = bk * 128 + lane * 4;
+            const uint2 gv = *reinterpret_cast<const uint2*>(
+                c_up + (static_cast<size_t>(2 * e) * kSlotRows + row) * kInter + col);
+            const uint2 uv = *reinterpret_cast<const uint2*>(
+                c_up + (static_cast<size_t>(2 * e + 1) * kSlotRows + row) * kInter + col);
+            const uint16_t* sd = reinterpret_cast<const uint16_t*>(dn_suh[e]) + col;
+
+            const float2 g01 = __half22float2(*reinterpret_cast<const __half2*>(&gv.x));
+            const float2 g23 = __half22float2(*reinterpret_cast<const __half2*>(&gv.y));
+            const float2 u01 = __half22float2(*reinterpret_cast<const __half2*>(&uv.x));
+            const float2 u23 = __half22float2(*reinterpret_cast<const __half2*>(&uv.y));
+
+            float v0 = situ_f32<FAST_MATH>(g01.x, u01.x) * fp16_bits_to_f32(sd[0]);
+            float v1 = situ_f32<FAST_MATH>(g01.y, u01.y) * fp16_bits_to_f32(sd[1]);
+            float v2 = situ_f32<FAST_MATH>(g23.x, u23.x) * fp16_bits_to_f32(sd[2]);
+            float v3 = situ_f32<FAST_MATH>(g23.y, u23.y) * fp16_bits_to_f32(sd[3]);
+
+            had128_warp(v0, v1, v2, v3, lane);
+            p0 = pack_f16x2(__float2half_rn(v0 * kRScale), __float2half_rn(v1 * kRScale));
+            p1 = pack_f16x2(__float2half_rn(v2 * kRScale), __float2half_rn(v3 * kRScale));
+        }
+
+        const int kt = bk * 8 + kt_local;
+        uint32_t* dst = dn_bfrag + (((static_cast<size_t>(e) * Kt16 + kt) * 32) + row * 4 + tig) * 2 + w_off;
+        dst[0] = p0;
+        dst[2] = p1;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void k31_exl3_moe_down_k3k4_kernel(
+    const uintptr_t* __restrict__ dn_tr,
+    const uintptr_t* __restrict__ dn_svh,
+    const uint32_t* __restrict__ dn_bfrag,
+    const int* __restrict__ row_map,
+    const float* __restrict__ row_w,
+    const uint8_t* __restrict__ slot_hk,
+    const int* __restrict__ n_live,
+    __nv_bfloat16* __restrict__ c_down
+) {
+    constexpr int PF   = 4;
+    constexpr int Kt16 = kInter >> 4;       // 24
+    constexpr int MB   = kHidden >> 7;      // 28
+
+    const int blk = blockIdx.x;
+    const int e   = blk / MB;
+    const int bm  = blk - e * MB;
+    if (e >= n_live[0]) return;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int nt   = bm * 8 + warp;
+
+    Exl3WinK3K4 win;
+    win.init(lane, static_cast<int>(slot_hk[e]));
+
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(dn_tr[e]) +
+                         static_cast<size_t>(nt) * Kt16 * win.nw;
+    const uint32_t* bf_slot = dn_bfrag + static_cast<size_t>(e) * Kt16 * 32 * 2;
+    const uint64_t pol = create_l2_evict_first_policy();
+
+    float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+    uint32_t pf[PF][2];
+#pragma unroll
+    for (int d = 0; d < PF; ++d) {
+        win.load_l2ef(tr + static_cast<size_t>(d) * win.nw, pf[d], pol);
+    }
+
+    for (int kt = 0; kt < Kt16; kt += PF) {
+#pragma unroll
+        for (int d = 0; d < PF; ++d) {
+            const uint32_t r[2] = {pf[d][0], pf[d][1]};
+            if (kt + d + PF < Kt16) {
+                win.load_l2ef(tr + static_cast<size_t>(kt + d + PF) * win.nw, pf[d], pol);
+            }
+            uint32_t a0, a1, a2, a3;
+            win.frag(r, a0, a1, a2, a3);
+            const uint2 q = __ldg(reinterpret_cast<const uint2*>(
+                bf_slot + (static_cast<size_t>(kt + d) * 32 + lane) * 2));
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(q.x), "r"(q.y));
+        }
+    }
+
+    __shared__ __align__(16) float s_red[kSlotRows][128];
+    const int f0 = warp * 16 + gid;
+    const int f1 = f0 + 8;
+    s_red[2 * tig][f0]     = c0;
+    s_red[2 * tig + 1][f0] = c1;
+    s_red[2 * tig][f1]     = c2;
+    s_red[2 * tig + 1][f1] = c3;
+    __syncthreads();
+
+    if (row_map[e * kSlotRows + warp] >= 0) {
+        float4 v = *reinterpret_cast<const float4*>(&s_red[warp][lane * 4]);
+        had128_warp(v.x, v.y, v.z, v.w, lane);
+        const int m_base = bm * 128 + lane * 4;
+        const uint16_t* sv = reinterpret_cast<const uint16_t*>(dn_svh[e]) + m_base;
+        const float rw = kRScale * row_w[e * kSlotRows + warp];
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(
+            v.x * rw * fp16_bits_to_f32(sv[0]),
+            v.y * rw * fp16_bits_to_f32(sv[1]));
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(
+            v.z * rw * fp16_bits_to_f32(sv[2]),
+            v.w * rw * fp16_bits_to_f32(sv[3]));
+        uint2* dst = reinterpret_cast<uint2*>(
+            c_down + (static_cast<size_t>(e) * kSlotRows + warp) * kHidden + m_base);
+        *dst = make_uint2(*reinterpret_cast<const uint32_t*>(&b01),
+                          *reinterpret_cast<const uint32_t*>(&b23));
+    }
+}
+
+// ============================================================================
 // PREFILL KERNEL 1: L2-Chunked Batched Multi-Expert EXL3 Raw W_hat Unpacker
 //   Unpacks B experts [M/16, K/16, 16*K] -> contiguous [B, M, K] FP16 OR FP8 E4M3!
 //   - Grid: (K/128, M/64, B), Block: 128 (4 warps), warp-private smem (0 CTA barriers!)
@@ -1479,6 +1965,106 @@ extern "C" int k31_exl3_wide_layer_mixed4_c(
             rmap + static_cast<size_t>(off3) * kSlotRows,
             rw + static_cast<size_t>(off3) * kSlotRows,
             c_dn + static_cast<size_t>(off3) * kSlotRows * kHidden);
+    }
+
+    // Launch 5: Bitwise-deterministic token-major gather (ZERO atomics!)
+    {
+        const int total_v8 = T * (kHidden >> 3);
+        const int grid = (total_v8 + 255) >> 8;
+        k31_wide_out_det_gather_kernel<<<grid, 256, 0, stream>>>(
+            c_dn, tok_cnt, tok_src, reinterpret_cast<__nv_bfloat16*>(out_ptr), T, add_to_out);
+    }
+
+    return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -6;
+}
+
+extern "C" int k31_exl3_wide_layer_k3k4_c(
+    int dev, uintptr_t stream_u64,
+    uintptr_t x_ptr, uintptr_t out_ptr,
+    uintptr_t ids_ptr, uintptr_t wts_ptr,
+    uintptr_t ptab_ptr, uintptr_t ehk_ptr,      // ehk in {0, 6(K=3), 8(K=4)}
+    uintptr_t rmap_ptr, uintptr_t rw_ptr,
+    uintptr_t stab_ptr, uintptr_t slot_hk_ptr,  // slot_hk[n_cap] uint8
+    uintptr_t nlive_ptr,                        // nlive[2]
+    uintptr_t tok_cnt_ptr, uintptr_t tok_src_ptr,
+    uintptr_t up_bfrag_ptr, uintptr_t c_up_ptr,
+    uintptr_t dn_bfrag_ptr, uintptr_t c_down_ptr,
+    int T, int topk, int E, int n_cap,
+    int ids32, int wts16, int fast_math, int add_to_out
+) {
+    using namespace k31_exl3_moe;
+    if (cudaSetDevice(dev) != cudaSuccess) return -1;
+    if (T <= 0) return 0;
+    if (n_cap <= 0 || E <= 0 || E > 1024 || topk <= 0 || topk > kTopKMax) return -2;
+
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_u64);
+    const size_t nc = static_cast<size_t>(n_cap);
+    const int T_rows = (T < kSlotRows) ? T : kSlotRows;
+
+    int* rmap           = reinterpret_cast<int*>(rmap_ptr);
+    float* rw           = reinterpret_cast<float*>(rw_ptr);
+    int64_t* stab       = reinterpret_cast<int64_t*>(stab_ptr);
+    uint8_t* slot_hk    = reinterpret_cast<uint8_t*>(slot_hk_ptr);
+    int* nlive          = reinterpret_cast<int*>(nlive_ptr);
+    int* tok_cnt        = reinterpret_cast<int*>(tok_cnt_ptr);
+    int* tok_src        = reinterpret_cast<int*>(tok_src_ptr);
+    uint32_t* up_bfrag  = reinterpret_cast<uint32_t*>(up_bfrag_ptr);
+    half* c_up          = reinterpret_cast<half*>(c_up_ptr);
+    uint32_t* dn_bfrag  = reinterpret_cast<uint32_t*>(dn_bfrag_ptr);
+    __nv_bfloat16* c_dn = reinterpret_cast<__nv_bfloat16*>(c_down_ptr);
+
+    const uintptr_t* up_tr  = reinterpret_cast<const uintptr_t*>(stab);
+    const uintptr_t* up_suh = reinterpret_cast<const uintptr_t*>(stab + 2 * nc);
+    const uintptr_t* up_svh = reinterpret_cast<const uintptr_t*>(stab + 4 * nc);
+    const uintptr_t* dn_tr  = reinterpret_cast<const uintptr_t*>(stab + 6 * nc);
+    const uintptr_t* dn_suh = reinterpret_cast<const uintptr_t*>(stab + 7 * nc);
+    const uintptr_t* dn_svh = reinterpret_cast<const uintptr_t*>(stab + 8 * nc);
+
+    // Launch 0: Compact 1-region slot builder for K=3 & K=4 (0 anchor fills!)
+    {
+        const int W = (T + 31) >> 5;
+        const size_t smem = (static_cast<size_t>(E) * W + 2 * static_cast<size_t>(E) + 1) * sizeof(uint32_t)
+                          + ((static_cast<size_t>(E) + 3) & ~size_t(3));
+        k31_wide_build_slots_k3k4_kernel<<<1, 256, smem, stream>>>(
+            reinterpret_cast<const void*>(ids_ptr), reinterpret_cast<const void*>(wts_ptr),
+            reinterpret_cast<const int64_t*>(ptab_ptr), reinterpret_cast<const uint8_t*>(ehk_ptr),
+            rmap, rw, stab, slot_hk, nlive, tok_cnt, tok_src,
+            T, topk, E, n_cap, ids32, wts16);
+    }
+
+    // Launch 1: T_rows-bounded H128(x * suh) -> direct MMA B-fragments (early exits at n_live[0]!)
+    {
+        const int64_t tasks = static_cast<int64_t>(2 * n_cap) * T_rows * (kHidden >> 7);
+        const int grid = static_cast<int>(std::min<int64_t>((tasks + 3) / 4, 3008));
+        k31_wide_stage_in_bfrag_k3k4_kernel<<<grid, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x_ptr), rmap, up_suh, nlive, up_bfrag, T_rows);
+    }
+
+    // Launch 2: Unified K=3 + K=4 Up/Gate EXL3 MUL1 GEMM (1 single GPU wave!)
+    {
+        constexpr int kUpBlocksPerSlot = 2 * (kInter >> 7);  // 6 CTAs/slot
+        k31_exl3_moe_up_k3k4_kernel<<<n_cap * kUpBlocksPerSlot, 256, 0, stream>>>(
+            up_tr, up_svh, up_bfrag, rmap, slot_hk, nlive, c_up);
+    }
+
+    // Launch 3: T_rows-bounded Fused SiTU(4.0, 25.0) + H128(. * dn_suh) -> Down B-fragments
+    {
+        const int64_t tasks = static_cast<int64_t>(n_cap) * T_rows * (kInter >> 7);
+        const int grid = static_cast<int>(std::min<int64_t>((tasks + 3) / 4, 3008));
+        if (fast_math) {
+            k31_wide_act_situ_bfrag_k3k4_kernel<true><<<grid, 128, 0, stream>>>(
+                c_up, rmap, dn_suh, nlive, dn_bfrag, T_rows);
+        } else {
+            k31_wide_act_situ_bfrag_k3k4_kernel<false><<<grid, 128, 0, stream>>>(
+                c_up, rmap, dn_suh, nlive, dn_bfrag, T_rows);
+        }
+    }
+
+    // Launch 4: Unified K=3 + K=4 Down EXL3 MUL1 GEMM (1 single GPU wave!)
+    {
+        constexpr int kDnBlocksPerSlot = (kHidden >> 7);  // 28 CTAs/slot
+        k31_exl3_moe_down_k3k4_kernel<<<n_cap * kDnBlocksPerSlot, 256, 0, stream>>>(
+            dn_tr, dn_svh, dn_bfrag, rmap, rw, slot_hk, nlive, c_dn);
     }
 
     // Launch 5: Bitwise-deterministic token-major gather (ZERO atomics!)
