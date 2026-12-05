@@ -81,8 +81,24 @@ def edits_vllm_moet_k31_cpu_tier() -> list[tuple[str, str, str]]:
         'EXL3_MOE_CUBIN_DIR = os.environ.get("VLLM_MOET_K31_EXL3_CUBIN_DIR", "").strip()\n'
         'EXL3_MOE_SO = os.environ.get("VLLM_MOET_K31_EXL3_MOE_SO", "").strip()\n'
         'EXL3_MOE_X4C_SO = os.environ.get("VLLM_MOET_K31_EXL3_X4C_SO", "").strip()\n'
-        'EXL3_MOE_FAST_MATH = os.environ.get("VLLM_MOET_K31_EXL3_FAST_MATH", "1") != "0"'
+        'EXL3_MOE_FAST_MATH = os.environ.get("VLLM_MOET_K31_EXL3_FAST_MATH", "1") != "0"\n'
+        'EXL3_MOE_DYN_SLOTS = max(0, int(os.environ.get("VLLM_MOET_K31_EXL3_MOE_DYN_SLOTS", "0") or "0"))'
     )
+
+    # 1b. _LayerCfg: record separate exl3_ids & dyn_init_ids for hybrid EXL3 + dynamic EWMA MXFP4 mode
+    old_layer_cfg = """    def __init__(self, li: int, name: str, model_layer: int, E: int, residents: list, spare: int):
+        self.li, self.name, self.model_layer, self.E = li, name, model_layer, E
+        self.residents = residents
+        self.R = len(residents) + spare
+        self.slot_of = {e: s for s, e in enumerate(residents)}"""
+    new_layer_cfg = """    def __init__(self, li: int, name: str, model_layer: int, E: int, residents: list, spare: int,
+                 exl3_ids: list | None = None, dyn_init_ids: list | None = None):
+        self.li, self.name, self.model_layer, self.E = li, name, model_layer, E
+        self.residents = residents
+        self.R = len(residents) + spare
+        self.slot_of = {e: s for s, e in enumerate(residents)}
+        self.exl3_ids = list(residents) if exl3_ids is None else list(exl3_ids)
+        self.dyn_init_ids = [] if dyn_init_ids is None else list(dyn_init_ids)"""
 
     # 2. _State fields + lazy EXL3 runtime helper
     old_state = """        self.capture: dict = {}                     # CAPTURE_DIR: li -> dict(H, count, rows, kept, phase, written, r)
@@ -145,7 +161,7 @@ def _residents_of(model_layer: int, E: int) -> list:
         return [int(e) for e in hdr["resident_ids"] if int(e) < E]
     placement = _env("PLACEMENT")"""
 
-    # 4. _register & on_create_weights: force spare=0 & return 1-row MXFP4 placeholder when EXL3_MOE_ENABLED
+    # 4. _register & on_create_weights: hybrid [0..D-1] dynamic EWMA MXFP4 + [D..D+N_exl3-1] static EXL3 (or 1-row placeholder when D==0)
     old_create = """    cfg = _LayerCfg(li, getattr(layer, "layer_name", f"layer{li}"), ml, E, _residents_of(ml, E), SPARE)
     S.cfgs[id(layer)] = cfg
     S.layers.append(cfg)
@@ -181,7 +197,30 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
          f"{num_experts} + {SPARE} spare); the loader skips the rest")
     return cfg.R"""
 
-    new_create = f"""    cfg = _LayerCfg(li, getattr(layer, "layer_name", f"layer{{li}}"), ml, E, _residents_of(ml, E), 0 if EXL3_MOE_ENABLED else SPARE)
+    new_create = f"""    if EXL3_MOE_ENABLED:
+        from k31_exl3_moe_runtime import K31Exl3MoEArenaLoader
+        hdr = K31Exl3MoEArenaLoader.inspect_layer_header(EXL3_MOE_DIR, _rank(), ml)
+        exl3_ids = [int(e) for e in hdr["resident_ids"] if int(e) < E]
+        if EXL3_MOE_DYN_SLOTS > 0:
+            exl3_set = set(exl3_ids)
+            orig_res = [int(e) for e in hdr.get("orig_resident_ids", exl3_ids) if int(e) < E]
+            dyn_cands = [e for e in orig_res if e not in exl3_set]
+            if len(dyn_cands) < EXL3_MOE_DYN_SLOTS:
+                seen = exl3_set | set(dyn_cands)
+                dyn_cands.extend(e for e in range(E) if e not in seen)
+            dyn_init = dyn_cands[:EXL3_MOE_DYN_SLOTS]
+            # Dynamic EWMA MXFP4 slots occupy [0..D-1], static non-evictable EXL3 occupy [D..D+N_exl3-1]
+            cfg = _LayerCfg(
+                li, getattr(layer, "layer_name", f"layer{{li}}"), ml, E,
+                dyn_init + exl3_ids, 0, exl3_ids=exl3_ids, dyn_init_ids=dyn_init,
+            )
+        else:
+            cfg = _LayerCfg(
+                li, getattr(layer, "layer_name", f"layer{{li}}"), ml, E,
+                exl3_ids, 0, exl3_ids=exl3_ids, dyn_init_ids=[],
+            )
+    else:
+        cfg = _LayerCfg(li, getattr(layer, "layer_name", f"layer{{li}}"), ml, E, _residents_of(ml, E), SPARE)
     S.cfgs[id(layer)] = cfg
     S.layers.append(cfg)
     S.E = E
@@ -209,9 +248,13 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
         return num_experts
     _set_geometry(tp, name)
     cfg = _register(layer, num_experts)
-    if EXL3_MOE_ENABLED:  # {MARKER}: resident weights live in EXL3 arenas; keep 1-row MXFP4 placeholder!
+    if EXL3_MOE_ENABLED:  # {MARKER} (+ optional dynamic EWMA MXFP4 slots)
         layer._map_global_expert_id_to_local_expert_id = lambda _eid: -1
-        _log(f"layer {{cfg.name}} -> EXL3 hybrid layer {{cfg.li}}: {{len(cfg.residents)}} resident EXL3 experts "
+        if EXL3_MOE_DYN_SLOTS > 0:
+            _log(f"layer {{cfg.name}} -> EXL3+EWMA hybrid layer {{cfg.li}}: {{len(cfg.exl3_ids)}} static EXL3 + "
+                 f"{{EXL3_MOE_DYN_SLOTS}} dynamic EWMA MXFP4 slots from {{EXL3_MOE_DIR}} (MAX_PROMOTIONS={{MAX_PROMOTIONS}})")
+            return EXL3_MOE_DYN_SLOTS
+        _log(f"layer {{cfg.name}} -> EXL3 hybrid layer {{cfg.li}}: {{len(cfg.exl3_ids)}} resident EXL3 experts "
              f"from {{EXL3_MOE_DIR}} (1-row MXFP4 placeholder, MAX_PROMOTIONS=0)")
         return 1
     if not STORE:
@@ -221,9 +264,24 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
          f"{{num_experts}} + {{SPARE}} spare); the loader skips the rest")
     return cfg.R"""
 
-    # 5. _create_tier_if_needed: force promotions=0, skip eager MXFP4 _attach & DECODE_PCIE_SPLIT, alloc EXL3 helper bufs
+    # 4b. _ensure_store & _fill_residents_from_store: skip static EXL3 in RAM store (saves ~550 GiB RAM!) & bound fill to w13.shape[0]
+    old_store_mask = """    if STORE_MODE != "all":
+        for c in S.layers:
+            mask[c.li, c.residents if STORE_PINNED == "" else c.residents[:int(STORE_PINNED)]] = 0"""
+    new_store_mask = """    if STORE_MODE != "all":
+        for c in S.layers:
+            if EXL3_MOE_ENABLED:
+                # Static EXL3 experts never leave GPU; ALL non-EXL3 experts (incl. dynamic MXFP4 slots) stay in RAM store!
+                mask[c.li, c.exl3_ids] = 0
+            else:
+                mask[c.li, c.residents if STORE_PINNED == "" else c.residents[:int(STORE_PINNED)]] = 0"""
+
+    old_fill_loop = """        for s, e in enumerate(cfg.residents):"""
+    new_fill_loop = """        for s, e in enumerate(cfg.residents[:int(w13.shape[0])]):"""
+
+    # 5. _create_tier_if_needed: enable promotions when D>0, eager _attach when D>0, keep DECODE_PCIE_SPLIT active in EXL3 mode!
     old_create_tier = """    promotions = MAX_PROMOTIONS"""
-    new_create_tier = f"""    promotions = 0 if EXL3_MOE_ENABLED else MAX_PROMOTIONS  # {MARKER}: static EXL3 placement (MAX_PROMOTIONS=0)"""
+    new_create_tier = f"""    promotions = MAX_PROMOTIONS if (not EXL3_MOE_ENABLED or EXL3_MOE_DYN_SLOTS > 0) else 0  # {MARKER} (+ hybrid EWMA)"""
 
     old_attach_loop = """    # Eagerly attach every hybrid layer's prepared pool so fast_pol + prefill warming work from the very first prefill
     for li_a, impl_a in list(S.impls.items()):
@@ -239,7 +297,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
             and not tail and device.type == 'cuda' and hasattr(ext, 'publish_split')):"""
 
     new_attach_loop = f"""    # Eagerly attach every hybrid layer's prepared pool so fast_pol + prefill warming work from the very first prefill
-    if not EXL3_MOE_ENABLED:  # {MARKER}: EXL3 mode holds resident weights in EXL3 arenas, not b12x MXFP4 pools
+    if not EXL3_MOE_ENABLED or EXL3_MOE_DYN_SLOTS > 0:  # {MARKER}: attach dynamic MXFP4 pools when enabled
         for li_a, impl_a in list(S.impls.items()):
             if li_a not in S.weights and hasattr(impl_a, "_prepared"):
                 try:
@@ -247,17 +305,17 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
                         _attach(impl_a, li_a)
                 except Exception:
                     pass
-    else:
+    if EXL3_MOE_ENABLED:
         S.exl3_cpu_route = torch.zeros((COMPACT_MAX_TOKENS * TOPK, HID), dtype=torch.bfloat16, device=device)
         S.exl3_cpu_out = torch.empty((COMPACT_MAX_TOKENS, HID), dtype=torch.bfloat16, device=device)
         _exl3_info = _exl3_runtime().warmup(device, max_decode_tokens=COMPACT_MAX_TOKENS)
-        _log(f"EXL3 MoE runtime ready: {{_exl3_runtime().summary()}} | warmup={{_exl3_info}}")
+        _log(f"EXL3 MoE runtime ready: {{_exl3_runtime().summary()}} | dyn_mxfp4_slots={{EXL3_MOE_DYN_SLOTS}} | warmup={{_exl3_info}}")
     if S.compact is None:   # the b12x warmup may have created it already (and compiled its kernels)
         S.compact = _Compact(device)
-    if (not EXL3_MOE_ENABLED and DECODE_PCIE_SPLIT and store_uva_mapped and S.layout is not None and SCRATCH_SLOTS > 0
+    if (DECODE_PCIE_SPLIT and store_uva_mapped and S.layout is not None and SCRATCH_SLOTS > 0
             and not tail and device.type == 'cuda' and hasattr(ext, 'publish_split')):"""
 
-    # 6. on_process_weights: load per-layer .exl3 arenas onto GPU & populate ptab + k_map + ResidentPool.slot_table
+    # 6. on_process_weights: load .exl3 arenas + optional D dynamic MXFP4 rows + mark static EXL3 non-evictable in ResidentPool
     old_proc = """    if STORE:
         if int(w13.shape[0]) != cfg.R:
             raise RuntimeError(f"layer {cfg.name}: {w13.shape[0]} expert rows loaded, {cfg.R} slots expected (was "
@@ -284,7 +342,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
             for t in sub:
                 t[len(residents):] = 0   # spare slots: zeros until a promotion fills them"""
 
-    new_proc = f"""    if EXL3_MOE_ENABLED:  # {MARKER}: load 16B-aligned .exl3 arenas -> GPU ptab + k_map, keep cold MXFP4 in store
+    new_proc = f"""    if EXL3_MOE_ENABLED:  # {MARKER}: load 16B-aligned .exl3 arenas -> GPU ptab + k_map (+ optional dynamic MXFP4 slots)
         if STORE:
             _ensure_store()
             if li >= S.store.n_layers:
@@ -293,10 +351,22 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
         else:
             how = f"EXL3 GPU arenas ({{EXL3_MOE_DIR}})"
         _st_exl3 = _exl3_runtime().load_layer(li, cfg.model_layer, rank=_rank(), device=w13.device)
-        if set(_st_exl3.resident_ids) != set(cfg.residents):
-            raise RuntimeError(f"layer {{cfg.name}}: EXL3 arena resident set mismatch ({{len(_st_exl3.resident_ids)}} vs {{len(cfg.residents)}})")
+        if set(_st_exl3.resident_ids) != set(cfg.exl3_ids):
+            raise RuntimeError(f"layer {{cfg.name}}: EXL3 arena resident set mismatch ({{len(_st_exl3.resident_ids)}} vs {{len(cfg.exl3_ids)}})")
         residents = cfg.residents
-        sub = (w13[:1], w2[:1], w13_scale[:1], w2_scale[:1])
+        if EXL3_MOE_DYN_SLOTS > 0:
+            if int(w13.shape[0]) != EXL3_MOE_DYN_SLOTS:
+                raise RuntimeError(f"layer {{cfg.name}}: {{w13.shape[0]}} dynamic MXFP4 rows loaded, {{EXL3_MOE_DYN_SLOTS}} expected")
+            if STORE:
+                secs = _fill_residents_from_store(cfg, w13, w2, w13_scale, w2_scale)
+                how += f" + {{EXL3_MOE_DYN_SLOTS}} dynamic EWMA MXFP4 slots ({{secs:.1f}} s)"
+            for packed in (w13, w2):
+                mag = packed & 0x77
+                nonzero = (mag | (mag >> 1) | (mag >> 2)) & 0x11
+                packed.bitwise_and_(0x77 | (nonzero << 3))
+            sub = (w13, w2, w13_scale, w2_scale)
+        else:
+            sub = (w13[:1], w2[:1], w13_scale[:1], w2_scale[:1])
     elif STORE:
         if int(w13.shape[0]) != cfg.R:
             raise RuntimeError(f"layer {{cfg.name}}: {{w13.shape[0]}} expert rows loaded, {{cfg.R}} slots expected (was "
@@ -326,7 +396,29 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
             for t in sub:
                 t[len(residents):] = 0   # spare slots: zeros until a promotion fills them"""
 
-    # 7. on_warmup: prepare EXL3 decode workspace, x4c cubins, & cold-miss topk_sum/quant buffers BEFORE capture
+    old_pool_init = """    pool = ResidentPool(li, E, cfg.R, w13.device, S.rec, record_ok=lambda e, _li=li: _has_record(_li, e))"""
+    new_pool_init = """    if EXL3_MOE_ENABLED:
+        _exl3_pinned = frozenset(cfg.exl3_ids)
+        _rec_ok = lambda e, _li=li, _ex=_exl3_pinned: (e not in _ex) and _has_record(_li, e)
+    else:
+        _rec_ok = lambda e, _li=li: _has_record(_li, e)
+    pool = ResidentPool(li, E, cfg.R, w13.device, S.rec, record_ok=_rec_ok)"""
+
+    old_attach_fn = """    W = _Weights(b12x_impl._w4a8_prepared_dict(rep), S.pools[li].R)
+    S.pools[li].attach(W.w13, W.w13s, W.w2, W.w2s)
+    S.weights[li] = W"""
+    new_attach_fn = """    rows = EXL3_MOE_DYN_SLOTS if (EXL3_MOE_ENABLED and EXL3_MOE_DYN_SLOTS > 0) else S.pools[li].R
+    W = _Weights(b12x_impl._w4a8_prepared_dict(rep), rows)
+    if EXL3_MOE_ENABLED and EXL3_MOE_DYN_SLOTS > 0:
+        S.pools[li].pool = dict(
+            w13=W.w13.view(rows, -1), w13s=W.w13s.view(rows, -1),
+            w2=W.w2.view(rows, -1), w2s=W.w2s.view(rows, -1),
+        )
+    else:
+        S.pools[li].attach(W.w13, W.w13s, W.w2, W.w2s)
+    S.weights[li] = W"""
+
+    # 7. on_warmup: prepare EXL3 decode workspace, optional dynamic MXFP4 pool, DECODE_PCIE_SPLIT scratch, & x4c cubins BEFORE capture
     old_warmup = """    if li not in S.weights:
         with S.lock:
             _attach(experts_impl, li)
@@ -344,21 +436,36 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if WARM_ALL_TILES:
         _warm_dynamic_all_tiles(experts_impl, layer, li, token_counts)"""
 
-    new_warmup = f"""    if EXL3_MOE_ENABLED:  # {MARKER}: warm EXL3 decode workspace + x4c cubins + cold-miss topk_sum BEFORE capture
+    new_warmup = f"""    if EXL3_MOE_ENABLED:  # {MARKER}: warm EXL3 (+ optional dynamic MXFP4 & DECODE_PCIE_SPLIT) BEFORE capture
         dev_w = S.pools[li].slot_table.device
+        if EXL3_MOE_DYN_SLOTS > 0 and li not in S.weights:
+            with S.lock:
+                _attach(experts_impl, li)
         if S.compact is None:
             S.compact = _Compact(dev_w)
         done = []
         for T in sorted({{int(c) for c in token_counts if 0 < int(c) <= COMPACT_MAX_TOKENS}}):
-            _exl3_quant_bufs(S.compact, T, dev_w)
-            if S.compact.topk_sum is None:
-                S.compact.topk_sum = S.compact._sum_compile(
-                    m=T, topk=TOPK, hidden_size=HID, element_dtype="bf16",
-                    route_ids_dtype=torch.int32, float32_output=False,
-                )
+            if EXL3_MOE_DYN_SLOTS > 0:
+                S.compact.prepare(T, S.weights[li])
+            else:
+                _exl3_quant_bufs(S.compact, T, dev_w)
+                if S.compact.topk_sum is None:
+                    S.compact.topk_sum = S.compact._sum_compile(
+                        m=T, topk=TOPK, hidden_size=HID, element_dtype="bf16",
+                        route_ids_dtype=torch.int32, float32_output=False,
+                    )
             done.append(T)
+        if DECODE_PCIE_SPLIT and SCRATCH_SLOTS > 0 and S.I > 0 and S.rec > 0:
+            sc_w = _scratch_pool(experts_impl, li, dev_w)
+            for T_w in done:
+                S.compact.prepare(T_w, sc_w.weights_bufs[0])
         _exl3_runtime().warmup(dev_w, max_decode_tokens=COMPACT_MAX_TOKENS)
-        _log(f"EXL3 MoE warmed up for decode token counts {{done}} (layer {{li}}, {{len(S.layers[li].residents)}} EXL3 residents)")
+        if EXL3_MOE_DYN_SLOTS > 0 and WARM_ALL_TILES:
+            _warm_dynamic_all_tiles(experts_impl, layer, li, token_counts)
+        _log(
+            f"EXL3 MoE warmed up for decode token counts {{done}} (layer {{li}}, "
+            f"{{len(S.layers[li].exl3_ids)}} EXL3 + {{EXL3_MOE_DYN_SLOTS}} dyn MXFP4, pcie_split={{DECODE_PCIE_SPLIT}})"
+        )
         return
     if li not in S.weights:
         with S.lock:
@@ -377,7 +484,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if WARM_ALL_TILES:
         _warm_dynamic_all_tiles(experts_impl, layer, li, token_counts)"""
 
-    # 8. apply_compact: CUDA-graph-safe EXL3 decode (T<=8) + x4c/grouped_mm EXL3 prefill (T>8)
+    # 8. apply_compact: CUDA-graph-safe EXL3 (+ optional dynamic MXFP4 + DECODE_PCIE_SPLIT) decode (T<=8) & prefill (T>8)
     old_apply_compact = """    li = getattr(experts_impl, "_moet_k31_layer", None)
     if li is None:
         return False
@@ -389,35 +496,90 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if li is None:
         return False
     T = int(hidden_states.shape[0])
-    if EXL3_MOE_ENABLED:  # {MARKER}: opt-in EXL3 decode (T<=8, CUDA-graph safe) & prefill (T>8, x4c/grouped_mm)
+    if EXL3_MOE_ENABLED:  # {MARKER}: opt-in EXL3 (+ optional dynamic EWMA MXFP4 + DECODE_PCIE_SPLIT)
         if not S.created:
             with S.lock:
                 _create_tier_if_needed(hidden_states.device)
         if T <= COMPACT_MAX_TOKENS and int(topk_ids.shape[1]) == TOPK:
             C, P = S.compact, S.pools[li]
-            a_val, a_sf, a_mma = _exl3_quant_bufs(C, T, hidden_states.device)
-            if C.topk_sum is None:
-                C.topk_sum = C._sum_compile(
-                    m=T, topk=TOPK, hidden_size=HID, element_dtype="bf16",
-                    route_ids_dtype=torch.int32, float32_output=False,
-                )
+            if EXL3_MOE_DYN_SLOTS > 0 and li not in S.weights:
+                with S.lock:
+                    _attach(experts_impl, li)
+            W_dyn = S.weights[li] if EXL3_MOE_DYN_SLOTS > 0 else None
+            if W_dyn is not None:
+                C.prepare(T, W_dyn)
+            else:
+                a_val, a_sf, a_mma = _exl3_quant_bufs(C, T, hidden_states.device)
+                if C.topk_sum is None:
+                    C.topk_sum = C._sum_compile(
+                        m=T, topk=TOPK, hidden_size=HID, element_dtype="bf16",
+                        route_ids_dtype=torch.int32, float32_output=False,
+                    )
+            use_pcie_split = bool(S.pcie_split_ready and S.scratch is not None and not TAIL_SKIP_ACTIVE)
             if T not in S.seen_compact:
                 S.seen_compact.add(T)
-                _log(f"EXL3 decode path with {{T}} tokens, layer {{li}} (CUDA-graph safe, MAX_PROMOTIONS=0)")
+                _log(
+                    f"EXL3 decode path with {{T}} tokens, layer {{li}} (CUDA-graph safe, "
+                    f"dyn_mxfp4={{EXL3_MOE_DYN_SLOTS}}, pcie_split={{use_pcie_split}})"
+                )
             if li == 0:
                 S.tier.step_begin()
             remapped = S.remapped[li][: T * TOPK].view(T, TOPK)
-            C.quantize_rows(hidden_states, a_val, a_sf, a_mma, expected_m=T)
-            S.tier.publish(li, topk_ids, topk_weights, P.slot_table, a_val, a_sf, T, remapped)
-            cpu_route = S.exl3_cpu_route[: T * TOPK]
-            cpu_route.zero_()
+            if use_pcie_split:
+                sc = S.scratch
+                split_max = min(DECODE_PCIE_SPLIT_MAX, int(sc.n))
+                C.prepare(T, sc.weights_bufs[0])
+                pcie_remapped = S.pcie_remapped[li][: T * TOPK].view(T, TOPK)
+                plan = S.split_plans[li]
+                cstream = torch.cuda.current_stream()
+
+                def _exl3_q_and_pub(a, values, scale_rows, scale_mma):
+                    C.quantize_rows(a, values, scale_rows, scale_mma, expected_m=T)
+                    S.tier.publish_split(
+                        li, topk_ids, topk_weights, P.slot_table, S.record_dev_ptrs[li],
+                        values, scale_rows, T, remapped, pcie_remapped, plan,
+                        DECODE_PCIE_SPLIT_MIN_MISS, split_max, DECODE_PCIE_SPLIT_NUM,
+                        DECODE_PCIE_SPLIT_DEN, DECODE_PCIE_SPLIT_PRIO,
+                    )
+                    if W_dyn is not None and C._fused_moe is None:
+                        remapped.masked_fill_(remapped >= EXL3_MOE_DYN_SLOTS, -1)
+                    S.pcie_ready_ev[li].record(cstream)
+                    with torch.cuda.stream(S.pcie_stream):
+                        S.pcie_stream.wait_event(S.pcie_ready_ev[li])
+                        S.tier.stage_and_repack_split(
+                            plan, sc.staging_bufs[0], S.layout, sc.pool_bufs[0],
+                            split_max, DECODE_PCIE_SPLIT_CTAS,
+                        )
+                        S.pcie_done_ev[li].record(S.pcie_stream)
+            else:
+                def _exl3_q_and_pub(a, values, scale_rows, scale_mma):
+                    C.quantize_rows(a, values, scale_rows, scale_mma, expected_m=T)
+                    S.tier.publish(li, topk_ids, topk_weights, P.slot_table, values, scale_rows, T, remapped)
+                    if W_dyn is not None and C._fused_moe is None:
+                        remapped.masked_fill_(remapped >= EXL3_MOE_DYN_SLOTS, -1)
+
+            if W_dyn is not None:
+                route = C.launch(T, hidden_states, remapped, topk_weights, W_dyn, _exl3_q_and_pub)
+            else:
+                _exl3_q_and_pub(hidden_states, a_val, a_sf, a_mma)
+                route = S.exl3_cpu_route[: T * TOPK]
+                route.zero_()
+
             _exl3_runtime().decode(li, hidden_states, topk_ids, topk_weights, output, add_to_out=False)
-            S.tier.wait_inject(li, cpu_route)
+            if use_pcie_split:
+                cstream.wait_event(S.pcie_done_ev[li])
+                pcie_route = C.launch_overlay(T, hidden_states, pcie_remapped, topk_weights, sc.weights_bufs[0], S.pcie_route)
+                S.tier.wait_inject_split(li, route, pcie_route, pcie_remapped, plan, T * TOPK)
+            else:
+                S.tier.wait_inject(li, route)
             cpu_out = S.exl3_cpu_out[:T]
-            C.reduce(cpu_route, cpu_out, T, topk_ids)
+            C.reduce(route, cpu_out, T, topk_ids)
             output.add_(cpu_out)
             return True
-        # Prefill (T > COMPACT_MAX_TOKENS): run resident EXL3 (x4c cubins / grouped_mm) + cold MXFP4 streaming!
+        if EXL3_MOE_DYN_SLOTS > 0:
+            # Hybrid prefill (T > 8): run b12x on dynamic MXFP4 [0..D-1], then add EXL3 x4c + stream cold + PREFILL_WARM in on_apply_end
+            return False
+        # Pure static EXL3 prefill (T > COMPACT_MAX_TOKENS, D == 0): run resident EXL3 (x4c cubins / grouped_mm) + cold MXFP4 streaming!
         try:
             from vllm.model_executor.layers.fused_moe.b12x import _run_b12x_moe_plan, _b12x_scratch_nbytes
         except Exception:
@@ -431,7 +593,7 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
     if T > COMPACT_MAX_TOKENS or int(topk_ids.shape[1]) != TOPK:
         return False"""
 
-    # 9. on_apply & on_apply_end: skip MXFP4 _attach / PREFILL_WARM in EXL3 mode, and support direct on_apply->on_apply_end callers
+    # 9. on_apply & on_apply_end: mask EXL3 slots (>= D) for dynamic b12x prefill, add EXL3 x4c, and enable D2D PREFILL_WARM when D>0
     old_on_apply = """    li = getattr(experts_impl, "_moet_k31_layer", None)
     S.ctx.prefill = None
     if li is None:
@@ -445,43 +607,115 @@ def on_create_weights(layer, num_experts: int, hidden_size: int, intermediate_si
 
     new_on_apply = f"""    li = getattr(experts_impl, "_moet_k31_layer", None)
     S.ctx.prefill = None
+    S.ctx.resident_acc = None
     if li is None:
         return topk_ids
     if not S.created:
         with S.lock:
             _create_tier_if_needed(hidden_states.device)
-    if not EXL3_MOE_ENABLED and li not in S.weights:  # {MARKER}
+    if (not EXL3_MOE_ENABLED or EXL3_MOE_DYN_SLOTS > 0) and li not in S.weights:  # {MARKER}
         with S.lock:
             _attach(experts_impl, li)
     S.ctx.exl3_prefill_done = False"""
 
+    old_on_apply_ret = """            S.ctx.pf_cpu_d2h = True
+        return remapped
+    return torch.where(topk_ids >= 0, table[topk_ids.clamp(min=0).long()], topk_ids.new_full((), -1)).contiguous()"""
+
+    new_on_apply_ret = """            S.ctx.pf_cpu_d2h = True
+        if EXL3_MOE_ENABLED and EXL3_MOE_DYN_SLOTS > 0:
+            remapped.masked_fill_(remapped >= EXL3_MOE_DYN_SLOTS, -1)
+        return remapped
+    out_r = torch.where(topk_ids >= 0, table[topk_ids.clamp(min=0).long()], topk_ids.new_full((), -1)).contiguous()
+    if EXL3_MOE_ENABLED and EXL3_MOE_DYN_SLOTS > 0:
+        out_r.masked_fill_(out_r >= EXL3_MOE_DYN_SLOTS, -1)
+    return out_r"""
+
     old_on_apply_end = """    do_warm = (S.in_live_step and PREFILL_WARM > 0 and not DEBUG_PREFILL
                and (S.store is None or not S.store.tail)
                and hasattr(S.tier.ext, "copy_slots_d2d") and hasattr(S.tier.ext, "table_write_many")
-               and S.manager._ensure_fast(S.tier))"""
+               and S.manager._ensure_fast(S.tier))
+    fast_plan = bool(getattr(S.ctx, "prefill_fast", False))
+    S.ctx.prefill_fast = False
+    w_victims: list = []
+    w_experts: list = []
+    w_slots: list = []
+    warm_map: dict = {}
+    valid = None
+    if fast_plan:
+        # Wait ONLY on hist_ev recorded BEFORE resident MoE -> CPU plans & starts Round 0+1 H2D
+        # while the GPU is still executing the 10-15 ms resident b12x MoE on cstream!
+        sc.hist_ev.synchronize()
+        raw = sc.counts_host.numpy()
+        missing = np.nonzero(raw < 0)[0].tolist()
+        if do_warm:
+            pc = np.abs(raw).astype(np.int32, copy=False)
+            plan_w = S.manager.prefill_warm_plan(S.tier, li, pc, PREFILL_WARM)
+            if plan_w is not None and plan_w[1]:
+                w_victims, w_experts, w_slots = plan_w
+                warm_map = {int(e): int(s) for e, s in zip(w_experts, w_slots)}
+    elif do_warm:
+        valid = ids >= 0
+        pc = torch.bincount(ids[valid].long(), minlength=S.E).cpu().numpy().astype(np.int32)
+        snap = S.manager.policy_snapshot(li)
+        missing = np.nonzero((pc > 0) & (snap < 0))[0].tolist()
+        plan_w = S.manager.prefill_warm_plan(S.tier, li, pc, PREFILL_WARM)"""
 
     new_on_apply_end = f"""    if EXL3_MOE_ENABLED and not getattr(S.ctx, "exl3_prefill_done", False):  # {MARKER}
         _exl3_target = getattr(S.ctx, "resident_acc", None)
         _exl3_runtime().prefill(li, hidden_states, ids, topk_weights,
-                                _exl3_target if _exl3_target is not None else output, add_to_out=False)
+                                _exl3_target if _exl3_target is not None else output,
+                                add_to_out=(EXL3_MOE_DYN_SLOTS > 0))
         S.ctx.exl3_prefill_done = True
-    do_warm = (not EXL3_MOE_ENABLED and S.in_live_step and PREFILL_WARM > 0 and not DEBUG_PREFILL
+    _eff_prefill_warm = min(PREFILL_WARM, EXL3_MOE_DYN_SLOTS) if (EXL3_MOE_ENABLED and EXL3_MOE_DYN_SLOTS > 0) else PREFILL_WARM
+    do_warm = ((not EXL3_MOE_ENABLED or EXL3_MOE_DYN_SLOTS > 0) and S.in_live_step and _eff_prefill_warm > 0 and not DEBUG_PREFILL
                and (S.store is None or not S.store.tail)
                and hasattr(S.tier.ext, "copy_slots_d2d") and hasattr(S.tier.ext, "table_write_many")
-               and S.manager._ensure_fast(S.tier))"""
+               and S.manager._ensure_fast(S.tier))
+    fast_plan = bool(getattr(S.ctx, "prefill_fast", False))
+    S.ctx.prefill_fast = False
+    w_victims: list = []
+    w_experts: list = []
+    w_slots: list = []
+    warm_map: dict = {{}}
+    valid = None
+    if fast_plan:
+        # Wait ONLY on hist_ev recorded BEFORE resident MoE -> CPU plans & starts Round 0+1 H2D
+        # while the GPU is still executing the 10-15 ms resident b12x MoE on cstream!
+        sc.hist_ev.synchronize()
+        raw = sc.counts_host.numpy()
+        missing = np.nonzero(raw < 0)[0].tolist()
+        if do_warm:
+            pc = np.abs(raw).astype(np.int32, copy=False)
+            plan_w = S.manager.prefill_warm_plan(S.tier, li, pc, _eff_prefill_warm)
+            if plan_w is not None and plan_w[1]:
+                w_victims, w_experts, w_slots = plan_w
+                warm_map = {{int(e): int(s) for e, s in zip(w_experts, w_slots)}}
+    elif do_warm:
+        valid = ids >= 0
+        pc = torch.bincount(ids[valid].long(), minlength=S.E).cpu().numpy().astype(np.int32)
+        snap = S.manager.policy_snapshot(li)
+        missing = np.nonzero((pc > 0) & (snap < 0))[0].tolist()
+        plan_w = S.manager.prefill_warm_plan(S.tier, li, pc, _eff_prefill_warm)"""
 
     return [
-        ("add opt-in VLLM_MOET_K31_EXL3_MOE_DIR env knobs", old_env, new_env),
+        ("add opt-in VLLM_MOET_K31_EXL3_MOE_DIR & EXL3_MOE_DYN_SLOTS env knobs", old_env, new_env),
+        ("record exl3_ids & dyn_init_ids in _LayerCfg", old_layer_cfg, new_layer_cfg),
         ("add EXL3 state fields to _State", old_state, new_state),
         ("wire _residents_of and EXL3 runtime helpers", old_res, new_res),
-        ("wire _register(spare=0) and on_create_weights 1-row placeholder", old_create, new_create),
-        ("force promotions=0 in _create_tier_if_needed", old_create_tier, new_create_tier),
-        ("skip MXFP4 eager _attach & DECODE_PCIE_SPLIT in EXL3 mode", old_attach_loop, new_attach_loop),
-        ("wire on_process_weights to load .exl3 GPU arenas", old_proc, new_proc),
-        ("wire on_warmup for EXL3 decode scratch & x4c cubins", old_warmup, new_warmup),
-        ("wire apply_compact for EXL3 decode (T<=8) & prefill (T>8)", old_apply_compact, new_apply_compact),
-        ("guard _attach in on_apply for EXL3 mode", old_on_apply, new_on_apply),
-        ("guard do_warm & fallback prefill in on_apply_end for EXL3 mode", old_on_apply_end, new_on_apply_end),
+        ("wire _register and on_create_weights for static EXL3 + optional dynamic EWMA MXFP4", old_create, new_create),
+        ("skip static EXL3 experts in RAM store mask", old_store_mask, new_store_mask),
+        ("bound _fill_residents_from_store to w13 rows", old_fill_loop, new_fill_loop),
+        ("enable promotions in _create_tier_if_needed when D>0", old_create_tier, new_create_tier),
+        ("wire eager _attach (D>0), EXL3 runtime warmup, and DECODE_PCIE_SPLIT in EXL3 mode", old_attach_loop, new_attach_loop),
+        ("wire on_process_weights to load .exl3 arenas + optional D dynamic MXFP4 rows", old_proc, new_proc),
+        ("mark static EXL3 non-evictable in ResidentPool", old_pool_init, new_pool_init),
+        ("attach D-row dynamic MXFP4 pool in _attach", old_attach_fn, new_attach_fn),
+        ("wire on_warmup for EXL3 + dynamic MXFP4 + DECODE_PCIE_SPLIT + x4c cubins", old_warmup, new_warmup),
+        ("wire apply_compact for EXL3 + dynamic MXFP4 + DECODE_PCIE_SPLIT decode & prefill", old_apply_compact, new_apply_compact),
+        ("guard _attach and reset resident_acc in on_apply", old_on_apply, new_on_apply),
+        ("mask EXL3 slots (>= D) on on_apply return for dynamic b12x prefill", old_on_apply_ret, new_on_apply_ret),
+        ("wire add_to_out EXL3 prefill and bounded PREFILL_WARM in on_apply_end", old_on_apply_end, new_on_apply_end),
     ]
 
 

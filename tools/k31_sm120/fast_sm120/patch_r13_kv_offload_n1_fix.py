@@ -371,6 +371,7 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
     new_worker_pin = f"""            # {MARKER}: serialize lead-first pre-pin NUMA migration AND chunked cudaHostRegister
             # under per-arena <mmap_path>.pinlock (prevents multi-rank FOLL_LONGTERM & mbind races!).
             self._registered_chunks: list[int] = []
+            self._registered_chunk_bytes: int = 0
             self._prepare_and_register_arena_cuda()"""
 
     old_try_reg = """    def _try_register_arena_cuda(self) -> None:
@@ -564,6 +565,7 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
         if code == 0:
             self._direct_pinned = True
             self._registered_chunks = registered
+            self._registered_chunk_bytes = chunk_bytes if len(registered) > 1 else 0
             nm_pinned = query_range_numa_maps(base)
             residency_str = format_numa_maps_residency(nm_pinned, self._region.numa_node)
             msg = (
@@ -585,6 +587,7 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                 cleared_err, cleared_src = c2, s2
             self._direct_pinned = False
             self._registered_chunks = []
+            self._registered_chunk_bytes = 0
             logger.warning(
                 "[k31-compact-offload-v2] rank=%d cudaHostRegister failed for arena=%d "
                 "%.2f GiB at chunk %d (code=%s, cleared_err=%d via %s); falling back to bounded staging ring",
@@ -629,7 +632,135 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
                             code,
                         )
             self._registered_chunks = []
+            self._registered_chunk_bytes = 0
             self._direct_pinned = False"""
+
+    # 8. K31CompactOffloadingWorker._exec_cuda_direct: split any host DMA span crossing a 2 GiB
+    #    chunked cudaHostRegister boundary (prevents cuMemcpyBatchAsync CUDA_ERROR_INVALID_VALUE=1!)
+    old_exec_direct_head = """    def _exec_cuda_direct(
+        self,
+        job_id: int,
+        ops_list: list[tuple[int, int, int]],
+        gpu_to_cpu: bool,
+        expedited: bool,
+    ) -> bool:
+        \"\"\"Zero-memcpy async DMA directly between GPU KV cache and NUMA-local pinned arena.\"\"\"
+        from vllm import _custom_ops as ops
+
+        stream = (
+            self._store_stream
+            if gpu_to_cpu
+            else (self._expedited_stream if expedited else self._load_stream)
+        )
+        assert stream is not None
+
+        if not ops_list:
+            self._completed.append(
+                TransferResult(
+                    job_id=job_id,
+                    success=True,
+                    transfer_size=0,
+                    transfer_time=0.0,
+                )
+            )
+            return True
+
+        n = len(ops_list)"""
+
+    new_exec_direct_head = f"""    def _split_registered_chunk_boundaries(
+        self,
+        ops_list: list[tuple[int, int, int]],
+    ) -> list[tuple[int, int, int]]:
+        \"\"\"Split any host DMA span crossing a chunked `cudaHostRegister` boundary.
+
+        `cuMemcpyBatchAsync` rejects (`CUDA_ERROR_INVALID_VALUE = 1`) any single copy
+        whose host buffer spans two separate `cudaHostRegister` registrations (e.g. a
+        block straddling a 2 GiB chunk edge in the 32 GiB arena). Fast-path returns the
+        original list untouched with zero allocations when no span crosses an edge.
+        \"\"\"
+        # {MARKER}: chunk-boundary split for cuMemcpyBatchAsync
+        cbytes = int(getattr(self, "_registered_chunk_bytes", 0) or 0)
+        if cbytes <= 0 or len(getattr(self, "_registered_chunks", ())) <= 1:
+            return ops_list
+        base = int(self._region.base_ptr)
+        total = int(self._region.total_bytes)
+        out: list[tuple[int, int, int]] | None = None
+        for idx, (g_addr, h_addr, nbytes) in enumerate(ops_list):
+            if nbytes <= 0:
+                if out is not None:
+                    out.append((g_addr, h_addr, nbytes))
+                continue
+            rel = h_addr - base
+            if rel < 0 or rel >= total or ((rel // cbytes) == ((rel + nbytes - 1) // cbytes)):
+                if out is not None:
+                    out.append((g_addr, h_addr, nbytes))
+                continue
+            if out is None:
+                out = list(ops_list[:idx])
+            rem = nbytes
+            g_cur = g_addr
+            h_cur = h_addr
+            while rem > 0:
+                r_cur = h_cur - base
+                c_end = base + ((r_cur // cbytes) + 1) * cbytes
+                take = min(rem, c_end - h_cur)
+                if take <= 0:
+                    out.append((g_cur, h_cur, rem))
+                    break
+                out.append((g_cur, h_cur, take))
+                g_cur += take
+                h_cur += take
+                rem -= take
+        return ops_list if out is None else out
+
+    def _exec_cuda_direct(
+        self,
+        job_id: int,
+        ops_list: list[tuple[int, int, int]],
+        gpu_to_cpu: bool,
+        expedited: bool,
+    ) -> bool:
+        \"\"\"Zero-memcpy async DMA directly between GPU KV cache and NUMA-local pinned arena.\"\"\"
+        from vllm import _custom_ops as ops
+
+        stream = (
+            self._store_stream
+            if gpu_to_cpu
+            else (self._expedited_stream if expedited else self._load_stream)
+        )
+        assert stream is not None
+
+        if not ops_list:
+            self._completed.append(
+                TransferResult(
+                    job_id=job_id,
+                    success=True,
+                    transfer_size=0,
+                    transfer_time=0.0,
+                )
+            )
+            return True
+
+        ops_list = self._split_registered_chunk_boundaries(ops_list)
+        n = len(ops_list)"""
+
+    old_exec_direct_err = """        except RuntimeError:
+            logger.exception(
+                "[k31-compact-offload-v2] direct CUDA %s transfer failed for job %d",
+                "GPU->CPU" if gpu_to_cpu else "CPU->GPU",
+                job_id,
+            )
+            success = False"""
+
+    new_exec_direct_err = f"""        except RuntimeError:
+            # {MARKER}: drain any sticky CUDA error after a failed batch transfer
+            _clear_cuda_last_error()
+            logger.exception(
+                "[k31-compact-offload-v2] direct CUDA %s transfer failed for job %d",
+                "GPU->CPU" if gpu_to_cpu else "CPU->GPU",
+                job_id,
+            )
+            success = False"""
 
     return [
         ("import fcntl for per-arena pre-pin lock", old_imp, new_imp),
@@ -641,6 +772,8 @@ def _apply_thread_bg_priority(nice_val: int = 10, use_sched_batch: bool = True) 
         ("invoke serialized _prepare_and_register_arena_cuda in worker init", old_worker_pin, new_worker_pin),
         ("implement lead-first pre-pin migration + serialized chunked cudaHostRegister + real libcudart clear", old_try_reg, new_try_reg),
         ("unregister all registered chunks cleanly in shutdown", old_shutdown_unreg, new_shutdown_unreg),
+        ("split host DMA spans across chunked cudaHostRegister boundaries in _exec_cuda_direct", old_exec_direct_head, new_exec_direct_head),
+        ("drain sticky CUDA error on _exec_cuda_direct RuntimeError", old_exec_direct_err, new_exec_direct_err),
     ]
 
 

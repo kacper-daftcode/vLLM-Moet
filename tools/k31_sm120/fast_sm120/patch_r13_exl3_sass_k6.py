@@ -49,8 +49,8 @@ MARKER = "[vllm-moet] k31 r13 exl3-sass-k6"
 
 DEFAULT_FAST_DIR = Path("/opt/vllm-moet/k31_fast_sm120")
 DEFAULT_CUBIN_CANDIDATES = (
-    Path("/opt/vllm-moet/r12_stage/exl3_k6_sass/cubins_k31_exl3_k6"),
     Path(__file__).resolve().parent / "cubins_k31_exl3_k6",
+    Path("/opt/vllm-moet/r12_stage/exl3_k6_sass/cubins_k31_exl3_k6"),
     Path("/opt/moet/diagnostics/r12_levers/l2_dual_numa_and_gpu_fusions/cubins_k31_exl3_k6"),
 )
 

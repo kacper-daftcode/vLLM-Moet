@@ -440,6 +440,74 @@ def test_7_r13_patcher_idempotent() -> None:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_10_r13_split_pin_chunk_boundaries(v2_mod) -> None:
+    print("[TEST 10] Testing _split_registered_chunk_boundaries for chunked cudaHostRegister (job 45 fix)...")
+    worker = object.__new__(v2_mod.K31CompactOffloadingWorker)
+    base = 0x7F00_0000_0000
+    chunk = 2 * (1 << 30)  # 2 GiB chunks in a 32 GiB arena
+    total = 16 * chunk
+
+    class _DummyRegion:
+        base_ptr = base
+        total_bytes = total
+
+    worker._region = _DummyRegion()
+    worker._registered_chunks = [base + i * chunk for i in range(16)]
+    worker._registered_chunk_bytes = chunk
+
+    # 10a: Fast path — no span crosses any 2 GiB edge -> returns exact same list object (zero alloc!)
+    fast_ops = [
+        (0x1000_0000, base + 4096, 1_048_576),
+        (0x2000_0000, base + chunk - 4096, 4096),  # ends right ON boundary (still inside chunk 0)
+        (0x3000_0000, base + chunk, 65536),        # starts right ON boundary (inside chunk 1)
+    ]
+    res_fast = worker._split_registered_chunk_boundaries(fast_ops)
+    assert res_fast is fast_ops, "Expected zero-allocation fast-path return when no span crosses a boundary!"
+
+    # 10b: Single 2 GiB edge crossing (reproduces live job 45 cuMemcpyBatchAsync error 1!)
+    g0 = 0x5000_0000
+    h0 = base + chunk - 4 * (1 << 20)  # 4 MiB before 2 GiB boundary
+    n0 = 12 * (1 << 20)                # 12 MiB span -> crosses 4 MiB + 8 MiB across chunk 0 | chunk 1
+    mixed_ops = [
+        (0x1000_0000, base + 8192, 4096),
+        (g0, h0, n0),
+        (0x6000_0000, base + 5 * chunk + 16384, 32768),
+    ]
+    res_split = worker._split_registered_chunk_boundaries(mixed_ops)
+    assert len(res_split) == 4, f"Expected 4 descriptors after 1 boundary split, got {len(res_split)}"
+    assert res_split[0] == mixed_ops[0]
+    assert res_split[1] == (g0, h0, 4 * (1 << 20))
+    assert res_split[2] == (g0 + 4 * (1 << 20), base + chunk, 8 * (1 << 20))
+    assert res_split[3] == mixed_ops[2]
+    # Verify every resulting descriptor stays strictly inside ONE registered 2 GiB chunk
+    for g_a, h_a, sz in res_split:
+        assert sz > 0
+        assert (h_a - base) // chunk == (h_a + sz - 1 - base) // chunk
+
+    # 10c: Multi-chunk span crossing 2 boundaries (3 chunks total)
+    small_chunk = 1 << 20  # 1 MiB chunks
+    worker._registered_chunks = [base + i * small_chunk for i in range(8)]
+    worker._registered_chunk_bytes = small_chunk
+    g_m = 0x9000_0000
+    h_m = base + small_chunk - 1024
+    n_m = 2 * small_chunk + 4096  # spans chunk 0 (1024 B), chunk 1 (1 MiB), chunk 2 (1 MiB + 3072 B)? -> 3 or 4 chunks
+    res_multi = worker._split_registered_chunk_boundaries([(g_m, h_m, n_m)])
+    assert sum(sz for _, _, sz in res_multi) == n_m
+    cur_g, cur_h = g_m, h_m
+    for g_a, h_a, sz in res_multi:
+        assert g_a == cur_g and h_a == cur_h and sz > 0
+        assert (h_a - base) // small_chunk == (h_a + sz - 1 - base) // small_chunk
+        cur_g += sz
+        cur_h += sz
+    assert len(res_multi) == 4, f"Expected 4 pieces across 3 boundaries, got {len(res_multi)}"
+
+    # 10d: Disabled when single contiguous chunk
+    worker._registered_chunks = [base]
+    worker._registered_chunk_bytes = 0
+    assert worker._split_registered_chunk_boundaries(mixed_ops) is mixed_ops
+    print("  PASS: 10a fast-path, 10b 2 GiB boundary split, 10c multi-chunk split, 10d single-chunk bypass!", flush=True)
+
+
 def main() -> int:
     assert not torch.cuda.is_available(), "CPU-only test MUST run with CUDA_VISIBLE_DEVICES='' and NO --gpus!"
     import k31_compact_kv_offload as installed_v2
@@ -461,7 +529,8 @@ def main() -> int:
     test_7_r13_patcher_idempotent()
     test_8_r13_n1_migration_before_pin(installed_v2, orig_suite._make_config, orig_suite.CPU_TEST_8_GROUPS)
     test_9_r13_pinlock_chunks_retry_and_libcudart(installed_v2, orig_suite._make_config, orig_suite.CPU_TEST_8_GROUPS)
-    print("=== ALL 9/9 TESTS PASSED ===", flush=True)
+    test_10_r13_split_pin_chunk_boundaries(installed_v2)
+    print("=== ALL 10/10 TESTS PASSED ===", flush=True)
     return 0
 
 

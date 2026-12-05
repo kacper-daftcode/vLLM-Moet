@@ -384,9 +384,86 @@ class K31Exl3MoEArenaLoader:
             raise ValueError(f"Truncated EXL3 arena {p}: size={fsize} < required={max_end}")
         return hdr, data_base, fsize
 
+    _CAP_PLAN_CACHE: dict[tuple[str, int, str], dict[int, list[int]]] = {}
+
+    @classmethod
+    def _get_cap_gib(cls) -> float:
+        raw = os.environ.get("VLLM_MOET_K31_EXL3_MOE_MAX_GB", "").strip()
+        if not raw:
+            return 0.0
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+
+    @classmethod
+    def _compute_cap_residents(cls, pack_dir: Path, rank: int, cap_gib: float) -> dict[int, list[int]]:
+        key = (str(pack_dir.resolve()), int(rank), f"{cap_gib:.4f}")
+        cached = cls._CAP_PLAN_CACHE.get(key)
+        if cached is not None:
+            return cached
+
+        layer_meta: dict[int, tuple[list[int], list[int], int, int]] = {}
+        total_k4_bytes = 0
+        total_k3_bytes = 0
+        total_ptab_bytes = 0
+        for ml in range(1, NUM_MOE_LAYERS + 1):
+            lp = cls.layer_path(pack_dir, rank, ml)
+            if not lp.is_file():
+                continue
+            hdr, _, _ = cls.inspect_header(lp)
+            E = int(hdr["geometry"]["E"])
+            total_ptab_bytes += 9 * E * 8 + 2 * E
+            k4_set: set[int] = set()
+            k4_bpe = 0
+            k3_bpe = 0
+            for am in hdr["arenas"]:
+                if am["tier"] != "res":
+                    continue
+                cnt = max(int(am["count"]), 1)
+                bpe = sum(int(am["tensors"][t]["nbytes"]) for t in TENSOR_NAMES) // cnt
+                if int(am["half_k"]) >= 8:
+                    k4_set.update(int(e) for e in am["expert_ids"])
+                    k4_bpe = bpe
+                else:
+                    k3_bpe = bpe
+            res_ordered = [int(e) for e in hdr["resident_ids"]]
+            k4_ids = [e for e in res_ordered if e in k4_set]
+            k3_ids = [e for e in res_ordered if e not in k4_set]
+            total_k4_bytes += len(k4_ids) * k4_bpe
+            total_k3_bytes += len(k3_ids) * k3_bpe
+            layer_meta[ml] = (k4_ids, k3_ids, k4_bpe, k3_bpe)
+
+        cap_bytes = int(cap_gib * (1024 ** 3))
+        full_bytes = total_k4_bytes + total_k3_bytes + total_ptab_bytes
+        if not layer_meta or full_bytes <= cap_bytes:
+            plan = {ml: (k4 + k3) for ml, (k4, k3, _, _) in layer_meta.items()}
+        else:
+            avail_k3 = max(0, cap_bytes - total_k4_bytes - total_ptab_bytes)
+            frac = min(1.0, avail_k3 / max(total_k3_bytes, 1))
+            plan = {}
+            for ml, (k4_ids, k3_ids, _, _) in layer_meta.items():
+                n_k4 = len(k4_ids)
+                n_k3_keep = int(len(k3_ids) * frac)
+                n_tot = max(n_k4, ((n_k4 + n_k3_keep) // 16) * 16)
+                keep_k3 = k3_ids[: max(0, n_tot - n_k4)]
+                plan[ml] = k4_ids + keep_k3
+
+        cls._CAP_PLAN_CACHE[key] = plan
+        return plan
+
     @classmethod
     def inspect_layer_header(cls, pack_dir: Path | str, rank: int, model_layer: int) -> dict[str, Any]:
         hdr, _, _ = cls.inspect_header(cls.layer_path(pack_dir, rank, model_layer))
+        cap_gib = cls._get_cap_gib()
+        if cap_gib > 0.0:
+            plan = cls._compute_cap_residents(Path(pack_dir), int(rank), cap_gib)
+            if int(model_layer) in plan:
+                hdr = dict(hdr)
+                hdr["orig_resident_ids"] = [int(e) for e in hdr["resident_ids"]]
+                keep_list = plan[int(model_layer)]
+                keep_set = set(keep_list)
+                E = int(hdr["geometry"]["E"])
+                hdr["resident_ids"] = list(keep_list)
+                hdr["cold_ids"] = [e for e in range(E) if e not in keep_set]
         return hdr
 
     @classmethod
@@ -403,6 +480,18 @@ class K31Exl3MoEArenaLoader:
         dev = torch.device(device)
         E = int(hdr["geometry"]["E"])
 
+        keep_list: list[int] | None = None
+        keep_set: set[int] | None = None
+        cap_gib = cls._get_cap_gib()
+        if cap_gib > 0.0 and p.parent.name.startswith("rank"):
+            pack_dir = p.parent.parent
+            ml = int(hdr["layer"])
+            rk = int(hdr["rank"])
+            plan = cls._compute_cap_residents(pack_dir, rk, cap_gib)
+            if ml in plan:
+                keep_list = plan[ml]
+                keep_set = set(keep_list)
+
         ptab_cpu = torch.zeros((9, E), dtype=torch.int64)
         ehk_cpu = torch.zeros((E,), dtype=torch.uint8)
         k_row_np = np.zeros((E,), dtype=np.uint8)
@@ -418,8 +507,16 @@ class K31Exl3MoEArenaLoader:
             for am in hdr["arenas"]:
                 tier = am["tier"]
                 hk = int(am["half_k"])
-                eids = [int(e) for e in am["expert_ids"]]
+                orig_eids = [int(e) for e in am["expert_ids"]]
                 if tier == "res":
+                    if keep_set is not None:
+                        keep_local = [i for i, eid in enumerate(orig_eids) if eid in keep_set]
+                        eids = [orig_eids[i] for i in keep_local]
+                    else:
+                        keep_local = None
+                        eids = orig_eids
+                    if not eids:
+                        continue
                     k_code = half_k_to_k_map_code(hk)
                     counts_by_hk[hk] = counts_by_hk.get(hk, 0) + len(eids)
                     if eids and anchors_d.get(hk, -1) < 0:
@@ -429,9 +526,14 @@ class K31Exl3MoEArenaLoader:
                         dt = cls._NP_DT[ti["dtype"]]
                         cnt = int(ti["nbytes"]) // np.dtype(dt).itemsize
                         arr = np.frombuffer(mm, dtype=dt, count=cnt, offset=data_base + int(ti["offset"]))
-                        arr_copy = arr.copy()
-                        del arr
-                        t_cpu = torch.from_numpy(arr_copy).reshape(ti["shape"])
+                        if keep_local is not None and len(keep_local) != len(orig_eids):
+                            arr_copy = np.ascontiguousarray(arr.reshape(ti["shape"])[keep_local])
+                            del arr
+                            t_cpu = torch.from_numpy(arr_copy)
+                        else:
+                            arr_copy = arr.copy()
+                            del arr
+                            t_cpu = torch.from_numpy(arr_copy).reshape(ti["shape"])
                         t_dev = t_cpu.to(dev, non_blocking=False).contiguous()
                         if dev.type == "cuda" and (t_dev.data_ptr() % ALIGN) != 0:
                             raise RuntimeError(f"Unaligned GPU tensor pointer for {tname}: {t_dev.data_ptr():#x}")
@@ -445,6 +547,7 @@ class K31Exl3MoEArenaLoader:
                         ehk_cpu[eid] = hk
                         k_row_np[eid] = k_code
                 elif load_cold_to_host:
+                    eids = orig_eids
                     for tname in TENSOR_NAMES:
                         ti = am["tensors"][tname]
                         dt = cls._NP_DT[ti["dtype"]]
@@ -458,9 +561,13 @@ class K31Exl3MoEArenaLoader:
             mm.close()
             os.close(fd)
 
-        # Strict resident/cold parity check against header metadata
-        res_hdr = [int(e) for e in hdr.get("resident_ids", [])]
-        cold_hdr = [int(e) for e in hdr.get("cold_ids", [])]
+        # Strict resident/cold parity check against header metadata (or capped plan)
+        if keep_list is not None and keep_set is not None:
+            res_hdr = list(keep_list)
+            cold_hdr = [e for e in range(E) if e not in keep_set]
+        else:
+            res_hdr = [int(e) for e in hdr.get("resident_ids", [])]
+            cold_hdr = [int(e) for e in hdr.get("cold_ids", [])]
         loaded_res = set(int(e) for e in np.nonzero(k_row_np > 0)[0].tolist())
         if loaded_res != set(res_hdr):
             raise ValueError(
