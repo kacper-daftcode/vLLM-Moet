@@ -1205,16 +1205,32 @@ static inline uint8_t* resolve_device_or_uva_u8(const torch::Tensor& t, const ch
     if (t.is_cuda()) {
         return t.data_ptr<uint8_t>();
     }
+    void* raw_ptr = t.data_ptr();
     cudaPointerAttributes attr{};
-    cudaError_t err = cudaPointerGetAttributes(&attr, t.data_ptr());
-    TORCH_CHECK(err == cudaSuccess && attr.type == cudaMemoryTypeHost,
-                name, " must be CUDA tensor or CUDA host-pinned/registered UVA tensor (err=",
+    cudaError_t err = cudaPointerGetAttributes(&attr, raw_ptr);
+    if (err == cudaSuccess &&
+        (attr.type == cudaMemoryTypeManaged || attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeDevice)) {
+        // Prefer attr.devicePointer directly: preserves exact sub-allocation byte offsets across
+        // mmap+cudaHostRegister, UVM (cuMemAllocManaged), and CUDA VMM HOST_NUMA.
+        // Note: on CUDA 13.0 / 610.43.02, cudaHostGetDevicePointer() on a sub-pointer inside a
+        // VMM HOST_NUMA block silently returns cudaSuccess while dropping the byte offset!
+        if (attr.devicePointer != nullptr) {
+            return reinterpret_cast<uint8_t*>(attr.devicePointer);
+        }
+        if (attr.type == cudaMemoryTypeManaged) {
+            return reinterpret_cast<uint8_t*>(raw_ptr);
+        }
+        if (attr.type == cudaMemoryTypeHost) {
+            void* dev_ptr = nullptr;
+            cudaError_t gerr = cudaHostGetDevicePointer(&dev_ptr, raw_ptr, 0);
+            TORCH_CHECK(gerr == cudaSuccess && dev_ptr != nullptr,
+                        name, ": cudaHostGetDevicePointer failed: ", cudaGetErrorString(gerr));
+            return reinterpret_cast<uint8_t*>(dev_ptr);
+        }
+    }
+    TORCH_CHECK(false,
+                name, " must be CUDA tensor, host-pinned/registered UVA tensor, or 2 MiB UVM/VMM host tensor (err=",
                 cudaGetErrorString(err), ", type=", (int)attr.type, ")");
-    void* dev_ptr = nullptr;
-    err = cudaHostGetDevicePointer(&dev_ptr, t.data_ptr(), 0);
-    TORCH_CHECK(err == cudaSuccess && dev_ptr != nullptr,
-                name, ": cudaHostGetDevicePointer failed: ", cudaGetErrorString(err));
-    return reinterpret_cast<uint8_t*>(dev_ptr);
 }
 
 }  // namespace

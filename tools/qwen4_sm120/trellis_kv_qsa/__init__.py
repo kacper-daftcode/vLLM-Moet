@@ -13,6 +13,7 @@ import gc
 import logging
 import mmap as _mmap
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -37,6 +38,58 @@ _SHARED_COLD_POOL_KEY: tuple[int, int, int, int] | None = None
 _SHARED_COLD_POOL: "_TrellisColdRamPool | None" = None
 _COLD_LAYER_VIEWS: dict[str, torch.Tensor] = {}
 _EXACT_PINNED_ALLOCS: list[tuple[_mmap.mmap, np.ndarray, int]] = []
+_HOST_2M_MOD = None  # None = unresolved, False = unavailable, else host_2m_pte_sm120 module
+_ALIGN_2M = 2 << 20
+
+
+def _host_2m_mode_env() -> str:
+    raw = os.environ.get("VLLM_MOET_HOST_2M_PTE", "off").strip().lower()
+    if raw in ("uvm", "vmm", "cpu_test"):
+        return raw
+    return "off"
+
+
+def _load_host_2m_pte_mod():
+    """Opt-in (`VLLM_MOET_HOST_2M_PTE=uvm|vmm`, default `off`): load SM120 2 MiB host PTE helper."""
+    global _HOST_2M_MOD
+    mode = _host_2m_mode_env()
+    if mode == "off":
+        return None
+    if _HOST_2M_MOD is None:
+        _HOST_2M_MOD = False
+        candidates = [
+            os.environ.get("VLLM_MOET_HOST_2M_PTE_DIR", ""),
+            "/opt/vllm-moet/dsv41_sm120/engram_2m_pte",
+            str(_DIR.parent.parent / "dsv41_sm120" / "engram_2m_pte"),
+        ]
+        for d in candidates:
+            if d and os.path.isdir(d) and d not in sys.path:
+                sys.path.insert(0, d)
+        try:
+            import host_2m_pte_sm120 as _h2m
+
+            _HOST_2M_MOD = _h2m
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "VLLM_MOET_HOST_2M_PTE=%s requested but host_2m_pte_sm120 unavailable: %s",
+                mode,
+                exc,
+            )
+            _HOST_2M_MOD = False
+    return _HOST_2M_MOD or None
+
+
+def _resolve_dev_idx(device: torch.device | int | None) -> int:
+    if isinstance(device, int):
+        return device
+    if device is not None and device.index is not None:
+        return int(device.index)
+    if torch.cuda.is_available():
+        try:
+            return int(torch.cuda.current_device())
+        except Exception:
+            return 0
+    return 0
 
 
 def trellis_kv_cache_full_dim(head_size: int = TRELLIS_HEAD_DIM) -> int:
@@ -86,12 +139,13 @@ def _load_ext(verbose: bool = False):
     os.makedirs(build_dir, exist_ok=True)
     os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("TORCH_CUDA_ARCH_LIST", "12.0")
     extra_inc = []
-    for cand in (
-        "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
-        "/usr/local/lib/python3.12/dist-packages/nvidia/cu13/include",
-    ):
-        if os.path.isdir(cand):
-            extra_inc.append(cand)
+    if not os.path.isfile("/usr/local/cuda/include/cuda_runtime.h"):
+        for cand in (
+            "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
+            "/usr/local/lib/python3.12/dist-packages/nvidia/cu13/include",
+        ):
+            if os.path.isdir(cand):
+                extra_inc.append(cand)
     extra_cuda = ["-O3", "-lineinfo", "-DKTC_MINB12=5"]
     _EXT = load(
         name="vllm_moet_trellis_kv_qsa",
@@ -148,8 +202,8 @@ def _numa_node_cpus(node: int) -> set[int] | None:
 
 
 class _TrellisColdRamPool:
-    """Single anonymous page-aligned mmap faulted on the GPU's local PCIe NUMA node
-    and registered once with cudaHostRegisterMapped for zero-copy UVA access."""
+    """Single anonymous page-aligned mmap (or opt-in 2 MiB UVM/VMM host-PTE block via
+    VLLM_MOET_HOST_2M_PTE=uvm|vmm) faulted on the GPU's local PCIe NUMA node for zero-copy UVA."""
 
     def __init__(
         self,
@@ -162,20 +216,70 @@ class _TrellisColdRamPool:
         ps = _mmap.PAGESIZE
         row_width = 2 * TRELLIS_CACHE_BYTES  # 264 B (K + V interleaved)
         layer_bytes = num_layers and (num_blocks * num_kv_heads * block_size * row_width)
-        # Align each layer slice to 4096 bytes so every layer base pointer is 16B/4KB aligned
-        layer_stride_bytes = ((layer_bytes + ps - 1) // ps) * ps
-        total_bytes = num_layers * layer_stride_bytes
-        self.total_bytes = total_bytes
         self.is_pinned = False
         self.numa_node: int | None = None
+        self.host_2m_mode: str = "off"
+        self.host_2m_query: dict | None = None
+        self._h2m_buf = None
         self._mm: _mmap.mmap | None = None
         self._base: torch.Tensor | None = None
         self.views: list[torch.Tensor] = []
+
+        h2m = _load_host_2m_pte_mod()
+        align = _ALIGN_2M if h2m is not None else ps
+        layer_stride_bytes = ((layer_bytes + align - 1) // align) * align if layer_bytes else 0
+        total_bytes = num_layers * layer_stride_bytes
+        self.total_bytes = total_bytes
 
         if total_bytes == 0:
             return
 
         t0 = time.monotonic()
+        if h2m is not None:
+            try:
+                dev_idx = _resolve_dev_idx(device)
+                buf = h2m.Host2MBuffer(
+                    total_bytes,
+                    mode=_host_2m_mode_env(),
+                    devices=[dev_idx],
+                    prefault=1,
+                )
+                self._h2m_buf = buf
+                self._base = buf.cpu_u8(nbytes=total_bytes)
+                self.is_pinned = True
+                self.numa_node = buf.numa_node if buf.numa_node >= 0 else None
+                self.host_2m_mode = buf.mode
+                self.host_2m_query = buf.query()
+                self.total_bytes = buf.alloc_bytes
+                for idx in range(num_layers):
+                    off = idx * layer_stride_bytes
+                    v = self._base[off : off + layer_bytes].view(num_blocks, num_kv_heads, block_size, row_width)
+                    self.views.append(v)
+                dt = time.monotonic() - t0
+                q = self.host_2m_query or {}
+                msg = (
+                    f"TRELLIS_COLD_RAM: allocated 2 MiB host-PTE UVA slab ({buf.mode}) "
+                    f"{buf.alloc_bytes / (1024**3):.2f} GiB ({num_layers} layers, {num_blocks} blocks x "
+                    f"{block_size} tok, pte_2m={buf.alloc_bytes // _ALIGN_2M}, "
+                    f"zero_mig={bool(q.get('uvm_is_host_resident_zero_migration', 0))}, "
+                    f"pref={q.get('uvm_preferred_location', -2)}, numa_node={self.numa_node}) in {dt:.2f}s"
+                )
+                logger.info(msg)
+                print(msg, flush=True)
+                return
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "TRELLIS_COLD_RAM: VLLM_MOET_HOST_2M_PTE=%s allocation failed (%s); "
+                    "falling back to mmap + cudaHostRegisterMapped",
+                    _host_2m_mode_env(),
+                    exc,
+                )
+                self.cleanup()
+                # Recompute 4 KiB-aligned stride for fallback mmap path
+                layer_stride_bytes = ((layer_bytes + ps - 1) // ps) * ps
+                total_bytes = num_layers * layer_stride_bytes
+                self.total_bytes = total_bytes
+
         numa_bind = os.environ.get("VLLM_QWEN4_TRELLIS_NUMA_BIND", "1") != "0"
         target_node = _gpu_numa_node(device) if numa_bind else None
         target_cpus = _numa_node_cpus(target_node) if target_node is not None else None
@@ -234,6 +338,19 @@ class _TrellisColdRamPool:
         print(msg, flush=True)
 
     def cleanup(self) -> None:
+        if self._h2m_buf is not None:
+            self.views.clear()
+            self._base = None
+            try:
+                self._h2m_buf.close()
+            except Exception:
+                pass
+            self._h2m_buf = None
+            self.is_pinned = False
+            self.host_2m_mode = "off"
+            self.host_2m_query = None
+            gc.collect()
+            return
         if self.is_pinned and self._base is not None:
             try:
                 torch.cuda.cudart().cudaHostUnregister(self._base.data_ptr())
@@ -278,21 +395,109 @@ atexit.register(_cleanup_cold_ram_pools)
 atexit.register(_cleanup_exact_pinned_allocs)
 
 
+def is_host_2m_backed(tensor: torch.Tensor) -> bool:
+    """Return True if `tensor` is backed by a `host_2m_pte_sm120` 2 MiB host block."""
+    h2m = _load_host_2m_pte_mod()
+    if h2m is None or not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
+        return False
+    return bool(h2m.is_host_2m_tensor(tensor))
+
+
+def get_uva_view_for_host_tensor(
+    cpu_tensor: torch.Tensor,
+    device: torch.device | int | None = None,
+) -> torch.Tensor:
+    """Return a zero-copy CUDA UVA view for either a host_2m_pte_sm120 tensor or pinned CPU tensor."""
+    h2m = _load_host_2m_pte_mod()
+    if h2m is not None and h2m.is_host_2m_tensor(cpu_tensor):
+        dev_idx = _resolve_dev_idx(device)
+        return h2m.cuda_view_from_host_2m(cpu_tensor, device=dev_idx, ensure_mapped=True)
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    return get_accelerator_view_from_cpu_tensor(cpu_tensor)
+
+
+def eager_map_host_2m_tensor(
+    cpu_tensor: torch.Tensor,
+    device: torch.device | int | None = None,
+    tag: str = "HOST_2M",
+) -> dict | None:
+    """Re-assert 2 MiB GPU PTE mappings after host weight loading and log zero-migration telemetry."""
+    h2m = _load_host_2m_pte_mod()
+    if h2m is None or not isinstance(cpu_tensor, torch.Tensor) or cpu_tensor.numel() == 0:
+        return None
+    if not h2m.is_host_2m_tensor(cpu_tensor):
+        return None
+    dev_idx = _resolve_dev_idx(device)
+    h2m.eager_map_devices(cpu_tensor, [dev_idx])
+    q = h2m.query_ptr(cpu_tensor)
+    msg = (
+        f"{tag}: eager-mapped 2 MiB host PTE (dev={dev_idx}, mode={q.get('mode')}, "
+        f"pte_2m={int(q.get('alloc_bytes', 0)) // _ALIGN_2M}, "
+        f"zero_mig={bool(q.get('uvm_is_host_resident_zero_migration', 0))}, "
+        f"pref={q.get('uvm_preferred_location', -2)}, accessed_by={q.get('uvm_accessed_by')})"
+    )
+    logger.info(msg)
+    print(msg, flush=True)
+    return q
+
+
 def allocate_pinned_numa_tensor(
     shape: tuple[int, ...],
     dtype: torch.dtype,
     device: torch.device | None = None,
     tag: str = "PINNED_MMAP",
+    allow_host_2m: bool = False,
 ) -> torch.Tensor:
     """Allocate an exact page-aligned, NUMA-local anonymous mmap tensor registered with
     cudaHostRegister (avoiding PyTorch CachingHostAllocator power-of-two rounding, e.g.
-    38.15 GiB BF16 PLE stays 38.15 GiB instead of rounding up to 64.00 GiB)."""
+    38.15 GiB BF16 PLE stays 38.15 GiB instead of rounding up to 64.00 GiB).
+
+    When `allow_host_2m=True` (strictly for 100 % GPU zero-copy UVA `LDG` tables such as
+    Qwen4ExpPLEPinnedHostEmbedding; NEVER for bulk Copy-Engine H2D DMA!) and
+    `VLLM_MOET_HOST_2M_PTE=uvm|vmm`, allocates via `host_2m_pte_sm120` with exact 2 MiB
+    granularity (keeping 38.15 GiB footprint while collapsing ~10M 4 KiB PTEs to ~19.5K 2 MiB PTEs).
+    """
     n_elems = 1
     for d in shape:
         n_elems *= int(d)
     nbytes = n_elems * dtype.itemsize
     if nbytes == 0:
         return torch.empty(shape, dtype=dtype, device="cpu")
+
+    if allow_host_2m:
+        h2m = _load_host_2m_pte_mod()
+        if h2m is not None:
+            t0_2m = time.monotonic()
+            try:
+                dev_idx = _resolve_dev_idx(device)
+                out = h2m.alloc_host_2m_tensor(
+                    shape,
+                    dtype,
+                    mode=_host_2m_mode_env(),
+                    devices=[dev_idx],
+                    prefault=1,
+                )
+                q = h2m.query_ptr(out)
+                dt = time.monotonic() - t0_2m
+                msg = (
+                    f"{tag}: allocated exact 2 MiB host-PTE ({q.get('mode')}) "
+                    f"{int(q.get('alloc_bytes', nbytes)) / (1024**3):.2f} GiB "
+                    f"(shape={tuple(shape)}, dtype={dtype}, "
+                    f"pte_2m={int(q.get('alloc_bytes', 0)) // _ALIGN_2M}, "
+                    f"zero_mig={bool(q.get('uvm_is_host_resident_zero_migration', 0))}, "
+                    f"numa_node={q.get('numa_node', -1)}) in {dt:.2f}s"
+                )
+                logger.info(msg)
+                print(msg, flush=True)
+                return out
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "%s: VLLM_MOET_HOST_2M_PTE=%s allocation failed (%s); falling back to mmap + cudaHostRegister",
+                    tag,
+                    _host_2m_mode_env(),
+                    exc,
+                )
 
     ps = _mmap.PAGESIZE
     alloc_bytes = ((nbytes + ps - 1) // ps) * ps
@@ -627,7 +832,10 @@ __all__ = [
     "bind_cold_ram_layer",
     "build_engine_table_np",
     "decode_trellis_rows",
+    "eager_map_host_2m_tensor",
+    "get_uva_view_for_host_tensor",
     "is_cold_ram_enabled",
+    "is_host_2m_backed",
     "load_codebook_np",
     "qsa_store_trellis_cache",
     "qsa_store_trellis_kv_cache",

@@ -39,6 +39,11 @@ RUN TORCH_CUDA_ARCH_LIST=12.0 python3 -c "import sys; sys.path.insert(0, '/opt/v
     && ls -lh /opt/vllm-moet/qwen4_sm120/exl3_vllm/build/*.so
 
 COPY tools/qwen4_sm120/ /opt/vllm-moet/qwen4_sm120/
+COPY tools/dsv41_sm120/engram_2m_pte/ /opt/vllm-moet/dsv41_sm120/engram_2m_pte/
+RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC \
+    /opt/vllm-moet/dsv41_sm120/engram_2m_pte/host_2m_pte_sm120.c \
+    -ldl -pthread -o /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so \
+    && ls -lh /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so
 
 # Anchored, idempotent vLLM patches (trellis-kv QSA + EXL3 quant plugin + EXL3 lm_head)
 RUN python3 /opt/vllm-moet/qwen4_sm120/patch_qsa_trellis_kv.py \

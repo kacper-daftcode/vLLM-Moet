@@ -393,11 +393,74 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
         dry_run=dry_run,
     )
 
-    # 6. vllm/models/qwen4_exp/common/ngram_embedding.py — exact NUMA-local pinned mmap for BF16 PLE
+    # 6. vllm/models/qwen4_exp/common/ngram_embedding.py — exact NUMA-local pinned mmap (and opt-in
+    #    VLLM_MOET_HOST_2M_PTE=uvm|vmm 2 MiB GMMU PTEs) for BF16/NVFP4 PLE host-RAM tables.
     #    Avoids PyTorch CachingHostAllocator power-of-two rounding (38.15 GiB -> 64.00 GiB, saving 25.85 GiB!)
     results["models/qwen4_exp/common/ngram_embedding.py"] = _patch_file(
         vllm_root / "models" / "qwen4_exp" / "common" / "ngram_embedding.py",
         [
+            (
+                '    def process_weights_after_loading(self, layer: nn.Module) -> None:\n'
+                '        """Bind disk-offloaded tables once every checkpoint shard is loaded."""\n'
+                '        if isinstance(layer, Qwen4ExpPLEEmbedding):\n'
+                '            layer.bind_file_shards()\n',
+                f'    def process_weights_after_loading(self, layer: nn.Module) -> None:  {MARKER}\n'
+                '        """Bind disk-offloaded tables and eagerly map 2 MiB host-PTE PLE tables after load."""\n'
+                '        if isinstance(layer, Qwen4ExpPLEEmbedding):\n'
+                '            layer.bind_file_shards()\n'
+                '        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):\n'
+                '            import os, sys\n'
+                '            if os.environ.get("VLLM_MOET_HOST_2M_PTE", "off").strip().lower() in ("uvm", "vmm", "cpu_test"):\n'
+                '                try:\n'
+                '                    d = os.environ.get("VLLM_MOET_QWEN4_DIR", "/opt/vllm-moet/qwen4_sm120")\n'
+                '                    if d and d not in sys.path:\n'
+                '                        sys.path.insert(0, d)\n'
+                '                    import trellis_kv_qsa as _tkv\n'
+                '                    _tkv.eager_map_host_2m_tensor(layer.weight, tag="PLE_HOST_2M")\n'
+                '                    if hasattr(layer, "weight_scale") and isinstance(layer.weight_scale, torch.Tensor):\n'
+                '                        _tkv.eager_map_host_2m_tensor(layer.weight_scale, tag="PLE_SCALE_HOST_2M")\n'
+                '                except Exception as _exc:\n'
+                '                    logger.warning("PLE_HOST_2M post-load eager_map failed (%s)", _exc)\n',
+            ),
+            (
+                '        if layer.weight_scale.is_pinned():\n'
+                '            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(\n'
+                '                layer.weight_scale\n'
+                '            )\n',
+                f'        if layer.weight_scale.is_pinned():  {MARKER}\n'
+                '            self._uva_weight_scale = get_accelerator_view_from_cpu_tensor(\n'
+                '                layer.weight_scale\n'
+                '            )\n'
+                '        else:\n'
+                '            import os, sys\n'
+                '            if os.environ.get("VLLM_MOET_HOST_2M_PTE", "off").strip().lower() in ("uvm", "vmm", "cpu_test"):\n'
+                '                try:\n'
+                '                    d = os.environ.get("VLLM_MOET_QWEN4_DIR", "/opt/vllm-moet/qwen4_sm120")\n'
+                '                    if d and d not in sys.path:\n'
+                '                        sys.path.insert(0, d)\n'
+                '                    import trellis_kv_qsa as _tkv\n'
+                '                    if _tkv.is_host_2m_backed(layer.weight_scale):\n'
+                '                        self._uva_weight_scale = _tkv.get_uva_view_for_host_tensor(layer.weight_scale)\n'
+                '                except Exception:\n'
+                '                    pass\n',
+            ),
+            (
+                '        self._uva_weight = get_accelerator_view_from_cpu_tensor(self.weight)\n',
+                f'        self._uva_weight = None  {MARKER}\n'
+                '        import os as _os_h2m, sys as _sys_h2m\n'
+                '        if _os_h2m.environ.get("VLLM_MOET_HOST_2M_PTE", "off").strip().lower() in ("uvm", "vmm", "cpu_test"):\n'
+                '            try:\n'
+                '                _d = _os_h2m.environ.get("VLLM_MOET_QWEN4_DIR", "/opt/vllm-moet/qwen4_sm120")\n'
+                '                if _d and _d not in _sys_h2m.path:\n'
+                '                    _sys_h2m.path.insert(0, _d)\n'
+                '                import trellis_kv_qsa as _tkv\n'
+                '                if _tkv.is_host_2m_backed(self.weight):\n'
+                '                    self._uva_weight = _tkv.get_uva_view_for_host_tensor(self.weight)\n'
+                '            except Exception as _exc:\n'
+                '                logger.warning("PLE_HOST_2M UVA view failed (%s); falling back", _exc)\n'
+                '        if self._uva_weight is None:\n'
+                '            self._uva_weight = get_accelerator_view_from_cpu_tensor(self.weight)\n',
+            ),
             (
                 '        return torch.empty(\n'
                 '            num_embeddings,\n'
@@ -415,7 +478,10 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
                 '                    sys.path.insert(0, d)\n'
                 '                import trellis_kv_qsa as _tkv\n'
                 '                return _tkv.allocate_pinned_numa_tensor(\n'
-                '                    (num_embeddings, embedding_dim), dtype, tag="PLE_EXACT_MMAP"\n'
+                '                    (num_embeddings, embedding_dim),\n'
+                '                    dtype,\n'
+                '                    tag="PLE_EXACT_MMAP",\n'
+                '                    allow_host_2m=True,\n'
                 '                )\n'
                 '            except Exception as _exc:\n'
                 '                logger.warning(\n'

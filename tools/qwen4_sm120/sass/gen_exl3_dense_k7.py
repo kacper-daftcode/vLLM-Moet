@@ -53,6 +53,7 @@ HS = os.environ.get("K7_HMMA_STALL", "04")
 assert len(HS) == 2 and HS.isdigit()
 HSI = int(HS, 10)
 ENTRY = os.environ.get("K7_ENTRY", f"exl3_dense_k7_m{M}_k{KDIM}")
+HOIST_UR = os.environ.get("K7_HOIST_UR", "0") == "1"
 
 _PIECE_STEP = 64 if M == 16 else 32
 assert (CHUNK - 1) * _PIECE_STEP + (32 if M == 16 else 16) <= 2047, "LDGSTS gimm12"
@@ -322,20 +323,34 @@ E("    .param u64 d_desc")
 E(f"    .shared .align 16 smem[{SMEM}]")
 E()
 E("    // ---- prologue: load UR4 (normal), UR6 (L2::evict_first), 32-byte DenseCtaDesc[ctaid] ----")
-I("LDCU.64 UR4, c[0x0][0x358]", wb=4, st=1)
-I("UMOV UR6, URZ", st=1, cmt="L2::evict_first lo")
-I("UMOV UR7, 0x12f00000", st=6, cmt="L2::evict_first hi")
-I("S2R R7, SR_TID.X", wb=5, st=1, cmt="tid")
-I("S2R R0, SR_CTAID.X", wb=0, st=1, cmt="ctaid")
-I("LDC.64 R12, c[0x0][0x380]", wb=1, st=1, cmt="d_desc")
-I("SHF.R.U32.HI R5, RZ, 0x5, R7", wait="5", st=6, cmt="warp")
-I("LOP3.LUT R9, R7, 0x1f, RZ, 0xc0, !PT", st=6, cmt="lane")
-I("SHF.L.U32 R1, R0, 0x5, RZ", wait="0", st=6, cmt="ctaid * 32")
-I("IMAD.WIDE.U32 R12, R1, 0x1, R12", wait="1", st=6, cmt="R12:13 = &d_desc[ctaid]")
-# Load 32-byte descriptor into R32..R39 (completely disjoint from R20..R27 / LDSC_B=21!):
-#   R32:33 = tr_group_ptr, R34:35 = a_ptr, R36:37 = c_group_ptr, R38 = slice_gb, R39 = out_stride
-I("LDG.E.128 R32, desc[UR4][R12.64+0x0]", wait="4", wb=2, st=1, cmt="tr_group_ptr, a_ptr")
-I("LDG.E.128 R36, desc[UR4][R12.64+0x10]", wb=3, st=1, cmt="c_group_ptr, slice_gb, out_stride")
+if HOIST_UR:
+    I("S2R R7, SR_TID.X", wb=5, st=1, cmt="tid")
+    I("S2UR UR10, SR_CTAID.X", wb=0, st=1, cmt="ctaid uniform")
+    I("LDCU.64 UR4, c[0x0][0x358]", wb=1, st=1)
+    I("LDCU.64 UR8, c[0x0][0x380]", wb=1, st=2, cmt="d_desc uniform (W1 S02 arm)")
+    I("UMOV UR6, URZ", st=1, cmt="L2::evict_first lo")
+    I("UMOV UR7, 0x12f00000", st=4, cmt="L2::evict_first hi")
+    I("SHF.R.U32.HI R5, RZ, 0x5, R7", wait="5", st=1, cmt="warp")
+    I("LOP3.LUT R9, R7, 0x1f, RZ, 0xc0, !PT", st=1, cmt="lane")
+    I("UIMAD.WIDE.U32 UR12, UR10, 0x20, UR8", wait="01", st=6, cmt="UR12:13 = &d_desc[ctaid] (B01)")
+    I("MOV.64 R12, UR12", st=6, cmt="R12:13 = &d_desc[ctaid]")
+    I("LDG.E.128 R32, desc[UR4][R12.64+0x0]", wb=2, st=1, cmt="tr_group_ptr, a_ptr")
+    I("LDG.E.128 R36, desc[UR4][R12.64+0x10]", wb=3, st=1, cmt="c_group_ptr, slice_gb, out_stride")
+else:
+    I("LDCU.64 UR4, c[0x0][0x358]", wb=4, st=1)
+    I("UMOV UR6, URZ", st=1, cmt="L2::evict_first lo")
+    I("UMOV UR7, 0x12f00000", st=6, cmt="L2::evict_first hi")
+    I("S2R R7, SR_TID.X", wb=5, st=1, cmt="tid")
+    I("S2R R0, SR_CTAID.X", wb=0, st=1, cmt="ctaid")
+    I("LDC.64 R12, c[0x0][0x380]", wb=1, st=1, cmt="d_desc")
+    I("SHF.R.U32.HI R5, RZ, 0x5, R7", wait="5", st=6, cmt="warp")
+    I("LOP3.LUT R9, R7, 0x1f, RZ, 0xc0, !PT", st=6, cmt="lane")
+    I("SHF.L.U32 R1, R0, 0x5, RZ", wait="0", st=6, cmt="ctaid * 32")
+    I("IMAD.WIDE.U32 R12, R1, 0x1, R12", wait="1", st=6, cmt="R12:13 = &d_desc[ctaid]")
+    # Load 32-byte descriptor into R32..R39 (completely disjoint from R20..R27 / LDSC_B=21!):
+    #   R32:33 = tr_group_ptr, R34:35 = a_ptr, R36:37 = c_group_ptr, R38 = slice_gb, R39 = out_stride
+    I("LDG.E.128 R32, desc[UR4][R12.64+0x0]", wait="4", wb=2, st=1, cmt="tr_group_ptr, a_ptr")
+    I("LDG.E.128 R36, desc[UR4][R12.64+0x10]", wb=3, st=1, cmt="c_group_ptr, slice_gb, out_stride")
 
 E("    // ---- per-lane K=7 constants: i0=(56*L+1783)>>5 mod 56; idx1=(idx0+1)%56; idx2=(idx1+1)%56 ----")
 I("IMAD R10, R9, 0x38, RZ", st=6, cmt="56*lane")
@@ -421,6 +436,10 @@ I(f"MOV R{ONES}, 0x01010101", st=2)
 I(f"MOV R{BIAS}, 0x6400", st=2)
 I(f"MOV R{KINV}, 0x1eee1eee", st=2)
 I(f"MOV R{KBIAS}, 0xc931c931", st=2)
+if HOIST_UR:
+    I("R2UR UR14, R36", st=1, cmt="cache c_group_ptr lo across body (hidden behind LDGSTS)")
+    I("R2UR UR15, R37", st=1, cmt="cache c_group_ptr hi across body")
+    I("R2UR UR16, R39", st=1, cmt="cache out_stride across body")
 for r in range(ACC0, ACC0 + _NACC):
     I(f"MOV R{r}, RZ", st=1)
 E()
@@ -478,16 +497,25 @@ for w in range(WK):
     I(f"@P1 LDS R24, [R23+{w * M_RED * COLS * 4:#x}]", wb=0, st=2)
     I("@P1 FADD R22, R22, R24", wait="0", st=4)
 
-# Reload c_group_ptr (R16:17) & out_stride (R19) from d_desc[ctaid]+0x10
-I("S2R R18, SR_CTAID.X", wb=5, st=1)
-I("LDC.64 R12, c[0x0][0x380]", wb=4, st=1)
-I("SHF.L.U32 R18, R18, 0x5, RZ", wait="5", st=6)
-I("IMAD.WIDE.U32 R12, R18, 0x1, R12", wait="4", st=6)
-I("LDG.E.128 R16, desc[UR4][R12.64+0x10]", wb=4, st=1, cmt="R16:17=c_group_ptr, R19=out_stride")
-I("SHF.R.U32.HI R21, RZ, 0x5, R20", st=6, cmt="r = tid>>5")
-I("LOP3.LUT R25, R20, 0x1f, RZ, 0xc0, !PT", st=6, cmt="c = tid&31")
-I("SHF.L.U32 R25, R25, 0x1, RZ", st=6, cmt="c*2")
-I("IMAD R0, R21, R19, R25", wait="4", st=6, cmt="r*out_stride + c*2 (B4: desc)")
+if HOIST_UR:
+    # Read cached c_group_ptr (UR14:15) & out_stride (UR16) — ZERO epilogue LDC/S2R/LDG.E.128!
+    I("MOV.64 R16, UR14", st=1, cmt="R16:17 = cached c_group_ptr")
+    I("MOV R19, UR16", st=1, cmt="R19 = cached out_stride")
+    I("SHF.R.U32.HI R21, RZ, 0x5, R20", st=6, cmt="r = tid>>5")
+    I("LOP3.LUT R25, R20, 0x1f, RZ, 0xc0, !PT", st=6, cmt="c = tid&31")
+    I("SHF.L.U32 R25, R25, 0x1, RZ", st=6, cmt="c*2")
+    I("IMAD R0, R21, R19, R25", st=6, cmt="r*out_stride + c*2")
+else:
+    # Reload c_group_ptr (R16:17) & out_stride (R19) from d_desc[ctaid]+0x10
+    I("S2R R18, SR_CTAID.X", wb=5, st=1)
+    I("LDC.64 R12, c[0x0][0x380]", wb=4, st=1)
+    I("SHF.L.U32 R18, R18, 0x5, RZ", wait="5", st=6)
+    I("IMAD.WIDE.U32 R12, R18, 0x1, R12", wait="4", st=6)
+    I("LDG.E.128 R16, desc[UR4][R12.64+0x10]", wb=4, st=1, cmt="R16:17=c_group_ptr, R19=out_stride")
+    I("SHF.R.U32.HI R21, RZ, 0x5, R20", st=6, cmt="r = tid>>5")
+    I("LOP3.LUT R25, R20, 0x1f, RZ, 0xc0, !PT", st=6, cmt="c = tid&31")
+    I("SHF.L.U32 R25, R25, 0x1, RZ", st=6, cmt="c*2")
+    I("IMAD R0, R21, R19, R25", wait="4", st=6, cmt="r*out_stride + c*2 (B4: desc)")
 I("IMAD.WIDE.U32 R16, R0, 0x1, R16", st=6, cmt="R16:17 = &C[r, group*32 + c]")
 I("F2F.F16.F32 R22, R22", wb=4, st=6)
 I("@P1 STG.E.U16 desc[UR4][R16.64], R22", wait="4", rb=3, st=1)

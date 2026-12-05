@@ -16,6 +16,7 @@
 #   KV_DTYPE         trellis (default) | nvfp4 | fp8 | bfloat16
 #   INDEXER_KV_DTYPE fp8 (default) | bf16
 #   TRELLIS_CPU_RAM  1 = allocate main trellis-kv in NUMA-local pinned Host RAM UVA (unlocks 1M+ ctx & C=8 @ 256K)
+#   HOST_2M_PTE      off (default) | uvm | vmm — 2 MiB GMMU PTEs for Cold-RAM trellis-kv & BF16 PLE UVA tables
 #   GPU_UTIL         gpu-memory-utilization (default 0.97)
 #   KV_CACHE_MEMORY  explicit KV pool size (e.g. 2300M for 5.75-d7 on 32 GB card)
 #   MAX_MODEL_LEN    auto (default) or explicit integer (e.g. 262144, 524288)
@@ -51,6 +52,11 @@ SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
 KV_DTYPE="${KV_DTYPE:-trellis}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
 TRELLIS_CPU_RAM="${TRELLIS_CPU_RAM:-0}"
+HOST_2M_PTE="${HOST_2M_PTE:-off}"
+case "$HOST_2M_PTE" in
+  off|uvm|vmm) ;;
+  *) echo "HOST_2M_PTE must be off, uvm, or vmm, got '$HOST_2M_PTE'" >&2; exit 1 ;;
+esac
 SPARSE_INDEXER_MAX_LOGITS_MB="${SPARSE_INDEXER_MAX_LOGITS_MB:-$( [[ "$TRELLIS_CPU_RAM" == "1" ]] && echo 128 || echo 512 )}"
 GPU_UTIL="${GPU_UTIL:-0.97}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-auto}"
@@ -148,6 +154,7 @@ DOCKER_ARGS=(
   -e VLLM_MOET_EXL3_REPO=/opt/exllamav3
   -e VLLM_USE_RUST_FRONTEND="$RUST_FRONTEND"
   -e VLLM_QWEN4_TRELLIS_CPU_RAM="$TRELLIS_CPU_RAM"
+  -e VLLM_MOET_HOST_2M_PTE="$HOST_2M_PTE"
   -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="$SPARSE_INDEXER_MAX_LOGITS_MB"
   "$IMAGE"
   "${VLLM_ARGS[@]}"
