@@ -17,6 +17,10 @@
 #            + disjoint ctrl_overlay and DYN/OVERLAY CTA caps in k31_fast_sm120.py
 #      - L3: cpu_tier_cuda.cu (sm_120) fused wait_inject_split_reduce_add_kernel<<<T, 256>>> + host_ref
 #      - L4: profile_decode_r11.py Hybrid48 instrumentation (exl3_moe_decode + wait_inject_split_reduce_add)
+#   5. Upgrade 5 (patch_r15_continuous_batching.py):
+#      - Full Continuous Batching (MAX_NUM_SEQS=1..8) strictly inside T = B*(1+k) <= 8 FULL CUDA Graphs
+#        + apply_compact (C=1 full DSpark k=1..6, C=2 DSpark k=1..3, C=3..8 pure batched k=0 with DSpark
+#        context-KV sync & zero draft pass, B=1 cost_ms isolation, transition-step uniform trim)
 FROM vllm-moet-sm120:k31-hybrid-r12
 
 COPY u1 /opt/vllm-moet/r15_stage/u1
@@ -55,6 +59,11 @@ RUN CUDA_VISIBLE_DEVICES="" \
       --profile-src /opt/vllm-moet/r15_stage/u4/profile_decode_r11.py \
       --check
 
+# Upgrade 5: Continuous Batching (C=1..8 inside T<=8 FULL CUDA Graphs + apply_compact)
+COPY u5 /opt/vllm-moet/r15_stage/u5
+RUN python3 -B /opt/vllm-moet/r15_stage/u5/patch_r15_continuous_batching.py \
+ && python3 -B /opt/vllm-moet/r15_stage/u5/patch_r15_continuous_batching.py --check
+
 # Regression gate: verify prior r12 --check anchors remain 100% intact
 RUN CUDA_VISIBLE_DEVICES="" \
     python3 -B /opt/vllm-moet/r12_stage/l1/patch_r12_tail_and_slope.py --check \
@@ -68,4 +77,5 @@ LABEL com.vllm-moet.k31.hybrid="15" \
       com.vllm-moet.k31.kv_offload_2gib_split_fix="1" \
       com.vllm-moet.k31.plan_m3_exl3_moe_optin="1" \
       com.vllm-moet.k31.hybrid_ewma_mxfp4="1" \
-      com.vllm-moet.k31.exl3_decode_fast_optin="1"
+      com.vllm-moet.k31.exl3_decode_fast_optin="1" \
+      com.vllm-moet.k31.continuous_batching_c8="1"

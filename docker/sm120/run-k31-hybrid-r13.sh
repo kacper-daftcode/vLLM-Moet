@@ -85,6 +85,9 @@ ADAPTIVE_POLICY="${ADAPTIVE_POLICY:-cost_opt}"
 ADAPTIVE_CONF_THRESH="${ADAPTIVE_CONF_THRESH:-0.55}"
 ADAPTIVE_MIN_K="${ADAPTIVE_MIN_K:-1}"
 ADAPTIVE_MAX_K="${ADAPTIVE_MAX_K:-6}"
+ADAPTIVE_MAX_BATCH_TOKENS="${ADAPTIVE_MAX_BATCH_TOKENS:-8}"
+ADAPTIVE_MAX_SPEC_BATCH="${ADAPTIVE_MAX_SPEC_BATCH:-2}"
+CB_SPEC_SCHEDULE="${CB_SPEC_SCHEDULE:-auto}" # auto | off | JSON e.g. [[1,1,6],[2,2,3],[3,4,0]]
 SUFFIX_LOOKUP="${SUFFIX_LOOKUP:-1}"
 FUSED_MARKOV="${FUSED_MARKOV:-1}"
 FUSED_PREP="${FUSED_PREP:-1}"
@@ -334,6 +337,8 @@ ENVS=(
   -e "VLLM_MOET_K31_ADAPTIVE_CONF_THRESH=$ADAPTIVE_CONF_THRESH"
   -e "VLLM_MOET_K31_ADAPTIVE_MIN_K=$ADAPTIVE_MIN_K"
   -e "VLLM_MOET_K31_ADAPTIVE_MAX_K=$ADAPTIVE_MAX_K"
+  -e "VLLM_MOET_K31_ADAPTIVE_MAX_BATCH_TOKENS=$ADAPTIVE_MAX_BATCH_TOKENS"
+  -e "VLLM_MOET_K31_ADAPTIVE_MAX_SPEC_BATCH=$ADAPTIVE_MAX_SPEC_BATCH"
   -e "VLLM_MOET_K31_SUFFIX_LOOKUP=$SUFFIX_LOOKUP"
   -e "VLLM_MOET_K31_FUSED_MARKOV=$FUSED_MARKOV"
   -e "VLLM_MOET_FUSED_PREP=$FUSED_PREP"
@@ -488,6 +493,25 @@ if (( SPEC_TOKENS > 0 )); then
   fi
   [[ -n "$DRAFT_ATTENTION_BACKEND" ]] && SPEC_JSON+=",\"attention_backend\":\"${DRAFT_ATTENTION_BACKEND}\""
   [[ -n "$DRAFT_QUANTIZATION" ]] && SPEC_JSON+=",\"quantization\":\"${DRAFT_QUANTIZATION}\""
+  if (( MAX_NUM_SEQS > 1 )) && [[ "$CB_SPEC_SCHEDULE" != "off" && "$CB_SPEC_SCHEDULE" != "0" ]]; then
+    if [[ "$CB_SPEC_SCHEDULE" == "auto" ]]; then
+      K2=$(( SPEC_TOKENS < 3 ? SPEC_TOKENS : 3 ))
+      if (( MAX_NUM_SEQS == 2 )); then
+        CB_SCHED_JSON="[[1,1,${SPEC_TOKENS}],[2,2,${K2}]]"
+      elif (( ADAPTIVE_MAX_SPEC_BATCH >= 4 && MAX_NUM_SEQS >= 4 )); then
+        if (( MAX_NUM_SEQS == 4 )); then
+          CB_SCHED_JSON="[[1,1,${SPEC_TOKENS}],[2,2,${K2}],[3,4,1]]"
+        else
+          CB_SCHED_JSON="[[1,1,${SPEC_TOKENS}],[2,2,${K2}],[3,4,1],[5,${MAX_NUM_SEQS},0]]"
+        fi
+      else
+        CB_SCHED_JSON="[[1,1,${SPEC_TOKENS}],[2,2,${K2}],[3,${MAX_NUM_SEQS},0]]"
+      fi
+    else
+      CB_SCHED_JSON="$CB_SPEC_SCHEDULE"
+    fi
+    SPEC_JSON+=",\"num_speculative_tokens_per_batch_size\":${CB_SCHED_JSON}"
+  fi
   SPEC_JSON+="}"
   ARGS+=(--speculative-config "$SPEC_JSON" --use-replayssm)
   if [[ "$EXTRA_ARGS" != *cudagraph_capture_sizes* ]]; then
