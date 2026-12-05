@@ -48,6 +48,18 @@ def _vmm_compress_requested() -> bool:
     return False
 
 
+def _x4c_prealloc_requested() -> bool:
+    """Opt-in (`VLLM_TQ_EXL3_X4C_PREALLOC=1`, default 0): eagerly pre-allocate self._x4c
+    when VLLM_MOET_VMM_COMPRESS=1 is active (avoids late VMM fragmentation on tight VRAM runs)."""
+    for var in ("VLLM_TQ_EXL3_X4C_PREALLOC", "VLLM_MOET_X4C_VMM_PREALLOC"):
+        v = os.environ.get(var, "").strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    return False
+
+
 def _load_vmm_comp_mod(device: torch.device):
     """Opt-in (`VLLM_MOET_VMM_COMPRESS=1`, default 0): load sm_120 VMM COMP_GENERIC=1 module."""
     global _VMM_COMP_MOD
@@ -229,7 +241,8 @@ class Exl3Tier:
                  topk: int = 8, max_rows: int = WIDE_MAX_ROWS, act_limit: float = 0.0, prefill: str = "auto",
                  ext=None, repo: str | None = None, workers: int = 4, drop_cache: bool = False,
                  verify_mul1: bool = True, log=None, x4c_min_rows: int | None = None,
-                 x4c_chunk: int | None = None, mixed_wide_par: int | None = None):
+                 x4c_chunk: int | None = None, mixed_wide_par: int | None = None,
+                 x4c_prealloc: bool | None = None):
         assert 1 <= max_rows <= WIDE_MAX_ROWS, f"max_rows {max_rows}: the slot builder takes at most {WIDE_MAX_ROWS}"
         assert prefill in ("auto", "generic", "wide", "x4", "x4c"), prefill
         self.x4c_min_rows = int(os.environ.get("VLLM_TQ_EXL3_X4C_MIN_ROWS", "512")) if x4c_min_rows is None \
@@ -237,9 +250,11 @@ class Exl3Tier:
         self.x4c_chunk = int(os.environ.get("VLLM_TQ_EXL3_X4C_CHUNK", "128")) if x4c_chunk is None else int(x4c_chunk)
         self.mixed_wide_par = int(os.environ.get("VLLM_TQ_EXL3_MIXED_WIDE_PAR", "0")) if mixed_wide_par is None \
             else int(mixed_wide_par)
+        self.x4c_prealloc = _x4c_prealloc_requested() if x4c_prealloc is None else bool(x4c_prealloc)
         assert self.x4c_chunk >= 1
         self._x4c = None
         self._x4c_vmm_grants = (0, 0, 0, 0)
+        self._x4c_preallocated = False
         self.ckpt = ckpt if isinstance(ckpt, Exl3Checkpoint) else Exl3Checkpoint(ckpt)
         self.dev, self.tp, self.rank, self.topk = torch.device(device), tp, rank, topk
         self.max_rows, self.act_limit, self.prefill = max_rows, float(act_limit), prefill
@@ -324,6 +339,8 @@ class Exl3Tier:
                       + (f", prefill {self.prefill_route(li, 1 << 30)} from {self.x4c_min_rows} rows"
                          if self.prefill == "x4c" else "")
                       + arena_desc)
+        if self.x4c_prealloc and self.prefill == "x4c" and self._x4c is None and self.x4c_ok(li):
+            self.preallocate_x4c()
 
     def _layer_wide_caps(self, li: int, T: int) -> tuple[int, int]:
         st = self.stores[li]
@@ -368,12 +385,87 @@ class Exl3Tier:
               self.idb, self.wz)
         return sum(t.numel() * t.element_size() for t in ts)
 
+    def x4c_bytes(self) -> int:
+        if self._x4c is None:
+            return 0
+        return sum(t.numel() * t.element_size() for t in self._x4c)
+
     def x4c_vmm_stats(self) -> dict[str, object]:
         return {
             "allocated": self._x4c is not None,
+            "preallocated": self._x4c_preallocated,
+            "x4c_bytes": self.x4c_bytes(),
             "vmm_grants": self._x4c_vmm_grants,
             "all4_compressed": self._x4c_vmm_grants == (1, 1, 1, 1),
         }
+
+    def _alloc_x4c_bufs(self, *, vmm_mod=None, fast_lib=None, prealloc: bool = False) -> tuple[int, int, int, int]:
+        """Allocate all 4 x4c scratch buffers (optionally inside SM120 VMM COMP_GENERIC=1 MemPool)
+        and fail-closed synchronize exl3_x4c_set_vmm_wb_c against actual GRANTED_COMP == 1."""
+        import contextlib
+
+        assert self.H > 0 and self.I > 0, "x4c buffers require at least one loaded layer"
+        if self.dev.type == "cuda" and torch.cuda.is_available():
+            assert not torch.cuda.is_current_stream_capturing(), "x4c work buffers must exist before graph capture"
+        if vmm_mod is None:
+            vmm_mod = _load_vmm_comp_mod(self.dev)
+        if fast_lib is None:
+            fast_lib = _get_x4c_fast_lib()
+
+        dev, hv, cc = self.dev, torch.half, self.x4c_chunk
+        vmm_ctx = (
+            vmm_mod.compressible_mem_pool(dev.index or 0, compress=True)
+            if vmm_mod is not None
+            else contextlib.nullcontext()
+        )
+        # Allocate ALL 4 zero-padded x4c scratch buffers (a16x4, c_up, di16x4, c_down) in
+        # COMP_GENERIC=1 VMM memory (silicon-verified V2 beats a16x4-only V1 by -0.53..-1.70%).
+        with vmm_ctx:
+            self._x4c = (
+                torch.empty((2 * cc, 4, self.H // 16, 256), dtype=hv, device=dev),
+                torch.empty((2 * cc, 64, self.I), dtype=hv, device=dev),
+                torch.empty((cc, 4, self.I // 16, 256), dtype=hv, device=dev),
+                torch.empty((cc, 64, self.H), dtype=hv, device=dev),
+            )
+        if vmm_mod is not None:
+            self._x4c_vmm_grants = tuple(
+                int(vmm_mod.verify_tensor_compressed(t).get("granted_comp", 0)) for t in self._x4c
+            )
+        else:
+            self._x4c_vmm_grants = (0, 0, 0, 0)
+        self._x4c_preallocated = bool(prealloc)
+        # Fail-closed: enable .wb coalescing in x4c_stage_in ONLY when a16x4 actually got GRANTED_COMP=1
+        # (prevents +0.11..+0.28% .wb penalty on uncompressed fallback memory).
+        if fast_lib is not None and hasattr(fast_lib, "exl3_x4c_set_vmm_wb_c"):
+            fast_lib.exl3_x4c_set_vmm_wb_c(1 if self._x4c_vmm_grants[0] == 1 else 0)
+        return self._x4c_vmm_grants
+
+    def preallocate_x4c(self) -> bool:
+        """Opt-in eager pre-allocation for self._x4c when VLLM_MOET_VMM_COMPRESS=1 is active.
+
+        Allocates all 4 VMM-compressed x4c scratch buffers (312 MiB @ cc=128, 458.25 MiB @ cc=188)
+        before vLLM KV-cache profiling so tight gpu_memory_utilization=0.97 runs account for the
+        device-private VMM MemPool upfront instead of fragmenting post-KV headroom.
+        Fail-closed: stays inert if VLLM_MOET_VMM_COMPRESS is inactive or vmm_compress_sm120 is
+        unavailable on this device, and strictly preserves GRANTED_COMP == 1 gating.
+        """
+        if self._x4c is not None and self._x4c[3].shape[0] >= self.x4c_chunk:
+            return True
+        if self.H <= 0 or self.I <= 0 or not _vmm_compress_requested():
+            return False
+        vmm_mod = _load_vmm_comp_mod(self.dev)
+        if vmm_mod is None:
+            fast_lib = _get_x4c_fast_lib()
+            if fast_lib is not None and hasattr(fast_lib, "exl3_x4c_set_vmm_wb_c"):
+                fast_lib.exl3_x4c_set_vmm_wb_c(0)
+            return False
+        grants = self._alloc_x4c_bufs(vmm_mod=vmm_mod, prealloc=True)
+        if self._log:
+            self._log(
+                f"exl3 tier: pre-allocated x4c VMM scratch {self.x4c_bytes() / 2**20:.2f} MiB "
+                f"(cc={self.x4c_chunk}, vmm_grants={grants}, all4={grants == (1, 1, 1, 1)})"
+            )
+        return True
 
     def grid(self, li: int, T: int) -> int:
         return sum(self._layer_wide_caps(li, T))
@@ -548,28 +640,7 @@ class Exl3Tier:
 
         c = min(self.x4c_chunk, n)
         if self._x4c is None or self._x4c[3].shape[0] < c:
-            import contextlib
-
-            hv, cc = torch.half, self.x4c_chunk
-            vmm_mod = _load_vmm_comp_mod(dev)
-            vmm_ctx = vmm_mod.compressible_mem_pool(dev.index or 0, compress=True) if vmm_mod is not None else contextlib.nullcontext()
-            # Allocate ALL 4 zero-padded x4c scratch buffers (a16x4, c_up, di16x4, c_down) in
-            # COMP_GENERIC=1 VMM memory (silicon-verified V2 beats a16x4-only V1 by -0.53..-1.70%).
-            with vmm_ctx:
-                self._x4c = (torch.empty((2 * cc, 4, self.H // 16, 256), dtype=hv, device=dev),
-                             torch.empty((2 * cc, 64, self.I), dtype=hv, device=dev),
-                             torch.empty((cc, 4, self.I // 16, 256), dtype=hv, device=dev),
-                             torch.empty((cc, 64, self.H), dtype=hv, device=dev))
-            if vmm_mod is not None:
-                self._x4c_vmm_grants = tuple(
-                    int(vmm_mod.verify_tensor_compressed(t).get("granted_comp", 0)) for t in self._x4c
-                )
-            else:
-                self._x4c_vmm_grants = (0, 0, 0, 0)
-            # Fail-closed: enable .wb coalescing in x4c_stage_in ONLY when a16x4 actually got GRANTED_COMP=1
-            # (prevents +0.11..+0.28% .wb penalty on uncompressed fallback memory).
-            if fast_lib is not None and hasattr(fast_lib, "exl3_x4c_set_vmm_wb_c"):
-                fast_lib.exl3_x4c_set_vmm_wb_c(1 if self._x4c_vmm_grants[0] == 1 else 0)
+            self._alloc_x4c_bufs(fast_lib=fast_lib, prealloc=False)
         il = lambda a, b: torch.stack((p[a][se], p[b][se]), dim=1).reshape(2 * n).contiguous()  # noqa: E731
         xh = x.to(torch.half).contiguous()
         up_tr, up_suh, up_svh = il(0, 1), il(2, 3), il(4, 5)

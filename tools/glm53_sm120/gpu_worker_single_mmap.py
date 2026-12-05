@@ -3,6 +3,7 @@
 import functools
 import mmap as _tq_mmap
 import os as _tq_os
+import sys as _tq_sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -513,17 +514,108 @@ def _tq_numa_node_cpus(node: int) -> set[int] | None:
         return None
 
 
+_TQ_HOST_2M_MOD = None  # None = unresolved, False = unavailable, else host_2m_pte_sm120 module
+_TQ_HOST_2M_ALIGN = 2 << 20
+_TQ_HOST_2M_UVM_REFUSAL_MSG = (
+    "TQ_OFFLOAD: VLLM_MOET_HOST_2M_PTE=uvm is refused for bulk-DMA CPU KV offload "
+    "(mode=uvm regresses Copy-Engine DMA 57.1 -> 35.6 GB/s); only mode=vmm is supported. "
+    "Falling back to standard pinned anonymous mmap."
+)
+
+
+def _tq_resolve_host_2m_mode(raw_mode: str | None = None) -> tuple[str, str | None]:
+    """Resolve opt-in VLLM_MOET_HOST_2M_PTE for bulk-DMA CPU KV offload (strictly mode=vmm only).
+
+    Returns ``(effective_mode, refused_reason)``:
+      - unset / "" / "off" / "0" / "false" / "no" / "none" -> ``("off", None)``
+      - "vmm"                                               -> ``("vmm", None)``
+      - "uvm"                                               -> ``("off", <refusal reason>)``
+      - any other value                                     -> ``("off", <refusal reason>)``
+    """
+    raw = (
+        _tq_os.environ.get("VLLM_MOET_HOST_2M_PTE", "off")
+        if raw_mode is None
+        else str(raw_mode)
+    ).strip().lower()
+    if raw in ("", "off", "0", "false", "no", "none"):
+        return "off", None
+    if raw == "vmm":
+        return "vmm", None
+    if raw == "uvm":
+        return "off", _TQ_HOST_2M_UVM_REFUSAL_MSG
+    return (
+        "off",
+        f"TQ_OFFLOAD: unsupported VLLM_MOET_HOST_2M_PTE={raw!r} for bulk-DMA CPU KV offload "
+        "(only 'off' or 'vmm' is supported); falling back to standard pinned anonymous mmap.",
+    )
+
+
+def _tq_load_host_2m_pte_mod():
+    """Load SM120 host_2m_pte_sm120 helper on demand (only when effective mode == 'vmm')."""
+    global _TQ_HOST_2M_MOD
+    if _TQ_HOST_2M_MOD is None:
+        _TQ_HOST_2M_MOD = False
+        here = _tq_os.path.dirname(_tq_os.path.abspath(__file__))
+        candidates = [
+            _tq_os.environ.get("VLLM_MOET_HOST_2M_PTE_DIR", ""),
+            "/opt/vllm-moet/dsv41_sm120/engram_2m_pte",
+            _tq_os.path.normpath(_tq_os.path.join(here, "..", "dsv41_sm120", "engram_2m_pte")),
+        ]
+        for d in candidates:
+            if d and _tq_os.path.isdir(d) and d not in _tq_sys.path:
+                _tq_sys.path.insert(0, d)
+        try:
+            import host_2m_pte_sm120 as _h2m
+
+            _TQ_HOST_2M_MOD = _h2m
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "TQ_OFFLOAD: VLLM_MOET_HOST_2M_PTE=vmm requested but host_2m_pte_sm120 unavailable (%s); "
+                "falling back to standard pinned anonymous mmap",
+                exc,
+            )
+            _TQ_HOST_2M_MOD = False
+    return _TQ_HOST_2M_MOD or None
+
+
+def _tq_resolve_cuda_dev_idx(device: torch.device | int | None = None) -> int:
+    if isinstance(device, int):
+        return device
+    if device is not None and getattr(device, "index", None) is not None:
+        return int(device.index)
+    if current_platform.is_cuda_alike() and torch.cuda.is_available():
+        try:
+            return int(torch.cuda.current_device())
+        except Exception:
+            return 0
+    return 0
+
+
 class _TqSingleMmapOffloadRegion:
-    """Single anonymous page-aligned mmap buffer per worker for CPUOffloadingWorker.
+    """Single anonymous page-aligned mmap (or opt-in CUDA VMM host buffer) per worker.
 
     Eliminates PyTorch CachingHostAllocator power-of-two rounding across 48-53 per-layer
-    pinned tensors (~230 GiB wasted at 480 GiB on a 751 GiB host). Uses anonymous private
-    mmap (zero /dev/shm usage) faulted on the GPU's local PCIe NUMA node via temporary
+    pinned tensors (~230 GiB wasted at 480 GiB on a 751 GiB host). Default uses anonymous
+    private mmap (zero /dev/shm usage) faulted on the GPU's local PCIe NUMA node via temporary
     thread CPU affinity (works under default Docker seccomp where mbind is blocked) plus
     one cudaHostRegister call.
+
+    Opt-in ``VLLM_MOET_HOST_2M_PTE=vmm`` (default ``off``) allocates the single buffer via
+    ``host_2m_pte_sm120`` CUDA VMM (``CU_MEM_LOCATION_TYPE_HOST_NUMA`` / ``HOST``) with
+    ``allow_fallback=False``, preserving full bulk Copy-Engine DMA bandwidth (57.7 GB/s),
+    ~2.95x faster alloc/free, and 2 MiB host PTEs under ``RmEnableLargePageSizeSysmemDefault=1``.
+    ``VLLM_MOET_HOST_2M_PTE=uvm`` is explicitly refused (fail-closed) because UVM regresses
+    bulk Copy-Engine DMA (57.1 -> 35.6 GB/s).
     """
 
-    def __init__(self, page_sizes: list[int], num_cpu_blocks: int, pin_memory: bool):
+    def __init__(
+        self,
+        page_sizes: list[int],
+        num_cpu_blocks: int,
+        pin_memory: bool,
+        *,
+        device: torch.device | int | None = None,
+    ):
         ps = _tq_mmap.PAGESIZE
         self._page_size = ps
         self._num_blocks = num_cpu_blocks
@@ -536,12 +628,78 @@ class _TqSingleMmapOffloadRegion:
         self.total_size_bytes = cur
         self.is_pinned = False
         self.numa_node: int | None = None
+        self.host_2m_mode: str = "off"
+        self.host_2m_alloc_bytes: int = 0
+        self.host_2m_refused_reason: str | None = None
+        self._h2m_buf = None
         self._views: list[torch.Tensor] = []
         self._base: torch.Tensor | None = None
         self._mm: _tq_mmap.mmap | None = None
         if cur == 0:
             return
         t0 = time.monotonic()
+
+        req_mode, refused_reason = _tq_resolve_host_2m_mode()
+        if refused_reason is not None:
+            self.host_2m_refused_reason = refused_reason
+            logger.warning("%s", refused_reason)
+
+        if req_mode == "vmm" and pin_memory and current_platform.is_cuda_alike():
+            h2m = _tq_load_host_2m_pte_mod()
+            if h2m is not None:
+                try:
+                    numa_bind = _tq_os.environ.get("VLLM_TQ_OFFLOAD_NUMA_BIND", "1") != "0"
+                    numa_arg = None if numa_bind else "none"
+                    dev_idx = _tq_resolve_cuda_dev_idx(device)
+                    # Strictly allow_fallback=False: NEVER allow host_2m_pte_sm120 to downgrade vmm -> uvm.
+                    buf = h2m.Host2MBuffer(
+                        cur,
+                        mode="vmm",
+                        devices=[dev_idx],
+                        numa_node=numa_arg,
+                        prefault=None,
+                        allow_fallback=False,
+                    )
+                    # Defense-in-depth fail-closed guard against any non-VMM mode (especially UVM).
+                    if getattr(buf, "mode", None) != "vmm":
+                        got_mode = getattr(buf, "mode", None)
+                        try:
+                            buf.close()
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"host_2m_pte_sm120 returned mode={got_mode!r} instead of 'vmm' "
+                            "(refusing non-VMM bulk-DMA buffer)"
+                        )
+                    self._h2m_buf = buf
+                    self._base = buf.cpu_u8(nbytes=cur).view(torch.int8)
+                    self.is_pinned = True
+                    self.host_2m_mode = "vmm"
+                    self.host_2m_alloc_bytes = int(getattr(buf, "alloc_bytes", cur))
+                    self.numa_node = buf.numa_node if getattr(buf, "numa_node", -1) >= 0 else None
+                    for off, nbytes, pbytes in offsets:
+                        v = self._base[off : off + nbytes].view(num_cpu_blocks, pbytes)
+                        self._views.append(v)
+                    logger.info(
+                        "TQ_OFFLOAD: single CUDA VMM host buffer %.2f GiB (alloc=%.2f GiB, pte_2m=%d, "
+                        "%d tensors, %d blocks, mode=vmm, numa_node=%s, used_host_numa=%s) in %.2f s",
+                        cur / (1024**3),
+                        self.host_2m_alloc_bytes / (1024**3),
+                        self.host_2m_alloc_bytes // _TQ_HOST_2M_ALIGN,
+                        len(self._views),
+                        num_cpu_blocks,
+                        self.numa_node,
+                        bool(getattr(buf, "used_host_numa", False)),
+                        time.monotonic() - t0,
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "TQ_OFFLOAD: VLLM_MOET_HOST_2M_PTE=vmm allocation failed (%s); "
+                        "falling back to standard pinned anonymous mmap",
+                        exc,
+                    )
+                    self.cleanup()
 
         numa_bind = _tq_os.environ.get("VLLM_TQ_OFFLOAD_NUMA_BIND", "1") != "0"
         target_node = _tq_gpu_numa_node() if numa_bind else None
@@ -606,6 +764,18 @@ class _TqSingleMmapOffloadRegion:
         return self._views
 
     def cleanup(self) -> None:
+        if self._h2m_buf is not None:
+            self._views.clear()
+            self._base = None
+            try:
+                self._h2m_buf.close()
+            except Exception:
+                logger.warning("TQ_OFFLOAD: failed to close host_2m VMM buffer", exc_info=True)
+            self._h2m_buf = None
+            self.is_pinned = False
+            self.host_2m_mode = "off"
+            self.host_2m_alloc_bytes = 0
+            return
         if self.is_pinned and self._base is not None and current_platform.is_cuda_alike():
             base_ptr = self._base.data_ptr()
             res = torch.cuda.cudart().cudaHostUnregister(base_ptr)
@@ -661,13 +831,19 @@ class CPUOffloadingWorker(OffloadingWorker):
                 )
                 gpu_tensors.append(gpu_tensor)
                 page_sizes.append(gpu_page_size_bytes * block_size_factor)
+            gpu_dev = gpu_tensors[0].device if gpu_tensors and gpu_tensors[0].is_cuda else None
             self._tq_single_mmap = _TqSingleMmapOffloadRegion(
                 page_sizes=page_sizes,
                 num_cpu_blocks=num_cpu_blocks,
                 pin_memory=pin_memory,
+                device=gpu_dev,
             )
             cpu_tensors = list(self._tq_single_mmap.views)
         else:
+            if mmap_region is None:
+                _, _refused_reason = _tq_resolve_host_2m_mode()
+                if _refused_reason is not None:
+                    logger.warning("%s", _refused_reason)
             for kv_cache_tensor in kv_caches.tensors:
                 gpu_page_size_bytes = kv_cache_tensor.page_size_bytes
                 gpu_tensor = kv_cache_tensor.tensor.view(torch.int8).view(

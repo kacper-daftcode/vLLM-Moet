@@ -46,6 +46,12 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("VLLM_TQ_EXL3_MIXED_WIDE_PAR=0", out)
         self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", out)
         self.assertIn("tools/glm53_sm120/exl3_ckpt.py:/opt/exl3/exl3_ckpt.py:ro", out)
+        self.assertIn("tools/dsv41_sm120/moe_l2:/opt/vllm-moet/dsv41_sm120/moe_l2:ro", out)
+        self.assertIn("VLLM_MOET_VMM_COMPRESS=0", out)
+        self.assertIn("vmm_comp=0(prealloc=0)", out)
+        self.assertNotIn("VLLM_TQ_EXL3_X4C_PREALLOC=1", out)
+        self.assertIn("VLLM_MOET_HOST_2M_PTE=off", out)
+        self.assertIn("host_2m=off", out)
         self.assertIn("uk3_m16x4cf_k6144_n512.cubin", out)
         self.assertIn("exl3-m8-l2ef/uk3_m8w_k6144_n512.cubin", out)
         self.assertIn("exl3-m8-l2ef/dk4_m8g_k512_n6144.cubin", out)
@@ -139,6 +145,76 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertIn("--gpu-memory-utilization 0.97", r.stdout)
         self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", r.stdout)
 
+    def test_vmm_compress_and_x4c_prealloc_opt_in(self):
+        import shlex
+
+        # Primary env var VLLM_MOET_VMM_COMPRESS=1 + X4C_PREALLOC=1 with X4C_FAST_SO
+        r = run_dry(
+            {
+                "GPUS": "0,1,2,3",
+                "X4C_FAST_SO": "/srv/libexl3_x4c_fast.so",
+                "VLLM_MOET_VMM_COMPRESS": "1",
+                "X4C_PREALLOC": "1",
+                "MEM_AVAIL_GB_OVERRIDE": "700",
+            }
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = shlex.split(r.stdout.splitlines()[1])
+        self.assertIn("VLLM_MOET_VMM_COMPRESS=1", argv)
+        self.assertIn("VLLM_TQ_EXL3_X4C_PREALLOC=1", argv)
+        self.assertIn("vmm_comp=1(prealloc=1)", r.stdout.splitlines()[0])
+        self.assertTrue(
+            any(a.endswith("tools/dsv41_sm120/moe_l2:/opt/vllm-moet/dsv41_sm120/moe_l2:ro") for a in argv),
+            argv,
+        )
+        # No duplicate /opt/exl3/exl3_tier.py mounts when X4C_FAST_SO is also set
+        tier_mounts = [a for a in argv if a.endswith(":/opt/exl3/exl3_tier.py:ro")]
+        self.assertEqual(len(tier_mounts), 1, tier_mounts)
+
+        # Short alias VMM_COMPRESS=1 without X4C_FAST_SO still mounts VMM-aware exl3_tier.py + exl3_ckpt.py
+        r_alias = run_dry({"GPUS": "0,1,2,3", "VMM_COMPRESS": "1", "MEM_AVAIL_GB_OVERRIDE": "235"})
+        self.assertEqual(r_alias.returncode, 0, r_alias.stderr)
+        argv_a = shlex.split(r_alias.stdout.splitlines()[1])
+        self.assertIn("VLLM_MOET_VMM_COMPRESS=1", argv_a)
+        self.assertEqual(len([a for a in argv_a if a.endswith(":/opt/exl3/exl3_tier.py:ro")]), 1)
+        self.assertEqual(len([a for a in argv_a if a.endswith(":/opt/exl3/exl3_ckpt.py:ro")]), 1)
+
+        # Explicit VLLM_MOET_VMM_COMPRESS=0 takes precedence over VMM_COMPRESS=1
+        r_off = run_dry(
+            {
+                "GPUS": "0,1,2,3",
+                "VLLM_MOET_VMM_COMPRESS": "0",
+                "VMM_COMPRESS": "1",
+                "MEM_AVAIL_GB_OVERRIDE": "235",
+            }
+        )
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        self.assertIn("VLLM_MOET_VMM_COMPRESS=0", r_off.stdout)
+
+    def test_host_2m_pte_vmm_only_opt_in_and_uvm_refusal(self):
+        import shlex
+
+        # Opt-in VMM mode binds engram_2m_pte helper and passes VLLM_MOET_HOST_2M_PTE=vmm
+        r_vmm = run_dry({"GPUS": "0,1,2,3", "HOST_2M_PTE": "vmm", "MEM_AVAIL_GB_OVERRIDE": "235"})
+        self.assertEqual(r_vmm.returncode, 0, r_vmm.stderr)
+        argv = shlex.split(r_vmm.stdout.splitlines()[1])
+        self.assertIn("VLLM_MOET_HOST_2M_PTE=vmm", argv)
+        self.assertIn("host_2m=vmm", r_vmm.stdout.splitlines()[0])
+        self.assertTrue(
+            any(a.endswith("tools/dsv41_sm120/engram_2m_pte:/opt/vllm-moet/dsv41_sm120/engram_2m_pte:ro") for a in argv),
+            argv,
+        )
+
+        # Fail-closed refusal of mode=uvm (both short alias and full env var, case-insensitive)
+        for env_key, env_val in (
+            ("HOST_2M_PTE", "uvm"),
+            ("VLLM_MOET_HOST_2M_PTE", "uvm"),
+            ("HOST_2M_PTE", "UVM"),
+        ):
+            r_uvm = run_dry({"GPUS": "0,1,2,3", env_key: env_val, "MEM_AVAIL_GB_OVERRIDE": "235"})
+            self.assertNotEqual(r_uvm.returncode, 0, f"{env_key}={env_val} must be refused")
+            self.assertIn("refused", r_uvm.stderr.lower())
+
     def test_fail_closed_inputs(self):
         self.assertNotEqual(run_dry({"GPUS": "all"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1"}).returncode, 0)
@@ -147,6 +223,10 @@ class TestGlm53Launcher(unittest.TestCase):
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "M8_L2EF": "2"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "MIXED_WIDE_PAR": "2"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "EXL3_SLAB_MB": "96"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "VLLM_MOET_VMM_COMPRESS": "2"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "VMM_COMPRESS": "yes"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "X4C_PREALLOC": "2"}).returncode, 0)
+        self.assertNotEqual(run_dry({"GPUS": "0,1,2,3", "HOST_2M_PTE": "invalid"}).returncode, 0)
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@
 #   X4C_FAST_SO ("")           path to compiled libexl3_x4c_fast.so (det x4c_out gather + per-expert mixed K3/K4 wide/x4c)
 #   MIXED_WIDE_PAR (0)         0 = sequential K3->K4 wide launches, 1 = concurrent CUDA-graph fork/join stream
 #   EXL3_SLAB_MB (128)         power-of-2 GPU slab size in MiB for Exl3Arena (0 = legacy per-K tensors)
+#   VLLM_MOET_VMM_COMPRESS (0) 1 = enable SM120 GDDR7 VMM compression for EXL3 x4c scratch (alias: VMM_COMPRESS)
+#   X4C_PREALLOC (0)           1 = eagerly pre-allocate VMM x4c scratch when VLLM_MOET_VMM_COMPRESS=1 (alias: VLLM_TQ_EXL3_X4C_PREALLOC)
+#   HOST_2M_PTE (off)          off | vmm = 2 MiB host PTE VMM mode for single-mmap CPU KV offload (alias: VLLM_MOET_HOST_2M_PTE; uvm refused)
 #   IPC (private on 4c, host on 8c)  SHM_SIZE (16g on 4c, 32g on 8c)  CPUS ("")  CPUSET_MEMS ("")
 #   CACHE_DIR ($PWD/cache-$NAME)   GPU_CHECK (1)   GPU_BUSY_MIB (1024)   DRY (0)   DETACH (1)
 #   EXTRA_ARGS / EXTRA_DOCKER_ARGS
@@ -43,6 +46,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
 TOOLS_DIR="$REPO_ROOT/tools/glm53_sm120"
+MOE_L2_DIR="$REPO_ROOT/tools/dsv41_sm120/moe_l2"
+ENGRAM_2M_DIR="$REPO_ROOT/tools/dsv41_sm120/engram_2m_pte"
 WS8V3_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-ws8-v3"
 M8L2EF_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-m8-l2ef"
 
@@ -109,6 +114,9 @@ M8_L2EF="${M8_L2EF:-1}"
 X4C_FAST_SO="${X4C_FAST_SO:-}"
 MIXED_WIDE_PAR="${MIXED_WIDE_PAR:-0}"
 EXL3_SLAB_MB="${EXL3_SLAB_MB:-128}"
+VLLM_MOET_VMM_COMPRESS="${VLLM_MOET_VMM_COMPRESS:-${VMM_COMPRESS:-0}}"
+X4C_PREALLOC="${VLLM_TQ_EXL3_X4C_PREALLOC:-${X4C_PREALLOC:-0}}"
+HOST_2M_PTE="${VLLM_MOET_HOST_2M_PTE:-${HOST_2M_PTE:-off}}"
 IPC="${IPC:-$D_IPC}"
 SHM_SIZE="${SHM_SIZE:-$D_SHM}"
 CPUS="${CPUS:-}"
@@ -130,9 +138,21 @@ if (( EXL3_SLAB_MB > 0 && (EXL3_SLAB_MB & (EXL3_SLAB_MB - 1)) != 0 )); then
   echo "EXL3_SLAB_MB must be 0 or a positive power of 2, got $EXL3_SLAB_MB" >&2
   exit 1
 fi
-case "$GPU_CHECK$PROMPT_LOGPROBS_SAFE$OFFLOAD_SINGLE_BUF$WS8_V3$M8_L2EF$MIXED_WIDE_PAR$DETACH$DRY" in
-  [01][01][01][01][01][01][01][01]) ;;
-  *) echo "boolean knobs (GPU_CHECK, PROMPT_LOGPROBS_SAFE, OFFLOAD_SINGLE_BUF, WS8_V3, M8_L2EF, MIXED_WIDE_PAR, DETACH, DRY) must be 0 or 1" >&2; exit 1 ;;
+case "$GPU_CHECK$PROMPT_LOGPROBS_SAFE$OFFLOAD_SINGLE_BUF$WS8_V3$M8_L2EF$MIXED_WIDE_PAR$VLLM_MOET_VMM_COMPRESS$X4C_PREALLOC$DETACH$DRY" in
+  [01][01][01][01][01][01][01][01][01][01]) ;;
+  *) echo "boolean knobs (GPU_CHECK, PROMPT_LOGPROBS_SAFE, OFFLOAD_SINGLE_BUF, WS8_V3, M8_L2EF, MIXED_WIDE_PAR, VLLM_MOET_VMM_COMPRESS, X4C_PREALLOC, DETACH, DRY) must be 0 or 1" >&2; exit 1 ;;
+esac
+HOST_2M_PTE="${HOST_2M_PTE,,}"
+case "$HOST_2M_PTE" in
+  off|vmm) ;;
+  uvm)
+    echo "HOST_2M_PTE=uvm is refused for GLM-5.3 bulk-DMA CPU KV offload (regresses DMA 57.1 -> 35.6 GB/s); use off or vmm" >&2
+    exit 1
+    ;;
+  *)
+    echo "HOST_2M_PTE must be off or vmm, got $HOST_2M_PTE" >&2
+    exit 1
+    ;;
 esac
 case "$IPC" in host | private) ;; *) echo "IPC must be host or private, got $IPC" >&2; exit 1 ;; esac
 [[ $(( MAX_SEQS * 4 * 2 )) -le 256 ]] || { echo "MAX_SEQS=$MAX_SEQS with MTP=3 exceeds 256-row EXL3 CUDA-graph envelope" >&2; exit 1; }
@@ -177,6 +197,16 @@ if [[ "$DRY" != "1" ]]; then
            "$EXL3_BUNDLE_DIR/patched/indexer.py"; do
     [[ -s "$p" ]] || { echo "missing bundle file $p" >&2; exit 1; }
   done
+  if [[ "$VLLM_MOET_VMM_COMPRESS" == "1" ]]; then
+    for p in "$MOE_L2_DIR/vmm_compress_sm120.py" "$MOE_L2_DIR/vmm_comp_alloc_sm120.c"; do
+      [[ -s "$p" ]] || { echo "missing VMM compress helper $p" >&2; exit 1; }
+    done
+  fi
+  if [[ "$HOST_2M_PTE" == "vmm" && "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
+    for p in "$ENGRAM_2M_DIR/host_2m_pte_sm120.py" "$ENGRAM_2M_DIR/host_2m_pte_sm120.c"; do
+      [[ -s "$p" ]] || { echo "missing host_2m_pte helper $p" >&2; exit 1; }
+    done
+  fi
   if (( KV_OFFLOAD_GB > 0 )); then
     if [[ "$OFFLOAD_SINGLE_BUF" == "1" ]]; then
       NEED_GB=$(( KV_OFFLOAD_GB + SPARE_RAM_GB ))
@@ -238,7 +268,9 @@ DOCKER_CMD+=(
   -e VLLM_MOE_W2_EXL3_X4C_STRUCT=x4cf
   -e PYTHONPATH=/opt/exl3ext
   -e VLLM_TQ_INDEXER_PREFILL_FACTOR="$IDX_FACTOR"
+  -e VLLM_MOET_VMM_COMPRESS="$VLLM_MOET_VMM_COMPRESS"
 )
+[[ "$X4C_PREALLOC" == "1" ]] && DOCKER_CMD+=(-e VLLM_TQ_EXL3_X4C_PREALLOC=1)
 [[ -n "$PART" ]] && DOCKER_CMD+=(-e VLLM_PP_LAYER_PARTITION="$PART")
 [[ -n "$LONG_PREFILL_DYNAMIC" ]] && DOCKER_CMD+=(-e VLLM_LONG_PREFILL_THRESHOLD_DYNAMIC="$LONG_PREFILL_DYNAMIC")
 
@@ -252,6 +284,7 @@ DOCKER_CMD+=(
   -v "$EXL3_BUNDLE_DIR/exllamav3_ext":/opt/exl3ext:ro
   -v "$EXL3_BUNDLE_DIR/patched/modelopt.py":/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/quantization/modelopt.py:ro
   -v "$EXL3_BUNDLE_DIR/patched/indexer.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py:ro
+  -v "$MOE_L2_DIR":/opt/vllm-moet/dsv41_sm120/moe_l2:ro
 )
 
 # Overlay x4c-ws8-v3 cubins (just the 4 active K=3/K=4 m16x4cf files over /opt/exl3/cubins/)
@@ -280,6 +313,13 @@ if [[ -n "$X4C_FAST_SO" ]]; then
     -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
     -v "$X4C_FAST_SO":/opt/x4c-fast/libexl3_x4c_fast.so:ro
   )
+elif [[ "$VLLM_MOET_VMM_COMPRESS" == "1" || "$X4C_PREALLOC" == "1" ]]; then
+  # Ensure VMM-aware exl3_tier.py (+ matching exl3_ckpt.py) are overlaid even without X4C_FAST_SO
+  DOCKER_CMD+=(
+    -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
+    -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
+    -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
+  )
 fi
 
 # Overlay indexer TP/DCP=2 replica-pair split + L78 draft guard
@@ -291,10 +331,12 @@ if [[ -n "$IDX_SPLIT" ]]; then
   [[ -n "$IDX_SPLIT_CHECK" ]] && DOCKER_CMD+=(-e VLLM_TQ_INDEXER_TP_SPLIT_CHECK="$IDX_SPLIT_CHECK")
 fi
 
-# Overlay single-mmap pinned CPU KV offload
+# Overlay single-mmap pinned CPU KV offload (opt-in VLLM_MOET_HOST_2M_PTE=vmm only; uvm refused)
 if [[ "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
   DOCKER_CMD+=(
+    -e VLLM_MOET_HOST_2M_PTE="$HOST_2M_PTE"
     -v "$TOOLS_DIR/gpu_worker_single_mmap.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/kv_offload/cpu/gpu_worker.py:ro
+    -v "$ENGRAM_2M_DIR":/opt/vllm-moet/dsv41_sm120/engram_2m_pte:ro
   )
 fi
 
@@ -356,7 +398,7 @@ fi
 
 DOCKER_CMD+=("$IMAGE" "${VLLM_ARGS[@]}")
 
-echo "[glm53-exl3-${CARDS}c] TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 m8l2ef=$M8_L2EF x4c_fast=$([[ -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
+echo "[glm53-exl3-${CARDS}c] TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 m8l2ef=$M8_L2EF x4c_fast=$([[ -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) vmm_comp=$VLLM_MOET_VMM_COMPRESS(prealloc=$X4C_PREALLOC) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,host_2m=$HOST_2M_PTE,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
 if [[ "$DRY" == "1" ]]; then
   printf '%q ' "${DOCKER_CMD[@]}"
   echo
