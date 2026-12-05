@@ -163,6 +163,7 @@ EXL3_FUSED1="${EXL3_FUSED1:-0}" # 1: 1-launch fused SM120 EXL3 K=6 (1962->654 la
 EXL3_DUAL="${EXL3_DUAL:-0}" # 1: zero-requant dual-weight 1-launch for DSA q_a+g & q_b+wq_index
 VRAM_RECLAIM="${VRAM_RECLAIM:-1}" # 1: triton_mla + Trellis flat scratch + warmup max-split (+0.83 GiB)
 EXL3_MOE_FUSED3="${EXL3_MOE_FUSED3:-0}" # 1: 6->3 launches/layer EXL3 MoE fusion (-276 launches/step)
+EXL3_SKIP_DRAFT="${EXL3_SKIP_DRAFT:-0}" # 1: skip EXL3 draft weights (for Inferact/Kimi-K3.1-Pro-DSpark GQA)
 
 # KV / EXL3 / DCP / Speculative decoding toggles
 TRELLIS_KV="${TRELLIS_KV:-1}"
@@ -203,7 +204,7 @@ else
   SPEC_TOKENS="${SPEC_TOKENS:-2}"
 fi
 DRAFT_DIR="${DRAFT_DIR:-/data/models/Kimi-K3.1-Pro-DSpark-preview}"
-DRAFT_ATTENTION_BACKEND="${DRAFT_ATTENTION_BACKEND:-TRITON_MLA}"
+DRAFT_ATTENTION_BACKEND="${DRAFT_ATTENTION_BACKEND-TRITON_MLA}"
 DRAFT_QUANTIZATION="${DRAFT_QUANTIZATION:-}"
 
 # Host NUMA / kthread / PCIe pre-launch controls
@@ -412,6 +413,7 @@ ENVS=(
   -e "VLLM_MOET_K31_EXL3_DUAL=$EXL3_DUAL"
   -e "VLLM_MOET_K31_VRAM_RECLAIM=$VRAM_RECLAIM"
   -e "VLLM_MOET_K31_EXL3_MOE_FUSED3=$EXL3_MOE_FUSED3"
+  -e "VLLM_MOET_K31_EXL3_SKIP_DRAFT=$EXL3_SKIP_DRAFT"
 )
 
 if [[ -n "$DRAFT_KV_BLOCK_SIZE" ]]; then
