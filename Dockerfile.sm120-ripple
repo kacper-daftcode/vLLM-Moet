@@ -38,6 +38,7 @@ RUN if [ "$VLLM_MOET_RIPPLE_STEP0_WHEEL" = "1" ]; then curl -fsSL -o /tmp/${VLLM
 ENV TORCH_EXTENSIONS_DIR=/opt/vllm-moet/torch_extensions
 COPY tools/ripple_sm120/ /opt/vllm-moet/ripple_sm120/
 COPY tools/dsv41_sm120/p2p_ar/ /opt/vllm-moet/dsv41_sm120/p2p_ar/
+COPY tools/dsv41_sm120/moe_l2/ /opt/vllm-moet/dsv41_sm120/moe_l2/
 
 # 1. The TP group's all-reduces on the sm_120 P2P push with NCCL's summation order (runtime switch VLLM_MOET_P2P_AR=1,
 #    default off): the DeepSeek line's p2p_ar module (step 23 there; H = 5120 = Ripple's d_model, so the extension name
@@ -71,11 +72,23 @@ ARG VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH=1
 RUN if [ "$VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH" = "1" ]; then python3 /opt/vllm-moet/ripple_sm120/patch_vllm_decode_ubatch_tp_sm120.py \
     && python3 -c "import vllm.distributed.parallel_state as p; assert hasattr(p, '_moet_dbo_all_reduce'); import vllm.v1.worker.gpu_worker as w; assert hasattr(w, '_moet_maybe_enable_decode_ubatching'); print('TP decode microbatching patched (runtime VLLM_MOET_DECODE_UBATCH=2)')"; fi
 
+# 4. Opt-in SM120 hardware GDDR7 VMM compression (CU_MEM_ALLOCATION_COMP_GENERIC=1) for MXFP8 UE8M0 attention
+#    weight scales in FlashInferCutlassMxfp8LinearKernel (runtime switch VLLM_MOET_VMM_COMPRESS=1, default 0).
+#    Measured on full 80-layer Ripple-65B-Preview-NVFP4-attnMXFP8 TP4 CUDA Graph: -1.12 % at M=16 (20/20 wins),
+#    -1.02 % at M=64 (20/20), -0.88 % at M=96 (19/20), -1.10 % at M=256 (16/20), 100 % bit-exact.
+ARG VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH=1
+RUN if [ "$VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH" = "1" ]; then \
+    gcc -O2 -Wall -Wextra -shared -fPIC /opt/vllm-moet/dsv41_sm120/moe_l2/vmm_comp_alloc_sm120.c \
+        -ldl -pthread -o /opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so \
+    && python3 /opt/vllm-moet/ripple_sm120/patch_vllm_mxfp8_vmm_compress_sm120.py \
+    && python3 -c "import vllm.model_executor.kernels.linear.mxfp8.flashinfer as m; assert hasattr(m, '_moet_mxfp8_vmm_compress_scale'); print('MXFP8 UE8M0 VMM compression patched (runtime VLLM_MOET_VMM_COMPRESS=1)')"; fi
+
 ARG VLLM_COMMIT
 ARG VLLM_MOET_RIPPLE_STEP0_WHEEL
 ARG VLLM_MOET_RIPPLE_P2P_AR_PATCH
 ARG VLLM_MOET_RIPPLE_DFLASH_DYNK_PATCH
 ARG VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH
+ARG VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH
 ARG BASE_IMAGE
 LABEL org.opencontainers.image.title="vLLM-Moet Ripple-65B Preview SM120 (vLLM main)" \
       org.opencontainers.image.description="Ripple-65B Preview on sm_120: vllm/vllm-openai nightly a2bcb565 with vLLM 03bd3c68 (vllm#65745: RicursiveForCausalLM, ripple parsers, DFlash2 draft) and the sm_120 steps of vLLM-Moet (docs/ripple-sm120.md)" \
@@ -84,4 +97,5 @@ LABEL org.opencontainers.image.title="vLLM-Moet Ripple-65B Preview SM120 (vLLM m
       com.vllm-moet.ripple.step0-wheel="${VLLM_MOET_RIPPLE_STEP0_WHEEL}" \
       com.vllm-moet.ripple.p2p-ar="${VLLM_MOET_RIPPLE_P2P_AR_PATCH}" \
       com.vllm-moet.ripple.dflash-dynk="${VLLM_MOET_RIPPLE_DFLASH_DYNK_PATCH}" \
-      com.vllm-moet.ripple.decode-ubatch="${VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH}"
+      com.vllm-moet.ripple.decode-ubatch="${VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH}" \
+      com.vllm-moet.ripple.mxfp8-vmm-comp="${VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH}"
