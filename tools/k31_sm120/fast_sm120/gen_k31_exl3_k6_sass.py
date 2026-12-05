@@ -99,37 +99,52 @@ def _emit_decode_and_hmma(
     a_base: int,
     b_reg: int,
     b_wait_mask: str,
-    lds_wait_mask: str,
-    b_reload_reg: int | None = None,
-    b_reload_off: int | None = None,
-    b_reload_wbar: str = "-",
+    depbar_le: int | None = None,
+    advance_tr_reg: int | None = None,
     ldgsts_slot_off: int | None = None,
-    ldgsts_wbar: str = "-",
-    advance_tr: bool = False,
-    advance_bf: bool = False,
+    ldgsts_ptr_reg: int | None = None,
+    advance_bf_reg: int | None = None,
+    b_reload_reg: int | None = None,
+    b_reload_ptr_reg: int | None = None,
+    b_reload_wbar: str = "-",
     tag: str = "",
 ) -> None:
     """Emit 1 K-tile (16x16, 8 weights/lane) EXL3 K=6 MUL1 decode + HMMA.16816.F32.
 
-    Register convention:
+    Register convention (zero-hazard v2):
       - `a_base` in {20, 40}: writes decoded weights into R{a_base}..R{a_base+3}
           a0 = R{a_base+0} (cw[0], cw[1])
           a1 = R{a_base+1} (cw[4], cw[5])
           a2 = R{a_base+2} (cw[2], cw[3])
           a3 = R{a_base+3} (cw[6], cw[7])
-      - `b_reg` in {24, 26}: reads bfrag pair R{b_reg}:R{b_reg+1} (guarded by `b_wait_mask`)
+      - `b_reg` in {24, 26}: reads bfrag pair R{b_reg}:R{b_reg+1} (guarded by `b_wait_mask`:
+          B-1---- for W1 even bfrag R24:25, B--2--- for W2 odd bfrag R26:27)
+      - Weight pointers (dual, stride R45=0x300): R12:R13 (slot 0), R48:R49 (slot 1).
+        Every LDGSTS carries R3 read barrier (W-) + LDGDEPBAR (W0); pointers ONLY advance
+        after DEPBAR.LE SB0 AND B---3-- (>120 cy before next LDGSTS!).
+      - Bfrag pointers (dual, stride R46=0x400): R14:R15 (even, W1), R50:R51 (odd, W2).
+        Pointers ONLY advance after their own W1/W2 wait on HMMA (>100 cy before next LDG!).
       - Accumulator: R28:R31 (FP32)
-      - Scratch: R2, R3, R53 (LDS), R8, R9, R54 (SHF.R.U64), R36..R39 (decode ALU)
+      - Scratch: R2, R3, R53 (LDS, W4/W5), R8, R9, R54 (SHF.R.U64), R36..R39 (decode ALU)
       - Live constants: R4 (s_hi), R19 (s_mid), R55 (s_lo), R5 (0x1eee1eee),
-                        R6 (0x01010101), R7 (0x6400), R44 (0xc931c931)
+                        R6 (0x01010101), R7 (0x6400), R44 (0xc931c931), R45 (0x300), R46 (0x400)
       - Role-asymmetric yield: Y on HMMA ONLY, '-' on all ALU ops!
     """
     a0, a1, a2, a3 = a_base, a_base + 1, a_base + 2, a_base + 3
     off_s = f"+0x{smem_off:x}" if smem_off else ""
     lines.append(f"    // ---- tile {tag} (smem{off_s}, A=R{a0}:R{a3}, B=R{b_reg}:R{b_reg+1}) ----")
 
+    # 0. Official SM120 async-copy drain (DEPBAR.LE SB0, 0x1 or 0x0) before reading a freshly-copied SMEM slot
+    if depbar_le is not None:
+        lines.append(f"    [B------:R-:W-:-:S02] DEPBAR.LE SB0, 0x{depbar_le:x} ;  // drain async weight copy group")
+    # Advance this slot's weight pointer ONLY after DEPBAR + R3 read-barrier drain (>120 cy before next LDGSTS!)
+    if advance_tr_reg is not None:
+        lines.append(
+            f"    [B---3--:R-:W-:-:S06] IMAD.WIDE.U32 R{advance_tr_reg}, PT, R45, 0x1, R{advance_tr_reg} ;  // slot ptr += 768 B (post-R3!)"
+        )
+
     # 1. Load w1 (W4) and w0 (W5), wait BOTH before SHF R8/R9, then reuse W4 cleanly for w2 (0 recycle-stale!)
-    lines.append(f"    [{lds_wait_mask}:R-:W4:-:S04] LDS R2, [R11{off_s}] ;  // w1 (W4)")
+    lines.append(f"    [B------:R-:W4:-:S04] LDS R2, [R11{off_s}] ;  // w1 (W4)")
     lines.append(f"    [B------:R-:W5:-:S04] LDS R3, [R1{off_s}] ;   // w0 (W5)")
 
     # 2. Extract R8 & R9 from (w0, w1) waiting B----45, then load w2 (reusing W4 after wait!)
@@ -138,14 +153,15 @@ def _emit_decode_and_hmma(
     lines.append("    [B------:R-:W-:-:S01] SHF.R.U64 R9, R2, R19, R3 ;   // cw[2], cw[3], cw[4]")
     lines.append("    [B----4-:R-:W-:-:S04] SHF.R.U64 R54, R53, R55, R2 ; // cw[5], cw[6], cw[7]")
 
-    # Optional: overlap next pair's weight LDGSTS + pointer advance after ALL 3 LDS finish reading SMEM!
-    if advance_tr:
-        lines.append("    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R12, PT, R45, 0x1, R12 ;  // tr += 384 B")
+    # Optional: refill this SMEM slot after ALL 3 LDS have completed (B----4- drained above!).
+    # LDGSTS carries R3 read barrier & W- (no wait mask: never_waits), committed to SB0 via LDGDEPBAR (W0)!
     if ldgsts_slot_off is not None:
+        assert ldgsts_ptr_reg is not None
         s_off = f"+0x{ldgsts_slot_off:x}" if ldgsts_slot_off else ""
         lines.append(
-            f"    [B------:R-:W{ldgsts_wbar}:-:S04] LDGSTS.E.BYPASS.128 [R10{s_off}], desc[UR6][R12.64] ;  // next weight pair (L2::EF)"
+            f"    [B------:R3:W-:-:S02] LDGSTS.E.BYPASS.128 [R10{s_off}], desc[UR6][R{ldgsts_ptr_reg}.64] ;  // refill slot (L2::EF, R3)"
         )
+        lines.append("    [B------:R-:W0:-:S02] LDGDEPBAR ;  // commit copy group to SB0")
 
     # 3. Half-tile A: cw[7]=r54, cw[6]=r54>>6, cw[5]=r54>>12, cw[4]=r9 -> a3=(cw6,cw7), a1=(cw4,cw5)
     lines.append("    [B------:R-:W-:-:S01] SHF.R.U32.HI R37, RZ, 0x6, R54 ;  // cw[6]")
@@ -186,19 +202,23 @@ def _emit_decode_and_hmma(
     lines.append(f"    [B------:R-:W-:-:S02] PRMT R{a2}, R37, 0x5410, R36 ;  // (lo=cw[2], hi=cw[3])")
     lines.append(f"    [B------:R-:W-:-:S04] PRMT R{a0}, R39, 0x5410, R38 ;  // (lo=cw[0], hi=cw[1])")
     lines.append(f"    [B------:R-:W-:-:S02] HFMA2 R{a2}, R{a2}, R5, R44 ;   // a2")
-    lines.append(f"    [B------:R-:W-:-:S07] HFMA2 R{a0}, R{a0}, R5, R44 ;   // a0 (wait >=7 cy before HMMA)")
+    lines.append(f"    [B------:R-:W-:-:S08] HFMA2 R{a0}, R{a0}, R5, R44 ;   // a0 (wait >=8 cy before HMMA)")
 
     # 5. Tensor core HMMA.16816.F32 with Y=1 (role-asymmetric yield!)
     lines.append(
         f"    [{b_wait_mask}:R-:W-:Y:S06] HMMA.16816.F32 R28, R{a0}, R{b_reg}, R28 ;  // c += W * bfrag (Y=1!)"
     )
 
-    if advance_bf:
-        lines.append("    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R14, PT, R46, 0x1, R14 ;  // bfrag += 1024 B")
-    if b_reload_reg is not None:
-        bo = f"+0x{b_reload_off:x}" if b_reload_off else ""
+    # Advance THIS tile's bfrag pointer strictly AFTER its own W1/W2 barrier was waited by HMMA above!
+    if advance_bf_reg is not None:
         lines.append(
-            f"    [B------:R-:W{b_reload_wbar}:-:S04] LDG.E.64 R{b_reload_reg}, desc[UR4][R14.64{bo}] ;  // next bfrag"
+            f"    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R{advance_bf_reg}, PT, R46, 0x1, R{advance_bf_reg} ;  // bfrag ptr += 1024 B (post-W!)"
+        )
+    # Reload the OTHER parity's bfrag (whose pointer was advanced >100 cy ago and whose reg was read >110 cy ago!)
+    if b_reload_reg is not None:
+        assert b_reload_ptr_reg is not None
+        lines.append(
+            f"    [B------:R-:W{b_reload_wbar}:-:S04] LDG.E.64 R{b_reload_reg}, desc[UR4][R{b_reload_ptr_reg}.64] ;  // next bfrag"
         )
 
 
@@ -282,25 +302,31 @@ def generate_sass(shape: K31Shape) -> str:
         "    [B------:R-:W-:-:S06] IADD3 R52, PT, PT, R52, R0, RZ ;    // R52 = &smem[w2]",
         "    [B------:R-:W-:-:S06] SHF.L.U32 R10, R9, 0x4, RZ ;",
         "    [B------:R-:W-:-:S06] IADD3 R10, PT, PT, R10, R0, RZ ;    // R10 = LDGSTS dst",
+        "    // Dual weight & bfrag pointers (eliminates ALL late-address WAR hazards on LDGSTS & LDG!)",
+        "    [B------:R-:W-:-:S04] MOV R45, 0x180 ;                    // +1 pair (384 B) init offset",
+        "    [B------:R-:W-:-:S04] MOV R46, 0x200 ;                    // +1 bfrag tile (512 B) init offset",
+        "    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R48, PT, R45, 0x1, R12 ;  // R48:R49 = &trellis[pair 1]",
+        "    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R50, PT, R46, 0x1, R14 ;  // R50:R51 = &bfrag[t0+1]",
         "    // Step constants & MUL1 decode constants",
-        "    [B------:R-:W-:-:S02] MOV R45, 0x180 ;                    // 384 B / 2-tile pair",
-        "    [B------:R-:W-:-:S02] MOV R46, 0x400 ;                    // 1024 B / 2-tile bfrag pair",
+        "    [B------:R-:W-:-:S02] MOV R45, 0x300 ;                    // 768 B / 2-pair slot stride",
+        "    [B------:R-:W-:-:S02] MOV R46, 0x400 ;                    // 1024 B / 2-tile bfrag stride",
         "    [B------:R-:W-:-:S02] MOV R6, 0x01010101 ;                // IDP ones",
         "    [B------:R-:W-:-:S02] MOV R7, 0x6400 ;                    // IDP bias",
         "    [B------:R-:W-:-:S02] MOV R5, 0x1eee1eee ;                // k_inv half2",
         "    [B------:R-:W-:-:S02] MOV R44, 0xc931c931 ;               // k_bias half2",
-        "    // Zero FP32 HMMA accumulators R28:R31",
+        "    // Zero FP32 HMMA accumulators R28:R31 (drain LDCU.64 UR4 W4 on waitable MOV, never on LDGSTS!)",
         "    [B------:R-:W-:-:S01] MOV R28, RZ ;",
         "    [B------:R-:W-:-:S01] MOV R29, RZ ;",
         "    [B------:R-:W-:-:S01] MOV R30, RZ ;",
-        "    [B------:R-:W-:-:S02] MOV R31, RZ ;",
+        "    [B----4-:R-:W-:-:S02] MOV R31, RZ ;",
         "",
-        "    // ---- Pipeline Prime: preload weight pairs 0 & 1 (L2::EF) + bfrag pair 0 ----",
-        "    [B----4-:R-:W2:-:S04] LDGSTS.E.BYPASS.128 [R10], desc[UR6][R12.64] ;  // pair 0 -> slot 0 (W2)",
-        "    [B------:R-:W0:-:S04] LDG.E.64 R24, desc[UR4][R14.64] ;               // bfrag tile 0 (W0)",
-        "    [B------:R-:W1:-:S04] LDG.E.64 R26, desc[UR4][R14.64+0x200] ;         // bfrag tile 1 (W1)",
-        "    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R12, PT, R45, 0x1, R12 ;          // tr += 384 B (pair 1)",
-        "    [B------:R-:W3:-:S04] LDGSTS.E.BYPASS.128 [R10+0x200], desc[UR6][R12.64] ;  // pair 1 -> slot 1 (W3)",
+        "    // ---- Pipeline Prime: preload weight pairs 0 & 1 (LDGDEPBAR SB0 + R3) + bfrag pair 0 (W1/W2) ----",
+        "    [B------:R3:W-:-:S02] LDGSTS.E.BYPASS.128 [R10], desc[UR6][R12.64] ;        // pair 0 -> slot 0 (R3)",
+        "    [B------:R-:W0:-:S02] LDGDEPBAR ;                                            // commit group 0 (SB0=1)",
+        "    [B------:R-:W1:-:S04] LDG.E.64 R24, desc[UR4][R14.64] ;                      // bfrag tile 0 (W1)",
+        "    [B------:R-:W2:-:S04] LDG.E.64 R26, desc[UR4][R50.64] ;                      // bfrag tile 1 (W2)",
+        "    [B------:R3:W-:-:S02] LDGSTS.E.BYPASS.128 [R10+0x200], desc[UR6][R48.64] ;  // pair 1 -> slot 1 (R3)",
+        "    [B------:R-:W0:-:S02] LDGDEPBAR ;                                            // commit group 1 (SB0=2)",
     ]
 
     if loop_iters > 0:
@@ -308,24 +334,15 @@ def generate_sass(shape: K31Shape) -> str:
             f"    [B------:R-:W-:-:S06] MOV R32, 0x{loop_iters:x} ;  // {loop_iters} x 2-pair loop iters",
             "main_loop:",
         ])
-        # Slot 0, tile 0 (even: A=R20:23, B=R24:25). Advance bfrag after tile 0? No, tile 1 needs R26:27 already loaded!
-        # Wait: R26:27 is ALREADY loaded for tile 1, so after tile 0 HMMA (using R24:25),
-        # advance bfrag (+1024 B -> next pair!) and wait until AFTER tile 1 starts to reload R24:25!
-        # Even simpler and 0 TENSOR HOLD:
-        #   - Tile 0 (slot 0, +0x00): A=R20:23, B=R24:25 (W0); waits W2 for slot 0 weights!
-        #     No bfrag reload yet (keeps R24:25 untouched for >=40 cy after HMMA!).
-        #   - Tile 1 (slot 0, +0xc0): A=R40:43, B=R26:27 (W1);
-        #     Right after LDS of slot 0 tile 1 finishes, advance tr += 384 & refill slot 0 (W2)!
-        #     Before HMMA of tile 1 (or right after), advance bfrag += 1024 & reload R24:25 (W0) for slot 1 tile 0!
-        #     Wait: R24:25 was last read by Tile 0's HMMA (~45 instructions ago -> 0 TENSOR HOLD!).
         _emit_decode_and_hmma(
             lines,
             smem_off=0x000,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B--2---",
-            advance_bf=True,
+            b_wait_mask="B-1----",
+            depbar_le=1,
+            advance_tr_reg=12,
+            advance_bf_reg=14,
             tag="loop_s0_t0",
         )
         _emit_decode_and_hmma(
@@ -333,69 +350,62 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x0C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
-            advance_tr=True,
+            b_wait_mask="B--2---",
             ldgsts_slot_off=0x000,
-            ldgsts_wbar="2",
+            ldgsts_ptr_reg=12,
+            advance_bf_reg=50,
             b_reload_reg=24,
-            b_reload_off=0x000,
-            b_reload_wbar="0",
+            b_reload_ptr_reg=14,
+            b_reload_wbar="1",
             tag="loop_s0_t1",
         )
-        # Slot 1, tile 0 (even: A=R20:23, B=R24:25 (W0)); waits W3 for slot 1 weights!
-        # Reload R26:27 (W1) here — R26:27 was last read ~45 instructions ago by s0_t1 HMMA!
         _emit_decode_and_hmma(
             lines,
             smem_off=0x200,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B---3--",
+            b_wait_mask="B-1----",
+            depbar_le=1,
+            advance_tr_reg=48,
+            advance_bf_reg=14,
             b_reload_reg=26,
-            b_reload_off=0x200,
-            b_reload_wbar="1",
-            advance_bf=False,
+            b_reload_ptr_reg=50,
+            b_reload_wbar="2",
             tag="loop_s1_t0",
         )
-        # Advance bfrag after reload of R26:27 (which read [R14+0x200]!)
-        lines.append("    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R14, PT, R46, 0x1, R14 ;  // bfrag += 1024 B")
-        # Slot 1, tile 1 (odd: A=R40:43, B=R26:27 (W1)); refill slot 1 (W3) + reload R24:25 (W0) for next iter!
         _emit_decode_and_hmma(
             lines,
             smem_off=0x2C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
-            advance_tr=True,
+            b_wait_mask="B--2---",
             ldgsts_slot_off=0x200,
-            ldgsts_wbar="3",
+            ldgsts_ptr_reg=48,
+            advance_bf_reg=50,
             b_reload_reg=24,
-            b_reload_off=0x000,
-            b_reload_wbar="0",
+            b_reload_ptr_reg=14,
+            b_reload_wbar="1",
             tag="loop_s1_t1",
         )
-        # Loop branch + reload R26:27 for next iter's slot 0 tile 1 (Wait: R26:27 was JUST read by s1_t1 HMMA!
-        # Put loop decrement + predicate BEFORE reloading R26:27 so >=16 cycles elapse after HMMA!)
+        # Loop decrement + predicate (>=32 cy after s1_t1 HMMA & >=20 cy after IMAD.WIDE R50!)
         lines.extend([
             "    [B------:R-:W-:-:S06] IADD3 R32, PT, PT, R32, -0x1, RZ ;",
             "    [B------:R-:W-:-:S10] ISETP.NE.AND P0, PT, R32, RZ, PT ;",
-            "    [B------:R-:W1:-:S04] LDG.E.64 R26, desc[UR4][R14.64+0x200] ;  // bfrag next s0_t1",
+            "    [B------:R-:W2:-:S04] LDG.E.64 R26, desc[UR4][R50.64] ;  // bfrag next s0_t1 (W2)",
             "    [B------:R-:W-:-:S05] @P0 BRA main_loop ;",
         ])
 
     # ---- Tail Drain (2 pairs if even n_pairs, 3 pairs if odd n_pairs) ----
     if tail_pairs == 3:
-        # Consume slot 0 (refill slot 0 with final pair!), consume slot 1 (no refill), consume slot 0 (no refill)
         _emit_decode_and_hmma(
             lines,
             smem_off=0x000,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B--2---",
-            advance_bf=True,
+            b_wait_mask="B-1----",
+            depbar_le=1,
+            advance_tr_reg=12,
+            advance_bf_reg=14,
             tag="tail3_s0_t0",
         )
         _emit_decode_and_hmma(
@@ -403,14 +413,13 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x0C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
-            advance_tr=True,
+            b_wait_mask="B--2---",
             ldgsts_slot_off=0x000,
-            ldgsts_wbar="2",
+            ldgsts_ptr_reg=12,
+            advance_bf_reg=50,
             b_reload_reg=24,
-            b_reload_off=0x000,
-            b_reload_wbar="0",
+            b_reload_ptr_reg=14,
+            b_reload_wbar="1",
             tag="tail3_s0_t1",
         )
         _emit_decode_and_hmma(
@@ -418,37 +427,37 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x200,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B---3--",
+            b_wait_mask="B-1----",
+            depbar_le=1,
+            advance_bf_reg=14,
             b_reload_reg=26,
-            b_reload_off=0x200,
-            b_reload_wbar="1",
+            b_reload_ptr_reg=50,
+            b_reload_wbar="2",
             tag="tail3_s1_t0",
         )
-        lines.append("    [B------:R-:W-:-:S06] IMAD.WIDE.U32 R14, PT, R46, 0x1, R14 ;  // bfrag += 1024 B")
         _emit_decode_and_hmma(
             lines,
             smem_off=0x2C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
+            b_wait_mask="B--2---",
+            advance_bf_reg=50,
             b_reload_reg=24,
-            b_reload_off=0x000,
-            b_reload_wbar="0",
+            b_reload_ptr_reg=14,
+            b_reload_wbar="1",
             tag="tail3_s1_t1",
         )
-        # Wait >=12 cy before reloading R26:27 after tail3_s1_t1 HMMA
+        # Wait >=16 cy after tail3_s1_t1 HMMA & IMAD.WIDE R50 before reloading R26:27
         lines.append("    [B------:R-:W-:-:S06] NOP ;")
         lines.append("    [B------:R-:W-:-:S06] NOP ;")
-        lines.append("    [B------:R-:W1:-:S04] LDG.E.64 R26, desc[UR4][R14.64+0x200] ;  // final bfrag")
+        lines.append("    [B------:R-:W2:-:S04] LDG.E.64 R26, desc[UR4][R50.64] ;  // final bfrag (W2)")
         _emit_decode_and_hmma(
             lines,
             smem_off=0x000,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B--2---",
+            b_wait_mask="B-1----",
+            depbar_le=0,
             tag="tail3_last_t0",
         )
         _emit_decode_and_hmma(
@@ -456,8 +465,7 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x0C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
+            b_wait_mask="B--2---",
             tag="tail3_last_t1",
         )
     else:
@@ -467,9 +475,9 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x000,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B--2---",
-            advance_bf=True,
+            b_wait_mask="B-1----",
+            depbar_le=1,
+            advance_bf_reg=14,
             tag="tail2_s0_t0",
         )
         _emit_decode_and_hmma(
@@ -477,11 +485,11 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x0C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
+            b_wait_mask="B--2---",
+            advance_bf_reg=50,
             b_reload_reg=24,
-            b_reload_off=0x000,
-            b_reload_wbar="0",
+            b_reload_ptr_reg=14,
+            b_reload_wbar="1",
             tag="tail2_s0_t1",
         )
         _emit_decode_and_hmma(
@@ -489,11 +497,11 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x200,
             a_base=20,
             b_reg=24,
-            b_wait_mask="B0-----",
-            lds_wait_mask="B---3--",
+            b_wait_mask="B-1----",
+            depbar_le=0,
             b_reload_reg=26,
-            b_reload_off=0x200,
-            b_reload_wbar="1",
+            b_reload_ptr_reg=50,
+            b_reload_wbar="2",
             tag="tail2_s1_t0",
         )
         _emit_decode_and_hmma(
@@ -501,8 +509,7 @@ def generate_sass(shape: K31Shape) -> str:
             smem_off=0x2C0,
             a_base=40,
             b_reg=26,
-            b_wait_mask="B-1----",
-            lds_wait_mask="B------",
+            b_wait_mask="B--2---",
             tag="tail2_s1_t1",
         )
 
@@ -511,8 +518,8 @@ def generate_sass(shape: K31Shape) -> str:
     split_stride_bytes = 8 * M * 4
     lines.extend([
         "",
-        "    // ---- Epilogue: store FP32 R28:R31 -> partials[split, tok0..tok1, row0..row1] ----",
-        "    [B------:R-:W5:-:S01] S2R R0, SR_TID.X ;",
+        "    // ---- Epilogue: drain R3 & store FP32 R28:R31 -> partials[split, tok0..tok1, row0..row1] ----",
+        "    [B---3--:R-:W5:-:S01] S2R R0, SR_TID.X ;",
         "    [B------:R-:W0:-:S01] S2R R1, SR_CTAID.X ;",
         "    [B------:R-:W1:-:S01] S2R R2, SR_CTAID.Y ;",
         "    [B------:R-:W2:-:S01] LDC.64 R16, c[0x0][0x390] ;         // d_out",
@@ -593,6 +600,7 @@ def assemble_and_verify(shape: K31Shape, out_dir: Path) -> tuple[Path, dict]:
 
     env = os.environ.copy()
     env["CUBIT_VERIFY"] = "1"
+    env["CUBIT_VERIFY_FLOW"] = "1"
     env["CUBIT_DEP_VERIFY"] = "1"
 
     cmd = [
@@ -613,11 +621,16 @@ def assemble_and_verify(shape: K31Shape, out_dir: Path) -> tuple[Path, dict]:
             f"cubit asm FAILED for {shape.kernel_name} (rc={res.returncode}):\n{combined}"
         )
 
-    # Assert strict 0/0/0/0 zero-hazard verification from CUBIT_VERIFY, CUBIT_VERIFY_TENSOR & DEP_VERIFY!
+    # Assert strict 0/0/0/0 zero-hazard verification from CUBIT_VERIFY, FLOW, PATHS, TENSOR & DEP_VERIFY!
     for vl in combined.splitlines():
         if "CUBIT_VERIFY:" in vl:
             if "0 unprotected RAW, 0 broken WAR, 0 recycle-stale" not in vl:
                 raise RuntimeError(f"CUBIT_VERIFY hazard in {shape.kernel_name}: {vl}")
+        if "CUBIT_VERIFY_FLOW:" in vl and "unprotected RAW" in vl:
+            if "0 unprotected RAW, 0 broken WAR, 0 recycle-stale" not in vl or "0 walk(s) end" not in vl:
+                raise RuntimeError(f"CUBIT_VERIFY_FLOW hazard in {shape.kernel_name}: {vl}")
+        if "STORE PATH:" in vl or ("CUBIT_VERIFY_PATHS:" in vl and "0 store -> overwriter" not in vl):
+            raise RuntimeError(f"CUBIT_VERIFY_PATHS hazard in {shape.kernel_name}: {vl}")
         if "CUBIT_VERIFY_TENSOR:" in vl:
             if "0 source register(s)" not in vl or "0 branch(es)" not in vl:
                 raise RuntimeError(f"CUBIT_VERIFY_TENSOR hazard in {shape.kernel_name}: {vl}")
