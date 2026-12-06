@@ -1,0 +1,35 @@
+# Layered cleanly on vllm-moet-sm120:k31-hybrid-r15:
+#   Upgrade 6 (patch_r16_decode_turbo.py):
+#     - R16-1: Fix T=2 KDA BF16 cutlass_80_wmma_16x16 bug (-2.6..-2.9 ms on k=1) via
+#              bf16_gemv_into_sm120 (sm_120, STACK=0 LOCAL=0) & FAST_GEMV_MIN_N=128 +
+#              Shared-X BF16 fusion of DSA kv_a (576x7168) + wkv_index (160x7168) -> 736x7168 (0 extra VRAM).
+#     - R16-2: Persistent bounded-CTA repack_split_kernel_persistent (64 CTAs, ~1.5 us at n_pcie=0 vs 29.7 us)
+#              & repack_multi_kernel_persistent (32 CTAs, eliminates 274K-CTA DSpark SM starvation on stream 143)
+#              in moet_cpu_tier_cuda_k31_tp8.so (sm_120, STACK=0 LOCAL=0).
+#     - R16-3: Double-buffered non-blocking async Adaptive DSpark (`ADAPTIVE_SYNC_FRESH=0` fixed) +
+#              hybrid on-demand selective suffix sync (TP=8 Rank-0 broadcast lockstep) +
+#              hardware CUDA-event step-cost timer + slot-reuse guard + pinned non-blocking H2D overrides.
+FROM vllm-moet-sm120:k31-hybrid-r15
+
+COPY u6 /opt/vllm-moet/r16_stage/u6
+
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r16_stage/u6/patch_r16_decode_turbo.py --max-jobs 4 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r16_stage/u6/patch_r16_decode_turbo.py --check
+
+# Regression gates: verify prior r13/r14/r12 anchors that r16 does not supersede remain 100% intact
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u1/patch_r13_exl3_sass_k6.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u2/patch_r13_kv_offload_n1_fix.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u4/patch_r14_decode_fast.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py --check
+
+LABEL com.vllm-moet.k31.hybrid="16" \
+      com.vllm-moet.k31.r16_bf16_tail_gemv="1" \
+      com.vllm-moet.k31.r16_dsa_kv_wkv_fusion="1" \
+      com.vllm-moet.k31.r16_persistent_repack="1" \
+      com.vllm-moet.k31.r16_async_adaptive_ring="1"

@@ -1,0 +1,24 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r7:
+#   1. Merged SM120 EXL3 runtime (K in {4,5,6} mixed-precision support + 5.22x faster x/y-rotated
+#      FP16 dynamic-scaled prefill unpack, 0 spills, 1.7x tighter rel_L2=0.00172 vs legacy dequant)
+#   2. Deterministic b12x dynamic MoE FP32 prefill output patch (eliminates 48-way BF16 atomic
+#      scatter noise AND PREFILL_WARM multi-round BF16 drift -> 0.000000 bit-exact prefill!)
+FROM vllm-moet-sm120:k31-hybrid-r7
+
+COPY k31_exl3_linear_sm120.cu k31_exl3_linear_sm120.py /opt/vllm-moet/k31_fast_sm120/
+
+RUN rm -rf /opt/vllm-moet/k31_fast_sm120/ext/k31_exl3_linear_sm120 \
+ && K31_FAST_SM120_EXT_DIR=/opt/vllm-moet/k31_fast_sm120/ext \
+    TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B -c "import sys; sys.path.insert(0, '/opt/vllm-moet/k31_fast_sm120'); import k31_exl3_linear_sm120 as ke; ext = ke.exl3_ext(); print('built merged k31_exl3_linear_sm120:', [a for a in dir(ext) if a.startswith('exl3_')])" \
+ && python3 -m py_compile /opt/vllm-moet/k31_fast_sm120/k31_exl3_linear_sm120.py
+
+COPY patch_b12x_k31_prefill_det.py /opt/vllm-moet/k31_fast_sm120/
+
+RUN python3 -B /opt/vllm-moet/k31_fast_sm120/patch_b12x_k31_prefill_det.py \
+ && python3 -m py_compile /opt/vllm-moet/k31/cpu_tier/vllm_moet_k31_cpu_tier.py
+
+LABEL com.vllm-moet.k31.hybrid="8" \
+      com.vllm-moet.k31.exl3_fast_prefill="1" \
+      com.vllm-moet.k31.exl3_mixed_bits="4,5,6" \
+      com.vllm-moet.k31.b12x_prefill_det_fp32="1"

@@ -1,0 +1,19 @@
+FROM vllm-moet-sm120:k31-hybrid-r3
+
+COPY fast_sm120 /opt/vllm-moet/src/tools/k31_sm120/fast_sm120_r4
+COPY trellis_kv /opt/trellis-kv
+COPY dsv41/patch_vllm_indexer_fp4_sm120.py /opt/vllm-moet/src/tools/dsv41_sm120/patch_vllm_indexer_fp4_sm120.py
+
+RUN python3 -B /opt/vllm-moet/src/tools/k31_sm120/fast_sm120_r4/patch_vllm_k31_512k_sm120.py \
+ && python3 -m py_compile \
+      /usr/local/lib/python3.14/dist-packages/vllm/v1/attention/backends/mla/indexer.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/attention/mla_attention.py \
+      /usr/local/lib/python3.14/dist-packages/vllm/models/kimi_k3/nvidia/dsa.py \
+      /opt/vllm-moet/k31/cpu_tier/vllm_moet_k31_cpu_tier.py
+
+LABEL com.vllm-moet.k31.hybrid="4" \
+      com.vllm-moet.k31.trellis_kv="1" \
+      com.vllm-moet.k31.dcp_sm120="1" \
+      com.vllm-moet.k31.fp4_indexer="1" \
+      com.vllm-moet.k31.prefill_pipe="1"

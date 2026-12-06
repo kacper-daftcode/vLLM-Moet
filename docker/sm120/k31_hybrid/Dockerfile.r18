@@ -1,0 +1,18 @@
+# Layered cleanly on vllm-moet-sm120:k31-hybrid-r17 (pure Python, 0 CUDA rebuild):
+#   Upgrade 8 (patch_r18_dspark_gqa.py):
+#     - Enables Inferact/Kimi-K3.1-Pro-DSpark (5-layer GQA sliding_window=2048, block_size=7,
+#       Qwen3DSparkForCausalLM) alongside 100% backward compatibility with DSpark-preview (MLA):
+#         * VLLM_MOET_K31_EXL3_SKIP_DRAFT=1 guard preventing EXL3 pack draft-prefix collisions
+#         * FusedMarkov sample_markov_chain bridge on Qwen3DSparkForCausalLM
+#         * Adaptive max_k up to 7 (T = 1 + 7 = 8 <= COMPACT_MAX_TOKENS, 18 FULL CGs for C=1..8)
+FROM vllm-moet-sm120:k31-hybrid-r17
+
+COPY u8 /opt/vllm-moet/r18_stage/u8
+
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r18_stage/u8/patch_r18_dspark_gqa.py \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r18_stage/u8/patch_r18_dspark_gqa.py --check
+
+LABEL com.vllm-moet.k31.hybrid="18" \
+      com.vllm-moet.k31.r18_dspark_gqa="1"

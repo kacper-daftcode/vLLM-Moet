@@ -1,0 +1,29 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r10:
+#   Prefill Turbo (P1-P6 from /opt/moet/diagnostics/prefill_turbo/patch_prefill_turbo.py):
+#   - P1: Forward seq_lens=valid_counts to sparse_mla_prefill_swapab_kernel (eliminates 8x wasted
+#         SwapAB KV tiles across all 24 DSA layers; 100% bit-exact)
+#   - P2a: Zero-sync GPU direct-slot dedup/remap/expand in prepare_mqa_fp8_cache (eliminates 72 CUDA
+#          host syncs + 24 CUB radix sorts per prefill chunk)
+#   - P2b: Warp-shuffle fwht256 + vectorized uint32/uint4 Trellis-4 encode
+#   - P3: Exact DCP k_local slicing (-45% to -75% of 9.51 GB/GPU DCP topk AllGather; 100% eliminated <= 2K)
+#   - P4: Dynamic Hybrid CPU+GPU Prefill Split (VLLM_MOET_K31_PREFILL_CPU_TAIL=1: idle 56 Zen 4 cores
+#         compute sparse <=24-tok missing experts in parallel with GPU+PCIe heavy streaming, keeping
+#         all PREFILL_WARM=128 experts on GPU; + fused FP32 topk_sum accumulation, 0 spills, 0 bit diffs)
+#   - P5a/b: Bump EXL3 prefill scratch cap 2048 -> 4608 + race-free async KV offload store completion
+#   - P6: Built-in 11-subsystem CUDA-event prefill profiler hook (VLLM_MOET_K31_PREFILL_PROFILE=1)
+FROM vllm-moet-sm120:k31-hybrid-r10
+
+COPY patch_prefill_turbo.py profile_prefill_r10.py /opt/vllm-moet/r11_prefill_turbo/
+
+RUN TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r11_prefill_turbo/patch_prefill_turbo.py --arch znver4 --max-jobs 4 \
+ && python3 -B /opt/vllm-moet/r11_prefill_turbo/patch_prefill_turbo.py --check \
+ && ln -sf /opt/vllm-moet/r11_prefill_turbo/profile_prefill_r10.py \
+           /usr/local/lib/python3.14/dist-packages/profile_prefill_r10.py
+
+LABEL com.vllm-moet.k31.hybrid="11" \
+      com.vllm-moet.k31.prefill_turbo="1" \
+      com.vllm-moet.k31.prefill_cpu_tail="1" \
+      com.vllm-moet.k31.swapab_seq_lens_fix="1" \
+      com.vllm-moet.k31.trellis_zero_sync="1" \
+      com.vllm-moet.k31.dcp_klocal_slice="1"

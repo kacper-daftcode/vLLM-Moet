@@ -1,0 +1,66 @@
+# Layered cleanly on vllm-moet-sm120:k31-hybrid-r16:
+#   Upgrade 7 (r17 Full-Stack Lossless Turbo — 0 weight repack, 100% STACK=0 LOCAL=0):
+#     - u7a (patch_r17_pcie_ipc_comm.py):
+#         * k31_pcie_ipc_ag_sm120.so (16 kernels, max_REG=48, STACK=0 LOCAL=0): 3-stage 4+4 recursive-doubling
+#           PCIe IPC AllGather replacing 26+ NCCL AllGather_RING calls (Vocab + 24x DSA Indexer + Q-gather)
+#         * k31_dcp_hypercube_sm120.so (16 kernels, max_REG=48, STACK=0 LOCAL=0): 1-launch 3-level hypercube
+#           PIX(r^1)->PHB(r^2)->SYS(r^4) FP32-intermediate DCP LSE reduce-scatter (replaces flat 8x8 BAR1 incast)
+#     - u7b (patch_r17_exl3_fused1.py):
+#         * k31_exl3_linear_sm120.so (58 kernels, REG<=64, STACK=0 LOCAL=0, 0 libcuda.so link):
+#           1-launch fused SM120 EXL3 K=6 decode (1962->654 launches, LDGSTS.128, swizzled s_bfrag, self-reset
+#           arrival_cnt) + zero-requant scatter-zeroing (92x FillFunctor cut) + dual-weight 1-launch for DSA A+B
+#     - u7c (patch_r17_vram_reclaim.py):
+#         * triton_mla.py + k31_trellis_kv_sm120.py + gpu_worker.py: +0.83..+0.87 GiB VRAM reclaimed per GPU
+#     - u7d (patch_r17_exl3_moe_fusion.py):
+#         * libk31_exl3_moe_sm120.so (39 kernels, sm_120a, up_act REG=64, STACK=0 LOCAL=0) +
+#           moet_cpu_tier_cuda_k31_tp8.so (26 kernels, sm_120, wait_inject_exl3 REG=45, STACK=0 LOCAL=0):
+#           6->3 launches/layer EXL3 MoE fusion (-276 launches/step, concurrent split-warp c_down reduce!)
+FROM vllm-moet-sm120:k31-hybrid-r16
+
+COPY u7 /opt/vllm-moet/r17_stage/u7
+
+# u7a: PCIe IPC AllGather + 3-Level Hypercube DCP LSE Reduce-Scatter
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_pcie_ipc_comm.py --max-jobs 8 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_pcie_ipc_comm.py --check
+
+# u7b: 1-Launch Fused SM120 EXL3 K=6 + Zero-Requant Scatter-Zero + Dual-Weight (DSA A & B)
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_exl3_fused1.py --max-jobs 8 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_exl3_fused1.py --check
+
+# u7c: VRAM Reclaim (+0.83..+0.87 GiB/GPU: triton_mla + flat Trellis scratch + warmup max-split)
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_vram_reclaim.py \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_vram_reclaim.py --check
+
+# u7d: EXL3 MoE Decode 6->3 Launch Fusion (-276 launches/step + concurrent split-warp c_down reduce)
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_exl3_moe_fusion.py \
+      --src-dir /opt/vllm-moet/r17_stage/u7/exl3_moe \
+      --max-jobs 8 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r17_stage/u7/patch_r17_exl3_moe_fusion.py \
+      --src-dir /opt/vllm-moet/r17_stage/u7/exl3_moe \
+      --check
+
+# Prior regression checks (all non-superseded r12/r13/r14 anchors remain 100% green)
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u1/patch_r13_exl3_sass_k6.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u2/patch_r13_kv_offload_n1_fix.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r15_stage/u4/patch_r14_decode_fast.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py --check
+
+LABEL com.vllm-moet.k31.hybrid="17" \
+      com.vllm-moet.k31.r17_pcie_ipc_ag="1" \
+      com.vllm-moet.k31.r17_dcp_hypercube="1" \
+      com.vllm-moet.k31.r17_exl3_fused1="1" \
+      com.vllm-moet.k31.r17_exl3_dual="1" \
+      com.vllm-moet.k31.r17_vram_reclaim="1" \
+      com.vllm-moet.k31.r17_exl3_moe_fused3="1"

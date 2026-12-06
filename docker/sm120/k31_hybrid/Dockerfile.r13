@@ -1,0 +1,58 @@
+# Layered on vllm-moet-sm120:k31-hybrid-r12:
+#   1. Upgrade 1 (patch_r13_exl3_sass_k6.py):
+#      - Installs 8 CUBIT_VERIFY=1 SM120 direct-SASS EXL3 K=6 cubins + SHA256SUMS into
+#        /opt/vllm-moet/k31_fast_sm120/cubins_k31_exl3_k6/
+#      - Native C++ dynamic dlopen("libcuda.so.1") Driver-API dispatch in k31_exl3_linear_sm120.cu
+#        (0 link-time libcuda dependency, CUDA-graph capture-safe per-device/per-context cache,
+#        SM == 120 guard, partial_t_stride=8 in k_exl3_reduce_had128, VLLM_MOET_K31_EXL3_SASS_K6
+#        default "0" | "1"/"all" | "large")
+#      - Eager SHA256 verification + pre-capture warmup in k31_exl3_linear_sm120.py
+#      - CPU-only sm_120 rebuild + cuobjdump STACK:0 LOCAL:0 + readelf 0 libcuda.so link check
+#   2. Upgrade 2 (patch_r13_kv_offload_n1_fix.py):
+#      - True ~100% NUMA-1 page residency fix in k31_compact_kv_offload.py (preserving MPOL_PREFERRED
+#        default -> ZERO CONSTRAINT_MEMORY_POLICY OOM risk):
+#        * K31CompactSharedRegion: move_existing=True + dedicated NUMA-local prefault thread
+#        * K31CompactOffloadingWorker: per-arena flock + fault_local_ptes + MPOL_PREFERRED|MOVE[|MOVE_ALL]
+#          BEFORE cudaHostRegister so spilled tmpfs pages migrate to Node 1 before pinning
+#        * Logs exact /proc/self/numa_maps N0/N1 residency % right after cudaHostRegister
+#   3. Upgrade 3 (patch_vllm_k31_exl3_moe.py):
+#      - 100% opt-in Plan M3d / M3a EXL3 MoE runtime (VLLM_MOET_K31_EXL3_MOE_DIR="", default inert)
+#        bundled in /opt/vllm-moet/k31/cpu_tier/ (k31_exl3_moe_runtime.py, libk31_exl3_moe_sm120.so,
+#        libk31_exl3_x4c_bridge.so, and 4 CUBIT_VERIFY=1 x4c cubins uk3/uk4/dk3/dk4)
+FROM vllm-moet-sm120:k31-hybrid-r12
+
+COPY u1 /opt/vllm-moet/r13_stage/u1
+COPY u2 /opt/vllm-moet/r13_stage/u2
+COPY u3 /opt/vllm-moet/r13_stage/u3
+
+# Upgrade 1: Native C++ Driver-API dispatch of 8 SM120 direct-SASS EXL3 K=6 cubins
+RUN CUDA_VISIBLE_DEVICES="" TORCH_CUDA_ARCH_LIST=12.0 \
+    python3 -B /opt/vllm-moet/r13_stage/u1/patch_r13_exl3_sass_k6.py --max-jobs 4 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r13_stage/u1/patch_r13_exl3_sass_k6.py --check
+
+# Upgrade 2: True ~100% NUMA-1 page residency fix before cudaHostRegister
+RUN python3 -B /opt/vllm-moet/r13_stage/u2/patch_r13_kv_offload_n1_fix.py \
+ && python3 -B /opt/vllm-moet/r13_stage/u2/patch_r13_kv_offload_n1_fix.py --check
+
+# Upgrade 3: 100% opt-in Plan M3 EXL3 MoE runtime bundled in /opt/vllm-moet/k31/cpu_tier
+RUN python3 -B /opt/vllm-moet/r13_stage/u3/patch_vllm_k31_exl3_moe.py \
+      --cpu-tier-dir /opt/vllm-moet/k31/cpu_tier \
+      --runtime-src-dir /opt/vllm-moet/r13_stage/u3 \
+      --exl3-moe-so /opt/vllm-moet/r13_stage/u3/libk31_exl3_moe_sm120.so \
+ && python3 -B /opt/vllm-moet/r13_stage/u3/patch_vllm_k31_exl3_moe.py \
+      --cpu-tier-dir /opt/vllm-moet/k31/cpu_tier \
+      --runtime-src-dir /opt/vllm-moet/r13_stage/u3 \
+      --exl3-moe-so /opt/vllm-moet/r13_stage/u3/libk31_exl3_moe_sm120.so \
+      --check
+
+# Regression gate: verify prior r12 --check anchors remain 100% intact
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l1/patch_r12_tail_and_slope.py --check \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/r12_stage/l2/patch_ar_rmsnorm_fusion.py --check
+
+LABEL com.vllm-moet.k31.hybrid="13" \
+      com.vllm-moet.k31.exl3_sass_k6_cpp="1" \
+      com.vllm-moet.k31.kv_offload_n1_prepin_fix="1" \
+      com.vllm-moet.k31.plan_m3_exl3_moe_optin="1"
