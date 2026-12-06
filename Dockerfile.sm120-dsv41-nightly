@@ -677,6 +677,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.sparse-mla-prefill-v46="1" \
       com.vllm-moet.fc2-sum-skip-neg-auto="1" \
       com.vllm-moet.r38-wave2="${VLLM_MOET_R38_WAVE2_PATCH}" \
+      com.vllm-moet.r39-woa-fused-v3c="1" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"

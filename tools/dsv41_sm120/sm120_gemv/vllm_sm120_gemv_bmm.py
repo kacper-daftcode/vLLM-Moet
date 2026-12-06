@@ -412,6 +412,8 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
                 quantize=True,
             )
             # q/sf are [T, G, *] views of group-major buffers; hand the buffers over.
+            # dsv41_o_proj passes bound method layer._wo_b_proj; resolve the underlying wo_b module.
+            _wo_b_mod = getattr(getattr(wo_b, "__self__", None), "wo_b", wo_b)
             if (
                 os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
                 and tokens >= int(
@@ -426,17 +428,38 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
                     )
                 )
                 and o_lora_rank % 32 == 0
-                and getattr(wo_b, "input_is_parallel", False)
+                and getattr(_wo_b_mod, "input_is_parallel", False)
                 and hasattr(self._mod, "mxfp8_gemv_grouped_quant")
             ):
-                _zq, _zsf = self._mod.mxfp8_gemv_grouped_quant(
-                    q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
+                from vllm.model_executor.layers.fusion.quant_activation import (  # noqa: PLC0415
+                    QuantizedActivation,
+                    get_input_quant_key,
                 )
-                _z_stub = torch.empty(
-                    (tokens, n_groups * o_lora_rank), device=o.device, dtype=torch.bfloat16
+                from vllm.model_executor.layers.quantization.utils.quant_utils import (  # noqa: PLC0415
+                    kMxfp8Dynamic,
                 )
-                _z_stub._moet_mxfp8 = (_zq, _zsf)
-                return wo_b(_z_stub)
+
+                if get_input_quant_key(_wo_b_mod) == kMxfp8Dynamic:
+                    _zq, _zsf = self._mod.mxfp8_gemv_grouped_quant(
+                        q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
+                    )
+                    if not getattr(self, "_moet_woa_fused_logged", False):
+                        self._moet_woa_fused_logged = True
+                        _woa_log(
+                            f"wo_a fused quant active: T={tokens} G={n_groups} "
+                            f"Ng={o_lora_rank} K={q.shape[-1]} "
+                            f"V3C={os.environ.get('VLLM_MOET_WOA_FUSED_V3C', '0')} "
+                            f"SASS={os.environ.get('VLLM_MOET_WOA_FUSED_SASS', '0')}"
+                        )
+                    return wo_b(
+                        QuantizedActivation(
+                            _zq,
+                            _zsf.reshape(-1),
+                            o.dtype,
+                            (tokens, n_groups * o_lora_rank),
+                            kMxfp8Dynamic,
+                        )
+                    )
             z = self._mod.mxfp8_gemv_grouped(
                 q.transpose(0, 1), sf.transpose(0, 1), wo_a.weight, wo_a.weight_scale
             )

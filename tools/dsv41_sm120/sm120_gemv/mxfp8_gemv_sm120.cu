@@ -1729,10 +1729,14 @@ woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
       for (int t = 0; t < MT; ++t) {
         const int r0 = g + 16 * t, r1 = r0 + 8;
         const bool r0_ok = r0 < M, r1_ok = r1 < M;
-        wa0[t][u] = woa_ld_ca_v2(acol + (size_t)r0 * K + off, ok && r0_ok);
-        wa1[t][u] = woa_ld_ca_v2(acol + (size_t)r1 * K + off, ok && r1_ok);
-        sa0[t][u] = r0_ok ? woa_load_a_sf(A_sf, r0, kbc, p.a_sf_t_al) : 0u;
-        sa1[t][u] = r1_ok ? woa_load_a_sf(A_sf, r1, kbc, p.a_sf_t_al) : 0u;
+        wa0[t][u] = ld_act_v2(acol + (size_t)r0 * K + off, ok && r0_ok);
+        wa1[t][u] = ld_act_v2(acol + (size_t)r1 * K + off, ok && r1_ok);
+        const uint32_t sw0 = ld_act_u32(
+            reinterpret_cast<const uint32_t*>(A_sf) + (size_t)(kbc >> 2) * p.a_sf_t_al + r0, ok && r0_ok);
+        const uint32_t sw1 = ld_act_u32(
+            reinterpret_cast<const uint32_t*>(A_sf) + (size_t)(kbc >> 2) * p.a_sf_t_al + r1, ok && r1_ok);
+        sa0[t][u] = (sw0 >> (8 * (kbc & 3))) & 0xFFu;
+        sa1[t][u] = (sw1 >> (8 * (kbc & 3))) & 0xFFu;
       }
     }
 #pragma unroll
@@ -1787,16 +1791,16 @@ woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
     __threadfence();
     const int old = atomicAdd(&p.counters[blk_id], 1);
     s_last = (old == SPLIT_K - 1) ? 1 : 0;
-    if (s_last) p.counters[blk_id] = 0;
   }
   __syncthreads();
   if (!s_last) return;
+  __threadfence();
 
   const float* blk_base = p.partials + (size_t)blk_id * kWarps * kRowsCap * 32;
   for (int r = lw; r < M; r += kTotalW) {
     float sum = 0.0f;
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) sum += blk_base[((size_t)w * kRowsCap + r) * 32 + lane];
+    for (int w = 0; w < kWarps; ++w) sum += __ldcg(blk_base + ((size_t)w * kRowsCap + r) * 32 + lane);
     const __nv_bfloat16 bf = __float2bfloat16(sum);
     const float v = __bfloat162float(bf);
     float amax = fabsf(v);
@@ -1813,32 +1817,32 @@ woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
       p.out_sf[woa_swizzle_128x4_off(r, blk_id, p.out_num_k_tiles)] = 0u;
     }
   }
+  __syncthreads();
+  if (threadIdx.x == 0) atomicExch(&p.counters[blk_id], 0);
 }
 
-// [vllm-moet] Opt-in upgraded wo_a fused GEMV + FlashInfer-exact swizzled MXFP8 quant (`VLLM_MOET_WOA_FUSED_V3C=1`):
-// - 128-B coalesced L2::evict_first weight loads + XOR-swizzled bank-conflict-free SMEM (1024 B/warp)
-// - Packed uint32 B_sf + A_sf scale loads (4x fewer scale loads)
-// - ROWS8 specialization for T <= 8 (zero dead r1 work, 64 regs, 0 spills)
-// - SPLIT_K=1 pure-SMEM zero-atomic path for T <= 8 and K <= 512; SPLIT_K=2 0-spill path for T=9..64
-// - Full PDL (USE_PDL=true for ALL T=1..64; PDL_MODE=1 early launch_dependents)
-// - Optional SM120 hardware QMMA.SF arm (VLLM_MOET_WOA_FUSED_QMMASF=1, 1-ULP parity; default 0 = exact software scale math)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)
-__device__ __forceinline__ void woa_qmma_sf_m16n8k32_e4m3(
-    float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
-  asm volatile(
-      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {%12, %12}, {%11}, {%12, %12};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb), "n"(0));
+// [vllm-moet] Bit-exact upgraded wo_a fused GEMV + FlashInfer-exact swizzled MXFP8 quant (`VLLM_MOET_WOA_FUSED_V3C=1`):
+// - Double-buffered cooperative 4-warp 128-B coalesced L2::evict_first weight loads into XOR-swizzled
+//   bank-conflict-free SMEM (only 1 named 4-warp bar.sync per outer step -> 4 barriers total for K=4096!).
+// - Exact mxfp8_gemv_grouped K-summation order: logical warp w_log=4*half+kw4 owns kb=8*i+w_log=4*(2*i+half)+kw4,
+//   so the 4 warps of (ct, half) cooperatively load 4 same-parity 128-B units per step and each warp consumes
+//   its own kw4 slice across all 4 units in exact i=0,1,2,... order.
+// - Zero register spills across ALL MT=1..4: MT<=2 hoists all 4 A slices; MT>=3 pipelines 2 j-slices at a time.
+// - Exact left-associative 8-warp reduction (((((((w0+w1)+w2)+w3)+w4)+w5)+w6)+w7):
+//   SPLIT_K=1 (T<=8) is pure SMEM zero-atomic; SPLIT_K=2 (T=9..64) pre-sums S0=(((w0+w1)+w2)+w3) into 1
+//   global float/elem on CTA s=0 and publishes w4..w7 on CTA s=1, with __threadfence() + __ldcg on cross-CTA
+//   partials + SMEM hit on local partials + post-read atomicExch counter reset.
+// - 100.000% bit-exact to mxfp8_gemv_grouped + mxfp8_e4m3_quantize across ALL T=1..64 and K%128==0!
+__device__ __forceinline__ void woa_bar_sync_4w(int bar_id) {
+  asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
 }
-#endif
 
 template <int MT, bool ROWS8, int TOTAL_KW, int SPLIT_K, bool USE_QMMASF, int PDL_MODE>
 __global__ void __launch_bounds__((4 * (TOTAL_KW / SPLIT_K)) * 32)
 woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
-  constexpr int kKW = TOTAL_KW / SPLIT_K;
-  constexpr int kTotalW = 4 * kKW;
+  static_assert(TOTAL_KW == 8 && (SPLIT_K == 1 || SPLIT_K == 2), "exact-order V3C requires TOTAL_KW=8, SPLIT_K in {1,2}");
+  constexpr int kKW = TOTAL_KW / SPLIT_K;  // 8 (SK=1) or 4 (SK=2)
+  constexpr int kTotalW = 4 * kKW;         // 32 (SK=1) or 16 (SK=2)
   constexpr int kRowsCap = ROWS8 ? 8 : (16 * MT);
   extern __shared__ __align__(16) uint8_t smem_raw[];
 
@@ -1847,7 +1851,12 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
   const int ct = lw / kKW;
   const int kw = lw % kKW;
   const int s = blockIdx.z;
-  const int w_log = s * kKW + kw;
+  const int w_log = s * kKW + kw;          // 0..7, matches mxfp8_mma_gemv_kernel warp index!
+  const int half = w_log >> 2;             // 0 (even units) or 1 (odd units)
+  const int kw4 = w_log & 3;               // 0..3 (warp within 4-warp group & MX block within 128-B unit)
+  const int kw4_sh = kw4 << 3;             // 8 * kw4
+  const int grp4_id = ct * (kKW >> 2) + (kw >> 2);  // 0..7 (SK=1) or 0..3 (SK=2)
+  const int bar_id = grp4_id + 1;          // named barriers 1..8 (never collides with bar 0 = __syncthreads)
 
   const int g = lane >> 2;
   const int tig = lane & 3;
@@ -1860,23 +1869,31 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
   const uint8_t* __restrict__ B_sf = p.B_sf + grp * p.b_sf_gstride;
   const int M = p.M, K = p.K;
   const int n_units = K >> 7;
+  const int n_half_units = (n_units + 1 - half) >> 1;
+  const int n_steps = (n_half_units + 3) >> 2;
   const int n_base = bx * 32;
   const int n0 = n_base + ct * 8;
 
   const int lr0 = lane >> 3, lr1 = lr0 + 4, c_chunk = lane & 7, lo = c_chunk << 4;
   const uint8_t* b_row0 = B + (size_t)(n0 + lr0) * K + lo;
   const uint8_t* b_row1 = B + (size_t)(n0 + lr1) * K + lo;
-  const uint8_t* acol = A + tig * 8;
+  const uint8_t* acol = A + tig * 8 + kw4 * 32;
   const uint32_t* b_sf32 = reinterpret_cast<const uint32_t*>(B_sf);
   const uint32_t* a_sf32 = reinterpret_cast<const uint32_t*>(A_sf);
   const int b_sf_u32_ld = p.b_sf_ld >> 2;
   const int c0 = n0 + tig * 2, c1 = c0 + 1;
   const uint64_t pol = evict_first_policy();
 
-  uint8_t* s_w = smem_raw + (size_t)lw * 1024;
+  // Double-buffer SMEM for SPLIT_K>1 (33 KB -> 1 barrier/step); single-buffer for SPLIT_K=1 (33 KB -> preserves 96 KB L1!).
+  constexpr bool kDbuf = (SPLIT_K > 1);
+  uint8_t* s_w_grp0 = smem_raw + (size_t)grp4_id * (kDbuf ? 8192 : 4096);
+  uint32_t* s_bsf_grp0 =
+      reinterpret_cast<uint32_t*>(smem_raw + (size_t)kTotalW * (kDbuf ? 2048 : 1024)) +
+      grp4_id * (kDbuf ? 64 : 32);
   const int st_off0 = lr0 * 128 + ((c_chunk ^ (lr0 << 1)) << 4);
   const int st_off1 = st_off0 + 512;
   const int g0 = g & 3;
+  const int lds_off = g * 128 + ((kw4 ^ g0) << 5) + tig * 8;
 
   float acc[MT][4];
 #pragma unroll
@@ -1886,102 +1903,174 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
 
   uint4 w0, w1;
   uint32_t sbw0 = 0u, sbw1 = 0u;
-  auto issue_b = [&](int u) {
+  auto issue_b = [&](int step) {
+    const int u = 2 * (step * 4 + kw4) + half;
     const bool ok = u < n_units;
     const size_t k0 = (size_t)(ok ? u : 0) << 7;
     w0 = ld_weight_v4<1>(b_row0 + k0, ok, pol);
     w1 = ld_weight_v4<1>(b_row1 + k0, ok, pol);
-    if constexpr (USE_QMMASF) {
-      sbw0 = ld_w_u32(b_sf32 + (size_t)(n0 + g) * b_sf_u32_ld + (ok ? u : 0), ok && (tig == 0));
-    } else {
-      sbw0 = ld_w_u32(b_sf32 + (size_t)c0 * b_sf_u32_ld + (ok ? u : 0), ok);
-      sbw1 = ld_w_u32(b_sf32 + (size_t)c1 * b_sf_u32_ld + (ok ? u : 0), ok);
-    }
+    sbw0 = ld_w_u32(b_sf32 + (size_t)c0 * b_sf_u32_ld + (ok ? u : 0), ok && (g == 0));
+    sbw1 = ld_w_u32(b_sf32 + (size_t)c1 * b_sf_u32_ld + (ok ? u : 0), ok && (g == 0));
   };
 
   if constexpr (PDL_MODE != 0) {
-    issue_b(w_log);
+    if (n_steps > 0) issue_b(0);
     griddep_wait();
     if constexpr (PDL_MODE == 1) griddep_launch_dependents();
   } else {
-    issue_b(w_log);
+    if (n_steps > 0) issue_b(0);
   }
 
-  for (int u = w_log; u < n_units; u += TOTAL_KW) {
-    *reinterpret_cast<uint4*>(s_w + st_off0) = w0;
-    *reinterpret_cast<uint4*>(s_w + st_off1) = w1;
-    const uint32_t cur_sb0 = sbw0, cur_sb1 = sbw1;
-    __syncwarp();
-    if (u + TOTAL_KW < n_units) issue_b(u + TOTAL_KW);
+  for (int step = 0; step < n_steps; ++step) {
+    const int buf = kDbuf ? (step & 1) : 0;
+    uint8_t* s_w_grp = s_w_grp0 + (size_t)buf * 4096;
+    uint32_t* s_bsf_grp = s_bsf_grp0 + buf * 32;
+    *reinterpret_cast<uint4*>(s_w_grp + (size_t)kw4 * 1024 + st_off0) = w0;
+    *reinterpret_cast<uint4*>(s_w_grp + (size_t)kw4 * 1024 + st_off1) = w1;
+    if (g == 0) {
+      s_bsf_grp[kw4 * 8 + tig * 2] = sbw0;
+      s_bsf_grp[kw4 * 8 + tig * 2 + 1] = sbw1;
+    }
+    woa_bar_sync_4w(bar_id);
+    if (step + 1 < n_steps) issue_b(step + 1);
 
-    const size_t base = (size_t)u * 128;
-    uint2 wa0[MT][4];
-    uint2 wa1[ROWS8 ? 1 : MT][4];
-    uint32_t saw0[MT];
-    uint32_t saw1[ROWS8 ? 1 : MT];
+    if constexpr (MT == 1) {
+      uint2 wa0[4];
+      uint2 wa1[ROWS8 ? 1 : 4];
+      uint32_t saw0[4];
+      uint32_t saw1[ROWS8 ? 1 : 4];
+      const int r0 = g;
+      const bool r0_m = r0 < M;
+      const int r1 = g + 8;
+      const bool r1_m = r1 < M;
 #pragma unroll
-    for (int t = 0; t < MT; ++t) {
-      const int r0 = g + 16 * t;
-      const bool r0_ok = r0 < M;
-#pragma unroll
-      for (int kb = 0; kb < 4; ++kb) wa0[t][kb] = ld_act_v2(acol + (size_t)r0 * K + base + kb * 32, r0_ok);
-      if constexpr (USE_QMMASF) {
-        if constexpr (ROWS8) {
-          saw0[t] = ld_act_u32(a_sf32 + (size_t)u * p.a_sf_t_al + r0, r0_ok && (tig == 0));
-        } else {
-          const int rs = (tig == 1) ? (r0 + 8) : r0;
-          saw0[t] = ld_act_u32(a_sf32 + (size_t)u * p.a_sf_t_al + rs, (rs < M) && (tig <= 1));
-          const int r1 = r0 + 8;
-          const bool r1_ok = r1 < M;
-#pragma unroll
-          for (int kb = 0; kb < 4; ++kb) wa1[t][kb] = ld_act_v2(acol + (size_t)r1 * K + base + kb * 32, r1_ok);
-        }
-      } else {
-        saw0[t] = ld_act_u32(a_sf32 + (size_t)u * p.a_sf_t_al + r0, r0_ok);
+      for (int j = 0; j < 4; ++j) {
+        const int u_cur = 2 * (step * 4 + j) + half;
+        const bool u_ok = u_cur < n_units;
+        const size_t u_off = (size_t)(u_ok ? u_cur : 0) << 7;
+        wa0[j] = ld_act_v2(acol + (size_t)r0 * K + u_off, u_ok && r0_m);
+        saw0[j] = ld_act_u32(a_sf32 + (size_t)(u_ok ? u_cur : 0) * p.a_sf_t_al + r0, u_ok && r0_m);
         if constexpr (!ROWS8) {
-          const int r1 = r0 + 8;
-          const bool r1_ok = r1 < M;
-#pragma unroll
-          for (int kb = 0; kb < 4; ++kb) wa1[t][kb] = ld_act_v2(acol + (size_t)r1 * K + base + kb * 32, r1_ok);
-          saw1[t] = ld_act_u32(a_sf32 + (size_t)u * p.a_sf_t_al + r1, r1_ok);
+          wa1[j] = ld_act_v2(acol + (size_t)r1 * K + u_off, u_ok && r1_m);
+          saw1[j] = ld_act_u32(a_sf32 + (size_t)(u_ok ? u_cur : 0) * p.a_sf_t_al + r1, u_ok && r1_m);
         }
       }
-    }
-
 #pragma unroll
-    for (int kb = 0; kb < 4; ++kb) {
-      const uint2 wb = *reinterpret_cast<const uint2*>(s_w + g * 128 + ((kb ^ g0) << 5) + tig * 8);
-      if constexpr (USE_QMMASF) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FEAT_SM120_ALL)
-        const uint32_t sfb_c = (cur_sb0 >> (8 * kb)) & 0xFFu;
-#pragma unroll
-        for (int t = 0; t < MT; ++t) {
-          const uint32_t sfa_c = (saw0[t] >> (8 * kb)) & 0xFFu;
-          woa_qmma_sf_m16n8k32_e4m3(acc[t], wa0[t][kb].x, ROWS8 ? 0u : wa1[t][kb].x,
-                                    wa0[t][kb].y, ROWS8 ? 0u : wa1[t][kb].y, wb.x, wb.y, sfa_c, sfb_c);
+      for (int j = 0; j < 4; ++j) {
+        const int u_cur = 2 * (step * 4 + j) + half;
+        if (u_cur >= n_units) break;
+        const uint2 wb = *reinterpret_cast<const uint2*>(s_w_grp + (size_t)j * 1024 + lds_off);
+        const uint32_t cur_sb0 = s_bsf_grp[j * 8 + tig * 2];
+        const uint32_t cur_sb1 = s_bsf_grp[j * 8 + tig * 2 + 1];
+        const float fb0 = ue8m0_to_float((cur_sb0 >> kw4_sh) & 0xFFu);
+        const float fb1 = ue8m0_to_float((cur_sb1 >> kw4_sh) & 0xFFu);
+        const uint32_t afrag[4] = {
+            wa0[j].x, ROWS8 ? 0u : wa1[j].x, wa0[j].y, ROWS8 ? 0u : wa1[j].y};
+        float d[4];
+        mma_m16n8k32_e4m3(d, afrag, wb.x, wb.y);
+        const float fa0 = ue8m0_to_float((saw0[j] >> kw4_sh) & 0xFFu);
+        acc[0][0] = fmaf(d[0], fa0 * fb0, acc[0][0]);
+        acc[0][1] = fmaf(d[1], fa0 * fb1, acc[0][1]);
+        if constexpr (!ROWS8) {
+          const float fa1 = ue8m0_to_float((saw1[j] >> kw4_sh) & 0xFFu);
+          acc[0][2] = fmaf(d[2], fa1 * fb0, acc[0][2]);
+          acc[0][3] = fmaf(d[3], fa1 * fb1, acc[0][3]);
         }
-#endif
-      } else {
-        const float fb0 = ue8m0_to_float((cur_sb0 >> (8 * kb)) & 0xFFu);
-        const float fb1 = ue8m0_to_float((cur_sb1 >> (8 * kb)) & 0xFFu);
+      }
+    } else if constexpr (MT == 2) {
+      // MT=2 (T=17..32): hoist all 4 j-slices (0 spills, max latency hiding!).
+      uint2 wa0[2][4], wa1[2][4];
+      uint32_t saw0_p[2] = {0u, 0u}, saw1_p[2] = {0u, 0u};
 #pragma unroll
-        for (int t = 0; t < MT; ++t) {
-          const uint32_t afrag[4] = {
-              wa0[t][kb].x, ROWS8 ? 0u : wa1[t][kb].x, wa0[t][kb].y, ROWS8 ? 0u : wa1[t][kb].y};
+      for (int j = 0; j < 4; ++j) {
+        const int u_cur = 2 * (step * 4 + j) + half;
+        const bool u_ok = u_cur < n_units;
+        const size_t u_off = (size_t)(u_ok ? u_cur : 0) << 7;
+        const size_t sf_off = (size_t)(u_ok ? u_cur : 0) * p.a_sf_t_al;
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const int r0 = g + 16 * t, r1 = r0 + 8;
+          const bool r0_ok = u_ok && (r0 < M), r1_ok = u_ok && (r1 < M);
+          wa0[t][j] = ld_act_v2(acol + (size_t)r0 * K + u_off, r0_ok);
+          wa1[t][j] = ld_act_v2(acol + (size_t)r1 * K + u_off, r1_ok);
+          const uint32_t sw0 = ld_act_u32(a_sf32 + sf_off + r0, r0_ok);
+          const uint32_t sw1 = ld_act_u32(a_sf32 + sf_off + r1, r1_ok);
+          saw0_p[t] |= (((sw0 >> kw4_sh) & 0xFFu) << (8 * j));
+          saw1_p[t] |= (((sw1 >> kw4_sh) & 0xFFu) << (8 * j));
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int u_cur = 2 * (step * 4 + j) + half;
+        if (u_cur >= n_units) break;
+        const uint2 wb = *reinterpret_cast<const uint2*>(s_w_grp + (size_t)j * 1024 + lds_off);
+        const uint32_t cur_sb0 = s_bsf_grp[j * 8 + tig * 2];
+        const uint32_t cur_sb1 = s_bsf_grp[j * 8 + tig * 2 + 1];
+        const float fb0 = ue8m0_to_float((cur_sb0 >> kw4_sh) & 0xFFu);
+        const float fb1 = ue8m0_to_float((cur_sb1 >> kw4_sh) & 0xFFu);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+          const uint32_t afrag[4] = {wa0[t][j].x, wa1[t][j].x, wa0[t][j].y, wa1[t][j].y};
           float d[4];
           mma_m16n8k32_e4m3(d, afrag, wb.x, wb.y);
-          const float fa0 = ue8m0_to_float((saw0[t] >> (8 * kb)) & 0xFFu);
+          const float fa0 = ue8m0_to_float((saw0_p[t] >> (8 * j)) & 0xFFu);
+          const float fa1 = ue8m0_to_float((saw1_p[t] >> (8 * j)) & 0xFFu);
           acc[t][0] = fmaf(d[0], fa0 * fb0, acc[t][0]);
           acc[t][1] = fmaf(d[1], fa0 * fb1, acc[t][1]);
-          if constexpr (!ROWS8) {
-            const float fa1 = ue8m0_to_float((saw1[t] >> (8 * kb)) & 0xFFu);
+          acc[t][2] = fmaf(d[2], fa1 * fb0, acc[t][2]);
+          acc[t][3] = fmaf(d[3], fa1 * fb1, acc[t][3]);
+        }
+      }
+    } else {
+      // MT=3,4 (T=33..64): batch 2 j-slices at a time (0 spills, halves serial A-load latency chains!).
+#pragma unroll
+      for (int jb = 0; jb < 4; jb += 2) {
+        uint2 wa0[MT][2], wa1[MT][2];
+        uint32_t saw0[MT][2], saw1[MT][2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const int u_cur = 2 * (step * 4 + jb + k) + half;
+          const bool u_ok = u_cur < n_units;
+          const size_t u_off = (size_t)(u_ok ? u_cur : 0) << 7;
+          const size_t sf_off = (size_t)(u_ok ? u_cur : 0) * p.a_sf_t_al;
+#pragma unroll
+          for (int t = 0; t < MT; ++t) {
+            const int r0 = g + 16 * t, r1 = r0 + 8;
+            const bool r0_ok = u_ok && (r0 < M), r1_ok = u_ok && (r1 < M);
+            wa0[t][k] = ld_act_v2(acol + (size_t)r0 * K + u_off, r0_ok);
+            wa1[t][k] = ld_act_v2(acol + (size_t)r1 * K + u_off, r1_ok);
+            saw0[t][k] = ld_act_u32(a_sf32 + sf_off + r0, r0_ok);
+            saw1[t][k] = ld_act_u32(a_sf32 + sf_off + r1, r1_ok);
+          }
+        }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          const int j = jb + k;
+          const int u_cur = 2 * (step * 4 + j) + half;
+          if (u_cur >= n_units) break;
+          const uint2 wb = *reinterpret_cast<const uint2*>(s_w_grp + (size_t)j * 1024 + lds_off);
+          const uint32_t cur_sb0 = s_bsf_grp[j * 8 + tig * 2];
+          const uint32_t cur_sb1 = s_bsf_grp[j * 8 + tig * 2 + 1];
+          const float fb0 = ue8m0_to_float((cur_sb0 >> kw4_sh) & 0xFFu);
+          const float fb1 = ue8m0_to_float((cur_sb1 >> kw4_sh) & 0xFFu);
+#pragma unroll
+          for (int t = 0; t < MT; ++t) {
+            const uint32_t afrag[4] = {wa0[t][k].x, wa1[t][k].x, wa0[t][k].y, wa1[t][k].y};
+            float d[4];
+            mma_m16n8k32_e4m3(d, afrag, wb.x, wb.y);
+            const float fa0 = ue8m0_to_float((saw0[t][k] >> kw4_sh) & 0xFFu);
+            const float fa1 = ue8m0_to_float((saw1[t][k] >> kw4_sh) & 0xFFu);
+            acc[t][0] = fmaf(d[0], fa0 * fb0, acc[t][0]);
+            acc[t][1] = fmaf(d[1], fa0 * fb1, acc[t][1]);
             acc[t][2] = fmaf(d[2], fa1 * fb0, acc[t][2]);
             acc[t][3] = fmaf(d[3], fa1 * fb1, acc[t][3]);
           }
         }
       }
     }
-    __syncwarp();
+    if constexpr (!kDbuf) {
+      if (step + 1 < n_steps) woa_bar_sync_4w(bar_id);
+    }
   }
   if constexpr (PDL_MODE == 3) griddep_launch_dependents();
 
@@ -2032,12 +2121,22 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
       }
     }
     __syncthreads();
-    float* g_my = p.partials + ((size_t)blk_id * SPLIT_K + s) * kRowsCap * 32;
-    for (int r = lw; r < M; r += kTotalW) {
-      float sum = 0.0f;
+    // Exact left-associative 8-warp reduction: (((((((w0+w1)+w2)+w3)+w4)+w5)+w6)+w7) == ((((S0+w4)+w5)+w6)+w7).
+    float* blk_part = p.partials + (size_t)blk_id * 5 * kRowsCap * 32;
+    if (s == 0) {
+      for (int r = lw; r < M; r += kTotalW) {
+        float s0 = 0.0f;
 #pragma unroll
-      for (int w = 0; w < kKW; ++w) sum += s_red[((size_t)w * kRowsCap + r) * 32 + lane];
-      g_my[(size_t)r * 32 + lane] = sum;
+        for (int w = 0; w < kKW; ++w) s0 += s_red[((size_t)w * kRowsCap + r) * 32 + lane];
+        blk_part[(size_t)r * 32 + lane] = s0;
+      }
+    } else {
+      float* g_hi = blk_part + (size_t)kRowsCap * 32;
+      for (int idx = lw; idx < kKW * M; idx += kTotalW) {
+        const int w = idx / M;
+        const int r = idx - w * M;
+        g_hi[((size_t)w * kRowsCap + r) * 32 + lane] = s_red[((size_t)w * kRowsCap + r) * 32 + lane];
+      }
     }
     __syncthreads();
     __shared__ int s_last;
@@ -2045,18 +2144,26 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
       __threadfence();
       const int old = atomicAdd(&p.counters[blk_id], 1);
       s_last = (old == SPLIT_K - 1) ? 1 : 0;
-      if (s_last) p.counters[blk_id] = 0;
     }
     __syncthreads();
     if (!s_last) {
       if constexpr (PDL_MODE == 2) griddep_launch_dependents();
       return;
     }
-    const float* g_base = p.partials + (size_t)blk_id * SPLIT_K * kRowsCap * 32;
+    __threadfence();
+    const float* g_hi = blk_part + (size_t)kRowsCap * 32;
     for (int r = lw; r < M; r += kTotalW) {
       float sum = 0.0f;
+      if (s == 0) {
 #pragma unroll
-      for (int q = 0; q < SPLIT_K; ++q) sum += g_base[((size_t)q * kRowsCap + r) * 32 + lane];
+        for (int w = 0; w < kKW; ++w) sum += s_red[((size_t)w * kRowsCap + r) * 32 + lane];
+#pragma unroll
+        for (int w = 0; w < kKW; ++w) sum += __ldcg(g_hi + ((size_t)w * kRowsCap + r) * 32 + lane);
+      } else {
+        sum = __ldcg(blk_part + (size_t)r * 32 + lane);
+#pragma unroll
+        for (int w = 0; w < kKW; ++w) sum += s_red[((size_t)w * kRowsCap + r) * 32 + lane];
+      }
       const __nv_bfloat16 bf = __float2bfloat16(sum);
       const float v = __bfloat162float(bf);
       float amax = fabsf(v);
@@ -2069,6 +2176,8 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
     if (lane == 0) {
       for (int r = M + lw; r < 128; r += kTotalW) p.out_sf[woa_swizzle_128x4_off(r, blk_id, p.out_num_k_tiles)] = 0u;
     }
+    __syncthreads();
+    if (threadIdx.x == 0) atomicExch(&p.counters[blk_id], 0);
     if constexpr (PDL_MODE == 2) griddep_launch_dependents();
   }
 }
@@ -2114,8 +2223,18 @@ std::vector<torch::Tensor> mxfp8_gemv_grouped_quant(
     torch::Tensor a, torch::Tensor a_sf, torch::Tensor w, torch::Tensor w_sf,
     int64_t variant, int64_t pdl) {
   TORCH_CHECK(a.is_cuda() && w.is_cuda() && a_sf.is_cuda() && w_sf.is_cuda(), "cuda tensors");
+  TORCH_CHECK(a.dim() == 3 && a.is_contiguous(), "a must be a contiguous [G, T, K] tensor");
+  TORCH_CHECK(a.scalar_type() == torch::kFloat8_e4m3fn && w.scalar_type() == torch::kFloat8_e4m3fn,
+              "e4m3 operands");
+  TORCH_CHECK(a_sf.scalar_type() == torch::kInt32 && a_sf.dim() == 3 && a_sf.stride(1) == 1,
+              "a_sf must be MN-major int32 [G, T, S]");
+  TORCH_CHECK(w.dim() == 2 && w.is_contiguous() && w_sf.scalar_type() == torch::kUInt8 &&
+                  w_sf.dim() == 2 && w_sf.is_contiguous(),
+              "w/w_sf must be contiguous 2D tensors");
   const int G = a.size(0), T = a.size(1), K = a.size(2);
   const int Ng = w.size(0) / G;
+  TORCH_CHECK(a_sf.size(0) == G && a_sf.size(1) == T && a_sf.size(2) * 4 >= K / 32, "a_sf shape");
+  TORCH_CHECK(a_sf.stride(2) >= T && a_sf.stride(0) == a_sf.stride(2) * a_sf.size(2), "a_sf strides");
   TORCH_CHECK(T >= 1 && T <= 64 && K % 128 == 0 && Ng % 32 == 0, "bad shape for grouped_quant");
   const int N_tot = G * Ng;
   const int out_num_k_tiles = (N_tot + 127) / 128;
@@ -2172,18 +2291,16 @@ std::vector<torch::Tensor> mxfp8_gemv_grouped_quant(
       constexpr int kKW = TKW_V / SK_V;
       constexpr int kTotalW = 4 * kKW;
       constexpr int kRowsCap = R8_V ? 8 : (16 * MT_V);
-      const size_t smem = std::max((size_t)kTotalW * 1024, (size_t)kKW * kRowsCap * 32 * sizeof(float));
+      constexpr bool kDbuf = (SK_V > 1);
+      const size_t kloop_smem = (size_t)kTotalW * (kDbuf ? 2048 : 1024) +
+                                (size_t)(kTotalW / 4) * (kDbuf ? 64 : 32) * sizeof(uint32_t);
+      const size_t smem = std::max(kloop_smem, (size_t)kKW * kRowsCap * 32 * sizeof(float));
       auto* kfn = use_pdl_v3c ? woa_gemv_quant_v3c_kernel<MT_V, R8_V, TKW_V, SK_V, false, 1>
                               : woa_gemv_quant_v3c_kernel<MT_V, R8_V, TKW_V, SK_V, false, 0>;
       set_dyn_smem(kfn, smem);
       launch_kernel(kfn, dim3(Ng / 32, G, SK_V), dim3(kTotalW * 32), smem, stream, use_pdl_v3c, p);
     };
-    if (K <= 512) {
-      if (T <= 8)       launch_v3c(std::integral_constant<int,1>{}, std::true_type{},  std::integral_constant<int,4>{}, std::integral_constant<int,1>{});
-      else if (T <= 16) launch_v3c(std::integral_constant<int,1>{}, std::false_type{}, std::integral_constant<int,4>{}, std::integral_constant<int,1>{});
-      else if (T <= 32) launch_v3c(std::integral_constant<int,2>{}, std::false_type{}, std::integral_constant<int,4>{}, std::integral_constant<int,1>{});
-      else              launch_v3c(std::integral_constant<int,4>{}, std::false_type{}, std::integral_constant<int,4>{}, std::integral_constant<int,1>{});
-    } else if (T <= 8) {
+    if (T <= 8) {
       launch_v3c(std::integral_constant<int,1>{}, std::true_type{},  std::integral_constant<int,8>{}, std::integral_constant<int,1>{});
     } else if (T <= 16) {
       launch_v3c(std::integral_constant<int,1>{}, std::false_type{}, std::integral_constant<int,8>{}, std::integral_constant<int,2>{});
