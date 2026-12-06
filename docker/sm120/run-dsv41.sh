@@ -8,10 +8,11 @@
 #                        --enable-prompt-tokens-details and the runtime environment the reference host serves with (the
 #                        list is SERVED_SWITCHES below; docs/dsv41-sm120.md explains each). EXTRA_DOCKER_ARGS="-e VAR=0"
 #                        after it overrides a single switch. 0 = vLLM's defaults plus the image's build-time changes only.
-#                        The list is the environment of the -r33 image (the default IMAGE): the second attention cubin
+#                        The list is the environment of the -r39 image (the default IMAGE): the second attention cubin
 #                        it names is in the image from -r33 on; the runtime keys, a second attention cubin and the idle
 #                        freeze (steps 42b, 46b, 49) came with -r32; step 42's _WS1=9 (FC1 on the warpgroup kernel) and
-#                        its five _SUM_* (the top-k sum as FC2 work items) with -r28.
+#                        its five _SUM_* (the top-k sum as FC2 work items) with -r28; Wave-2 custom SASS (`v46`,
+#                        `fc1_m16_n32`, L3 zero-MOV) and bit-exact `WOA_FUSED_V3C` arrived in -r38/-r39.
 #                        The profile loads the second attention cubin and does not select it, and it leaves step 42's
 #                        m-tile loops and FC2 grid cap at the image's default: a start serves on the shipped cubin,
 #                        without the two. The reference host serves with three runtime keys set on top of this
@@ -23,7 +24,7 @@
 #                        file left behind would be applied at the first prefill and could select the second attention
 #                        cubin. 1 = start anyway (the file's keys then apply).
 #
-# Container: IMAGE (vllm-moet-sm120:dsv41-nightly-df3bd094-r33)  NAME (ds41-flash)  GPUS (0,1,2,3)  TP (4)  PORT (8001)
+# Container: IMAGE (vllm-moet-sm120:dsv41-nightly-df3bd094-r39)  NAME (ds41-flash)  GPUS (0,1,2,3)  TP (4)  PORT (8001)
 #            BIND (127.0.0.1:)  "" publishes on all interfaces - put an authenticating proxy in front
 #            CACHE_DIR ($PWD/cache-$NAME)  FlashInfer autotune results + DeepGEMM JIT; the first start fills it (~22 min)
 #            SERVED_NAME (deepseek-ai/DeepSeek-V4.1-Flash)  the model name the API answers to

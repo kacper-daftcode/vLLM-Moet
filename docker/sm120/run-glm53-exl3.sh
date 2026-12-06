@@ -15,13 +15,19 @@
 #                         single-mmap CPU KV offload (120 KiB/tok).
 #
 # Required:
-#   MODEL_DIR        hybrid base model directory (config.json + non-expert shards)
-#   EXL3_CKPT_DIR    EXL3 checkpoint directory (uniform-K 3.24 or per-expert mixed-K 3.08)
-#   EXL3_BUNDLE_DIR  directory containing exl3/, exllamav3_ext/, fd/, patched/{modelopt.py,indexer.py}
+#   MODEL_DIR        either:
+#                      - unified HF directory containing base/ and exl3/ (e.g. thepiratelab/GLM-5.3-EXL3-3.08bpw), OR
+#                      - split hybrid base model directory (requires EXL3_CKPT_DIR as well)
 #   GPUS             4 or 8 free card indices or UUIDs (e.g. GPUS=0,1,2,3); no default, 'all' refused
 #
+# Optional bundle / image mode:
+#   EXL3_CKPT_DIR    EXL3 checkpoint directory (auto-resolved to $MODEL_DIR/exl3 when MODEL_DIR is unified)
+#   EXL3_BUNDLE_DIR  "" (default, baked image from Dockerfile.sm120-glm53: no host bundle mounts required), OR
+#                    legacy host bundle dir containing exl3/, exllamav3_ext/, fd/, patched/{modelopt.py,indexer.py}
+#   IMAGE            ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1 (baked) or glm53-stack:2026.09.19-rc2 (bundle)
+#
 # Key optional knobs:
-#   IMAGE (glm53-stack:2026.09.19-rc2)   NAME (glm53-exl3-4c or -8c)   PORT (8000)   BIND (127.0.0.1)
+#   NAME (glm53-exl3-4c or -8c)   PORT (8000)   BIND (127.0.0.1)
 #   GPU_UTIL / MAX_MODEL_LEN / MAX_SEQS (32) / BATCHED / X4C_CHUNK / IDX_FACTOR (2)
 #   PROMPT_LOGPROBS_SAFE (0)   1 = lowers 4-card BATCHED=2048 X4C_CHUNK=96 so prompt_logprobs fits VRAM
 #   KV_OFFLOAD_GB (auto)       integer GiB, 0 = off, or 'auto' (sized from MemAvailable - SPARE_RAM_GB)
@@ -51,10 +57,30 @@ ENGRAM_2M_DIR="$REPO_ROOT/tools/dsv41_sm120/engram_2m_pte"
 WS8V3_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-ws8-v3"
 M8L2EF_DIR="$REPO_ROOT/kernels/cubins-sm120/exl3-m8-l2ef"
 
-: "${MODEL_DIR:?MODEL_DIR (hybrid base model directory) is required}"
-: "${EXL3_CKPT_DIR:?EXL3_CKPT_DIR (EXL3 3.24 checkpoint directory) is required}"
-: "${EXL3_BUNDLE_DIR:?EXL3_BUNDLE_DIR (exl3/, exllamav3_ext/, fd/, patched/) is required}"
+: "${MODEL_DIR:?MODEL_DIR (unified HF dir with base/+exl3/ or hybrid base model directory) is required}"
 : "${GPUS:?GPUS (4 or 8 free cards, e.g. GPUS=0,1,2,3) is required: there is no default}"
+
+DRY="${DRY:-0}"
+EXL3_CKPT_DIR="${EXL3_CKPT_DIR:-}"
+if [[ -z "$EXL3_CKPT_DIR" ]]; then
+  if [[ "$DRY" == "1" || ( -d "$MODEL_DIR/base" && -d "$MODEL_DIR/exl3" ) ]]; then
+    EXL3_CKPT_DIR="${MODEL_DIR%/}/exl3"
+    MODEL_DIR="${MODEL_DIR%/}/base"
+  else
+    echo "EXL3_CKPT_DIR is required unless MODEL_DIR contains base/ and exl3/ subdirectories" >&2
+    exit 1
+  fi
+fi
+
+EXL3_BUNDLE_DIR="${EXL3_BUNDLE_DIR:-}"
+BAKED="${BAKED:-$([[ -z "$EXL3_BUNDLE_DIR" ]] && echo 1 || echo 0)}"
+case "$BAKED" in
+  0|1) ;;
+  *) echo "BAKED must be 0 or 1, got $BAKED" >&2; exit 1 ;;
+esac
+if [[ "$BAKED" == "0" ]]; then
+  : "${EXL3_BUNDLE_DIR:?EXL3_BUNDLE_DIR is required when BAKED=0}"
+fi
 
 [[ "$GPUS" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || { echo "GPUS must be comma-separated indices or UUIDs, got $GPUS" >&2; exit 1; }
 [[ ! ",${GPUS,,}," == *,all,* ]] || { echo "GPUS must name specific cards: 'all' is not accepted" >&2; exit 1; }
@@ -79,7 +105,12 @@ case "$CARDS" in
     ;;
 esac
 
-IMAGE="${IMAGE:-glm53-stack:2026.09.19-rc2}"
+if [[ "$BAKED" == "1" ]]; then
+  DEFAULT_IMAGE="ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1"
+else
+  DEFAULT_IMAGE="glm53-stack:2026.09.19-rc2"
+fi
+IMAGE="${IMAGE:-$DEFAULT_IMAGE}"
 NAME="${NAME:-$D_NAME}"
 PORT="${PORT:-8000}"
 BIND="${BIND:-127.0.0.1}"
@@ -192,20 +223,22 @@ fi
 if [[ "$DRY" != "1" ]]; then
   [[ -f "$MODEL_DIR/config.json" ]] || { echo "missing $MODEL_DIR/config.json" >&2; exit 1; }
   [[ -f "$EXL3_CKPT_DIR/model.safetensors.index.json" ]] || { echo "missing $EXL3_CKPT_DIR/model.safetensors.index.json" >&2; exit 1; }
-  for p in "$EXL3_BUNDLE_DIR/exl3/exl3_ckpt.py" "$EXL3_BUNDLE_DIR/exllamav3_ext/exllamav3_ext.so" \
-           "$EXL3_BUNDLE_DIR/fd/exllamav3/ext.py" "$EXL3_BUNDLE_DIR/patched/modelopt.py" \
-           "$EXL3_BUNDLE_DIR/patched/indexer.py"; do
-    [[ -s "$p" ]] || { echo "missing bundle file $p" >&2; exit 1; }
-  done
-  if [[ "$VLLM_MOET_VMM_COMPRESS" == "1" ]]; then
-    for p in "$MOE_L2_DIR/vmm_compress_sm120.py" "$MOE_L2_DIR/vmm_comp_alloc_sm120.c"; do
-      [[ -s "$p" ]] || { echo "missing VMM compress helper $p" >&2; exit 1; }
+  if [[ "$BAKED" == "0" ]]; then
+    for p in "$EXL3_BUNDLE_DIR/exl3/exl3_ckpt.py" "$EXL3_BUNDLE_DIR/exllamav3_ext/exllamav3_ext.so" \
+             "$EXL3_BUNDLE_DIR/fd/exllamav3/ext.py" "$EXL3_BUNDLE_DIR/patched/modelopt.py" \
+             "$EXL3_BUNDLE_DIR/patched/indexer.py"; do
+      [[ -s "$p" ]] || { echo "missing bundle file $p" >&2; exit 1; }
     done
-  fi
-  if [[ "$HOST_2M_PTE" == "vmm" && "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
-    for p in "$ENGRAM_2M_DIR/host_2m_pte_sm120.py" "$ENGRAM_2M_DIR/host_2m_pte_sm120.c"; do
-      [[ -s "$p" ]] || { echo "missing host_2m_pte helper $p" >&2; exit 1; }
-    done
+    if [[ "$VLLM_MOET_VMM_COMPRESS" == "1" ]]; then
+      for p in "$MOE_L2_DIR/vmm_compress_sm120.py" "$MOE_L2_DIR/vmm_comp_alloc_sm120.c"; do
+        [[ -s "$p" ]] || { echo "missing VMM compress helper $p" >&2; exit 1; }
+      done
+    fi
+    if [[ "$HOST_2M_PTE" == "vmm" && "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
+      for p in "$ENGRAM_2M_DIR/host_2m_pte_sm120.py" "$ENGRAM_2M_DIR/host_2m_pte_sm120.c"; do
+        [[ -s "$p" ]] || { echo "missing host_2m_pte helper $p" >&2; exit 1; }
+      done
+    fi
   fi
   if (( KV_OFFLOAD_GB > 0 )); then
     if [[ "$OFFLOAD_SINGLE_BUF" == "1" ]]; then
@@ -279,74 +312,98 @@ DOCKER_CMD+=(
   -v "$CACHE_DIR":/root/.cache/vllm
   -v "$MODEL_DIR":/model:ro
   -v "$EXL3_CKPT_DIR":/exl3ckpt:ro
-  -v "$EXL3_BUNDLE_DIR/exl3":/opt/exl3:ro
-  -v "$EXL3_BUNDLE_DIR/fd":/opt/fd:ro
-  -v "$EXL3_BUNDLE_DIR/exllamav3_ext":/opt/exl3ext:ro
-  -v "$EXL3_BUNDLE_DIR/patched/modelopt.py":/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/quantization/modelopt.py:ro
-  -v "$EXL3_BUNDLE_DIR/patched/indexer.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py:ro
-  -v "$MOE_L2_DIR":/opt/vllm-moet/dsv41_sm120/moe_l2:ro
 )
+if [[ "$BAKED" == "0" ]]; then
+  DOCKER_CMD+=(
+    -v "$EXL3_BUNDLE_DIR/exl3":/opt/exl3:ro
+    -v "$EXL3_BUNDLE_DIR/fd":/opt/fd:ro
+    -v "$EXL3_BUNDLE_DIR/exllamav3_ext":/opt/exl3ext:ro
+    -v "$EXL3_BUNDLE_DIR/patched/modelopt.py":/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/quantization/modelopt.py:ro
+    -v "$EXL3_BUNDLE_DIR/patched/indexer.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py:ro
+    -v "$MOE_L2_DIR":/opt/vllm-moet/dsv41_sm120/moe_l2:ro
+  )
 
-# Overlay x4c-ws8-v3 cubins (just the 4 active K=3/K=4 m16x4cf files over /opt/exl3/cubins/)
-if [[ "$WS8_V3" == "1" ]]; then
-  for cb in uk3_m16x4cf_k6144_n512.cubin dk3_m16x4cf_k512_n6144.cubin \
-            uk4_m16x4cf_k6144_n512.cubin dk4_m16x4cf_k512_n6144.cubin; do
-    DOCKER_CMD+=(-v "$WS8V3_DIR/$cb":"/opt/exl3/cubins/$cb":ro)
-  done
-fi
+  # Overlay x4c-ws8-v3 cubins (just the 4 active K=3/K=4 m16x4cf files over /opt/exl3/cubins/)
+  if [[ "$WS8_V3" == "1" ]]; then
+    for cb in uk3_m16x4cf_k6144_n512.cubin dk3_m16x4cf_k512_n6144.cubin \
+              uk4_m16x4cf_k6144_n512.cubin dk4_m16x4cf_k512_n6144.cubin; do
+      DOCKER_CMD+=(-v "$WS8V3_DIR/$cb":"/opt/exl3/cubins/$cb":ro)
+    done
+  fi
 
-# Overlay m8_l2ef decode cubins (just the 4 active K=3/K=4 m8w/m8g files over /opt/exl3/cubins/)
-if [[ "$M8_L2EF" == "1" ]]; then
-  for cb in uk3_m8w_k6144_n512.cubin dk3_m8g_k512_n6144.cubin \
-            uk4_m8w_k6144_n512.cubin dk4_m8g_k512_n6144.cubin; do
-    DOCKER_CMD+=(-v "$M8L2EF_DIR/$cb":"/opt/exl3/cubins/$cb":ro)
-  done
-fi
+  # Overlay m8_l2ef decode cubins (just the 4 active K=3/K=4 m8w/m8g files over /opt/exl3/cubins/)
+  if [[ "$M8_L2EF" == "1" ]]; then
+    for cb in uk3_m8w_k6144_n512.cubin dk3_m8g_k512_n6144.cubin \
+              uk4_m8w_k6144_n512.cubin dk4_m8g_k512_n6144.cubin; do
+      DOCKER_CMD+=(-v "$M8L2EF_DIR/$cb":"/opt/exl3/cubins/$cb":ro)
+    done
+  fi
 
-# Overlay T2.2 deterministic x4c_out + mixed K3/K4 wide/x4c library + exl3_tier.py / exl3_ckpt.py hooks
-if [[ -n "$X4C_FAST_SO" ]]; then
+  # Overlay T2.2 deterministic x4c_out + mixed K3/K4 wide/x4c library + exl3_tier.py / exl3_ckpt.py hooks
+  if [[ -n "$X4C_FAST_SO" ]]; then
+    DOCKER_CMD+=(
+      -e VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so
+      -e VLLM_TQ_EXL3_MIXED_WIDE_PAR="$MIXED_WIDE_PAR"
+      -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
+      -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
+      -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
+      -v "$X4C_FAST_SO":/opt/x4c-fast/libexl3_x4c_fast.so:ro
+    )
+  elif [[ "$VLLM_MOET_VMM_COMPRESS" == "1" || "$X4C_PREALLOC" == "1" ]]; then
+    # Ensure VMM-aware exl3_tier.py (+ matching exl3_ckpt.py) are overlaid even without X4C_FAST_SO
+    DOCKER_CMD+=(
+      -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
+      -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
+      -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
+    )
+  fi
+
+  # Overlay indexer TP/DCP=2 replica-pair split + L78 draft guard
+  if [[ -n "$IDX_SPLIT" ]]; then
+    DOCKER_CMD+=(
+      -e VLLM_TQ_INDEXER_TP_SPLIT="$IDX_SPLIT"
+      -v "$TOOLS_DIR/sparse_attn_indexer_l78.py":/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py:ro
+    )
+    [[ -n "$IDX_SPLIT_CHECK" ]] && DOCKER_CMD+=(-e VLLM_TQ_INDEXER_TP_SPLIT_CHECK="$IDX_SPLIT_CHECK")
+  fi
+
+  # Overlay single-mmap pinned CPU KV offload (opt-in VLLM_MOET_HOST_2M_PTE=vmm only; uvm refused)
+  if [[ "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
+    DOCKER_CMD+=(
+      -e VLLM_MOET_HOST_2M_PTE="$HOST_2M_PTE"
+      -v "$TOOLS_DIR/gpu_worker_single_mmap.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/kv_offload/cpu/gpu_worker.py:ro
+      -v "$ENGRAM_2M_DIR":/opt/vllm-moet/dsv41_sm120/engram_2m_pte:ro
+    )
+  fi
+
+  # Overlay TQ_FAIR slice scheduler
+  if [[ -n "$FAIR_SHARE" ]]; then
+    DOCKER_CMD+=(
+      -e VLLM_TQ_FAIR_PREFILL_SHARE="$FAIR_SHARE"
+      -v "$TOOLS_DIR/scheduler_fair_slice.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py:ro
+    )
+    [[ -n "$FAIR_CHUNK" ]] && DOCKER_CMD+=(-e VLLM_TQ_FAIR_PREFILL_CHUNK="$FAIR_CHUNK")
+  fi
+else
+  # Baked image (Dockerfile.sm120-glm53): all runtime modules, cubins, and libexl3_x4c_fast.so live inside the image
   DOCKER_CMD+=(
     -e VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so
     -e VLLM_TQ_EXL3_MIXED_WIDE_PAR="$MIXED_WIDE_PAR"
     -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
-    -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
-    -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
-    -v "$X4C_FAST_SO":/opt/x4c-fast/libexl3_x4c_fast.so:ro
   )
-elif [[ "$VLLM_MOET_VMM_COMPRESS" == "1" || "$X4C_PREALLOC" == "1" ]]; then
-  # Ensure VMM-aware exl3_tier.py (+ matching exl3_ckpt.py) are overlaid even without X4C_FAST_SO
-  DOCKER_CMD+=(
-    -e VLLM_TQ_EXL3_SLAB_MB="$EXL3_SLAB_MB"
-    -v "$TOOLS_DIR/exl3_ckpt.py":/opt/exl3/exl3_ckpt.py:ro
-    -v "$TOOLS_DIR/exl3_tier.py":/opt/exl3/exl3_tier.py:ro
-  )
-fi
-
-# Overlay indexer TP/DCP=2 replica-pair split + L78 draft guard
-if [[ -n "$IDX_SPLIT" ]]; then
-  DOCKER_CMD+=(
-    -e VLLM_TQ_INDEXER_TP_SPLIT="$IDX_SPLIT"
-    -v "$TOOLS_DIR/sparse_attn_indexer_l78.py":/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py:ro
-  )
-  [[ -n "$IDX_SPLIT_CHECK" ]] && DOCKER_CMD+=(-e VLLM_TQ_INDEXER_TP_SPLIT_CHECK="$IDX_SPLIT_CHECK")
-fi
-
-# Overlay single-mmap pinned CPU KV offload (opt-in VLLM_MOET_HOST_2M_PTE=vmm only; uvm refused)
-if [[ "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
-  DOCKER_CMD+=(
-    -e VLLM_MOET_HOST_2M_PTE="$HOST_2M_PTE"
-    -v "$TOOLS_DIR/gpu_worker_single_mmap.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/kv_offload/cpu/gpu_worker.py:ro
-    -v "$ENGRAM_2M_DIR":/opt/vllm-moet/dsv41_sm120/engram_2m_pte:ro
-  )
-fi
-
-# Overlay TQ_FAIR slice scheduler
-if [[ -n "$FAIR_SHARE" ]]; then
-  DOCKER_CMD+=(
-    -e VLLM_TQ_FAIR_PREFILL_SHARE="$FAIR_SHARE"
-    -v "$TOOLS_DIR/scheduler_fair_slice.py":/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py:ro
-  )
-  [[ -n "$FAIR_CHUNK" ]] && DOCKER_CMD+=(-e VLLM_TQ_FAIR_PREFILL_CHUNK="$FAIR_CHUNK")
+  if [[ -n "$IDX_SPLIT" ]]; then
+    DOCKER_CMD+=(-e VLLM_TQ_INDEXER_TP_SPLIT="$IDX_SPLIT")
+    [[ -n "$IDX_SPLIT_CHECK" ]] && DOCKER_CMD+=(-e VLLM_TQ_INDEXER_TP_SPLIT_CHECK="$IDX_SPLIT_CHECK")
+  fi
+  if [[ "$OFFLOAD_SINGLE_BUF" == "1" && "$KV_OFFLOAD_GB" != "0" ]]; then
+    DOCKER_CMD+=(-e VLLM_MOET_HOST_2M_PTE="$HOST_2M_PTE" -e VLLM_TQ_OFFLOAD_SINGLE_BUF=1)
+  elif [[ "$OFFLOAD_SINGLE_BUF" == "0" ]]; then
+    DOCKER_CMD+=(-e VLLM_TQ_OFFLOAD_SINGLE_BUF=0)
+  fi
+  if [[ -n "$FAIR_SHARE" ]]; then
+    DOCKER_CMD+=(-e VLLM_TQ_FAIR_PREFILL_SHARE="$FAIR_SHARE")
+    [[ -n "$FAIR_CHUNK" ]] && DOCKER_CMD+=(-e VLLM_TQ_FAIR_PREFILL_CHUNK="$FAIR_CHUNK")
+  fi
 fi
 
 if [[ -n "$EXTRA_DOCKER_ARGS" ]]; then
@@ -398,7 +455,7 @@ fi
 
 DOCKER_CMD+=("$IMAGE" "${VLLM_ARGS[@]}")
 
-echo "[glm53-exl3-${CARDS}c] TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 m8l2ef=$M8_L2EF x4c_fast=$([[ -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) vmm_comp=$VLLM_MOET_VMM_COMPRESS(prealloc=$X4C_PREALLOC) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,host_2m=$HOST_2M_PTE,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
+echo "[glm53-exl3-${CARDS}c] baked=$BAKED TP=$TP PP=$PP DCP=$DCP mml=$MAX_MODEL_LEN util=$GPU_UTIL batched=$BATCHED x4c_chunk=$X4C_CHUNK idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) ws8v3=$WS8_V3 m8l2ef=$M8_L2EF x4c_fast=$([[ "$BAKED" == "1" || -n "$X4C_FAST_SO" ]] && echo 1 || echo 0) vmm_comp=$VLLM_MOET_VMM_COMPRESS(prealloc=$X4C_PREALLOC) kv_offload=${KV_OFFLOAD_GB}GiB(single_mmap=$OFFLOAD_SINGLE_BUF,host_2m=$HOST_2M_PTE,avail=${AVAIL_GB}GiB,spare=${SPARE_RAM_GB}GiB) bind=$BIND:$PORT"
 if [[ "$DRY" == "1" ]]; then
   printf '%q ' "${DOCKER_CMD[@]}"
   echo

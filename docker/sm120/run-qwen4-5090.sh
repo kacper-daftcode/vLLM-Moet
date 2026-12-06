@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Qwen4-35B-A3B (EXL3 MUL1 routed + 6-bpw dense + 4-bit trellis-kv QSA) on 1x RTX 5090 (sm_120).
-# Reference doc: tools/qwen4_sm120/README.md
+# Qwen4-35B-A3B (EXL3 MUL1 routed + 6/7-bpw dense + 4-bit trellis-kv QSA) on 1x RTX 5090 (sm_120).
+# Reference doc: docs/qwen4-sm120.md | Agent recipe: recipes/qwen4-35b-exl3-1x5090.md
 #
 # Required env:
-#   GPUS             single free RTX 5090 index or UUID (e.g. GPUS=6); no default, 'all' refused
-#   MODEL_DIR        hybrid-base dir (unquantized tensors + 128 PLE shards + tokenizer/config)
-#   EXL3_CKPT_DIR    EXL3 MUL1 checkpoint dir (routed experts + 6-bpw dense/lm_head/ViT/MTP)
+#   GPUS             single free RTX 5090 index or UUID (e.g. GPUS=0); no default, 'all' refused
+#   MODEL_DIR        either:
+#                      - unified HF directory containing base/ and exl3/ (e.g. thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7), OR
+#                      - split hybrid-base directory (requires EXL3_CKPT_DIR as well)
 #
 # Optional knobs:
-#   EXL3_REPO        exllamav3-dev checkout with prebuilt exllamav3_ext (required; e.g. /opt/exllamav3)
-#   IMAGE            container image (default vllm-moet-sm120:qwen4-exl3-tkv)
+#   EXL3_CKPT_DIR    EXL3 MUL1 checkpoint dir (auto-resolved to $MODEL_DIR/exl3 when MODEL_DIR is unified)
+#   EXL3_REPO        host exllamav3 checkout override ("" = use /opt/exllamav3 baked into Dockerfile.sm120-qwen4)
+#   IMAGE            container image (default ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1)
 #   NAME             container name (default qwen4-35b-5090)
 #   PORT             host port (default 8004)    BIND (default 127.0.0.1)
 #   SERVED_NAME      API model name (default qwen4-35b-a3b)
@@ -18,8 +20,8 @@
 #   TRELLIS_CPU_RAM  1 = allocate main trellis-kv in NUMA-local pinned Host RAM UVA (unlocks 1M+ ctx & C=8 @ 256K)
 #   HOST_2M_PTE      off (default) | uvm | vmm — 2 MiB GMMU PTEs for Cold-RAM trellis-kv & BF16 PLE UVA tables
 #   GPU_UTIL         gpu-memory-utilization (default 0.97)
-#   KV_CACHE_MEMORY  explicit KV pool size (e.g. 2300M for 5.75-d7 on 32 GB card)
-#   MAX_MODEL_LEN    auto (default) or explicit integer (e.g. 262144, 524288)
+#   KV_CACHE_MEMORY  explicit KV pool size (e.g. 2500M for 262K VRAM; auto 900M/3000M when TRELLIS_CPU_RAM=1)
+#   MAX_MODEL_LEN    auto (default) or explicit integer (e.g. 262144, 1048576)
 #   MAX_SEQS         max concurrent sequences (default 16)
 #   BATCHED          max-num-batched-tokens (default 2048)
 #   MTP_TOKENS       speculative MTP draft tokens (default 3; 0 = disable MTP)
@@ -28,23 +30,40 @@
 #   GPU_CHECK        1 = refuse launch if target GPU has > GPU_BUSY_MIB used (default 1)
 #   GPU_BUSY_MIB     busy threshold MiB (default 1024)
 #   CACHE_DIR        vLLM/torch.compile cache dir (default $PWD/cache-$NAME)
+#   HOST_RAM_GIB_OVERRIDE  override detected host RAM GiB (for dry-run/testing)
 #   DOCKER           docker command (default sudo -n docker)
 #   DRY              1 = print docker run command without executing
 #   DETACH           1 = -d (default 1)
 set -euo pipefail
 
-: "${GPUS:?GPUS (single card index or UUID, e.g. GPUS=6) is required}"
-: "${MODEL_DIR:?MODEL_DIR (hybrid-base model dir) is required}"
-: "${EXL3_CKPT_DIR:?EXL3_CKPT_DIR (EXL3 checkpoint dir) is required}"
+: "${GPUS:?GPUS (single card index or UUID, e.g. GPUS=0) is required}"
+: "${MODEL_DIR:?MODEL_DIR (unified HF dir with base/+exl3/ or hybrid-base dir) is required}"
 
 [[ ! ",${GPUS,,}," == *,all,* ]] || { echo "GPUS='all' is refused; name one card explicitly" >&2; exit 1; }
 [[ "$GPUS" != *,* ]] || { echo "run-qwen4-5090.sh targets a single GPU (TP=1), got GPUS=$GPUS" >&2; exit 1; }
-[[ -d "$MODEL_DIR" ]] || { echo "MODEL_DIR not found: $MODEL_DIR" >&2; exit 1; }
-[[ -d "$EXL3_CKPT_DIR" ]] || { echo "EXL3_CKPT_DIR not found: $EXL3_CKPT_DIR" >&2; exit 1; }
 
-: "${EXL3_REPO:?EXL3_REPO (prebuilt exllamav3 checkout) is required}"
-[[ -d "$EXL3_REPO" ]] || { echo "EXL3_REPO not found: $EXL3_REPO" >&2; exit 1; }
-IMAGE="${IMAGE:-vllm-moet-sm120:qwen4-exl3-tkv}"
+DRY="${DRY:-0}"
+EXL3_CKPT_DIR="${EXL3_CKPT_DIR:-}"
+if [[ -z "$EXL3_CKPT_DIR" ]]; then
+  if [[ "$DRY" == "1" || ( -d "$MODEL_DIR/base" && -d "$MODEL_DIR/exl3" ) ]]; then
+    EXL3_CKPT_DIR="${MODEL_DIR%/}/exl3"
+    MODEL_DIR="${MODEL_DIR%/}/base"
+  else
+    echo "EXL3_CKPT_DIR is required unless MODEL_DIR contains base/ and exl3/ subdirectories" >&2
+    exit 1
+  fi
+fi
+
+EXL3_REPO="${EXL3_REPO:-}"
+if [[ "$DRY" != "1" ]]; then
+  [[ -d "$MODEL_DIR" ]] || { echo "MODEL_DIR not found: $MODEL_DIR" >&2; exit 1; }
+  [[ -d "$EXL3_CKPT_DIR" ]] || { echo "EXL3_CKPT_DIR not found: $EXL3_CKPT_DIR" >&2; exit 1; }
+  if [[ -n "$EXL3_REPO" ]]; then
+    [[ -d "$EXL3_REPO" ]] || { echo "EXL3_REPO not found: $EXL3_REPO" >&2; exit 1; }
+  fi
+fi
+
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1}"
 NAME="${NAME:-qwen4-35b-5090}"
 PORT="${PORT:-8004}"
 BIND="${BIND:-127.0.0.1}"
@@ -64,7 +83,11 @@ MAX_SEQS="${MAX_SEQS:-16}"
 BATCHED="${BATCHED:-2048}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-}"
 if [[ "$TRELLIS_CPU_RAM" == "1" && -z "$KV_CACHE_MEMORY" ]]; then
-  host_ram_gib="$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 128)"
+  if [[ -n "${HOST_RAM_GIB_OVERRIDE:-}" ]]; then
+    host_ram_gib="$HOST_RAM_GIB_OVERRIDE"
+  else
+    host_ram_gib="$(awk '/^MemTotal:/{printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 128)"
+  fi
   if [[ "$host_ram_gib" -le 96 ]]; then
     # 64 GiB workstation preset: ~38.15 GiB exact-mmap BF16 PLE + ~13.6 GiB trellis-kv (~55 GiB total, 1.17M pool)
     KV_CACHE_MEMORY="900M"
@@ -82,7 +105,6 @@ CACHE_DIR="${CACHE_DIR:-$PWD/cache-${NAME}}"
 FLASHINFER_CACHE_DIR="${FLASHINFER_CACHE_DIR:-${CACHE_DIR}/flashinfer}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 DOCKER="${DOCKER:-sudo -n docker}"
-DRY="${DRY:-0}"
 DETACH="${DETACH:-1}"
 
 if [[ "$GPU_CHECK" == "1" && "$DRY" != "1" ]]; then
@@ -93,10 +115,11 @@ if [[ "$GPU_CHECK" == "1" && "$DRY" != "1" ]]; then
   fi
 fi
 
-mkdir -p "$CACHE_DIR" "$FLASHINFER_CACHE_DIR"
-
-MODEL_DIR="$(readlink -f "$MODEL_DIR")"
-EXL3_CKPT_DIR="$(readlink -f "$EXL3_CKPT_DIR")"
+if [[ "$DRY" != "1" ]]; then
+  mkdir -p "$CACHE_DIR" "$FLASHINFER_CACHE_DIR"
+  MODEL_DIR="$(readlink -f "$MODEL_DIR")"
+  EXL3_CKPT_DIR="$(readlink -f "$EXL3_CKPT_DIR")"
+fi
 MODEL_PARENT="$(dirname "$MODEL_DIR")"
 
 VLLM_ARGS=(
@@ -138,7 +161,13 @@ read -r -a DOCKER_CMD <<< "$DOCKER"
 
 DOCKER_ARGS=(
   run
-  $( [[ "$DETACH" == "1" ]] && echo "-d --restart=${RESTART_POLICY}" || echo "--rm -it" )
+)
+if [[ "$DETACH" == "1" ]]; then
+  DOCKER_ARGS+=(-d "--restart=${RESTART_POLICY}")
+else
+  DOCKER_ARGS+=(--rm -it)
+fi
+DOCKER_ARGS+=(
   --name "$NAME"
   --gpus "device=${GPUS}"
   --ipc=host
@@ -147,7 +176,11 @@ DOCKER_ARGS=(
   -p "${BIND}:${PORT}:8000"
   -v "$MODEL_PARENT":"$MODEL_PARENT":ro
   -v "$EXL3_CKPT_DIR":/exl3-ckpt:ro
-  -v "$EXL3_REPO":/opt/exllamav3:ro
+)
+if [[ -n "$EXL3_REPO" ]]; then
+  DOCKER_ARGS+=(-v "$EXL3_REPO":/opt/exllamav3:ro)
+fi
+DOCKER_ARGS+=(
   -v "$CACHE_DIR":/root/.cache/vllm
   -v "$FLASHINFER_CACHE_DIR":/root/.cache/flashinfer
   -e VLLM_MOET_EXL3_CKPT=/exl3-ckpt

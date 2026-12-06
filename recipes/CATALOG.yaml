@@ -1,0 +1,458 @@
+# vLLM-Moet Recipe Catalog — single source of truth for:
+#   1. README.md summary tables (rendered by `python3 tools/render_recipes.py --update`)
+#   2. recipes/catalog.json (machine-readable feed consumed by https://thepiratelab.com)
+#   3. Agent runbooks under recipes/<id>.md (validated by `python3 tools/render_recipes.py --check`)
+#
+# Edit this file, then run `python3 tools/render_recipes.py --update`.
+schema_version: 1
+repo_url: https://github.com/kacper-daftcode/vLLM-Moet
+blog_base_url: https://thepiratelab.com
+ghcr_repo: ghcr.io/kacper-daftcode/vllm-moet
+hf_org: thepiratelab
+
+recipes:
+  - id: deepseek-v41-4xpro6000
+    name: DeepSeek-V4.1-Flash (native)
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/deepseek-v41-4xpro6000
+    recipe_doc: recipes/deepseek-v41-4xpro6000.md
+    reference_doc: docs/dsv41-sm120.md
+    latest_benchmark: docs/benchmarks/brrr-dsv41-2026-12-06.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39
+      local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r39
+      dockerfile: Dockerfile.sm120-dsv41-nightly
+      launcher: docker/sm120/run-dsv41.sh
+    hf_models:
+      - repo: deepseek-ai/DeepSeek-V4.1-Flash-1017
+        role: official
+        size_gb: 510
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 256
+      recommended_ram_gb: 384
+      disk_gb: 600
+      p2p_required: true
+      rebar_recommended: "128 GiB BAR1 + RmEnableLargePageSizeSysmemDefault=1"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "887 p1 / 865 p50 BRRR (830.3 greedy Best-of-20, 147.1 steps/s)"
+      decode_multi: "2,095 tok/s @ C=8 (BRRR)"
+      prefill: "37.1K @ 20K, 35.7K @ 128K, 36.4K @ 65K×8 (>2.0× vs BRRR)"
+      kv_context: "512K ctx · 6.30M GPU KV + 64 GiB RAM + disk tier"
+      quality_gate: "bit-exact (-r33..-r39), GSM8K-200 194/200, needle PASS @ 400K"
+      short_summary: "**865 p50** (887 p1 / 830 greedy) C=1 · **2,095** C=8 · **37.1K** PF · **6.30M** KV (bit-exact)"
+    agent_prompt: >-
+      Deploy DeepSeek-V4.1-Flash native on my 4× RTX PRO 6000 using the vLLM-Moet recipe
+      `recipes/deepseek-v41-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Run the pre-flight check first (4 free GPUs, PCIe P2P, BAR1/ReBAR, RAM, disk), pull
+      `ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39` (or build fallback), download
+      `deepseek-ai/DeepSeek-V4.1-Flash-1017`, bring up the server with `SERVED=1`, and pass
+      the post-deploy verification gate.
+
+  - id: deepseek-v41-hybrid-5090
+    name: DeepSeek-V4.1-Flash (MoET Hybrid)
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    hardware: 1–4× RTX 5090 (32 GB) / 1–2× PRO 6000
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/deepseek-v41-hybrid-5090
+    recipe_doc: recipes/deepseek-v41-hybrid-5090.md
+    reference_doc: docs/moet-hybrid.md
+    latest_benchmark: docs/benchmarks/moet-hybrid-4x5090-2026-11-04.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-avx512-r23
+      local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram
+      dockerfile: Dockerfile.sm120-dsv41-nightly
+      build_args:
+        VLLM_MOET_CPU_TIER_PATCH: "1"
+        VLLM_MOET_ENGRAM_V2_PATCH: "1"
+        VLLM_MOET_CPU_TIER_ARCH: "znver4"
+      launcher: docker/sm120/run-dsv41-5090.sh
+    hf_models:
+      - repo: deepseek-ai/DeepSeek-V4.1-Flash-1017
+        role: official
+        size_gb: 510
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 32
+      min_ram_gb: 128
+      recommended_ram_gb: 512
+      disk_gb: 900
+      p2p_required: true
+      rtx_p2p_note: "Consumer RTX 5090 needs https://github.com/kacper-daftcode/rtx-p2p for PCIe P2P"
+      extra: "AVX-512 (BF16/VNNI/VBMI), 4 CCDs or 4×6 free cores, fast NVMe for 269 GB expert store"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "147 tok/s short · 94 BRRR · 84–86.5 mixed soak (4× 5090)"
+      decode_multi: "155–166 tok/s @ C=4–8 BRRR"
+      prefill: "4.6–4.7K tok/s (8K–512K)"
+      kv_context: "512K ctx on 4× 5090 (128–512 GB RAM / NVMe tiers)"
+      quality_gate: "bit-exact vs all-GPU (0 mismatches; HumanEval 160/164, MATH-500 L5 55/60)"
+      short_summary: "**147** short / **94** BRRR C=1 · **4.7K** PF · **512K** ctx (bit-exact GPU+CPU MoE)"
+    agent_prompt: >-
+      Deploy DeepSeek-V4.1-Flash MoET Hybrid on my RTX 5090 / PRO 6000 host using
+      `recipes/deepseek-v41-hybrid-5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Check PCIe P2P (apply https://github.com/kacper-daftcode/rtx-p2p if needed on RTX 5090),
+      AVX-512 flags, RAM tier (128/256/384/512 GB), and NVMe space; pull or build the hybrid image,
+      build the expert store & kernel tables once, launch the matching RAM preset, and verify.
+
+  - id: glm53-exl3-4xpro6000
+    name: GLM-5.3 (753B, EXL3 3.08 bpw)
+    model: thepiratelab/GLM-5.3-EXL3-3.08bpw
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/glm53-exl3-4xpro6000
+    recipe_doc: recipes/glm53-exl3-4xpro6000.md
+    reference_doc: docs/glm53-sm120.md
+    latest_benchmark: docs/benchmarks/glm53-exl3-sm120-2026-12-05-4x750k.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1
+      local_tag: vllm-moet-sm120:glm53-exl3-r1
+      dockerfile: Dockerfile.sm120-glm53
+      launcher: docker/sm120/run-glm53-exl3.sh
+    hf_models:
+      - repo: thepiratelab/GLM-5.3-EXL3-3.08bpw
+        role: unified_exl3_pack
+        size_gb: 315
+        unified_layout: "base/ (35 GiB non-expert BF16) + exl3/ (278 GiB mixed K3/K4 routed experts)"
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 64
+      recommended_ram_gb: 256
+      disk_gb: 400
+      p2p_required: true
+      driver_min: "610.43.02 tested (avoid docker kill on busy containers)"
+    headline:
+      decode_c1: "118 tok/s (25.3 ms/step, MTP3)"
+      decode_multi: "340–360 @ C=8 · 646 tok/s @ C=32"
+      prefill: "2.73K @ 64K · 2.32K @ 500K · 2.20K @ 750K"
+      kv_context: "750K ctx · 839K GPU KV (`Exl3Arena` 128 MiB slabs) + auto CPU KV"
+      quality_gate: "3/3 chat needle @ 500K & 750K, −7.54% lower KL vs 3.24 bpw, 0 Xids"
+      short_summary: "**118** C=1 · **646** C=32 · **2.7K** PF · **750K ctx** (`839K` GPU KV, `Exl3Arena`)"
+    agent_prompt: >-
+      Deploy GLM-5.3 EXL3 3.08 bpw (750K context) on my 4× RTX PRO 6000 using
+      `recipes/glm53-exl3-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1`,
+      download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 4-card 750K profile with
+      `run-glm53-exl3.sh`, and pass the verification gate.
+
+  - id: glm53-exl3-8xpro6000
+    name: GLM-5.3 (753B, EXL3 3.08 bpw)
+    model: thepiratelab/GLM-5.3-EXL3-3.08bpw
+    hardware: 8× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/glm53-exl3-8xpro6000
+    recipe_doc: recipes/glm53-exl3-8xpro6000.md
+    reference_doc: docs/glm53-sm120.md
+    latest_benchmark: docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1
+      local_tag: vllm-moet-sm120:glm53-exl3-r1
+      dockerfile: Dockerfile.sm120-glm53
+      launcher: docker/sm120/run-glm53-exl3.sh
+    hf_models:
+      - repo: thepiratelab/GLM-5.3-EXL3-3.08bpw
+        role: unified_exl3_pack
+        size_gb: 315
+        unified_layout: "base/ (35 GiB non-expert BF16) + exl3/ (278 GiB mixed K3/K4 routed experts)"
+    host_requirements:
+      gpus: 8
+      vram_gb_per_gpu: 96
+      min_ram_gb: 128
+      recommended_ram_gb: 768
+      disk_gb: 400
+      p2p_required: true
+      driver_min: "610.43.02 tested (avoid docker kill on busy containers)"
+    headline:
+      decode_c1: "166 tok/s (18 ms/step, MTP3)"
+      decode_multi: "512 @ C=8 · 728 @ C=16 · 1,087–1,122 tok/s @ C=32"
+      prefill: "5.94–6.02K @ 64K–131K · 5.73K @ 262K · 5.26K @ 500K"
+      kv_context: "1M ctx · 2.91M GPU KV + 4.53M NUMA-balanced CPU KV (540 GiB)"
+      quality_gate: "3/3 needle @ 229K (41.7 s), −7.54% lower KL vs 3.24 bpw, 0 Xids"
+      short_summary: "**166** C=1 · **512** C=8 · **1,087–1,122** C=32 · **6.0K** PF · **1M ctx** (`2.91M+4.53M` KV)"
+    agent_prompt: >-
+      Deploy GLM-5.3 EXL3 3.08 bpw (1M context) on my 8× RTX PRO 6000 using
+      `recipes/glm53-exl3-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1`,
+      download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 8-card TP4×PP2 1M profile with
+      `run-glm53-exl3.sh`, and pass the verification gate.
+
+  - id: kimi-k31-hybrid-8xpro6000
+    name: Kimi-K3.1-Pro (Hybrid r18 + DSpark)
+    model: moonshotai/Kimi-K3.1-Pro
+    hardware: 8× RTX PRO 6000 (96 GB, PCIe)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/kimi-k31-hybrid-8xpro6000
+    recipe_doc: recipes/kimi-k31-hybrid-8xpro6000.md
+    reference_doc: docs/k31-hybrid-sm120.md
+    latest_benchmark: docs/k31-hybrid-sm120.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:k31-hybrid-r18
+      local_tag: vllm-moet-sm120:k31-hybrid-r18
+      dockerfile: docker/sm120/k31_hybrid/Dockerfile.r18
+      launcher: docker/sm120/run-k31-hybrid-r13.sh
+    hf_models:
+      - repo: moonshotai/Kimi-K3.1-Pro
+        role: official
+        size_gb: 600
+      - repo: Inferact/Kimi-K3.1-Pro-DSpark
+        role: drafter
+        size_gb: 12
+      - repo: thepiratelab/Kimi-K3.1-Pro-EXL3-SM120-Packs
+        role: exl3_packs
+        size_gb: 480
+    host_requirements:
+      gpus: 8
+      vram_gb_per_gpu: 96
+      min_ram_gb: 512
+      recommended_ram_gb: 1024
+      disk_gb: 1500
+      p2p_required: true
+      extra: "Dual-socket AVX-512 (znver4), PCIe ACS off, RO=0 mandatory on Genoa xGMI"
+      driver_min: "610.43.02 tested"
+    headline:
+      decode_c1: "60.6 code / 61.4 math / 69.3 verbatim tok/s (DSpark GQA k<=7)"
+      decode_multi: "67.6 @ C=2 · 89.8 dec_agg (80.1 wall) @ C=8 CB"
+      prefill: "EXL3 x4c + AVX-512 hybrid prefill (524K ctx)"
+      kv_context: "1.45M GPU KV (2.76× @ 524K) + Dual-NUMA v2 compact RAM/NVMe offload"
+      quality_gate: "OOC 6/6 exact (615/615 dijkstra, 397/397 agent_json), 0 bit-diff"
+      short_summary: "**60.6** code / **69.3** verb C=1 · **89.8** C=8 · **1.45M** GPU KV (Hypercube + EXL3)"
+    agent_prompt: >-
+      Deploy Kimi-K3.1-Pro Hybrid r18 on my 8× RTX PRO 6000 using
+      `recipes/kimi-k31-hybrid-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Check 8 free GPUs, PCIe P2P / ACS off (keep RO=0 on Genoa xGMI), dual-socket AVX-512 & RAM,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:k31-hybrid-r18`, fetch the model, GQA DSpark drafter,
+      and EXL3 packs, launch `run-k31-hybrid-r13.sh` in r18 mode, and verify.
+
+  - id: qwen4-35b-exl3-1x5090
+    name: Qwen4-35B-A3B (EXL3 5.75 + trellis-kv)
+    model: thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7
+    hardware: 1× RTX 5090 (32 GB, ≥64 GB RAM)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/qwen4-35b-exl3-1x5090
+    recipe_doc: recipes/qwen4-35b-exl3-1x5090.md
+    reference_doc: docs/qwen4-sm120.md
+    latest_benchmark: docs/benchmarks/qwen4-35b-a3b-rtx5090-600w-2026-12-06.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1
+      local_tag: vllm-moet-sm120:qwen4-exl3-tkv
+      dockerfile: Dockerfile.sm120-qwen4
+      launcher: docker/sm120/run-qwen4-5090.sh
+    hf_models:
+      - repo: thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7
+        role: unified_exl3_pack
+        size_gb: 68
+        unified_layout: "base/ (38.2 GiB lossless BF16 PLE + non-quant) + exl3/ (25.9 GiB EXL3 5.75-d7)"
+    host_requirements:
+      gpus: 1
+      vram_gb_per_gpu: 32
+      min_ram_gb: 64
+      recommended_ram_gb: 128
+      disk_gb: 90
+      p2p_required: false
+      extra: "Works at native 1M context on a 64 GB RAM PC (1.17M pool) or 3.93M pool on ≥128 GB RAM"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "392 med (404 peak) @ 600W OC · 368 @ 400W stock"
+      decode_multi: "958 @ C=4 · 1,308 avg (1,321 peak) @ C=8"
+      prefill: "3.85K @ 208K (VRAM) · 2.73K @ 1M Cold-RAM (258 tok/s cached dec)"
+      kv_context: "262K VRAM (324K pool) or 1M Cold-RAM UVA (1.17M–3.93M pool)"
+      quality_gate: "KL 0.01184 (beats official FP8+NVFP4 KV by −19%; 2.22× lower KV KL), 1M needle PASS"
+      short_summary: "**392** (404 peak) C=1 · **1,308** C=8 · **1M ctx** on 1× 32 GB card (`trellis-kv`)"
+    agent_prompt: >-
+      Deploy Qwen4-35B-A3B EXL3 5.75-d7 with 4-bit trellis-kv on my RTX 5090 using
+      `recipes/qwen4-35b-exl3-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Check GPU memory and host RAM (pick 262K VRAM or 1M Cold-RAM preset), pull
+      `ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1`, download
+      `thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7`, start `run-qwen4-5090.sh`, and verify.
+
+  - id: qwen38-flash-4xpro6000
+    name: Qwen3.8-Flash-Next-FP8 (177B-A6B)
+    model: Qwen/Qwen3.8-Flash-Next-FP8
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/qwen38-flash-4xpro6000
+    recipe_doc: recipes/qwen38-flash-4xpro6000.md
+    reference_doc: docs/qwen38-sm120.md
+    latest_benchmark: tools/qwen38_sm120/README.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073
+      local_tag: vllm-moet-sm120:qwen38-20073
+      dockerfile: Dockerfile.sm120-qwen38
+      launcher: docker/sm120/run-qwen38.sh
+    hf_models:
+      - repo: Qwen/Qwen3.8-Flash-Next-FP8
+        role: official
+        size_gb: 180
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 64
+      recommended_ram_gb: 128
+      disk_gb: 220
+      p2p_required: true
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "346 code / 243 prose tok/s (98.5 steps/s vs 65 stock, MTP3)"
+      decode_multi: "410–559 tok/s @ C=8 (warm)"
+      prefill: "12.9–13.2K tok/s (32K–64K cold)"
+      kv_context: "256K ctx · 2.28M GPU KV (GPU-resident PLE + 32 GiB KV)"
+      quality_gate: "bit-exact vs Triton FP8 MoE (0 diffs), needle PASS @ 27.6K / 91.9K"
+      short_summary: "**346** code / **243** prose C=1 (`98.5` vs `65` steps/s) · **13.2K** PF · **2.28M** KV"
+    agent_prompt: >-
+      Deploy Qwen3.8-Flash-Next-FP8 on my 4× RTX PRO 6000 using
+      `recipes/qwen38-flash-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Check 4 free GPUs and PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073`,
+      download `Qwen/Qwen3.8-Flash-Next-FP8`, launch `run-qwen38.sh` (GPU PLE + SM120 skinny GEMM
+      + fused FP8 MoE GEMV), and verify 97–99 steps/s.
+
+  - id: ripple-65b-4xpro6000
+    name: Ripple-65B Preview (+ DFlash2)
+    model: ricursiveAI/Ripple-65B-Preview-NVFP4
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/ripple-65b-4xpro6000
+    recipe_doc: recipes/ripple-65b-4xpro6000.md
+    reference_doc: docs/ripple-sm120.md
+    latest_benchmark: docs/ripple-sm120.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:ripple-r7
+      local_tag: vllm-moet-sm120:ripple-nightly-a2bcb565-r7
+      dockerfile: Dockerfile.sm120-ripple
+      launcher: docker/sm120/run-ripple.sh
+    hf_models:
+      - repo: ricursiveAI/Ripple-65B-Preview-NVFP4
+        role: official
+        size_gb: 57
+      - repo: ricursiveAI/Ripple-65B-Preview-DFlash2
+        role: drafter
+        size_gb: 8
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 128
+      recommended_ram_gb: 256
+      disk_gb: 120
+      p2p_required: true
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "740 tok/s (attn-MXFP8) / 630 tok/s (NVFP4) code"
+      decode_multi: "3,350 @ C=8 · 5,800 @ C=32 (5,100 NVFP4)"
+      prefill: "19K in 2.2 s · 163K in 28.5 s"
+      kv_context: "512K ctx · 3.27M BF16 GPU KV"
+      quality_gate: "GSM8K-200 194/200, needle 6/6 to 399K, bit-exact P2P AR & VMM"
+      short_summary: "**740** C=1 · **3,350** C=8 · **5,800** C=32 (630/5,100 NVFP4) · **512K** ctx"
+    agent_prompt: >-
+      Deploy Ripple-65B Preview with DFlash2 on my 4× RTX PRO 6000 using
+      `recipes/ripple-65b-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Check 4 free GPUs and PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:ripple-r7`,
+      download the NVFP4 model and DFlash2 drafter (optionally derive MXFP8 attention weights),
+      launch `run-ripple.sh` with dynamic k=15/11/7 + `DECODE_UBATCH=2`, and verify.
+
+  - id: inkling2-4xpro6000
+    name: Inkling-2-Small (594B MoE)
+    model: thinkingmachines/Inkling-2-Small
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/inkling2-4xpro6000
+    recipe_doc: recipes/inkling2-4xpro6000.md
+    reference_doc: docs/inkling2-sm120.md
+    latest_benchmark: docs/benchmarks/inkling2-sm120-2026-11-13.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:inkling2-r13
+      local_tag: vllm-moet-sm120:inkling2-b974b306-r13
+      dockerfile: Dockerfile.sm120-inkling2
+      launcher: docker/sm120/run-inkling2.sh
+    hf_models:
+      - repo: thinkingmachines/Inkling-2-Small
+        role: official
+        size_gb: 394
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 128
+      recommended_ram_gb: 256
+      disk_gb: 450
+      p2p_required: true
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "490 tok/s code (75 steps/s, DSpark k=7)"
+      decode_multi: "1,840 @ C=8 · 4,200 @ C=32"
+      prefill: "8.7K tok/s @ 21K (60K in 7.5 s)"
+      kv_context: "65K ctx on 4× 96 GB (on-the-fly L40–47 e2m3 6-bit repack, −5.7 GiB/card)"
+      quality_gate: "GSM8K-200 194/200 vs 195/200 released (193 @ 65K), needle 4/4 @ 58K"
+      short_summary: "**490** C=1 · **1,840** C=8 · **4,200** C=32 · day-0 `sm_100` → `sm_120` port"
+    agent_prompt: >-
+      Deploy Inkling-2-Small on my 4× RTX PRO 6000 using `recipes/inkling2-4xpro6000.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Verify 4 free 96 GB GPUs (87 GiB/card),
+      pull `ghcr.io/kacper-daftcode/vllm-moet:inkling2-r13`, download
+      `thinkingmachines/Inkling-2-Small`, launch `run-inkling2.sh` (on-the-fly MXFP6 L40–47
+      repacking + DSpark k=7), and verify.
+
+  - id: kimi-k31-8xb300
+    name: Kimi-K3.1-Pro (+ DSpark)
+    model: moonshotai/Kimi-K3.1-Pro
+    hardware: 8× B300 HGX (275 GiB HBM3e)
+    arch: sm_103a
+    status: active
+    blog_url: https://thepiratelab.com/recipes/kimi-k31-8xb300
+    recipe_doc: recipes/kimi-k31-8xb300.md
+    reference_doc: tools/k3_b300/README.md
+    latest_benchmark: docs/benchmarks/k31-b300-2026-11-04.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a
+      local_tag: vllm-moet-b300:k31-266e88c0-r3a
+      dockerfile: Dockerfile.b300-k31
+      launcher: docker/b300/run-k3.sh
+    hf_models:
+      - repo: moonshotai/Kimi-K3.1-Pro
+        role: official
+        size_gb: 600
+      - repo: Inferact/Kimi-K3.1-Pro-DSpark-preview
+        role: drafter
+        size_gb: 12
+    host_requirements:
+      gpus: 8
+      vram_gb_per_gpu: 275
+      min_ram_gb: 512
+      recommended_ram_gb: 1024
+      disk_gb: 1000
+      p2p_required: true
+      extra: "NVLink 5 / NVSwitch HGX B300 (148 SMs), Fabric Manager + NVLSM"
+      driver_min: "615.71.09 tested"
+    headline:
+      decode_c1: "252 tok/s code / 259 prose (1.77× vs stock 143)"
+      decode_multi: "1,964 @ C=32 (61.5/str) · 2,715 @ C=64"
+      prefill: "stock DSA/KDA prefill (TP8+DCP8)"
+      kv_context: "1M ctx · 15.07M GPU KV + NVMe disk tier"
+      quality_gate: "GSM8K-200 196/200 (stock 197), identical prefix hits & multiturn accept"
+      short_summary: "**252** C=1 (+77% vs stock) · **1,964** C=32 · **15.1M** GPU KV (`sm_103a` 148-SM unlock)"
+    agent_prompt: >-
+      Deploy Kimi-K3.1-Pro with DSpark on my 8× B300 HGX using `recipes/kimi-k31-8xb300.md`
+      from https://github.com/kacper-daftcode/vLLM-Moet. Verify 8× B300 + NVLink/Fabric Manager,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a`, download `moonshotai/Kimi-K3.1-Pro`
+      and `Inferact/Kimi-K3.1-Pro-DSpark-preview`, launch `docker/b300/run-k3.sh` with
+      `DECODE_BACKEND=latency_specialized`, and run the verification gate.
+
+archived:
+  - name: 2-bit experts on vLLM v0.24.0 (GLM-5.2, DS4-Flash, Kimi-K2.7)
+    status: frozen
+    doc: docs/v024-2bit.md
+    note: Hand-written SM120 2-bit SASS codebook + FP4 delta cache (`patch/`, `bench/`, `Dockerfile.sm120-v024`)
+  - name: Kimi-K3 + DSpark on 8× B300 (v0.32.0)
+    status: superseded by K3.1-Pro
+    doc: docs/k3-b300-dspark-kv.md
+    note: RecoverSSM + KV offload + SWA draft under DCP8 (`Dockerfile.b300-k3`, rollback kept)

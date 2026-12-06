@@ -57,14 +57,11 @@ LINK_RE = re.compile(r"\]\(([^)\s#]+)(#[^)]*)?\)")
 # line's internals doc, the measurement to a record under docs/benchmarks/, the image history to CHANGELOG.md.
 MAX_CELL = 400  # characters of one Markdown table cell
 MAX_LINE = 1200  # characters of one line
-FORM_DOC_RE = re.compile(r"README\.md|docs/[^/]+\.md|kernels/MANIFEST\.md")
+FORM_DOC_RE = re.compile(r"README\.md|docs/[^/]+\.md|recipes/[^/]+\.md|kernels/MANIFEST\.md")
 # Rows that were over MAX_CELL when the check was introduced, in docs of other lines of work that the introducing
 # commit did not rewrite: (file, first cell of the row) -> the cell length the row may keep. The way out is to shorten
 # the row and delete its entry: an entry whose row is gone or fits MAX_CELL is itself a finding.
 CELL_EXEMPT = {
-    # "Repository layout": the row of the Kimi-K3.1-Pro files
-    ("README.md", "`Dockerfile.b300-k31`, `tools/k3_b300/patch_vllm_k31_experts_grid.py`, `tools/k3_b300/k31/`, "
-                  "`tools/k3_b300/apply_file_patches.py`"): 497,
     # "Measurements": two rows of the MoET hybrid's table
     ("docs/moet-hybrid.md", "concurrency"): 515,
     ("docs/moet-hybrid.md", "host RAM while up"): 531,

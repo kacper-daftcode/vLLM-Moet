@@ -1,0 +1,51 @@
+# Benchmark Records
+
+Silicon measurement records for every line in vLLM-Moet, grouped by line with the latest record
+first. Existing file paths are kept stable so external links never break.
+
+## DeepSeek-V4.1-Flash Native (4× RTX PRO 6000, `sm_120`)
+
+- **Latest (2026-12-06):** [`brrr-dsv41-2026-12-06.md`](brrr-dsv41-2026-12-06.md) — `-r39` + ReBAR 128 GiB Fraser Best-of-20 (`830.3 tok/s`) & BRRR (`887 p1 / 865 p50`, `36.4K` PP, `2,095` C=8)
+- [`dsv41-sm120-r39-2026-12-06.md`](dsv41-sm120-r39-2026-12-06.md) — `-r39` bit-exact L4B `WOA_FUSED_V3C` 4-boot ABBA + reference host verification
+- [`dsv41-sm120-r38-2026-12-06.md`](dsv41-sm120-r38-2026-12-06.md) — `-r38` Custom SASS Wave-2 Mega-Stack (`sparse_mla_prefill_v46`, `fc1_m16_n32`, L3 zero-MOV)
+- [`dsv41-sm120-r37-2026-12-04.md`](dsv41-sm120-r37-2026-12-04.md) — `-r37` Mega-Stack (`v45`, `skip_neg=auto`, 2 MiB Engram PTEs, GDDR7 VMM compression)
+- [`dsv41-sm120-r36-2026-12-04.md`](dsv41-sm120-r36-2026-12-04.md) — `-r36` `ce_comm_v2` ring collectives & fused `wo_a` quant
+- [`dsv41-sm120-r35-2026-12-04.md`](dsv41-sm120-r35-2026-12-04.md) — `-r35` `fc1_BrP_w1_ur4_ef` + `fc2_Nl2r` twins, PDL & Fraser Best-of-20 (`794.3 tok/s`)
+- [`dsv41-sm120-max2-2026-12-03.md`](dsv41-sm120-max2-2026-12-03.md) — `sparse_mla_prefill_v44`, quadrant overlap probes & full-frame `cubit` schedules
+- [`dsv41-sm120-stage-2026-11-13.md`](dsv41-sm120-stage-2026-11-13.md) — staged decode & prefill step breakdown
+- [`dsv41-sm120-r33-2026-11-12.md`](dsv41-sm120-r33-2026-11-12.md) — `-r33` bit-exactness, GSM8K-200, needle & multimodal gate
+- [`dsv41-sm120-r32-2026-11-11.md`](dsv41-sm120-r32-2026-11-11.md) — `-r32` runtime A/B keys & idle freeze
+- [`sparse-mla-prefill-cubins-2026-11-11.md`](sparse-mla-prefill-cubins-2026-11-11.md) — `cubit`-assembled sparse-MLA prefill cubin lineage (`v41`..`v43c`)
+- [`sparse-mla-prefill-v43c-2026-11-10.md`](sparse-mla-prefill-v43c-2026-11-10.md) — `v43c` store-WAR fix & `CUBIT_DEP_VERIFY`
+- [`dsv41-sm120-steps-2026-11-10.md`](dsv41-sm120-steps-2026-11-10.md) — per-step isolation & CPU governor effect
+- [`brrr-dsv41-2026-11-03.md`](brrr-dsv41-2026-11-03.md) — earlier `-r23` BRRR record
+- [`brrr-dsv41-2026-10-28.md`](brrr-dsv41-2026-10-28.md) — initial BRRR baseline
+- [`dsv41-sm120-vs-0xsero-2026-09-19.md`](dsv41-sm120-vs-0xsero-2026-09-19.md) — early head-to-head comparison
+
+## DeepSeek-V4.1-Flash MoET Hybrid (1–4× RTX 5090 / 1–2× PRO 6000)
+
+- **Latest (2026-11-04):** [`moet-hybrid-4x5090-2026-11-04.md`](moet-hybrid-4x5090-2026-11-04.md) — full 1–4× 5090 & 1–2× PRO 6000 matrix across 128–512 GB RAM/NVMe tiers, 30-min soak & BRRR
+
+## GLM-5.3 EXL3 (`3.08` / `3.24 bpw`, 4× & 8× RTX PRO 6000)
+
+- **Latest (2026-12-05):** [`glm53-exl3-sm120-2026-12-05-4x750k.md`](glm53-exl3-sm120-2026-12-05-4x750k.md) — `Exl3Arena` 128 MiB slabs & 4× 750K context (`839K` GPU KV, 3/3 needle @ 750K)
+- [`glm53-exl3-sm120-2026-12-04-3.08.md`](glm53-exl3-sm120-2026-12-04-3.08.md) — per-expert mixed `EXL3 3.08 bpw` 4× & 8× silicon record
+- [`glm53-exl3-sm120-2026-12-04.md`](glm53-exl3-sm120-2026-12-04.md) — `m8_l2ef` `L2::evict_first` decode cubins & 4×/8× paired A/B
+- [`glm53-exl3-sm120-2026-12-03.md`](glm53-exl3-sm120-2026-12-03.md) — `x4c-ws8-v3` warp-specialized SASS, deterministic `x4c_out` & single-mmap offload
+- [`glm53-flash-stock-2026-10-26.md`](glm53-flash-stock-2026-10-26.md) — GLM-5.3-Flash stock reference
+
+## Qwen4-35B-A3B EXL3 `5.75-d7` + 4-bit `trellis-kv` (1× RTX 5090)
+
+- **Latest (2026-12-06):** [`qwen4-35b-a3b-rtx5090-600w-2026-12-06.md`](qwen4-35b-a3b-rtx5090-600w-2026-12-06.md) — 600 W `+300/+6000` OC sweep, ECC-retry check & 16K–1M Cold-RAM prefill/decode scaling
+
+## Inkling-2-Small (594B MoE, 4× RTX PRO 6000)
+
+- **Latest (2026-11-13):** [`inkling2-sm120-2026-11-13.md`](inkling2-sm120-2026-11-13.md) — `sm_100` → `sm_120` bring-up, MXFP6 `e2m3` quality/speed & DSpark concurrency sweep
+
+## Kimi-K3.1-Pro (8× B300 HGX, `sm_103a`)
+
+- **Latest (2026-11-04):** [`k31-b300-2026-11-04.md`](k31-b300-2026-11-04.md) — 148-SM `latency_specialized` unlock (`252 vs 143 tok/s`), k sweep & profiler breakdown
+
+## Archived: 2-bit v0.24.0 Line & Early Studies
+
+- [`v2026.08.28-x4-prefill.md`](v2026.08.28-x4-prefill.md) · [`v2026.07.31-quality.md`](v2026.07.31-quality.md) · [`v2026.07.30-quality.md`](v2026.07.30-quality.md) · [`v2026.07.27-quality.md`](v2026.07.27-quality.md) · [`v2026.07.17-quality.md`](v2026.07.17-quality.md) · [`baseline-2026-07-10.md`](baseline-2026-07-10.md) · [`dcp-collectives-2026-07-13.md`](dcp-collectives-2026-07-13.md) · [`mtp-acceptance-depth-2026-07-13.md`](mtp-acceptance-depth-2026-07-13.md)

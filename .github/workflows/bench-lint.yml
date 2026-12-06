@@ -12,6 +12,7 @@ on:
       - "docker/**"
       - "Dockerfile.recipes"
       - "docs/**"
+      - "recipes/**"
       - "README.md"
       - "CONTRIBUTING.md"
       - "CHANGELOG.md"
@@ -41,6 +42,10 @@ jobs:
         run: python3 -m unittest discover -s bench/tests -p 'test_*.py' -v
       - name: Verify the rendered tables + report match committed results
         run: python3 bench/runner/render.py --check
+      - name: Validate agent recipes catalog, JSON feed, and README tables
+        run: python3 tools/render_recipes.py --check
+      - name: Launcher and agent CLI CPU unit tests
+        run: python3 -m unittest tools/glm53_sm120/test_glm53_4gpu_launcher.py tools/qwen4_sm120/test_qwen4_launcher.py tools/test_moet_agent_cli.py -v
       - name: Smoke the recipe launcher (--list + --print on every recipe)
         env:
           VLLM_MOET_HOME: bench

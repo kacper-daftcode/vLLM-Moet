@@ -1,0 +1,93 @@
+# vLLM-Moet: GLM-5.3 (753B MoE, EXL3 3.08 / 3.24 bpw) on 4x or 8x RTX PRO 6000 Blackwell (sm_120).
+# Reference doc: docs/glm53-sm120.md | Agent recipes: recipes/glm53-exl3-{4x,8x}pro6000.md
+#
+# Self-contained image eliminating any host EXL3_BUNDLE_DIR mount:
+#   Base:    ghcr.io/kacper-daftcode/vllm-moet:glm53-base-2026.09.19-rc2
+#            (the preserved glm53-stack:2026.09.19-rc2 image — vLLM nightly 2afa3f7e9 + NVFP4 KV
+#             sparse-MLA + DCP SM120 + FlashInfer 0.6.18.post1 + PP/MTP + online FP8/NVFP4;
+#             also buildable locally with --build-arg BASE_IMAGE=glm53-stack:2026.09.19-rc2).
+#   Step 1:  flying-dutchman (public exllamav3 fork with MUL1 wide/x4c launchers) cloned & built
+#            for sm_120a into /opt/fd + /opt/exl3ext.
+#   Step 2:  libexl3_x4c_fast.so compiled from tools/glm53_sm120/exl3_x4c_fast.cu (deterministic
+#            token-major x4c_out gather + per-expert mixed K3/K4 CUDA-graph WIDE & x4c dispatch).
+#   Step 3:  Exl3Arena tier (exl3_ckpt.py, exl3_tier.py) + cubit-verified sm_120 cubins
+#            (exl3-ws8-v3 prefill + exl3-m8-l2ef decode) installed in /opt/exl3.
+#   Step 4:  Hardware levers (GDDR7 VMM compression + 2 MiB host PTE) compiled in /opt/vllm-moet.
+#   Step 5:  Anchored vLLM patches (modelopt.py EXL3 MoE + indexer.py VLLM_TQ_INDEXER_PREFILL_FACTOR)
+#            and runtime-switched overlays (DCP=2 indexer split, NUMA-local single-mmap offload,
+#            TQ_FAIR prefill/decode slice scheduler) installed cleanly.
+#
+# Build (repo root):
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm53 -t vllm-moet-sm120:glm53-exl3-r1 .
+# Serve (4x RTX PRO 6000, 750K context, unified HF repo, zero EXL3_BUNDLE_DIR):
+#   GPUS=0,1,2,3 GPU_UTIL=0.97 MAX_MODEL_LEN=768000 MODEL_DIR=/srv/models/GLM-5.3-EXL3-3.08bpw \
+#     IMAGE=vllm-moet-sm120:glm53-exl3-r1 docker/sm120/run-glm53-exl3.sh
+
+ARG BASE_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm53-base-2026.09.19-rc2
+FROM ${BASE_IMAGE}
+
+ARG FD_REPO_URL=https://github.com/kacper-daftcode/flying-dutchman.git
+ARG FD_REF=main
+ARG TORCH_CUDA_ARCH_LIST=12.0a
+ARG MAX_JOBS=12
+
+# 1. Clone and build flying-dutchman exllamav3_ext (requires wide/x4c MUL1 launchers)
+RUN git clone --depth 1 --branch "${FD_REF}" "${FD_REPO_URL}" /opt/fd \
+    && mkdir -p /opt/exl3ext \
+    && cd /opt/fd \
+    && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
+       python3 setup.py build_ext --inplace \
+    && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
+    && rm -rf /opt/fd/build /opt/fd/.git \
+    && PYTHONPATH=/opt/exl3ext python3 -c "import exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'flying-dutchman missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"
+
+# 2. Build deterministic x4c_out + mixed K3/K4 WIDE/x4c library (pure CUDA runtime + driver dlopen)
+COPY tools/glm53_sm120/exl3_x4c_fast.cu /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu
+RUN mkdir -p /opt/x4c-fast \
+    && nvcc -O3 -arch=sm_120 --shared -Xcompiler -fPIC -std=c++17 \
+       /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu -ldl \
+       -o /opt/x4c-fast/libexl3_x4c_fast.so \
+    && ls -lh /opt/x4c-fast/libexl3_x4c_fast.so
+
+# 3. Install Exl3Arena tier + verified sm_120 EXL3 SASS cubins (ws8-v3 prefill + m8_l2ef decode)
+RUN mkdir -p /opt/exl3/cubins
+COPY tools/glm53_sm120/exl3_ckpt.py tools/glm53_sm120/exl3_tier.py /opt/exl3/
+COPY kernels/cubins-sm120/exl3-ws8-v3/*.cubin /opt/exl3/cubins/
+COPY kernels/cubins-sm120/exl3-m8-l2ef/*.cubin /opt/exl3/cubins/
+
+# 4. Install SM120 VMM compression + 2 MiB host PTE helpers
+COPY tools/dsv41_sm120/moe_l2/ /opt/vllm-moet/dsv41_sm120/moe_l2/
+COPY tools/dsv41_sm120/engram_2m_pte/ /opt/vllm-moet/dsv41_sm120/engram_2m_pte/
+RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC \
+      /opt/vllm-moet/dsv41_sm120/moe_l2/vmm_comp_alloc_sm120.c \
+      -ldl -o /opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so \
+    && gcc -O2 -Wall -Wextra -Werror -shared -fPIC \
+      /opt/vllm-moet/dsv41_sm120/engram_2m_pte/host_2m_pte_sm120.c \
+      -ldl -pthread -o /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so
+
+# 5. Anchored vLLM patches (modelopt.py + indexer.py) and runtime-switched GLM-5.3 modules
+COPY tools/glm53_sm120/patch_vllm_glm53_exl3.py \
+     tools/glm53_sm120/sparse_attn_indexer_l78.py \
+     tools/glm53_sm120/gpu_worker_single_mmap.py \
+     tools/glm53_sm120/scheduler_fair_slice.py \
+     /opt/vllm-moet/glm53_sm120/
+RUN python3 /opt/vllm-moet/glm53_sm120/patch_vllm_glm53_exl3.py \
+    && cp /opt/vllm-moet/glm53_sm120/sparse_attn_indexer_l78.py \
+          /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py \
+    && cp /opt/vllm-moet/glm53_sm120/gpu_worker_single_mmap.py \
+          /usr/local/lib/python3.12/dist-packages/vllm/v1/kv_offload/cpu/gpu_worker.py \
+    && cp /opt/vllm-moet/glm53_sm120/scheduler_fair_slice.py \
+          /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py \
+    && python3 -c "import vllm.model_executor.layers.quantization.modelopt, vllm.v1.attention.backends.mla.indexer, vllm.model_executor.layers.sparse_attn_indexer, vllm.v1.kv_offload.cpu.gpu_worker, vllm.v1.core.sched.scheduler; print('GLM53-EXL3-VLLM-IMPORTS-OK')"
+
+ENV VLLM_TQ_EXL3_TIER_DIR=/opt/exl3 \
+    VLLM_MOE_W2_EXL3_REPO=/opt/fd \
+    VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR=/opt/exl3/cubins \
+    VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so \
+    PYTHONPATH=/opt/exl3ext
+
+LABEL org.opencontainers.image.source="https://github.com/kacper-daftcode/vLLM-Moet" \
+      org.opencontainers.image.title="vLLM-Moet GLM-5.3 EXL3 (3.08/3.24 bpw) SM120" \
+      org.opencontainers.image.description="Self-contained GLM-5.3 EXL3 sm_120 serving image (Exl3Arena, ws8-v3, m8_l2ef, det x4c_out, single-mmap offload, DCP=2 indexer split, TQ_FAIR)" \
+      com.vllm-moet.glm53.baked="1" \
+      com.vllm-moet.glm53.fd-ref="${FD_REF}"

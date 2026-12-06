@@ -10,6 +10,10 @@
 | Qwen3.8-Flash-Next-FP8 | as built | `tools/qwen38_sm120/` + `Dockerfile.sm120-qwen38` |
 | Ripple-65B Preview on 4× RTX PRO 6000 | serving | `tools/ripple_sm120/` + a step in `Dockerfile.sm120-ripple` |
 | Inkling-2-Small on 4× RTX PRO 6000 | as built and measured | `tools/inkling2_sm120/` + a step in `Dockerfile.sm120-inkling2` |
+| GLM-5.3 EXL3 (`3.08` / `3.24 bpw`) on 4× / 8× RTX PRO 6000 | active | `tools/glm53_sm120/` + `Dockerfile.sm120-glm53` |
+| Qwen4-35B-A3B EXL3 + `trellis-kv` on 1× RTX 5090 | active | `tools/qwen4_sm120/` + `Dockerfile.sm120-qwen4` |
+| Kimi-K3.1-Pro + DSpark on 8× B300 (`sm_103a`) | active | `tools/k3_b300/` + `Dockerfile.b300-k31` |
+| Kimi-K3.1-Pro Hybrid (`r18`) on 8× RTX PRO 6000 (`sm_120`) | active | `tools/k31_sm120/` + `docker/sm120/k31_hybrid/` |
 
 The frozen line takes fixes, not features: open the pull request against the fork branch; the patch
 file in `patch/` is generated from it (`tools/check_patch_files.py --update`) and a PR that edits
@@ -44,6 +48,7 @@ python3 tools/check_patch_files.py                    # patch <-> FILES.txt <-> 
 python3 bench/runner/lint.py && python3 bench/runner/lint.py --release current
 python3 -m unittest discover -s bench/tests -p 'test_*.py'
 python3 bench/runner/render.py --check               # generated tables == committed results
+python3 tools/render_recipes.py --check              # recipes/CATALOG.yaml <-> catalog.json <-> README.md
 python3 tools/docs_lint.py                            # public-tree hygiene
 ```
 

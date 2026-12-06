@@ -215,6 +215,35 @@ class TestGlm53Launcher(unittest.TestCase):
             self.assertNotEqual(r_uvm.returncode, 0, f"{env_key}={env_val} must be refused")
             self.assertIn("refused", r_uvm.stderr.lower())
 
+    def test_baked_image_and_unified_hf_dir(self):
+        import shlex
+
+        env = os.environ.copy()
+        for k in ("EXL3_CKPT_DIR", "EXL3_BUNDLE_DIR", "X4C_FAST_SO", "BAKED", "IMAGE"):
+            env.pop(k, None)
+        env.update(
+            {
+                "GPUS": "0,1,2,3",
+                "MODEL_DIR": "/srv/models/GLM-5.3-EXL3-3.08bpw",
+                "GPU_UTIL": "0.97",
+                "MAX_MODEL_LEN": "768000",
+                "MEM_AVAIL_GB_OVERRIDE": "235",
+                "DRY": "1",
+            }
+        )
+        r = subprocess.run(["bash", LAUNCHER], env=env, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("baked=1", r.stdout.splitlines()[0])
+        self.assertIn("x4c_fast=1", r.stdout.splitlines()[0])
+        argv = shlex.split(r.stdout.splitlines()[1])
+        self.assertIn("/srv/models/GLM-5.3-EXL3-3.08bpw/base:/model:ro", argv)
+        self.assertIn("/srv/models/GLM-5.3-EXL3-3.08bpw/exl3:/exl3ckpt:ro", argv)
+        self.assertIn("ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1", argv)
+        self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", argv)
+        self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", argv)
+        # Zero external bundle bind mounts in baked mode
+        self.assertFalse(any(":/opt/exl3:" in a or ":/opt/fd:" in a for a in argv), argv)
+
     def test_fail_closed_inputs(self):
         self.assertNotEqual(run_dry({"GPUS": "all"}).returncode, 0)
         self.assertNotEqual(run_dry({"GPUS": "0,1"}).returncode, 0)

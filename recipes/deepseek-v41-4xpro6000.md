@@ -1,0 +1,117 @@
+---
+id: deepseek-v41-4xpro6000
+model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+hardware: 4x RTX PRO 6000 Blackwell (96 GB, sm_120)
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39
+local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r39
+dockerfile: Dockerfile.sm120-dsv41-nightly
+launcher: docker/sm120/run-dsv41.sh
+hf_models:
+  - deepseek-ai/DeepSeek-V4.1-Flash-1017
+blog_url: https://thepiratelab.com/recipes/deepseek-v41-4xpro6000
+---
+
+# Recipe: DeepSeek-V4.1-Flash (Native `-r39`) on 4× RTX PRO 6000
+
+Full-precision official checkpoint (552B + 196B Engram table, MXFP8 dense, MXFP4 experts) served at
+TP4 with 512K context, DSpark `k=7`, NVFP4 KV cache (`6.30M` GPU tokens), `sparse_mla_prefill_v46`
+SASS, L3 spliced `fc1`/`fc2` SASS, bit-exact fused `wo_a` MXFP8 GEMV (`v3c`), `ce_comm_v2` ring
+collectives, GDDR7 VMM scale compression, and 2 MiB host PTEs for Engram.
+
+- **Measured record:** `887 p1 / 865 p50` BRRR (`830.3` greedy Best-of-20), `2,095 tok/s` @ C=8,
+  `37.1K` fresh prefill (`65K×8` `36.4K`), 100% bit-exact (`-r33`..`-r39`).
+- **Deep dive:** [`docs/dsv41-sm120.md`](../docs/dsv41-sm120.md),
+  [`docs/benchmarks/brrr-dsv41-2026-12-06.md`](../docs/benchmarks/brrr-dsv41-2026-12-06.md).
+
+## 1. Pre-Flight Check
+
+Run the automated pre-flight check before downloading 510 GB of weights:
+
+```bash
+python3 tools/moet_preflight.py deepseek-v41-4xpro6000 --disk-path /srv
+```
+
+Manual checks (equivalent):
+
+```bash
+# 4 free RTX PRO 6000 (96 GB each)
+nvidia-smi --query-gpu=index,name,memory.total,memory.used --format=csv
+# PCIe P2P must be enabled between the 4 target GPUs (no CNS/NS)
+nvidia-smi topo -p2p r
+# Check BAR1 aperture (128 GiB ReBAR + RmEnableLargePageSizeSysmemDefault=1 recommended for peak speed)
+nvidia-smi -q -d MEMORY | grep -A3 "BAR1 Memory Usage"
+# Host RAM (>= 256 GiB with KV_OFFLOAD_GIB=0, >= 320 GiB with KV_OFFLOAD_GIB=64) and >= 600 GB free disk
+free -g && df -h /srv
+# Optional: set CPU frequency governor to performance for peak prefill speed
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
+```
+
+## 2. Get the Image
+
+Primary (pre-built GHCR image — identical bits to the benchmarked `-r39` build):
+
+```bash
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39
+docker pull "$IMAGE"
+```
+
+Fallback (build locally from source, ~11–15 min after base pull):
+
+```bash
+export IMAGE=vllm-moet-sm120:dsv41-nightly-df3bd094-r39
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-dsv41-nightly -t "$IMAGE" .
+```
+
+## 3. Download the Model
+
+```bash
+export MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1017
+export CACHE_DIR=/srv/cache/ds41
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir "$MODEL_DIR"
+```
+
+## 4. Launch
+
+First boot on an empty `CACHE_DIR` runs FlashInfer autotune (~22 min; use `GPU_MEM_UTIL=0.92` so the
+autotune sweep does not OOM), then restart in the served `0.94` profile (~9 min warm start):
+
+```bash
+# Step 4a — first start only (populates CACHE_DIR)
+GPUS=0,1,2,3 GPU_MEM_UTIL=0.92 docker/sm120/run-dsv41.sh
+# Wait until http://127.0.0.1:8001/health returns 200, then stop cleanly:
+docker stop -t 60 ds41-flash
+
+# Step 4b — served configuration (set KV_OFFLOAD_GIB=0 on 256 GB hosts without host-RAM tier)
+GPUS=0,1,2,3 SERVED=1 GPU_MEM_UTIL=0.94 \
+  KV_OFFLOAD_GIB=64 KV_OFFLOAD_FS_DIR=/srv/kvcache KV_OFFLOAD_PROMPT_ONLY=0 \
+  INDEXER_TP_SHARD_MIN_ROWS=2048 \
+  docker/sm120/run-dsv41.sh
+```
+
+On hosts with BIOS 128 GiB ReBAR + `RmEnableLargePageSizeSysmemDefault=1`, add
+`EXTRA_DOCKER_ARGS="-e VLLM_MOET_HOST_2M_PTE=vmm -e VLLM_MOET_CE_COMM_V2_ARENA_MB=48"` to match the
+`-r39` reference host configuration.
+
+## 5. Post-Deploy Verification Gate
+
+```bash
+python3 tools/moet_verify.py deepseek-v41-4xpro6000 --url http://127.0.0.1:8001 --container ds41-flash
+# Confirm custom kernels engaged across all 4 ranks (expect 172/172 wo_a fused quant, v46 SASS, 0 errors):
+docker logs ds41-flash 2>&1 | grep -E "wo_a fused quant|sparse_mla_prefill_v46|ce_comm_v2|GPU KV cache size" | tail -n 20
+# Smoke generation check:
+curl -sf http://127.0.0.1:8001/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "messages": [{"role": "user", "content": "Write a Python function to compute Fibonacci numbers iteratively."}],
+  "max_tokens": 256, "temperature": 0, "chat_template_kwargs": {"thinking": false}
+}' | python3 -c "import sys,json; r=json.load(sys.stdin); print(r['usage'], r['choices'][0]['message']['content'][:120])"
+```
+
+Expected: `GPU KV cache size: ~6.30M tokens`, single-stream code decode > 700 tok/s (785–865 med on
+425 W Workstation Edition).
+
+## 6. Known Gotchas
+
+- Never run `docker kill` on a busy container on driver `610.43.02`; always use `docker stop -t 60`.
+- `SERVED=1` refuses to start if a stale `/dev/shm/vllm_moet_ab.json` control file exists on the host.
+- If `KV_OFFLOAD_FS_DIR` is enabled, schedule [`docker/sm120/kvcache-ttl.sh`](../docker/sm120/kvcache-ttl.sh)
+  from cron (vLLM does not prune disk-tier files).

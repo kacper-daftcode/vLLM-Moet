@@ -14,6 +14,11 @@ tree correct and readable; the maintainers' operational notes live outside the r
 | Qwen3.8-Flash-Next-FP8 | `tools/qwen38_sm120/` + `Dockerfile.sm120-qwen38` | as the first line |
 | Ripple-65B Preview (NVFP4) on 4× RTX PRO 6000 | `tools/ripple_sm120/` + `Dockerfile.sm120-ripple` (+ `tools/dsv41_sm120/p2p_ar/`, shared) | as the first line; steps numbered from 0 (the vLLM wheel) |
 | Inkling-2-Small on 4× RTX PRO 6000 | `tools/inkling2_sm120/` + `Dockerfile.sm120-inkling2` (+ `tools/dsv41_sm120/p2p_ar/` and the Ripple line's all-reduce hook, shared) | as the first line; the base is the official day-0 image, steps numbered from 0 (the base check) |
+| GLM-5.3 EXL3 (`3.08` / `3.24 bpw`) on 4× / 8× RTX PRO 6000 | `tools/glm53_sm120/` + `Dockerfile.sm120-glm53` + `docker/sm120/run-glm53-exl3.sh` + `kernels/cubins-sm120/{exl3-ws8-v3,exl3-m8-l2ef}/` | as the first line; CPU unit tests in `tools/glm53_sm120/test_*.py` |
+| Qwen4-35B-A3B EXL3 `5.75-d7` + 4-bit `trellis-kv` on 1× RTX 5090 | `tools/qwen4_sm120/` + `Dockerfile.sm120-qwen4` + `docker/sm120/run-qwen4-5090.sh` | as the first line; `docs/qwen4-sm120.md` + `tools/qwen4_sm120/README.md` |
+| Kimi-K3.1-Pro + DSpark on 8× B300 (`sm_103a`) | `tools/k3_b300/` + `Dockerfile.b300-k31` + `docker/b300/run-k3.sh` | sha256-anchored patch sets (`k31/*.patch`) + opt-in `sm_103a` modules (`q12_moe_comp/`, `warpspec_tcgen05_kda/`, `hw_levers/`) |
+| Kimi-K3.1-Pro Hybrid (`r18`) on 8× RTX PRO 6000 (`sm_120`) | `tools/k31_sm120/` + `docker/sm120/k31_hybrid/` + `docker/sm120/run-k31-hybrid-r13.sh` | EXL3 + EWMA MXFP4 hybrid MoE, Hypercube DCP, 1-launch EXL3 K=6, GQA SW2048 DSpark; `docs/k31-hybrid-sm120.md` |
+| Agent recipes & blog catalog (`thepiratelab.com`) | `recipes/CATALOG.yaml` + `recipes/<id>.md` | edit `recipes/CATALOG.yaml`, then run `python3 tools/render_recipes.py --update` to refresh `recipes/catalog.json` and `README.md` tables |
 
 ## The iron rule
 
@@ -103,6 +108,7 @@ python3 bench/runner/lint.py             # recipes/boxes/suites/results schemas
 python3 bench/runner/lint.py --release current  # strict live release gate
 python3 -m unittest discover -s bench/tests -p 'test_*.py' -v
 python3 bench/runner/render.py --check   # docs/v024-2bit.md tables == committed results
+python3 tools/render_recipes.py --check  # recipes/CATALOG.yaml <-> catalog.json <-> README.md
 python3 tools/docs_lint.py               # public-tree hygiene
 ```
 
