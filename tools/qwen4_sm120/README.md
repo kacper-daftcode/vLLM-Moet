@@ -72,16 +72,21 @@ while keeping the FP8 QSA indexer and GDN states in GPU VRAM (packed hybrid `blo
 cache groups, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`) preserves **bitwise-identical `trellis-kv`**
 (`0` bit diffs, `KL = 0.01184` unchanged) and expands 1× RTX 5090 capacity by **12.1×**:
 
-| metric (`5.75-d7` + `TRELLIS_CPU_RAM=1` + `KV_CACHE_MEMORY=3000M`) | measured on 1× RTX 5090 (PCIe Gen5 x16) |
-|---|---:|
-| **KV pool (`max_model_len=1,048,576`, high-RAM `3000M`)** | **`3,930,095 tok`** (`3.75×` @ 1M), `31,398 MiB` VRAM + **`88.6 GiB`** total Host RAM (`38.15G` PLE + `45.5G` KV, 99.5% NUMA-local) |
-| **64 GB workstation 1M profile (`KV_CACHE_MEMORY=900M`, auto on `≤96 GiB`)** | **`1,172,423 tok`** (`1.12×` @ 1M), `29,578 MiB` VRAM + **`56.65 GiB`** total Host RAM (`38.15G` PLE + `13.57G` KV, `352.9 tok/s` C=1) |
-| **C=1 decode (code / thinking, 512 tok, MTP3)** | **`360.5 tok/s`** (`345.0` e2e) / **`354.1 tok/s`** |
-| **C=2 / C=4 / C=8 concurrent (code, 512 tok, MTP3)** | **`570.5`** / **`885.8–900.1`** / **`1,152.1–1,173.5 tok/s`** |
-| **272K cached decode (`C=1`)** | **`242.8 tok/s`** (272,559 tok, exact needle PASS) |
-| **512K needle (`512,118 tok`, depth 52%)** | **`2,440 tok/s`** cold prefill, **`120.2 tok/s`** cached decode, **exact PASS** |
-| **1M needle (`1,002,121 tok`, depth 47%)** | **`2,432 tok/s`** cold prefill, **`164.1 tok/s`** cached decode, **exact PASS** |
-| **C=8 @ 268K concurrent (`2,145,567` aggregate tok)** | **8/8 exact needle PASS** (`2,645 tok/s` prefill, 0 OOM, 0 preemptions) |
+| metric (`5.75-d7` + `TRELLIS_CPU_RAM=1` + `KV_CACHE_MEMORY=3000M`) | 1× RTX 5090 (`400 W` stock) | **1× RTX 5090 (`600 W`, `+300` SM / `+6000` GDDR7)** |
+|---|---:|---:|
+| **KV pool (`max_model_len=1,048,576`, high-RAM `3000M`)** | **`3,930,095 tok`** (`3.75×` @ 1M), `31.4 GiB` VRAM + `88.6 GiB` Host RAM | same (`3.93M` tok, `99.5%` NUMA-local) |
+| **64 GB workstation 1M profile (`KV_CACHE_MEMORY=900M`, auto on `≤96 GiB`)** | **`1,172,423 tok`** (`1.12×` @ 1M), `29.6 GiB` VRAM + **`56.65 GiB`** RAM (`352.9 tok/s` C=1) | same footprint |
+| **C=1 decode (code / thinking, 512 tok, MTP3)** | `360.5 tok/s` (`345` e2e) / `354.1 tok/s` | **`391.5–393.2 tok/s`** (peak **`404.3`**) |
+| **C=2 / C=4 / C=8 concurrent (code, 512 tok, MTP3)** | `570.5` / `886–900` / `1,152–1,174 tok/s` | — / **`946.6–957.9`** / **`1,307.5 tok/s`** (peak **`1,320.8`**) |
+| **16K / 64K / 131K cold prefill (cached decode)** | — | **`3,334`** (`330`) / **`3,119`** (`300`) / **`2,994 tok/s`** (`294`) |
+| **272K needle (`269.6K tok`) cold prefill / cached decode** | `2,650 tok/s` / `242.8 tok/s` (PASS) | **`2,881.3 tok/s`** (`93.6 s`) / **`285.8 tok/s`** (PASS) |
+| **512K needle (`519.2K tok`) cold prefill / cached decode** | `2,440 tok/s` (`209.9 s`) / `120.2` e2e (PASS) | **`2,797.5 tok/s`** (`185.6 s`) / **`270.7 tok/s`** dec (PASS) |
+| **1M needle (`~1,000K tok`) cold prefill / cached decode** | `2,432 tok/s` (`412.1 s`) / `164.1` e2e (PASS) | **`2,726.9 tok/s`** (`366.2 s`, `−46 s`) / **`257.6 tok/s`** dec (PASS) |
+| **C=8 @ 268K concurrent (`2,145,567` aggregate tok)** | **8/8 exact needle PASS** (`2,645 tok/s` pf, 0 OOM) | — |
+
+Full `600 W` NVML MEM/SM offset sweep, GDDR7 ECC-retry verification (`+5000` vs `+6000` → `16,801 MHz`),
+and `16K → 1M` prefill telemetry (`64–67 °C`, `0` Xids):
+[`docs/benchmarks/qwen4-35b-a3b-rtx5090-600w-2026-12-06.md`](../../docs/benchmarks/qwen4-35b-a3b-rtx5090-600w-2026-12-06.md).
 
 Vision (`6-bpw` EXL3 ViT) and tool calling (`qwen4` parser): **PASS**.
 
