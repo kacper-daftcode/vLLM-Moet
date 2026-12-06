@@ -113,6 +113,34 @@ the release tag that points at it.
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
+### 2026-12-06 — `-r38` (`3ec44f4`, served on reference host)
+- Zero-BAR1, 100 % bit-exact SM120 Custom SASS Wave-2 Mega-Stack on top of `-r37` (Dockerfile steps 42, 46h, 61 +
+  `docker/sm120/run-dsv41.sh` `SERVED=1` defaults; opt-in `L4` `QMMA.SF` cubins default `0`):
+  - **L1 (`VLLM_MOET_B12X_MOE_PREFILL_FAST_FC1_M16=1`, `W1_EVICT_FIRST=1`):** low-`T` (`T <= 255`: `C=4`, `C=8`,
+    128-row replay) specialist `fc1_m16_n32<8, 3, true>` (`0` spills, `99.0–99.3 %` GDDR7 SOL, `L2::evict_first`) +
+    `v8` `W1_EVICT_FIRST=1`.
+  - **L2 (`sparse_mla_prefill_v46.cubin`, step 46h):** bare-metal Tensor-Core shadow-overlapped SM120 SASS
+    (`sha256 07343fe217ec5d71`, `1,388` insns, `136` regs, `0` hazards, `130/130` bit-exact vs `v45`, `−12.3…−15.7 %`
+    isolated on `6/6` prefill shapes).
+  - **L3 (`-DVLLM_MOET_L3_FC12_OPT=1`, `FC_TEXT_MASK=15`):** zero-`MOV` A layout in `fc1_mt` + per-`kk` unpredicated
+    `case 4` in `fc2_mt` (`0` spills, `0` odd-UR `desc[UR*]`), spliced with `cubit`-verified `fc1_l3_nomov_jit_brp_cr5`
+    and `fc2_l3_pkk_{ns,sn}_nl2r_cr5`.
+  - **L5A/L5B (`VLLM_MOET_B12X_MOE_DRAFTER_SPLITK=1`, `VLLM_MOET_SPARSE_MLA_LDG_SWA=1`):** 1-CTA/SM adaptive Split-K
+    DSpark drafter MoE (`rows_capacity <= 32`) and SWA-only LDG decode across 3 drafter + 2 target L0/L1 SWA layers.
+  - **L6A/L6B (`VLLM_MOET_ENGRAM_BG_CTAS=32`, `VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT=1`, `VLLM_MOET_DET_TOPK_V2=1`):**
+    SM120 background Engram CTA cap (`94 → 32`), per-layer phase-graph external event wait, and branchless multi-wave
+    SMEM-cached cluster `det_topk V2`.
+- **Measured:** 4-boot paired `ABBA` on 4× Server Edition (400 W, `128 GiB` BAR1): **`20/20` greedy parity exact**,
+  `C=1` **−85.5 µs/step (+1.03 % raw / +0.90 % per MHz, `16/16` > max)**, `C=4` **−0.751 ms/step (+3.59 % raw / +3.02 % per MHz)**,
+  `C=8` **−0.799 ms/step (+2.42 % raw / +3.17 % per MHz, `1,206.8 tok/s`, `8/8` > max)**, `65K×8` **−0.677 ms/step (+1.53 % raw / +3.15 % per MHz)**,
+  prefill `64K/128K` **`6/6` non-overlapping on BOTH `HYBRID=4` & `V2_ring_K4=1`** (`128K` **−44.0 ms / −60.5 ms**),
+  and mixed `C=4` + cold PF **`+4.59 %` agg, ITL p50/p95 `−4.51 / −4.60 %`, `6K` TTFT `−7.04 %`**. Reference host
+  (4× Workstation Edition, 425 W, `256 MiB` BAR1, `HYBRID=4`): **`6,303,998` GPU KV tokens** (`10.81 GiB`),
+  **`4/4` greedy prompts bit-identical vs `-r37`/`-r36`/`-r35`**, `0` errors, `0` Xids; prefill `20K/64K/128K/171K`
+  **`37.1K / 37.0K / 35.7K / 34.6K tok/s`** (`619 / 1,985 / 4,119 / 5,686 ms`, **+3.3…+3.7 %** vs `-r37`); `C=1` Fraser
+  **`142.5 steps/s` (`795.5` best / `737.8` med tok/s)**; `C=8` `8×512` **`41.34 steps/s` (`1,039.8 tok/s`, +3.07 % steps/s)**;
+  mixed `C=4` + `512`/`2048` ITL p50/p95/p99 **`2.43 / 8.49 / 17.80 ms`** ([record](docs/benchmarks/dsv41-sm120-r38-2026-12-06.md)).
+
 ### 2026-12-04 — `-r37` (`1501da5`, served on reference host)
 - Zero-BAR1, 100 % bit-exact SM120 Mega-Stack on top of `-r36` (Dockerfile steps 46g, 59, 60 + `docker/sm120/run-dsv41.sh`
   `SERVED=1` defaults, every optimization independently gated via opt-in runtime switches):

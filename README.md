@@ -21,17 +21,17 @@ behind a runtime switch.
 
 ### 4× RTX PRO 6000: DeepSeek-V4.1-Flash native
 
-DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r37`
+DeepSeek-V4.1-Flash, 4× RTX PRO 6000 Workstation Edition at 425 W, image `vllm-moet-sm120:dsv41-nightly-df3bd094-r38`
 (TP4, 512K context, DSpark k = 7, vision, thinking, tool calling, KV offload to host RAM and disk;
-[`-r37` record](docs/benchmarks/dsv41-sm120-r37-2026-12-04.md), [`-r36` record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md), [`-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
+[`-r38` record](docs/benchmarks/dsv41-sm120-r38-2026-12-06.md), [`-r37` record](docs/benchmarks/dsv41-sm120-r37-2026-12-04.md), [`-r36` record](docs/benchmarks/dsv41-sm120-r36-2026-12-04.md), [`-r35` record](docs/benchmarks/dsv41-sm120-r35-2026-12-04.md)):
 
 | | vLLM-Moet | official vLLM image on the same cards |
 |---|---|---|
-| decode, 1 stream | **Fraser bench (best of 20): 772.0 best / 730.6 med tok/s** (`-r37` hot @ 80 °C, 139.1 steps/s, **0.0510–0.0515 steps/s/MHz**, +0.6…+1.3 % vs `-r36`; `-r35` 794.3 best cool); 4-boot ABBA (4× SE 400 W): **+0.54 % raw / +0.46 % per MHz (−45.1 µs/step, 2/2 pairs)** | 60 steps/s with only the fixes it needs to start |
-| decode, 8 streams | **1,008.8 tok/s agg** at **40.11 batch steps/s** (`8×512` hot) and **1,006.9 tok/s** at **30.34 steps/s** (Fraser `8×2.7K→256`, +4.8 % steps/s vs `-r36`); 4-boot ABBA (4× SE 400 W): **+1.07 % raw / +1.16 % per MHz (−0.359 ms/step, 2/2 pairs)** on top of `-r36` | — |
-| fresh prefill | **20K 35.8K tok/s (642 ms), 64K 35.8K (2.06 s), 128K 34.6K (4.26 s), 171K 33.4K (5.88 s)** (`HYBRID=4` + `v45` + `VMM_COMPRESS=1` + `HOST_2M_PTE=uvm`, `cached=0`); 4-boot ABBA (4× SE 400 W): **12/12 pairs won** (`64K` 6/6 non-ov, `128K` −21.4 ms `HYBRID` / −31.5 ms `V2_ring_K4`) | 163K in ~15.5 s |
+| decode, 1 stream | **Fraser bench: 795.5 best / 737.8 med tok/s** (`-r38`, **142.5 steps/s** med / 143.5 max, `7.02 ms/step`); 4-boot ABBA vs `-r37` (4× SE 400 W): **+1.03 % raw / +0.90 % per MHz (−85.5 µs/step, 16/16 > max)** | 60 steps/s with only the fixes it needs to start |
+| decode, 8 streams | **1,039.8 tok/s agg** at **41.34 batch steps/s** (`8×512`, +3.07 % steps/s / +2.08 % per MHz vs `-r37`) and **1,206.8 tok/s** at **30.31 steps/s** on 4× SE 400 W (`+2.42 %` raw / `+3.17 %` per MHz, `8/8` > max); **`65K×8` lockstep** `+1.53 %` raw / `+3.15 %` per MHz | — |
+| fresh prefill | **20K 37.1K tok/s (619 ms), 64K 37.0K (1.98 s), 128K 35.7K (4.12 s), 171K 34.6K (5.69 s)** (`HYBRID=4` + `v46` + L3 `fc1/fc2` + `fc1_m16_n32` + `VMM_COMPRESS=1` + `HOST_2M_PTE=uvm`, `cached=0`, **+3.3…+3.7 %** vs `-r37`); 4-boot ABBA (4× SE 400 W): **`64K/128K` 6/6 non-overlapping** (`128K` −44.0 ms `HYBRID` / −60.5 ms `V2_ring_K4`) | 163K in ~15.5 s |
 | KV cache | **6.30M tokens on the GPUs** (10.81 GiB, **+53,989 free KV tokens** vs `-r36` via 2 MiB Engram PTEs; 12.02× concurrency at 512K) + 64 GiB host RAM + a disk tier | 1.49M (official KV formats) |
-| quality | **4/4 greedy prompts bit-identical (`-r37` == `-r36` == `-r35` == `-r34` == `-r33`)**, 5/5 × 4 boots (20/20) exact on SE, 344/344 VMM grants, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
+| quality | **4/4 greedy prompts bit-identical (`-r38` == `-r37` == `-r36` == `-r35` == `-r34` == `-r33`)**, 5/5 × 4 boots (20/20) exact on SE, 344/344 VMM grants, 0 Xids; GSM8K-200 194/200, needle PASS at 29K / 106K / 400K, tool calls / JSON / vision pass ([`-r33` bits](docs/benchmarks/dsv41-sm120-r33-2026-11-12.md#bits)) | the same checkpoint's quality |
 
 ### 4× RTX PRO 6000: Ripple-65B Preview
 
