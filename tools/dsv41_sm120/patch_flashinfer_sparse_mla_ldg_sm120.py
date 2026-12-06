@@ -75,7 +75,8 @@ def _moet_sparse_mla_ldg_record(plan, metadata) -> None:
     except Exception:  # noqa: BLE001 - a plan without inspect(): FlashInfer's path
         return
     _MOET_LDG_PLANS[id(plan)] = (plan, facts, bool(getattr(metadata, "interleaved_scales", False)),
-                                 bool(getattr(metadata, "extra_fp4", False)))
+                                 bool(getattr(metadata, "extra_fp4", False)),
+                                 int(getattr(metadata, "model", -1)))
 
 
 def _moet_sparse_mla_ldg_execute_fn(is_dsv4_nvfp4):
@@ -87,11 +88,16 @@ def _moet_sparse_mla_ldg_execute_fn(is_dsv4_nvfp4):
     def execute(plan, q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra, extra_indices,
                 extra_lengths, lse_scale):
         rec = _MOET_LDG_PLANS.get(id(plan))
-        if (rec is not None and rec[0] is plan and rec[3] and lse is not None
-                and module.supported(rec[1], q, extra, extra_indices)):
-            module.decode(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra,
-                          extra_indices, extra_lengths, lse_scale, rec[2])
-            return None
+        if rec is not None and rec[0] is plan and lse is not None:
+            if rec[3] and module.supported(rec[1], q, extra, extra_indices):
+                module.decode(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra,
+                              extra_indices, extra_lengths, lse_scale, rec[2])
+                return None
+            if (not rec[3] and extra is None and hasattr(module, "supported_swa")
+                    and module.supported_swa(rec[1], q, extra, extra_indices, rec[4])):
+                module.decode_swa(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink,
+                                  lse_scale, rec[2])
+                return None
         return orig(plan, q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra, extra_indices,
                     extra_lengths, lse_scale)
 
@@ -115,9 +121,43 @@ HELPERS_ANCHOR = '''def _execute_fn(is_dsv4_nvfp4: bool):
 '''
 
 
+_UPGRADE_RECORD_OLD = (
+    '    _MOET_LDG_PLANS[id(plan)] = (plan, facts, bool(getattr(metadata, "interleaved_scales", False)),\n'
+    '                                 bool(getattr(metadata, "extra_fp4", False)))\n'
+)
+_UPGRADE_RECORD_NEW = (
+    '    _MOET_LDG_PLANS[id(plan)] = (plan, facts, bool(getattr(metadata, "interleaved_scales", False)),\n'
+    '                                 bool(getattr(metadata, "extra_fp4", False)),\n'
+    '                                 int(getattr(metadata, "model", -1)))\n'
+)
+_UPGRADE_EXEC_OLD = (
+    '        if (rec is not None and rec[0] is plan and rec[3] and lse is not None\n'
+    '                and module.supported(rec[1], q, extra, extra_indices)):\n'
+    '            module.decode(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra,\n'
+    '                          extra_indices, extra_lengths, lse_scale, rec[2])\n'
+    '            return None\n'
+)
+_UPGRADE_EXEC_NEW = (
+    '        if rec is not None and rec[0] is plan and lse is not None:\n'
+    '            if rec[3] and module.supported(rec[1], q, extra, extra_indices):\n'
+    '                module.decode(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink, extra,\n'
+    '                              extra_indices, extra_lengths, lse_scale, rec[2])\n'
+    '                return None\n'
+    '            if (not rec[3] and extra is None and hasattr(module, "supported_swa")\n'
+    '                    and module.supported_swa(rec[1], q, extra, extra_indices, rec[4])):\n'
+    '                module.decode_swa(rec[1], q, cache, indices, mid, mlse, output, lse, scale, lengths, sink,\n'
+    '                                  lse_scale, rec[2])\n'
+    '                return None\n'
+)
+
+
 def patch_prepared(src: str) -> str:
     if MARKER in src:
-        return src
+        if "supported_swa" in src:
+            return src
+        if src.count(_UPGRADE_RECORD_OLD) != 1 or src.count(_UPGRADE_EXEC_OLD) != 1:
+            raise SystemExit("_prepared.py: already patched with MARKER but SWA upgrade anchors did not match")
+        return src.replace(_UPGRADE_RECORD_OLD, _UPGRADE_RECORD_NEW, 1).replace(_UPGRADE_EXEC_OLD, _UPGRADE_EXEC_NEW, 1)
     if "import functools" not in src or "import torch" not in src:
         raise SystemExit("_prepared.py: functools / torch imports not found - FlashInfer changed")
     for anchor, what in ((HELPERS_ANCHOR, "_execute_fn"), (RESOLVE_ANCHOR, "resolve_execution call"),

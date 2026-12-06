@@ -164,6 +164,8 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--over-kernel", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--tx3-text", type=Path, default=None,
+                    help="opt-in: also splice verified cubit Nl2r .text onto fc2_mt TX=3 (skip_neg)")
     a = ap.parse_args()
     so = a.so or Path(os.environ.get("TORCH_EXTENSIONS_DIR", "/opt/vllm-moet/torch_extensions")) / NAME / (NAME + ".so")
     if a.over_kernel and (a.out is None or a.out.exists() or a.check):
@@ -191,6 +193,16 @@ def main() -> int:
             return 1
         print(f"fc texts: check ok - {len(man['texts'])} of {len(man['texts'])} text(s) in their twins, every other section named in the manifest holds the compiler's text")
         return 0
+    if a.tx3_text is not None:
+        tx3_sym = "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi3EEEvNS_7Fc2ArgsE"
+        tx3_bytes = a.tx3_text.read_bytes()
+        secs_tx3 = find_cubin(buf, [tx3_sym])
+        tx3_sec = sec(buf, secs_tx3, tx3_sym)
+        if tx3_sec is None or tx3_sec[1] != len(tx3_bytes):
+            print("fc texts: REFUSED - TX=3 section missing or size mismatch")
+            return 1
+        if sha(tx3_sec[2]) != sha(tx3_bytes):
+            writes.append(("fc2_mt_tx3", {"name": a.tx3_text.stem, "sha256": sha(tx3_bytes), "_bytes": tx3_bytes}, tx3_sec, tx3_sec[2]))
     if not writes:
         print(f"fc texts: nothing to write - {len(man['texts'])} of {len(man['texts'])} text(s) already in place")
         return 0

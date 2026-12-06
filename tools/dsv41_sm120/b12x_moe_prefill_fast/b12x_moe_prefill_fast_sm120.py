@@ -119,8 +119,8 @@ def _ext():
     return load(
         name=os.environ.get("VLLM_MOET_B12X_MOE_PREFILL_FAST_NAME", "vllm_moet_b12x_moe_prefill_fast_sm120"),
         sources=[str(_HERE / "b12x_moe_prefill_fast_sm120.cu")],
-        # MK-4: extra nvcc flags, space- or comma-separated (a docker -e value cannot carry spaces), e.g. -DMOET_FC1_MAXNREG=120
-        extra_cuda_cflags=["-O3", "-std=c++20"] + os.environ.get("VLLM_MOET_B12X_MOE_PREFILL_FAST_NVCC_EXTRA", "").replace(",", " ").split(),
+        # MK-4 / L3: extra nvcc flags, space- or comma-separated (a docker -e value cannot carry spaces), default L3 FC1/FC2 opt
+        extra_cuda_cflags=["-O3", "-std=c++20"] + os.environ.get("VLLM_MOET_B12X_MOE_PREFILL_FAST_NVCC_EXTRA", "-DVLLM_MOET_L3_FC12_OPT=1").replace(",", " ").split(),
         extra_cflags=["-O3", "-std=c++20"],
         verbose=False,
     )
@@ -427,6 +427,8 @@ def runtime_switches() -> dict:
         sw["W1_EVICT_FIRST"] = w1ef
     if hasattr(e, "get_sum_skip_neg"):
         sw["SUM_SKIP_NEG"] = int(e.get_sum_skip_neg())
+    if hasattr(e, "get_fc1_m16"):
+        sw["FC1_M16"] = int(e.get_fc1_m16())
     return sw
 
 
@@ -443,7 +445,7 @@ def apply_runtime_switches(values: dict) -> list[str]:
         _rt_warn_once("ext", "this build of the extension has no set_runtime_switches entry: runtime A/B inactive")
         return []
     cur = runtime_switches()
-    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg, l2p_arg, w1ef_arg, sn_arg = -1, -1, -1, -1, -1, -1, -1, -1, -1
+    ws1_arg, si_arg, mt_arg, fc_arg, fz_arg, tx_arg, l2p_arg, w1ef_arg, sn_arg, m16_arg = -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
     grid_arg = {"GRID1": -1, "GRID2": -1}
     grid_was = {k: _grid_eff(k) for k in grid_arg}
     has_mt = hasattr(e, "set_mt_loops")
@@ -452,6 +454,7 @@ def apply_runtime_switches(values: dict) -> list[str]:
     has_tx = hasattr(e, "set_fc_text")
     has_l2 = hasattr(e, "set_l2_switches")
     has_sn = hasattr(e, "set_sum_skip_neg")
+    has_m16 = hasattr(e, "set_fc1_m16")
     for key, val in values.items():
         if not isinstance(key, str) or not key.startswith("B12X_MOE_PREFILL_FAST_"):
             continue
@@ -518,6 +521,12 @@ def apply_runtime_switches(values: dict) -> list[str]:
             else:
                 w1ef_arg = cur["W1_EVICT_FIRST"]
                 _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0 / 1) - kept {cur['W1_EVICT_FIRST']}")
+        elif key == "B12X_MOE_PREFILL_FAST_FC1_M16" and has_m16:
+            if v in (0, 1, 2):
+                m16_arg = v
+            else:
+                m16_arg = cur["FC1_M16"]
+                _rt_warn_once("val:" + key, f"runtime A/B: {key}={val!r} out of range (0 / 1 / 2) - kept {cur['FC1_M16']}")
         elif key in ("B12X_MOE_PREFILL_FAST_GRID1", "B12X_MOE_PREFILL_FAST_GRID2"):
             name = key[-5:]
             if 0 <= v <= 4096:
@@ -541,6 +550,8 @@ def apply_runtime_switches(values: dict) -> list[str]:
         e.set_l2_switches(int(l2p_arg), int(w1ef_arg))
     if has_sn:
         e.set_sum_skip_neg(int(sn_arg))
+    if has_m16:
+        e.set_fc1_m16(int(m16_arg))
     now = runtime_switches()
     changes = []
     _RT_GRID.update(grid_arg)  # a key the file does not carry goes back to its environment value
@@ -563,6 +574,8 @@ def apply_runtime_switches(values: dict) -> list[str]:
         changes.append(f"B12X_MOE_PREFILL_FAST_W1_EVICT_FIRST {cur['W1_EVICT_FIRST']} -> {now['W1_EVICT_FIRST']}")
     if has_sn and now["SUM_SKIP_NEG"] != cur["SUM_SKIP_NEG"]:
         changes.append(f"B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG {cur['SUM_SKIP_NEG']} -> {now['SUM_SKIP_NEG']}")
+    if has_m16 and now["FC1_M16"] != cur["FC1_M16"]:
+        changes.append(f"B12X_MOE_PREFILL_FAST_FC1_M16 {cur['FC1_M16']} -> {now['FC1_M16']}")
     if (now["SUM_ITEMS"], now["SUM_DISCARD"], now["SUM_ROUTE_HINT"]) != (cur["SUM_ITEMS"], cur["SUM_DISCARD"], cur["SUM_ROUTE_HINT"]):
         changes.append(f"SUM_ITEMS {cur['SUM_ITEMS']} -> {now['SUM_ITEMS']} (DISCARD {cur['SUM_DISCARD']} -> {now['SUM_DISCARD']}, "
                        f"ROUTE_HINT {cur['SUM_ROUTE_HINT']} -> {now['SUM_ROUTE_HINT']})")
@@ -627,6 +640,9 @@ def activation_counters(clear: bool = False) -> dict:
     if hasattr(e, "moe_prefill_fast_skip_neg_counters"):
         t = [int(v) for v in e.moe_prefill_fast_skip_neg_counters(bool(clear))]
         out["fc2_skip_neg"], out["fc2_skip_neg_auto_full"] = (t[0], t[1]), (t[2], t[3])
+    if hasattr(e, "moe_prefill_fast_m16_counters"):
+        t = [int(v) for v in e.moe_prefill_fast_m16_counters(bool(clear))]
+        out["fc1_m16_cuda"], out["fc1_m16_sass"] = (t[0], t[1]), (t[2], t[3])
     return out
 
 
@@ -651,6 +667,10 @@ def _stats_line(reason: str) -> None:
         mt_cnt += (f", fc2 skip_neg {c['fc2_skip_neg'][0]} / {c['fc2_skip_neg'][1]}"
                    f", fc2 skip_neg_auto_full {c['fc2_skip_neg_auto_full'][0]} / {c['fc2_skip_neg_auto_full'][1]}")
         mt_tok += f" B12X_MOE_PREFILL_FAST_SUM_SKIP_NEG={sw['SUM_SKIP_NEG']}"
+    if "FC1_M16" in sw and "fc1_m16_cuda" in c:
+        mt_cnt += (f", fc1 m16_cuda {c['fc1_m16_cuda'][0]} / {c['fc1_m16_cuda'][1]}"
+                   f", fc1 m16_sass {c['fc1_m16_sass'][0]} / {c['fc1_m16_sass'][1]}")
+        mt_tok += f" B12X_MOE_PREFILL_FAST_FC1_M16={sw['FC1_M16']}"
     _rt_log(f"activation counters ({reason}; calls / rows): fc1 v10 {c['fc1_v10'][0]} / {c['fc1_v10'][1]}, fc1 v8-v9 {c['fc1_v8_v9'][0]} / {c['fc1_v8_v9'][1]}, "
             f"fc2 sum-items {c['fc2_sum_items'][0]} / {c['fc2_sum_items'][1]}, fc2 + topk_sum_kernel {c['fc2_topk_sum_kernel'][0]} / {c['fc2_topk_sum_kernel'][1]}{mt_cnt}; "
             f"switches now WS1={sw.get('WS1')} SUM_ITEMS={sw.get('SUM_ITEMS')} DISCARD={sw.get('SUM_DISCARD')} ROUTE_HINT={sw.get('SUM_ROUTE_HINT')}{mt_tok}"
@@ -668,6 +688,11 @@ def _runtime_hooks() -> None:
         if sn > 0:
             _sn_label = {1: "on (always TX=3)", 2: "auto (TX=3 on n_valid < T_padded, TX=1 fc2_Nl2r on full chunks)"}.get(sn, str(sn))
             _rt_log(f"fc2 sum_skip_neg: active mode={_sn_label}")
+        e_hk = _ext()
+        if hasattr(e_hk, "get_fc1_m16") and int(e_hk.get_fc1_m16()) > 0:
+            _m16 = int(e_hk.get_fc1_m16())
+            _mr = int(os.environ.get("VLLM_MOET_B12X_MOE_PREFILL_FAST_FC1_M16_MAX_ROWS", "255"))
+            _rt_log(f"fc1_m16: active mode={_m16} (max_rows={_mr}, W1_EVICT_FIRST={runtime_switches().get('W1_EVICT_FIRST', 0)})")
     if st["on"]:
         _runtime_ab_poll()
     st["calls"] += 1

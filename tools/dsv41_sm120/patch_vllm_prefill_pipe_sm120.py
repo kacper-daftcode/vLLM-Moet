@@ -699,9 +699,22 @@ ENGRAM_EDITS_K8 = [
         "        torch.cuda.current_stream().wait_event(event)\n",
         "    def _finish_prefetch(self, event: torch.cuda.Event) -> None:\n"
         "        # Wait for this layer's lookup only, not for later layers on the stream.\n"
-        f"        if _moet_pipe.phase_graph_capturing():  # {MARKER2}: the event is recorded outside the capture; the launch waits for it\n"
+        f"        if _moet_pipe.phase_graph_capturing():  # {MARKER2}: per-layer external wait when enabled, else waited before launch\n"
+        "            _moet_pipe.wait_engram_event_in_graph(event)\n"
         "            return\n"
         "        torch.cuda.current_stream().wait_event(event)\n",
+    ),
+]
+
+# Idempotent upgrade for an engram.py already patched by earlier phase-graph hook without wait_engram_event_in_graph
+ENGRAM_EDITS_K8_UPGRADE = [
+    (
+        "prefetch wait under capture (upgrade)",
+        f"        if _moet_pipe.phase_graph_capturing():  # {MARKER2}: the event is recorded outside the capture; the launch waits for it\n"
+        "            return\n",
+        f"        if _moet_pipe.phase_graph_capturing():  # {MARKER2}: per-layer external wait when enabled, else waited before launch\n"
+        "            _moet_pipe.wait_engram_event_in_graph(event)\n"
+        "            return\n",
     ),
 ]
 
@@ -793,6 +806,8 @@ def patch_text(src: str, edits, check: bool, edits_k8=(), edits_k9=()) -> tuple[
         stages.append(("", edits))
     if edits_k8 and MARKER2 not in src:
         stages.append(("k8", edits_k8))
+    elif edits_k8 is ENGRAM_EDITS_K8 and "wait_engram_event_in_graph" not in src:
+        stages.append(("k8_engram_wait", ENGRAM_EDITS_K8_UPGRADE))
     if edits_k9 and MARKER3 not in src:
         stages.append(("k9", edits_k9))
     if not stages:
@@ -832,7 +847,7 @@ def main() -> int:
             print(f"{rel}: already patched")
             continue
         n_edits = {"applied": len(edits) + len(edits_k8) + len(edits_k9), "applied:k8": len(edits_k8) + len(edits_k9),
-                   "applied:k9": len(edits_k9)}[status]
+                   "applied:k8_engram_wait": len(ENGRAM_EDITS_K8_UPGRADE), "applied:k9": len(edits_k9)}[status]
         if args.check:
             print(f"{rel}: all {n_edits} anchors present (dry run{', later stages only: ' + status[8:] if status != 'applied' else ''})")
         else:

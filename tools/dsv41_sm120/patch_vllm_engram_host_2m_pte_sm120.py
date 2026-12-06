@@ -61,6 +61,34 @@ def _moet_host_2m_mod():
             )
             _MOET_HOST_2M_MOD = False
     return _MOET_HOST_2M_MOD or None
+
+
+def _moet_engram_bg_ctas(num_sms: int, device: torch.device) -> int:
+    """Opt-in SM120 background Engram lookup CTA cap (VLLM_MOET_ENGRAM_BG_CTAS).
+    Default "0" = stock num_sms // 2 (94 CTAs on RTX PRO 6000 Blackwell).
+    Positive int or "auto" (=32 CTAs on SM120) caps PCIe-bound background CTAs
+    to avoid starving concurrent L0 compute GEMMs on the main stream (100% bit-exact)."""
+    raw = os.environ.get("VLLM_MOET_ENGRAM_BG_CTAS", "0").strip().lower()
+    if raw in ("", "0", "off", "false", "none"):
+        return num_sms // 2
+    res = num_sms // 2
+    if raw == "auto":
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120, device.index or 0
+        ):
+            res = min(num_sms // 2, 32)
+    else:
+        try:
+            cap = int(raw)
+            if cap > 0:
+                res = min(num_sms, cap)
+        except ValueError:
+            pass
+    logger.info_once(
+        "Engram SM120 bg CTAs: %d (VLLM_MOET_ENGRAM_BG_CTAS=%s, stock=%d)",
+        res, raw, num_sms // 2,
+    )
+    return res
 '''
 
 CLASS_ATTR_OLD = "    _packed: torch.Tensor | None = None\n"
@@ -162,6 +190,59 @@ SORT_NEW = (
     "        )\n"
 )
 
+THRESH_OLD = "    # TODO: Add hand-tuned thresholds for other GPU families.\n    return None, None\n"
+THRESH_NEW = (
+    "    if current_platform.is_cuda() and current_platform.is_device_capability_family(\n"
+    "        120, device.index or 0\n"
+    "    ):\n"
+    "        _s = int(os.environ.get(\"VLLM_MOET_ENGRAM_SORT_MIN_ROWS\", \"0\") or \"0\")\n"
+    "        _i = int(os.environ.get(\"VLLM_MOET_ENGRAM_INLINE_MIN_TOKENS\", \"0\") or \"0\")\n"
+    "        return (_s if _s > 0 else None), (_i if _i > 0 else None)\n"
+    "    # TODO: Add hand-tuned thresholds for other GPU families.\n"
+    "    return None, None\n"
+)
+
+GRID_OLD = "        grid = min(tiles, self._num_sms // 2 if background else self._num_sms)\n"
+GRID_NEW = (
+    "        grid = min(\n"
+    "            tiles,\n"
+    "            _moet_engram_bg_ctas(self._num_sms, indices.device) if background else self._num_sms,\n"
+    "        )\n"
+)
+
+
+BG_CTAS_HELPER_ANCHOR = "    return _MOET_HOST_2M_MOD or None\n"
+BG_CTAS_HELPER = '''
+
+
+def _moet_engram_bg_ctas(num_sms: int, device: torch.device) -> int:
+    """Opt-in SM120 background Engram lookup CTA cap (VLLM_MOET_ENGRAM_BG_CTAS).
+    Default "0" = stock num_sms // 2 (94 CTAs on RTX PRO 6000 Blackwell).
+    Positive int or "auto" (=32 CTAs on SM120) caps PCIe-bound background CTAs
+    to avoid starving concurrent L0 compute GEMMs on the main stream (100% bit-exact)."""
+    raw = os.environ.get("VLLM_MOET_ENGRAM_BG_CTAS", "0").strip().lower()
+    if raw in ("", "0", "off", "false", "none"):
+        return num_sms // 2
+    res = num_sms // 2
+    if raw == "auto":
+        if current_platform.is_cuda() and current_platform.is_device_capability_family(
+            120, device.index or 0
+        ):
+            res = min(num_sms // 2, 32)
+    else:
+        try:
+            cap = int(raw)
+            if cap > 0:
+                res = min(num_sms, cap)
+        except ValueError:
+            pass
+    logger.info_once(
+        "Engram SM120 bg CTAs: %d (VLLM_MOET_ENGRAM_BG_CTAS=%s, stock=%d)",
+        res, raw, num_sms // 2,
+    )
+    return res
+'''
+
 
 def _replace_once(src: str, old: str, new: str, label: str) -> str:
     n = src.count(old)
@@ -171,13 +252,25 @@ def _replace_once(src: str, old: str, new: str, label: str) -> str:
 
 
 def patch_text(src: str) -> str:
-    if MARKER in src:
+    if MARKER not in src:
+        src = _replace_once(src, HELPER_ANCHOR, HELPER_ANCHOR + HELPER.replace("{marker}", MARKER), "helper")
+        src = _replace_once(src, CLASS_ATTR_OLD, CLASS_ATTR_NEW, "class attr")
+        src = _replace_once(src, ALLOC_OLD, ALLOC_NEW, "_allocate_weights")
+        src = _replace_once(src, STORAGE_OLD, STORAGE_NEW, "_storage")
+        src = _replace_once(src, SORT_OLD, SORT_NEW, "lookup sort guard")
+        src = _replace_once(src, THRESH_OLD, THRESH_NEW, "sm120 thresholds")
+        src = _replace_once(src, GRID_OLD, GRID_NEW, "sm120 bg cta cap")
         return src
-    src = _replace_once(src, HELPER_ANCHOR, HELPER_ANCHOR + HELPER.replace("{marker}", MARKER), "helper")
-    src = _replace_once(src, CLASS_ATTR_OLD, CLASS_ATTR_NEW, "class attr")
-    src = _replace_once(src, ALLOC_OLD, ALLOC_NEW, "_allocate_weights")
-    src = _replace_once(src, STORAGE_OLD, STORAGE_NEW, "_storage")
-    src = _replace_once(src, SORT_OLD, SORT_NEW, "lookup sort guard")
+    if "_moet_engram_bg_ctas" not in src:
+        src = _replace_once(
+            src,
+            BG_CTAS_HELPER_ANCHOR,
+            BG_CTAS_HELPER_ANCHOR + BG_CTAS_HELPER,
+            "bg_ctas helper (upgrade)",
+        )
+        if "VLLM_MOET_ENGRAM_SORT_MIN_ROWS" not in src:
+            src = _replace_once(src, THRESH_OLD, THRESH_NEW, "sm120 thresholds (upgrade)")
+        src = _replace_once(src, GRID_OLD, GRID_NEW, "sm120 bg cta cap (upgrade)")
     return src
 
 
@@ -188,7 +281,7 @@ def main() -> int:
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     src = args.file.read_text()
-    if MARKER in src:
+    if MARKER in src and "_moet_engram_bg_ctas" in src:
         print(f"{args.file}: already patched")
         return 0
     patched = patch_text(src)
@@ -197,7 +290,7 @@ def main() -> int:
         print(f"{args.file}: patch applies cleanly (not written)")
         return 0
     (args.out or args.file).write_text(patched)
-    print(f"{args.out or args.file}: patched (Engram 2 MiB host PTE opt-in)")
+    print(f"{args.out or args.file}: patched (Engram 2 MiB host PTE + SM120 bg CTA cap)")
     return 0
 
 

@@ -97,6 +97,48 @@ def supported(plan_facts: dict, q: torch.Tensor, extra, extra_indices) -> bool:
 
 
 CALLS = 0  # launches so far (the test's subprocess checks the patched execute really routed here)
+SWA_CALLS = 0  # SWA-only launches routed via VLLM_MOET_SPARSE_MLA_LDG_SWA=1
+
+
+def supported_swa(plan_facts: dict, q: torch.Tensor, extra, extra_indices, model: int | None = None) -> bool:
+    """Opt-in (VLLM_MOET_SPARSE_MLA_LDG_SWA=1) SWA-only DSV4_1 decode (DSpark Drafter + Target L0/L1)."""
+    if os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_SWA", "0") != "1":
+        return False
+    try:
+        return (
+            extra is None
+            and extra_indices is None
+            and (model is None or int(model) == 5)
+            and plan_facts.get("implementation") == "ordinary"
+            and plan_facts.get("numeric_route") == "fp8"
+            and int(plan_facts.get("variant", -1)) == 0
+            and int(plan_facts.get("row_stride_bytes", -1)) == 528
+            and 1 <= int(plan_facts["scratch_split_stride"]) <= 16
+            and q.dtype == torch.bfloat16
+            and q.dim() == 3
+            and q.shape[1] == 16
+            and q.shape[2] == 512
+        )
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return False
+
+
+def decode_swa(plan_facts: dict, q, cache, indices, mid, mlse, output, lse, scale, lengths, sink,
+               lse_scale, interleaved: bool, swa_na: bool | None = None) -> None:
+    global SWA_CALLS
+    SWA_CALLS += 1
+    if SWA_CALLS == 1:
+        import sys
+        dev = q.device.index if q.device.index is not None else torch.cuda.current_device()
+        print(f"[vllm-moet sparse_mla_ldg_swa, device {dev}] active (T={int(q.shape[0])}, splits={int(plan_facts['scratch_split_stride'])}, cpb={int(plan_facts['cpb'])}, swa_na={os.environ.get('VLLM_MOET_SPARSE_MLA_LDG_SWA_NA', '1')})", file=sys.stderr, flush=True)
+    hoisted = os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_MERGE", "1") != "0"
+    if swa_na is None:
+        swa_na = os.environ.get("VLLM_MOET_SPARSE_MLA_LDG_SWA_NA", "1") != "0"
+    _ext().sparse_mla_decode_ldg_swa(
+        q, cache, indices, mid, mlse, output, lse, int(plan_facts["scratch_split_stride"]),
+        float(scale), lengths, sink, bool(interleaved), float(lse_scale),
+        int(plan_facts["cpb"]), hoisted, bool(swa_na),
+    )
 
 
 def _l2_persist_mod():

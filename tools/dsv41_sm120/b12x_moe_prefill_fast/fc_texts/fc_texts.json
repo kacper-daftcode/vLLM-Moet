@@ -19,15 +19,15 @@
       "bit": 2,
       "kernel": "fc1_kernel_wg<4, 1, 1, 0, 0, TX>",
       "symbol": "_ZN21b12x_moe_prefill_fast13fc1_kernel_wgILi4ELi1ELi1ELi0ELi0ELi{TX}EEEvNS_7Fc1ArgsE",
-      "text_bytes": 87680,
-      "compiler_sha256": "432ddacb10c4db6a9e26488c196c36ebf2a84bd77e8db75c9eaa3ed22f7d94a5"
+      "text_bytes": 78976,
+      "compiler_sha256": "502d3e464f02631a69d45929840ac939239b4ec02cb0e8cd90618b4e5df65ec5"
     },
     "fc2_mt": {
       "bit": 3,
       "kernel": "fc2_kernel_ws<4, 2, 1, 0, TX>",
       "symbol": "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi{TX}EEEvNS_7Fc2ArgsE",
-      "text_bytes": 56960,
-      "compiler_sha256": "0a374d51554520b217e8b380dc12ece007e621b8bee1857cc9303793c920506c"
+      "text_bytes": 56320,
+      "compiler_sha256": "1c43814cae9d03108861b224da888d51a65e75162650ed49a8f2b2d08acf5287"
     }
   },
   "texts": [
@@ -51,19 +51,19 @@
     },
     {
       "kernel": "fc1_mt",
-      "name": "fc1_BrP_w1_ur4_ef",
-      "file": "fc1_BrP_w1_ur4_ef.text",
-      "sha256": "7d30e765887b0c39bfaf4bb7193d61c6940946feded72e8436005a28fee718fc",
-      "built": "cubit direct-SASS BrP + 14x W1 LDGSTS L2::evict_first desc[UR4] + B0 WAR-clean",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE"
+      "name": "fc1_l3_nomov_jit_brp_cr5",
+      "file": "fc1_l3_nomov_jit_brp_cr5.text",
+      "sha256": "02889dd03eaac89725fe7121f6828de5a2745b3446bcafb9f54ef01ae14689f5",
+      "built": "cubit L3 Zero-MOV A + mt-skip + W1 evict_first + JIT spread + RECIPE_B + structural BrP (-DVLLM_MOET_L3_FC12_OPT=1)",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (rt=0, OPEX=0, FLOW=0/0, DEP=0, war=0)"
     },
     {
       "kernel": "fc2_mt",
-      "name": "fc2_Nl2r",
-      "file": "fc2_Nl2r.text",
-      "sha256": "9278fe8186eba6866bd4c08ae303b52ed444e97e8a433801fdbd13412bf8676c",
-      "built": "cubit direct-SASS sv18_Nl2r pure-code schedule",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE"
+      "name": "fc2_l3_pkk_ns_nl2r_cr5",
+      "file": "fc2_l3_pkk_ns_nl2r_cr5.text",
+      "sha256": "fcadc404e23cf57a87df99ab1b8aa8d3aeebeec493242da8ad4142ec0ce9aa6a",
+      "built": "cubit L3 per-kk A-load + unpredicated case 4 + mt-skip + full Nl2r (-DVLLM_MOET_L3_FC12_OPT=1)",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (rt=0, OPEX=0, FLOW=0/0, DEP=0, war=0)"
     }
   ]
 }

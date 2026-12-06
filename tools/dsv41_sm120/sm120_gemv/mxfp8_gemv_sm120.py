@@ -58,6 +58,13 @@ def mxfp8_gemv(
     pdl / evict override VLLM_MOET_GEMV_PDL / VLLM_MOET_GEMV_EVICT_FIRST for this call
     (None = the environment's choice); every combination returns the same bits.
     """
+    if os.environ.get("VLLM_MOET_GEMV_V4_SASS", "0") == "1":
+        # Opt-in SM120 bare-metal cubit SASS QMMA.SF + LDGSTS.E.BYPASS.128 (1-ULP parity vs v3).
+        from mxfp8_gemv_v4_sass import try_mxfp8_gemv_v4_sass
+
+        v4_out = try_mxfp8_gemv_v4_sass(a, a_sf, w, w_sf, pdl=pdl)
+        if v4_out is not None:
+            return v4_out
     return _ext().mxfp8_gemv(
         a.contiguous(), a_sf.contiguous(), w.contiguous(), w_sf.contiguous(),
         -1 if pdl is None else int(pdl), -1 if evict is None else int(evict),
@@ -99,10 +106,34 @@ def mxfp8_gemv_grouped_quant(
     pdl: int = -1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused wo_a MXFP8 grouped GEMV + FlashInfer-bit-exact F8_128x4 swizzled quant -> (z_q, z_sf)."""
+    if os.environ.get("VLLM_MOET_WOA_FUSED_SASS", "0") == "1":
+        # Opt-in SM120 bare-metal cubit SASS QMMA.SF + LDGSTS.E.BYPASS.128 (SPLIT_K=1, T<=8, 1-ULP parity).
+        from woa_fused_v4_sass import try_woa_fused_v4_sass
+
+        s_res = try_woa_fused_v4_sass(a, a_sf, w, w_sf, pdl=int(pdl))
+        if s_res is not None:
+            return s_res
     res = _ext().mxfp8_gemv_grouped_quant(a, a_sf, w, w_sf, int(variant), int(pdl))
     return res[0], res[1]
+
+
+_WOA_PREALLOC_LOGGED: set[int] = set()
 
 
 def woa_prealloc_scratch(n_blks: int, dev: int) -> None:
     """Preallocate and zero wo_a fused quant split-K scratch eagerly before CUDA graph capture."""
     _ext().woa_prealloc_scratch(int(n_blks), int(dev))
+    if os.environ.get("VLLM_MOET_GEMV_V4_SASS", "0") == "1":
+        from mxfp8_gemv_v4_sass import preload_v4_sass
+        preload_v4_sass(int(dev))
+    if os.environ.get("VLLM_MOET_WOA_FUSED_SASS", "0") == "1":
+        from woa_fused_v4_sass import preload_woa_v4_sass
+        preload_woa_v4_sass(int(dev))
+    if int(dev) not in _WOA_PREALLOC_LOGGED:
+        import sys
+        _WOA_PREALLOC_LOGGED.add(int(dev))
+        v3c = os.environ.get("VLLM_MOET_WOA_FUSED_V3C", "0")
+        wsass = os.environ.get("VLLM_MOET_WOA_FUSED_SASS", "0")
+        gsass = os.environ.get("VLLM_MOET_GEMV_V4_SASS", "0")
+        min_t = os.environ.get("VLLM_MOET_WOA_FUSED_QUANT_MIN_T", "1" if (v3c == "1" or wsass == "1") else "33")
+        print(f"[vllm-moet sm120 woa_fused, device {dev}] ready: WOA_FUSED_V3C={v3c} MIN_T={min_t} WOA_FUSED_SASS={wsass} GEMV_V4_SASS={gsass} n_blks={n_blks}", file=sys.stderr, flush=True)

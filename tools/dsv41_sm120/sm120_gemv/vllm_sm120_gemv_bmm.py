@@ -414,7 +414,17 @@ class Sm120GemvMxfp8BmmLinearKernel(Mxfp8LinearKernel):
             # q/sf are [T, G, *] views of group-major buffers; hand the buffers over.
             if (
                 os.environ.get("VLLM_MOET_WOA_FUSED_QUANT", "0") == "1"
-                and tokens >= int(os.environ.get("VLLM_MOET_WOA_FUSED_QUANT_MIN_T", "33"))
+                and tokens >= int(
+                    os.environ.get(
+                        "VLLM_MOET_WOA_FUSED_QUANT_MIN_T",
+                        "1"
+                        if (
+                            os.environ.get("VLLM_MOET_WOA_FUSED_V3C", "0") == "1"
+                            or os.environ.get("VLLM_MOET_WOA_FUSED_SASS", "0") == "1"
+                        )
+                        else "33",
+                    )
+                )
                 and o_lora_rank % 32 == 0
                 and getattr(wo_b, "input_is_parallel", False)
                 and hasattr(self._mod, "mxfp8_gemv_grouped_quant")

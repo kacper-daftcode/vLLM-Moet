@@ -902,13 +902,61 @@ def slot_graph_config(vllm_config: Any, slot: int, window: int) -> Any:
 
 # "capturing" is True on every thread while the step graph is being captured (the patched sites that would otherwise behave
 # differently under stream capture consult it); "request" drives the capture passes (None | "warmup" | "capture").
-_PHASE: dict[str, Any] = {"capturing": False, "request": None}
+_PHASE: dict[str, Any] = {"capturing": False, "request": None, "engram_wait_events": None}
+
+
+def engram_per_layer_wait() -> bool:
+    """VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT=1 (Track 6A, default 0 = stock up-front wait): record each
+    Engram layer's prefetch event wait (L1, L14) directly inside the captured phase graph via
+    cudaStreamWaitEvent(..., cudaEventWaitExternal) so L0 overlaps L1 prefetch and L1-L13 overlap L14 prefetch.
+    100% bit-exact; falls back safely to up-front _wait_engram_prefetch if any module did not record its wait."""
+    return os.environ.get("VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT", "0") == "1"
+
+
+def _cuda_stream_wait_event_external(stream: torch.cuda.Stream, event: torch.cuda.Event) -> bool:
+    """Issue cudaStreamWaitEvent(stream, event, cudaEventWaitExternal=1) during CUDA graph capture."""
+    if not getattr(event, "cuda_event", 0):
+        return False
+    try:
+        import cuda.bindings.runtime as rt
+
+        err = rt.cudaStreamWaitEvent(
+            int(stream.cuda_stream), int(event.cuda_event), int(rt.cudaEventWaitExternal)
+        )
+        rc = int(err[0]) if isinstance(err, tuple) else int(err)
+        return rc == 0
+    except Exception:
+        pass
+    try:
+        import ctypes
+
+        cudart = ctypes.CDLL("libcudart.so")
+        cudart.cudaStreamWaitEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        cudart.cudaStreamWaitEvent.restype = ctypes.c_int
+        rc = int(cudart.cudaStreamWaitEvent(int(stream.cuda_stream), int(event.cuda_event), 1))
+        return rc == 0
+    except Exception:
+        return False
+
+
+def wait_engram_event_in_graph(event: torch.cuda.Event) -> bool:
+    """Called from Engram._finish_prefetch while phase_graph_capturing(): when VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT=1,
+    inserts a per-layer cudaGraphNodeTypeWaitEvent (cudaEventWaitExternal) node and records id(event) for capture verification."""
+    if not _PHASE["capturing"] or not engram_per_layer_wait():
+        return False
+    stream = torch.cuda.current_stream()
+    if not _cuda_stream_wait_event_external(stream, event):
+        return False
+    ev_set = _PHASE.get("engram_wait_events")
+    if ev_set is not None:
+        ev_set.add(id(event))
+    return True
 
 
 def phase_graph_capturing() -> bool:
     """True while the phase graph is being captured: _moet_prefill_sp_step keeps the sequence-parallel path (it declines under
-    stream capture otherwise, since vLLM's own graphs never carry it) and Engram's _finish_prefetch skips its wait on an event
-    recorded outside the capture (the module waits for it on the compute stream before every launch instead)."""
+    stream capture otherwise, since vLLM's own graphs never carry it) and Engram's _finish_prefetch either skips its wait
+    (stock, waited before launch) or records a per-layer external event wait node (VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT=1)."""
     return _PHASE["capturing"]
 
 
@@ -982,6 +1030,7 @@ _STATS = {
     "steps": 0, "pipelined": 0, "sequential": 0, "mixed": 0, "today": 0,
     # K-8: pipelined steps that ran the phase graph / fell back to eager, verify-mode steps compared / found different
     "phase_graph_steps": 0, "phase_graph_eager": 0, "phase_graph_verified": 0, "phase_graph_mismatch": 0,
+    "phase_graph_engram_per_layer_steps": 0,
     # K-9: pipelined steps whose tails ran as one shared tail / as today's two tails although the switch is on, verify-mode
     # steps compared / found different
     "shared_tail_steps": 0, "shared_tail_today": 0, "shared_tail_verified": 0, "shared_tail_mismatch": 0,
@@ -2748,6 +2797,7 @@ class PhaseGraph:
         self.plans: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
         self.captured_ctx: int = 0  # the sequence length the dummy step had
         self.num_launches: int = 0
+        self.per_layer_engram_wait: bool = False
 
     @staticmethod
     def group_key(g: PipeGroup) -> tuple:
@@ -2894,6 +2944,7 @@ def _phase_capture_step(runner: "PipeRunner", groups: list[PipeGroup], phase: Ph
     gc.collect()
     pool = current_platform.get_global_graph_pool()
     graph = torch.cuda.CUDAGraph(keep_graph=True)
+    _PHASE["engram_wait_events"] = set()
     _PHASE["capturing"] = True
     t0 = time.time()
     try:
@@ -2912,6 +2963,8 @@ def _phase_capture_step(runner: "PipeRunner", groups: list[PipeGroup], phase: Ph
         graph.capture_end()
     finally:
         _PHASE["capturing"] = False
+        captured_engram_events = _PHASE["engram_wait_events"] or set()
+        _PHASE["engram_wait_events"] = None
     try:
         import vllm.compilation.moet_nccl_graph_records as _moet_nccl
 
@@ -2921,6 +2974,23 @@ def _phase_capture_step(runner: "PipeRunner", groups: list[PipeGroup], phase: Ph
             graph.instantiate()
     except ImportError:
         graph.instantiate()
+    expected_engram_events = {
+        id(getattr(m, "_prefetch_done", None))
+        for m in runner.engram_modules
+        if getattr(m, "_prefetch_done", None) is not None
+    }
+    pg.per_layer_engram_wait = (
+        engram_per_layer_wait()
+        and bool(expected_engram_events)
+        and expected_engram_events.issubset(captured_engram_events)
+    )
+    if engram_per_layer_wait() and expected_engram_events and not pg.per_layer_engram_wait:
+        logger.warning(
+            "vllm-moet sm_120 prefill pipeline: VLLM_MOET_PREFILL_PIPE_ENGRAM_PER_LAYER_WAIT=1 requested, "
+            "but only %d/%d Engram prefetch events were captured in-graph; keeping up-front wait for safety",
+            len(expected_engram_events & captured_engram_events),
+            len(expected_engram_events),
+        )
     pg.graph = graph
     pg.outputs = outputs
     pg.out_static = [state.static_copy() for state in outputs]
@@ -2960,7 +3030,10 @@ def _phase_graph_step(runner: "PipeRunner", groups: list[PipeGroup], phase: Phas
     compute = current_stream()
     fresh = [phase.inputs(g) for g in groups]
     pg.copy_in(fresh)
-    _wait_engram_prefetch(runner, compute)
+    if pg.per_layer_engram_wait:
+        _STATS["phase_graph_engram_per_layer_steps"] += 1
+    else:
+        _wait_engram_prefetch(runner, compute)
     pg.graph.replay()
     pg.num_launches += 1
     _STATS["phase_graph_steps"] += 1

@@ -324,6 +324,7 @@ RUN if [ "$VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH" = "1" ]; then python3 /opt/vll
     && grep -q "_moet_prefill_fast_launch" /usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/fused_moe/_impl.py \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast') and hasattr(e, 'set_fc_text'); print('sm120 fast prefill MoE extension built')" \
     && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
+         --tx3-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fc2_l3_pkk_sn_nl2r_cr5.text \
     && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py --check \
     && ls /opt/vllm-moet/torch_extensions/vllm_moet_b12x_moe_prefill_fast_sm120/*.so; fi
 
@@ -422,6 +423,10 @@ COPY kernels/cubins-sm120/sparse_mla_prefill_v44.cubin /opt/vllm-moet/kernels/cu
 #     hoisting + prologue uniform index-row precompute (0 hot-loop LDC, regcount=136, 0 RAW/WAR/DEP/store-WAR,
 #     8/8 bit-exact vs v44, -1.34..-2.06 % on 6/6 prefill shapes).
 COPY kernels/cubins-sm120/sparse_mla_prefill_v45.cubin /opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v45.cubin
+# 46h. sparse_mla_prefill_v46: SM120 Tensor-Core shadow-overlapped bare-metal SASS (QK^T gather +
+#     PV softmax shadow overlap, 16x LDSM.16.M88.4, super-prologue, .EF on one-shot streams,
+#     regcount=136, 0 RAW/WAR/DEP/store-WAR, 130/130 bit-exact vs v45, -12.3..-15.7 % on 6/6 shapes).
+COPY kernels/cubins-sm120/sparse_mla_prefill_v46.cubin /opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v46.cubin
 ARG VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH=1
 RUN if [ "$VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH" = "1" ] && [ "$VLLM_MOET_SPARSE_MLA_PREFILL_BF16_PATCH" = "1" ]; then \
        python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_sparse_mla_prefill_sass_sm120.py \
@@ -433,7 +438,8 @@ RUN if [ "$VLLM_MOET_SPARSE_MLA_PREFILL_SASS_PATCH" = "1" ] && [ "$VLLM_MOET_SPA
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43b.cubin', 'rb').read()).hexdigest(); assert h.startswith('a163aea6d869c55e'), h; print('sparse-MLA prefill SASS cubin v43b', h[:16])" \
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v43c.cubin', 'rb').read()).hexdigest(); assert h.startswith('7e812fa2d9c47770'), h; print('sparse-MLA prefill SASS cubin v43c', h[:16])" \
     && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v44.cubin', 'rb').read()).hexdigest(); assert h.startswith('c9dbfc7e6cb3a6d0'), h; print('sparse-MLA prefill SASS cubin v44', h[:16])" \
-    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v45.cubin', 'rb').read()).hexdigest(); assert h.startswith('8f3b79c4dbb4c420'), h; print('sparse-MLA prefill SASS cubin v45', h[:16])"; fi
+    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v45.cubin', 'rb').read()).hexdigest(); assert h.startswith('8f3b79c4dbb4c420'), h; print('sparse-MLA prefill SASS cubin v45', h[:16])" \
+    && python3 -c "import hashlib; h = hashlib.sha256(open('/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v46.cubin', 'rb').read()).hexdigest(); assert h.startswith('07343fe217ec5d71'), h; print('sparse-MLA prefill SASS cubin v46', h[:16])"; fi
 
 # 47. The pipelined sequence-parallel prefill (runtime switch VLLM_MOET_PREFILL_PIPE=2 with --max-num-batched-tokens 8192,
 #     default off; needs steps 41 and 45). An eager step of > 4096 tokens is split into two 4096-row groups run one layer apart
@@ -600,6 +606,19 @@ RUN if [ "$VLLM_MOET_ENGRAM_HOST_2M_PTE_PATCH" = "1" ]; then \
            /opt/vllm-moet/dsv41_sm120/engram_2m_pte/host_2m_pte_sm120.py \
            /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v41/common/engram.py; fi
 
+# 61. r38 SM120 Custom SASS Wave-2 Mega-Stack prebuilds (all opt-in, default off):
+#     - L1: fc1_m16_n32 low-T specialist (VLLM_MOET_B12X_MOE_PREFILL_FAST_FC1_M16=1) + v8 W1_EVICT_FIRST=1
+#     - L2: sparse_mla_prefill_v46.cubin (Step 46h above)
+#     - L3: fc1_l3_nomov_jit_brp_cr5 + fc2_l3_pkk_{ns,sn}_nl2r_cr5 (Step 42 above, -DVLLM_MOET_L3_FC12_OPT=1)
+#     - L4: opt-in mxfp8_gemv_v4_sass (VLLM_MOET_GEMV_V4_SASS=1) & woa_fused v3c/sass (default 0)
+#     - L5: DSpark drafter Split-K MoE (VLLM_MOET_B12X_MOE_DRAFTER_SPLITK=1) & SWA-only sparse_mla_ldg (VLLM_MOET_SPARSE_MLA_LDG_SWA=1)
+#     - L6: Engram SM120 bg CTA cap (VLLM_MOET_ENGRAM_BG_CTAS=32), per-layer phase-graph wait, & multi-wave det_topk V2 (VLLM_MOET_DET_TOPK_V2=1)
+ARG VLLM_MOET_R38_WAVE2_PATCH=1
+RUN if [ "$VLLM_MOET_R38_WAVE2_PATCH" = "1" ]; then \
+       python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_fused'); import b12x_moe_drafter_splitk_sm120 as d; e = d._ext(); assert hasattr(e, 'moe_drafter_splitk'); print('drafter_splitk extension built')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sparse_mla_ldg'); import sparse_mla_ldg_sm120 as s; e = s._ext(); assert hasattr(e, 'sparse_mla_decode_ldg_swa'); print('sparse_mla_ldg SWA extension verified')" \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/det_topk'); import det_topk_sm120 as dt; e = dt._ext(); assert hasattr(e, 'det_topk_decode'); print('det_topk V2 extension verified')"; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -655,7 +674,9 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.vmm-compress-b12x-scales="${VLLM_MOET_VMM_COMPRESS_PATCH}" \
       com.vllm-moet.engram-host-2m-pte="${VLLM_MOET_ENGRAM_HOST_2M_PTE_PATCH}" \
       com.vllm-moet.sparse-mla-prefill-v45="1" \
+      com.vllm-moet.sparse-mla-prefill-v46="1" \
       com.vllm-moet.fc2-sum-skip-neg-auto="1" \
+      com.vllm-moet.r38-wave2="${VLLM_MOET_R38_WAVE2_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \
       com.vllm-moet.engram-v2="${VLLM_MOET_ENGRAM_V2_PATCH}"

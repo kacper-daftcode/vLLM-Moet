@@ -30,7 +30,10 @@
 #include <cooperative_groups.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace cg = cooperative_groups;
 
@@ -808,6 +811,389 @@ void launch_cluster(const torch::Tensor& logits, const RowBounds& b, torch::Tens
                                       relative, small, static_cast<int64_t>(dyn / sizeof(uint32_t))));
 }
 
+
+// =================================================================================================
+// [vllm-moet] Track 6B opt-in V2 multi-wave cluster det_topk (VLLM_MOET_DET_TOPK_V2=1):
+//   - Branchless key_of() + specialized branchless Pass 0 & Pass 1/2 SMEM histograms
+//   - Multi-wave cluster dispatch (deadlock-free intra-cluster sync) + 512T 2-CTA/SM variant for
+//     B>=32 long-context decode (e.g. 65K x 8 = 48 rows, 131K x 8, 262K x 8): 1 HBM read vs 4!
+// =================================================================================================
+__device__ __forceinline__ uint32_t key_of_branchless(float x) {
+    const uint32_t u = __float_as_uint(x);
+    const uint32_t abs_u = u & 0x7fffffffu;
+    const uint32_t u_nz = (abs_u == 0u) ? 0u : u;
+    const uint32_t mask = static_cast<uint32_t>(static_cast<int32_t>(u_nz) >> 31) | 0x80000000u;
+    const uint32_t k = u_nz ^ mask;
+    return (abs_u > 0x7f800000u) ? 0xffffffffu : k;
+}
+
+template <int THREADS, bool CACHE_KEYS>
+__device__ __forceinline__ void histogram_pass0_fast(const float* __restrict__ row, int64_t stride1, bool vec,
+                                                     int64_t n, uint32_t* __restrict__ hist,
+                                                     uint32_t* __restrict__ skeys) {
+    if (vec) {
+        const int64_t n4 = n & ~int64_t{3};
+        for (int64_t base = 4 * static_cast<int64_t>(threadIdx.x); base < n4; base += 4 * THREADS) {
+            const float4 f = __ldg(reinterpret_cast<const float4*>(row + base));
+            const uint32_t k0 = key_of_branchless(f.x);
+            const uint32_t k1 = key_of_branchless(f.y);
+            const uint32_t k2 = key_of_branchless(f.z);
+            const uint32_t k3 = key_of_branchless(f.w);
+            if constexpr (CACHE_KEYS) {
+                *reinterpret_cast<uint4*>(skeys + base) = make_uint4(k0, k1, k2, k3);
+            }
+            atomicAdd(&hist[k0 >> 21], 1u);
+            atomicAdd(&hist[k1 >> 21], 1u);
+            atomicAdd(&hist[k2 >> 21], 1u);
+            atomicAdd(&hist[k3 >> 21], 1u);
+        }
+        const int64_t tail = n4 + threadIdx.x;
+        if (tail < n) {
+            const uint32_t kv = key_of_branchless(row[tail]);
+            if constexpr (CACHE_KEYS) skeys[tail] = kv;
+            atomicAdd(&hist[kv >> 21], 1u);
+        }
+        return;
+    }
+    for (int64_t idx = threadIdx.x; idx < n; idx += THREADS) {
+        const uint32_t kv = key_of_branchless(row[idx * stride1]);
+        if constexpr (CACHE_KEYS) skeys[idx] = kv;
+        atomicAdd(&hist[kv >> 21], 1u);
+    }
+}
+
+template <int THREADS, int PASS>
+__device__ __forceinline__ void histogram_smem_fast(const uint32_t* __restrict__ skeys, int64_t n, uint32_t prefix,
+                                                    uint32_t* __restrict__ hist, uint32_t* __restrict__ lowor) {
+    constexpr int shift = (PASS == 1) ? 10 : 0;
+    constexpr uint32_t pmask = (PASS == 1) ? (0x7ffu << 21) : (0x3fffffu << 10);
+    constexpr uint32_t dmask = (PASS == 1) ? 0x7ffu : 0x3ffu;
+    const int64_t n4 = n & ~int64_t{3};
+    for (int64_t base = 4 * static_cast<int64_t>(threadIdx.x); base < n4; base += 4 * THREADS) {
+        const uint4 v = *reinterpret_cast<const uint4*>(skeys + base);
+        const uint32_t ks[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if ((ks[i] & pmask) == prefix) {
+                const uint32_t d = (ks[i] >> shift) & dmask;
+                atomicAdd(&hist[d], 1u);
+                if constexpr (PASS == 1) {
+                    if ((ks[i] & 0x3ffu) != 0u) atomicOr(&lowor[d >> 5], 1u << (d & 31));
+                }
+            }
+        }
+    }
+    const int64_t tail = n4 + threadIdx.x;
+    if (tail < n) {
+        const uint32_t kv = skeys[tail];
+        if ((kv & pmask) == prefix) {
+            const uint32_t d = (kv >> shift) & dmask;
+            atomicAdd(&hist[d], 1u);
+            if constexpr (PASS == 1) {
+                if ((kv & 0x3ffu) != 0u) atomicOr(&lowor[d >> 5], 1u << (d & 31));
+            }
+        }
+    }
+}
+
+template <int THREADS>
+__device__ void topk_one_cta_v2(const float* __restrict__ row, int64_t stride1, bool vec, int64_t n,
+                                int32_t* __restrict__ orow, int32_t col_base, int k, uint32_t* hist, uint32_t* lowor,
+                                uint32_t* ws, uint32_t* s_vals, uint32_t* skeys, int64_t cap) {
+    const bool cache = skeys != nullptr && n <= cap;
+    for (int i = threadIdx.x; i < kBins; i += THREADS) hist[i] = 0;
+    __syncthreads();
+    if (cache)
+        histogram_pass0_fast<THREADS, true>(row, stride1, vec, n, hist, skeys);
+    else
+        histogram_pass0_fast<THREADS, false>(row, stride1, vec, n, hist, nullptr);
+    __syncthreads();
+    select_digit<THREADS>(hist, kBins, static_cast<uint32_t>(k), ws, s_vals, nullptr);
+    __syncthreads();
+    uint32_t prefix = s_vals[0] << 21, pmask = 0x7ffu << 21, k_rem = s_vals[1];
+    bool done = s_vals[2] != 0;
+    int shift = 21;
+    __syncthreads();
+    if (!done) {
+        shift = 10;
+        for (int i = threadIdx.x; i < kBins; i += THREADS) hist[i] = 0;
+        for (int i = threadIdx.x; i < kGroups; i += THREADS) lowor[i] = 0;
+        __syncthreads();
+        if (cache)
+            histogram_smem_fast<THREADS, 1>(skeys, n, prefix, hist, lowor);
+        else
+            histogram<THREADS, DET_TOPK_UNROLL>(row, stride1, vec, n, prefix, pmask, 10, 0x7ffu, hist, nullptr, false,
+                                                false, lowor, 0x3ffu);
+        __syncthreads();
+        select_digit<THREADS>(hist, kBins, k_rem, ws, s_vals, lowor);
+        __syncthreads();
+        prefix |= s_vals[0] << 10;
+        pmask |= 0x7ffu << 10;
+        k_rem = s_vals[1];
+        done = s_vals[2] != 0;
+        __syncthreads();
+    }
+    if (!done) {
+        shift = 0;
+        for (int i = threadIdx.x; i < 1024; i += THREADS) hist[i] = 0;
+        __syncthreads();
+        if (cache)
+            histogram_smem_fast<THREADS, 2>(skeys, n, prefix, hist, nullptr);
+        else
+            histogram<THREADS, DET_TOPK_UNROLL>(row, stride1, vec, n, prefix, pmask, 0, 0x3ffu, hist, nullptr, false,
+                                                false, nullptr, 0u);
+        __syncthreads();
+        select_digit<THREADS>(hist, 1024, k_rem, ws, s_vals, nullptr);
+        __syncthreads();
+        prefix |= s_vals[0];
+        k_rem = s_vals[1];
+        __syncthreads();
+    }
+    compact<THREADS>(row, stride1, vec, n, shift, prefix >> shift, k_rem, k, 0, 0, orow, col_base, ws,
+                     cache ? skeys : nullptr);
+}
+
+template <int C, int T>
+__global__ void __launch_bounds__(T, T <= 512 ? 2 : 1)
+det_topk_cluster_v2_kernel(const float* __restrict__ logits, int64_t stride0, int64_t stride1, RowBounds bounds,
+                           int32_t* __restrict__ out, int64_t out_stride0, int k, bool relative, int64_t small,
+                           int64_t cap) {
+    constexpr int kBufs = (T <= 512) ? 1 : 2;
+    extern __shared__ uint4 dyn_smem[];
+    uint32_t* skeys = reinterpret_cast<uint32_t*>(dyn_smem);
+    __shared__ uint32_t hist[kBufs][kBins];
+    __shared__ uint32_t lowor[kBufs][kGroups];
+    __shared__ uint32_t coarse[kBufs][kGroups];
+    __shared__ uint32_t csum[3][kGroups];
+    __shared__ uint32_t bsum[3][32];
+    __shared__ uint32_t bor[3];
+    __shared__ uint32_t s_dec[3][5];
+    __shared__ uint32_t ws[2 * (T / 32) + 1];
+    __shared__ uint32_t s_vals[5];
+    __shared__ uint32_t s_before[2];
+    cg::cluster_group cluster = cg::this_cluster();
+    const int rank = static_cast<int>(cluster.block_rank());
+
+    const int64_t r = static_cast<int64_t>(blockIdx.x) / C;
+    int64_t start, end;
+    row_bounds(bounds, r, &start, &end);
+    const int64_t n = end - start;
+    const float* row = logits + r * stride0 + start * stride1;
+    const bool vec = stride1 == 1 && (reinterpret_cast<uintptr_t>(row) & 15u) == 0;
+    int32_t* orow = out + r * out_stride0;
+    const int32_t col_base = relative ? 0 : static_cast<int32_t>(start);
+
+    if (n <= k || n <= small) {
+        if (rank == 0) {
+            if (n <= k)
+                fill_short(n, k, orow, col_base, T);
+            else
+                topk_one_cta_v2<T>(row, stride1, vec, n, orow, col_base, k, hist[0], lowor[0], ws, s_vals, skeys, cap);
+        }
+        return;
+    }
+
+    const int64_t slice = ((n + C - 1) / C + 15) & ~static_cast<int64_t>(15);
+    const int64_t lo = min(n, static_cast<int64_t>(rank) * slice);
+    const int64_t sn = min(n, lo + slice) - lo;
+    const float* srow = row + lo * stride1;
+    const bool cache = sn <= cap;
+
+    uint32_t prefix = 0, pmask = 0;
+    uint32_t k_rem = static_cast<uint32_t>(k);
+    bool done = false;
+    int shift = 32;
+    uint32_t local_gt = 0, local_eq = 0;
+    const int widths[3] = {11, 11, 10};
+
+    for (int i = threadIdx.x; i < kBufs * kBins; i += T) hist[0][i] = 0;
+    for (int i = threadIdx.x; i < kBufs * kGroups; i += T) lowor[0][i] = 0;
+    for (int i = threadIdx.x; i < 3 * kGroups; i += T) csum[0][i] = 0;
+    for (int i = threadIdx.x; i < 3 * 32; i += T) bsum[0][i] = 0;
+    if (threadIdx.x < 3) bor[threadIdx.x] = 0;
+    if (threadIdx.x < 2) s_before[threadIdx.x] = 0;
+    __syncthreads();
+
+    for (int p = 0; p < 3 && !done; ++p) {
+        const int b = (kBufs == 2) ? (p & 1) : 0;
+        const int w = widths[p];
+        shift -= w;
+        const uint32_t dmask = (1u << w) - 1u;
+        const int nbins = 1 << w;
+        const int ngroups = nbins >> 5;
+        if constexpr (kBufs == 1) {
+            if (p > 0) {
+                cluster.sync();
+                for (int i = threadIdx.x; i < nbins; i += T) hist[0][i] = 0;
+                if (p == 1)
+                    for (int i = threadIdx.x; i < kGroups; i += T) lowor[0][i] = 0;
+                __syncthreads();
+            }
+        }
+        if (p == 0) {
+            if (cache)
+                histogram_pass0_fast<T, true>(srow, stride1, vec, sn, hist[b], skeys);
+            else
+                histogram_pass0_fast<T, false>(srow, stride1, vec, sn, hist[b], nullptr);
+        } else if (p == 1) {
+            if (cache)
+                histogram_smem_fast<T, 1>(skeys, sn, prefix, hist[b], lowor[b]);
+            else
+                histogram<T, DET_TOPK_UNROLL>(srow, stride1, vec, sn, prefix, pmask, shift, dmask, hist[b], nullptr,
+                                              false, false, lowor[b], 0x3ffu);
+        } else {
+            if (cache)
+                histogram_smem_fast<T, 2>(skeys, sn, prefix, hist[b], nullptr);
+            else
+                histogram<T, DET_TOPK_UNROLL>(srow, stride1, vec, sn, prefix, pmask, shift, dmask, hist[b], nullptr,
+                                              false, false, nullptr, 0u);
+        }
+        __syncthreads();
+        for (int g = threadIdx.x >> 5; g < ngroups; g += T / 32) {
+            const uint32_t s = __reduce_add_sync(0xffffffffu, hist[b][g * 32 + (threadIdx.x & 31)]);
+            if ((threadIdx.x & 31) == 0) coarse[b][g] = s;
+        }
+        cluster.sync();
+        if (threadIdx.x < 32 * C) {
+            const uint32_t* rc = cluster.map_shared_rank(&coarse[b][0], threadIdx.x >> 5);
+            for (int g = threadIdx.x & 31; g < ngroups; g += 32) {
+                const uint32_t v = rc[g];
+                if (v != 0) atomicAdd(&csum[p][g], v);
+            }
+        } else if constexpr (kBufs == 2) {
+            for (int i = threadIdx.x - 32 * C; i < kBins; i += T - 32 * C) hist[b ^ 1][i] = 0;
+            for (int i = threadIdx.x - 32 * C; i < kGroups; i += T - 32 * C) lowor[b ^ 1][i] = 0;
+        }
+        __syncthreads();
+        const int lane = threadIdx.x & 31;
+        int group = 0;
+        uint32_t above_g = 0, local_above_g = 0;
+        if (threadIdx.x < 32 * C) {
+            const int gpl = ngroups >> 5;
+            uint32_t gsum[2] = {0u, 0u}, lsum[2] = {0u, 0u};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (j < gpl) {
+                    const int g = ngroups - 1 - (lane * gpl + j);
+                    gsum[j] = csum[p][g];
+                    lsum[j] = coarse[b][g];
+                }
+            }
+            const uint32_t gt = gsum[0] + gsum[1], lt = lsum[0] + lsum[1];
+            uint32_t ga = warp_inclusive_scan(gt) - gt, la = warp_inclusive_scan(lt) - lt;
+            int jw = -1;
+            uint32_t ga_w = 0, la_w = 0;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                if (j < gpl && jw < 0 && ga < k_rem && k_rem <= ga + gsum[j]) {
+                    jw = j;
+                    ga_w = ga;
+                    la_w = la;
+                }
+                ga += gsum[j];
+                la += lsum[j];
+            }
+            const int wl = __ffs(__ballot_sync(0xffffffffu, jw >= 0)) - 1;
+            group = ngroups - 1 - (wl * gpl + __shfl_sync(0xffffffffu, jw, wl));
+            above_g = __shfl_sync(0xffffffffu, ga_w, wl);
+            local_above_g = __shfl_sync(0xffffffffu, la_w, wl);
+            const int c = threadIdx.x >> 5;
+            const uint32_t v = cluster.map_shared_rank(&hist[b][0], c)[group * 32 + 31 - lane];
+            if (v != 0) atomicAdd(&bsum[p][lane], v);
+            if (p == 1 && lane == 0) {
+                const uint32_t f = cluster.map_shared_rank(&lowor[b][0], c)[group];
+                if (f != 0) atomicOr(&bor[p], f);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            const int d = group * 32 + 31 - lane;
+            const uint32_t bs = bsum[p][lane];
+            const uint32_t lb = hist[b][d];
+            const uint32_t ba = warp_inclusive_scan(bs) - bs, lba = warp_inclusive_scan(lb) - lb;
+            if (above_g + ba < k_rem && k_rem <= above_g + ba + bs) {
+                const uint32_t need = k_rem - above_g - ba;
+                s_dec[p][0] = static_cast<uint32_t>(d);
+                s_dec[p][1] = need;
+                s_dec[p][2] = bs == need || (p == 1 && ((bor[p] >> (d & 31)) & 1u) == 0u);
+                s_dec[p][3] = local_above_g + lba;
+                s_dec[p][4] = lb;
+            }
+        }
+        __syncthreads();
+        prefix |= s_dec[p][0] << shift;
+        pmask |= dmask << shift;
+        k_rem = s_dec[p][1];
+        done = s_dec[p][2] != 0;
+        local_gt += s_dec[p][3];
+        local_eq = s_dec[p][4];
+    }
+
+    if (threadIdx.x > rank && threadIdx.x < C) {
+        if (local_gt != 0) atomicAdd(cluster.map_shared_rank(&s_before[0], threadIdx.x), local_gt);
+        if (local_eq != 0) atomicAdd(cluster.map_shared_rank(&s_before[1], threadIdx.x), local_eq);
+    }
+    cluster.sync();
+    compact<T>(srow, stride1, vec, sn, shift, prefix >> shift, k_rem, k, s_before[0], s_before[1], orow,
+               col_base + static_cast<int32_t>(lo), ws, cache ? skeys : nullptr);
+}
+
+template <int C, int T>
+size_t cluster_v2_dyn(int device) {
+    static size_t cached[64] = {};
+    if (device < 64 && cached[device]) return cached[device];
+    int optin = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    cudaFuncAttributes fa;
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&fa, det_topk_cluster_v2_kernel<C, T>));
+    const size_t budget = (T <= 512) ? static_cast<size_t>((optin / 2) - 1024) : static_cast<size_t>(optin);
+    const size_t dyn = (budget > fa.sharedSizeBytes) ? ((budget - fa.sharedSizeBytes) & ~static_cast<size_t>(15)) : 0;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(det_topk_cluster_v2_kernel<C, T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(dyn)));
+    if constexpr (C > 8)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(det_topk_cluster_v2_kernel<C, T>,
+                                            cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+    if (device < 64) cached[device] = dyn;
+    return dyn;
+}
+
+template <int C, int T>
+void launch_cluster_v2(const torch::Tensor& logits, const RowBounds& b, torch::Tensor& out, int64_t k, bool relative,
+                       int64_t small, cudaStream_t stream) {
+    const size_t dyn = cluster_v2_dyn<C, T>(logits.get_device());
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned>(b.num_rows * C));
+    cfg.blockDim = dim3(T);
+    cfg.dynamicSmemBytes = dyn;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = C;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, det_topk_cluster_v2_kernel<C, T>, logits.data_ptr<float>(),
+                                      logits.stride(0), logits.stride(1), b, out.data_ptr<int32_t>(), out.stride(0),
+                                      static_cast<int>(k), relative, small,
+                                      static_cast<int64_t>(dyn / sizeof(uint32_t))));
+}
+
+bool det_topk_v2_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = std::getenv("VLLM_MOET_DET_TOPK_V2");
+        cached = (env != nullptr && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+        if (cached == 1) {
+            int dev = -1;
+            cudaGetDevice(&dev);
+            fprintf(stderr, "[vllm-moet det_topk, device %d] V2 multi-wave cluster enabled (VLLM_MOET_DET_TOPK_V2=1)\n", dev);
+            fflush(stderr);
+        }
+    }
+    return cached == 1;
+}
+
 void launch(const torch::Tensor& logits, const RowBounds& b, torch::Tensor& out, int64_t k, bool relative,
             int64_t cluster, int64_t small) {
     TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == torch::kFloat32 && logits.dim() == 2,
@@ -821,6 +1207,28 @@ void launch(const torch::Tensor& logits, const RowBounds& b, torch::Tensor& out,
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     // cluster < 0: the largest cluster size whose clusters for all rows run at once (by row count only: the row lengths
     // live on the device, and CUDA graphs replay one launch shape for every context length).
+    if (cluster < 0 && det_topk_v2_enabled() && b.num_rows <= 96) {
+        // Track 6B V2 multi-wave cluster dispatch (100% bit-exact, deadlock-free):
+        //   - Small B (<= max_clusters<16>): C=16 @ 1024T with branchless Pass 0
+        //   - Medium/decode B (e.g. 48 = 8 streams x 6, 64): T=512 C=8 (2 CTAs/SM, SMEM-cached)
+        //     around 65K; T=1024 C=8 (multi-wave, capped <=8) for >=131K; T=1024 C=2/4 for <=32K.
+        const int dev = logits.get_device();
+        const int mc16 = cluster_info<16>(dev).max_clusters;
+        const int mc8 = cluster_info<8>(dev).max_clusters;
+        if (b.num_rows <= mc16) {
+            launch_cluster_v2<16, 1024>(logits, b, out, k, relative, small, stream);
+        } else if (b.num_rows <= mc8) {
+            launch_cluster_v2<8, 1024>(logits, b, out, k, relative, small, stream);
+        } else if (b.width > 40960 && b.width <= 81920) {
+            launch_cluster_v2<8, 512>(logits, b, out, k, relative, small, stream);
+        } else if (b.width > 81920) {
+            launch_cluster_v2<8, 1024>(logits, b, out, k, relative, small, stream);
+        } else {
+            launch_cluster_v2<2, 1024>(logits, b, out, k, relative, small, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
     if (cluster < 0) {
         const int dev = logits.get_device();
         cluster = b.num_rows <= cluster_info<16>(dev).max_clusters  ? 16

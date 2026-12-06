@@ -56,9 +56,22 @@ def _ctrl(device: torch.device) -> torch.Tensor:
     return c
 
 
+def _drafter_splitk_on() -> bool:
+    return os.environ.get("VLLM_MOET_B12X_MOE_DRAFTER_SPLITK", "0") == "1"
+
+
 def moe_fused(a_values, a_scales, w13, w13_scales, projections, intermediate, w2, w2_scales, topk_ids, topk_weights,
               alpha1, input_scale, alpha2, down_scale, route_output, num_pairs: int, num_topk: int, rows_capacity: int,
               k: int, n: int, swiglu_limit: float) -> None:
+    if _drafter_splitk_on() and rows_capacity <= 32:
+        import b12x_moe_drafter_splitk_sm120 as _ds
+
+        _ds.moe_drafter_splitk(
+            a_values, a_scales, w13, w13_scales, projections, intermediate, w2, w2_scales, topk_ids, topk_weights,
+            alpha1, input_scale, alpha2, down_scale, route_output, num_pairs, num_topk, rows_capacity, k, n,
+            swiglu_limit,
+        )
+        return
     pf = int(os.environ.get("VLLM_MOET_B12X_MOE_FUSED_PF", "4"))
     spin = int(os.environ.get("VLLM_MOET_B12X_MOE_FUSED_SPIN_NS", "512"))
     _ext().moe_fused(a_values, a_scales, w13, w13_scales, projections, intermediate, w2, w2_scales, topk_ids,
@@ -77,7 +90,7 @@ def supported(*, n: int, k: int, num_topk: int, max_tokens: int, ids_dtype: torc
         n == 576
         and k % 128 == 0
         and 1 <= max_tokens <= 8
-        and 32 <= max_tokens * num_topk <= 64
+        and ((1 if _drafter_splitk_on() else 32) <= max_tokens * num_topk <= 64)
         and experts <= 384
         and ids_dtype == torch.int32
         and not csf_inline
