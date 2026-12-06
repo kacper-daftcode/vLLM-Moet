@@ -113,6 +113,12 @@ the release tag that points at it.
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
 
+### 2026-12-06 — `-r39` (`3952cd1`, served on reference host)
+- **Bit-exact fused `wo_a` MXFP8 GEMV + quant (`VLLM_MOET_WOA_FUSED_V3C=1`, `VLLM_MOET_WOA_FUSED_QUANT_MIN_T=1`):**
+  - Fixed bound-method `layer._wo_b_proj` resolution in `tools/dsv41_sm120/sm120_gemv/vllm_sm120_gemv_bmm.py` and wired `QuantizedActivation(_zq, _zsf.reshape(-1), ..., kMxfp8Dynamic)` directly into `wo_b` (`172/172` = `43L×4` active live).
+  - Rewrote `woa_gemv_quant_v3c_kernel` in `tools/dsv41_sm120/sm120_gemv/mxfp8_gemv_sm120.cu` with a zero-spill cooperative 4-warp load schedule (`w_log = 4*half + kw4`, `bar.sync`, `L2::evict_first`) reproducing stock `mxfp8_gemv_grouped`'s exact strided K-summation order and left-associative warp reduction, plus L1-coherent `SPLIT_K > 1` epilogue (`__threadfence()` + `__ldcg` + post-read `atomicExch` counter reset).
+- **Measured:** 4-boot paired `ABBA` vs `-r38` (4× Server Edition, 400 W): **`20/20` greedy SHA-256 identical** (`max|dec_Δlp| = 0.000000`), **`16/16` prompt logprobs `0.000000` / `100.00 %` top-1**, `C=1` **`−47.5 µs/step` (`120.86 steps/s`, `16/16` > max)**, `C=4` **`−0.517 ms/step` (`+2.50 %`, `894.4 tok/s`)**, `C=8` **`−0.397 ms/step` (`+1.21 %`, `1,213.5 tok/s`, `7/8` > max)**, mixed **`+0.65 %` agg / `−0.83 %` ITL**, `0` prefill regressions, `0` Xids. Reference host (4× Workstation Edition, 425 W, BIOS ReBAR `128 GiB` + `RmEnableLargePageSizeSysmemDefault=1` + `HOST_2M_PTE=vmm` + `V2_ring_K4`): **`4/4` greedy bit-identical**, `C=1` Fraser **`827.3 tok/s` best / `774.3` med (`146.85 steps/s`, `6.81 ms/step`)**, `C=8` `8×512` **`43.27 steps/s` (`1,088.1` med / `1,140.6` peak tok/s, `0.01499 steps/s/MHz`)**, mixed `C=4` + PF **`1,101.2 tok/s`** (`ITL p50/p95/p99 2.27 / 7.82 / 16.63 ms`) ([record](docs/benchmarks/dsv41-sm120-r39-2026-12-06.md)).
+
 ### 2026-12-06 — `-r38` (`3ec44f4`, served on reference host)
 - Zero-BAR1, 100 % bit-exact SM120 Custom SASS Wave-2 Mega-Stack on top of `-r37` (Dockerfile steps 42, 46h, 61 +
   `docker/sm120/run-dsv41.sh` `SERVED=1` defaults; opt-in `L4` `QMMA.SF` cubins default `0`):
