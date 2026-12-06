@@ -22,6 +22,7 @@
 #            NCCL_P2P_LEVEL (SYS)    P2P over PCIe also in KVM guests NCCL classifies as PHB
 #            EXTRA_ARGS / EXTRA_DOCKER_ARGS   appended to `vllm serve` / `docker run`
 #            DECODE_UBATCH (0)  2 = two-microbatch decode (step 3) for uniform decodes >= DECODE_UBATCH_MIN_TOKENS (128) tokens
+#            VMM_COMPRESS (0)   1 = opt-in sm_120 GDDR7 VMM compression on MXFP8 attention UE8M0 scales (step 4; default off)
 #
 # Engine:    MAX_MODEL_LEN (524288)  the checkpoint allows 2,097,152; the drafter's positions are configured to 131,072
 #            MAX_NUM_SEQS (32)       MAX_NUM_BATCHED_TOKENS (8192: the prefill chunk)  GPU_MEM_UTIL (0.92)
@@ -76,6 +77,13 @@ DECODE_UBATCH_MIN_TOKENS="${DECODE_UBATCH_MIN_TOKENS:-128}"
 if [[ "$DECODE_UBATCH" == "2" ]]; then
   EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_DECODE_UBATCH=2 -e VLLM_MOET_DECODE_UBATCH_MIN_TOKENS=$DECODE_UBATCH_MIN_TOKENS -e VLLM_USE_V2_MODEL_RUNNER=1"
 fi
+# Step 4: VMM_COMPRESS=1 re-homes MXFP8 attention UE8M0 scales into sm_120 VMM COMP_GENERIC=1 (opt-in; default off).
+VMM_COMPRESS="${VMM_COMPRESS:-0}"
+case "$VMM_COMPRESS" in
+  0) ;;
+  1) EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_VMM_COMPRESS=1" ;;
+  *) echo "VMM_COMPRESS must be 0 or 1, got $VMM_COMPRESS" >&2; exit 1 ;;
+esac
 
 [[ -f "$MODEL_DIR/config.json" ]] || { echo "no config.json in MODEL_DIR=$MODEL_DIR" >&2; exit 1; }
 if [[ -n "$DRAFT_DIR" && "$SPEC_TOKENS" != "0" ]]; then
