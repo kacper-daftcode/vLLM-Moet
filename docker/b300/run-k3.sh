@@ -184,6 +184,9 @@ B300_VMM_COMPRESS="${B300_VMM_COMPRESS:-0}"
 B300_L2_PERSIST_MB="${B300_L2_PERSIST_MB:-0}"
 B300_HOST_2M_PTE="${B300_HOST_2M_PTE:-off}"
 B300_Q11_CUBIT_SCHED="${B300_Q11_CUBIT_SCHED:-0}"
+B300_Q11_CUBIT_MODE="${B300_Q11_CUBIT_MODE:-}"
+B300_Q11_CUBIT_BIN="${B300_Q11_CUBIT_BIN:-}"
+B300_Q11_CUBIT_TABLES="${B300_Q11_CUBIT_TABLES:-}"
 FABRIC_WAIT_MIN="${FABRIC_WAIT_MIN:-15}"
 GPU_FREE_WAIT_MIN="${GPU_FREE_WAIT_MIN:-10}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
@@ -303,6 +306,7 @@ ENV_ARGS=()
 case "$B300_VMM_COMPRESS" in 0|1) ;; *) echo "B300_VMM_COMPRESS must be 0 or 1, got $B300_VMM_COMPRESS" >&2; exit 1 ;; esac
 case "$B300_HOST_2M_PTE" in off|uvm|vmm) ;; *) echo "B300_HOST_2M_PTE must be off, uvm or vmm, got $B300_HOST_2M_PTE" >&2; exit 1 ;; esac
 case "$B300_Q11_CUBIT_SCHED" in 0|1) ;; *) echo "B300_Q11_CUBIT_SCHED must be 0 or 1, got $B300_Q11_CUBIT_SCHED" >&2; exit 1 ;; esac
+case "$B300_Q11_CUBIT_MODE" in ""|mode_b|fused_mode_a|auto) ;; *) echo "B300_Q11_CUBIT_MODE must be \"\", mode_b, fused_mode_a or auto, got $B300_Q11_CUBIT_MODE" >&2; exit 1 ;; esac
 [[ "$B300_L2_PERSIST_MB" =~ ^[0-9]+$ ]] || { echo "B300_L2_PERSIST_MB must be a non-negative integer, got $B300_L2_PERSIST_MB" >&2; exit 1; }
 if [[ "$B300_VMM_COMPRESS" == "1" ]] && (( B300_L2_PERSIST_MB > 48 )); then
   echo "REFUSED: B300_L2_PERSIST_MB=$B300_L2_PERSIST_MB > 48 with B300_VMM_COMPRESS=1 hits the B300 64 MiB L2 persist write cliff (+8.8% regression); cap at 48 MiB" >&2
@@ -311,7 +315,12 @@ fi
 [[ "$B300_VMM_COMPRESS" == "1" ]] && ENV_ARGS+=(-e VLLM_MOET_B300_VMM_COMPRESS=1)
 (( B300_L2_PERSIST_MB > 0 )) && ENV_ARGS+=(-e VLLM_MOET_L2_PERSIST_MB="$B300_L2_PERSIST_MB")
 [[ "$B300_HOST_2M_PTE" != "off" ]] && ENV_ARGS+=(-e VLLM_MOET_HOST_2M_PTE="$B300_HOST_2M_PTE")
-[[ "$B300_Q11_CUBIT_SCHED" == "1" ]] && ENV_ARGS+=(-e VLLM_MOET_K3_Q11_CUBIT_SCHED=1)
+if [[ "$B300_Q11_CUBIT_SCHED" == "1" ]]; then
+  ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_SCHED=1 -e VLLM_MOET_K3_Q11_CUBIT_SCHED=1)
+  [[ -n "$B300_Q11_CUBIT_MODE" ]] && ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_MODE="$B300_Q11_CUBIT_MODE")
+  [[ -n "$B300_Q11_CUBIT_BIN" ]] && ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_BIN="$B300_Q11_CUBIT_BIN")
+  [[ -n "$B300_Q11_CUBIT_TABLES" ]] && ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_TABLES="$B300_Q11_CUBIT_TABLES")
+fi
 # One -p per BIND prefix ("" = one unrestricted publish).
 PUBLISH=()
 if [[ -z "$BIND" ]]; then PUBLISH+=(-p "${PORT}:${PORT}"); else

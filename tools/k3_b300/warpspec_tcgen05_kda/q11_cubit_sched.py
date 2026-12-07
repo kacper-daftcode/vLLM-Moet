@@ -44,6 +44,7 @@ import subprocess
 from typing import Sequence
 
 ENV_Q11_CUBIT_SCHED = "VLLM_MOET_Q11_CUBIT_SCHED"
+ENV_Q11_CUBIT_SCHED_LEGACY = "VLLM_MOET_K3_Q11_CUBIT_SCHED"
 ENV_Q11_CUBIT_BIN = "VLLM_MOET_Q11_CUBIT_BIN"
 ENV_Q11_CUBIT_TABLES = "VLLM_MOET_Q11_CUBIT_TABLES"
 ENV_Q11_CUBIT_MODE = "VLLM_MOET_Q11_CUBIT_MODE"
@@ -169,7 +170,10 @@ class Q11ModeAResult:
 
 def is_q11_cubit_sched_requested(env: dict[str, str] | None = None) -> bool:
     e = os.environ if env is None else env
-    return e.get(ENV_Q11_CUBIT_SCHED, "").strip().lower() in {"1", "true", "yes", "on"}
+    raw = e.get(ENV_Q11_CUBIT_SCHED)
+    if raw is None or not raw.strip():
+        raw = e.get(ENV_Q11_CUBIT_SCHED_LEGACY, "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def normalize_q11_cubit_mode(

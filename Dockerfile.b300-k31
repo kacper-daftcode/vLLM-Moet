@@ -113,7 +113,7 @@ RUN if [ "$VLLM_MOET_K31_API_PATCH" = "1" ]; then python3 /opt/vllm-moet/k3_b300
 #    - hw_levers: HBM3e VMM compression (libvmm_comp_alloc_b300.so) + 2 MiB host PTEs (libhost_2m_pte_b300.so)
 #    - q12_moe_comp: VMM-compressed UE8M0 scale-apply & padded MoE scratch arena (libmoe_q12_b300.so, sm_103a)
 #    - l2_persist_k3.py: capture-baked L2 persisting window with safe 48 MiB co-resident cap (Q12_B300_SAFE_L2_PERSIST_MB)
-#    - warpspec_tcgen05_kda: Q11 4+4/4+8 tcgen05+KDA regimes + cubit_cr5 Mode B stall-tightening helper (q11_cubit_sched.py)
+#    - warpspec_tcgen05_kda: Q11 4+4/4+8 tcgen05+KDA regimes + opt-in cubit Mode A (S3_wp1) / Mode B / auto scheduler (q11_cubit_sched.py)
 #    All default OFF at runtime; enabled via VLLM_MOET_B300_VMM_COMPRESS=1 / VLLM_MOET_L2_PERSIST_MB=48 / VLLM_MOET_HOST_2M_PTE=uvm.
 ARG VLLM_MOET_K31_R4_HW_LEVERS=1
 COPY tools/k3_b300/l2_persist_k3.py /opt/vllm-moet/k3_b300/l2_persist_k3.py

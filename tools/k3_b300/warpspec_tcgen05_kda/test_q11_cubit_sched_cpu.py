@@ -271,5 +271,26 @@ class TestQ11CubitSchedCPU(unittest.TestCase):
             self.assertEqual(env["CUBIT_WAIT_POLICY"], "1")
 
 
+    def test_legacy_k3_env_alias_and_explicit_disable(self) -> None:
+        self.assertTrue(qcs.is_q11_cubit_sched_requested({qcs.ENV_Q11_CUBIT_SCHED_LEGACY: "1"}))
+        # Explicit canonical disable overrides legacy alias (fail-closed)
+        self.assertFalse(
+            qcs.is_q11_cubit_sched_requested(
+                {qcs.ENV_Q11_CUBIT_SCHED: "0", qcs.ENV_Q11_CUBIT_SCHED_LEGACY: "1"}
+            )
+        )
+
+    def test_run_k3_launcher_and_package_exports(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        run_k3 = (repo_root / "docker/b300/run-k3.sh").read_text(encoding="utf-8")
+        self.assertIn("VLLM_MOET_Q11_CUBIT_SCHED=1", run_k3)
+        self.assertIn("VLLM_MOET_Q11_CUBIT_MODE", run_k3)
+        self.assertIn("VLLM_MOET_Q11_CUBIT_BIN", run_k3)
+        self.assertIn("VLLM_MOET_Q11_CUBIT_TABLES", run_k3)
+        init_txt = (Path(__file__).resolve().parent / "__init__.py").read_text(encoding="utf-8")
+        for sym in ("decide_q11_cubit_sched", "schedule_q11_cubin", "schedule_q11_cubin_mode_a"):
+            self.assertIn(sym, init_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
