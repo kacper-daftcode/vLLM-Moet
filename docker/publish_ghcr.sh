@@ -35,7 +35,7 @@ done
 # Format: "<ghcr-tag>|<local-image-tag>|<dockerfile-or-note>"
 IMAGES=(
   "dsv41-r39|vllm-moet-sm120:dsv41-nightly-df3bd094-r39|Dockerfile.sm120-dsv41-nightly"
-  "dsv41-hybrid-avx512-r23|vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram|Dockerfile.sm120-dsv41-nightly (CPU_TIER+ENGRAM_V2)"
+  "dsv41-hybrid-znver4-r39|vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram|Dockerfile.sm120-dsv41-nightly (CPU_TIER+ENGRAM_V2)"
   "glm53-base-2026.09.19-rc2|glm53-stack:2026.09.19-rc2|preserved base for Dockerfile.sm120-glm53"
   "glm53-exl3-r1|vllm-moet-sm120:glm53-exl3-r1|Dockerfile.sm120-glm53"
   "k31-hybrid-r18|vllm-moet-sm120:k31-hybrid-r18|docker/sm120/k31_hybrid/Dockerfile.r18"

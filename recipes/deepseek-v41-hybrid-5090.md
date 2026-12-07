@@ -2,8 +2,8 @@
 id: deepseek-v41-hybrid-5090
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
 hardware: 1-4x RTX 5090 (32 GB) or 1-2x RTX PRO 6000 (96 GB)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-avx512-r23
-local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-znver4-r39
+local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram
 dockerfile: Dockerfile.sm120-dsv41-nightly
 launcher: docker/sm120/run-dsv41-5090.sh
 hf_models:
@@ -39,17 +39,17 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (pre-built GHCR image compiled with portable AVX-512):
+Primary (pre-built GHCR image on `-r39` with CPU tier + Engram v2 compiled for `znver4` AVX-512):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-avx512-r23
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-znver4-r39
 docker pull "$IMAGE"
 ```
 
 Optional local rebuild tuned to your exact CPU microarchitecture (`znver4` | `znver5` | `sapphirerapids`):
 
 ```bash
-export IMAGE=vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram
+export IMAGE=vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-dsv41-nightly \
   --build-arg VLLM_MOET_CPU_TIER_PATCH=1 \
   --build-arg VLLM_MOET_ENGRAM_V2_PATCH=1 \

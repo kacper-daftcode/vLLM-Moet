@@ -16,9 +16,18 @@ or leaves 2× performance and half the context on the table.
 - **Bit-exact GPU+CPU MoE inside CUDA graphs** — AVX-512 MXFP4 CPU experts + `io_uring` NVMe
   Engram streaming run DeepSeek-V4.1-Flash at full precision on 1–4× RTX 5090 (`147 tok/s`, 0 bit
   mismatches vs all-GPU).
-- **4-bit `trellis-kv` + Cold-RAM NUMA-local UVA** — 132 B/vector trellis-coded KV cache beating
-  Qwen4's own QAT NVFP4 KV by 2.22× lower KL and unlocking **native 1M context on a single 32 GB
-  RTX 5090** (even on a 64 GB RAM workstation).
+- **Sub-byte KV formats & Cold-RAM UVA (`trellis-kv` + NVFP4)** — 4-bit L=12 `trellis-kv` in two
+  live engines: Qwen4 QSA (`132 B/vec`, 36 KB fused-SMEM Viterbi encoder, 2.22× lower KL than
+  Qwen4's own QAT NVFP4 KV) + **Cold-RAM NUMA-local UVA** with 2-stage block-dedup & `uint4`
+  burst-gather (**native 1M context at 258 tok/s on one 32 GB RTX 5090 / 64 GB RAM**), Kimi-K3.1
+  Trellis-4 MLA (`400 B` vs `656 B` FP8 with `0 µs` pre-rotated `W_UK_T`/`W_UV`), and native SM120
+  NVFP4 + MXFP4 indexer KV (**4.2× GPU KV** on DeepSeek-V4.1: `6.30M` vs `1.49M` official).
+- **NUMA-local zero-stall multi-tier KV offload** — eliminates stock vLLM's ~50% PyTorch
+  power-of-two pinned-RAM waste, Docker-seccomp NUMA imbalance, and 85–220 ms/step pageable
+  `cudaHostRegister` race stalls via single-mmap PCIe-NUMA pinning (**+61.6% host KV**, `479K`
+  reload in `1.55 s` = `59×` vs cold), cross-process `flock` async staging (`kv_swap_async`),
+  Dual-NUMA `O_DIRECT` `pwritev`/`preadv` + ARC NVMe tiering (`K31CompactTieringSpec`), and
+  hybrid KDA/SWA prefix-hit recovery (`RecoverSSM` + CoW `SlidingWindowManager`).
 - **Per-expert mixed EXL3 (`3.08 bpw`) + `Exl3Arena`** — sensitivity-selected per-expert `K=3/K=4`
   packed into exact 128 MiB power-of-2 slabs (zero caching-allocator rounding) puts **753B GLM-5.3
   at 750K context on just 4× RTX PRO 6000** (`839K` GPU KV) and 1M on 8×.

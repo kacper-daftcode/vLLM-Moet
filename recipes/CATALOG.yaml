@@ -65,8 +65,8 @@ recipes:
     reference_doc: docs/moet-hybrid.md
     latest_benchmark: docs/benchmarks/moet-hybrid-4x5090-2026-11-04.md
     docker:
-      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-avx512-r23
-      local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-znver4-r39
+      local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram
       dockerfile: Dockerfile.sm120-dsv41-nightly
       build_args:
         VLLM_MOET_CPU_TIER_PATCH: "1"
