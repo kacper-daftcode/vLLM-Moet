@@ -83,10 +83,11 @@ def main() -> int:
         return c1, c3
 
     ok = True
+    aln_w2 = mod.aligned_min_k() <= INTER
     for M, expect in ((1, [(1, K, False), (10, INTER, False)]),
                       (4, [(4, K, False), (40, INTER, False)]),
-                      (16, [(16, K, True)]),          # aligned: only the K=2560 GEMM goes to the GEMV
-                      (32, [(32, K, True)]),
+                      (16, [(16, K, True)] + ([(160, INTER, True)] if aln_w2 else [])),
+                      (32, [(32, K, True)] + ([(320, INTER, True)] if aln_w2 else [])),
                       (64, [])):                       # 640 pairs > max_pairs -> Triton
         gen.manual_seed(100 + M)
         calls.clear()

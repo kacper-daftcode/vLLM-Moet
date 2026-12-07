@@ -81,6 +81,11 @@ def enabled() -> bool:
     return os.environ.get("VLLM_MOET_SM120_MOE_GEMV", "1") != "0"
 
 
+def v2_enabled() -> bool:
+    """SM120 V2 LDG.E.NA.128 L2::evict_first rolling-prefetch path (default 1; =0 reverts to V1)."""
+    return os.environ.get("VLLM_MOET_SM120_MOE_GEMV_V2", "1") != "0"
+
+
 def max_pairs() -> int:
     """Largest (token, expert) pair count routed to the GEMV (32 tokens x topk 10; measured
     faster than Triton per layer up to there, prefill/larger batches stay on Triton)."""
@@ -88,8 +93,10 @@ def max_pairs() -> int:
 
 
 def aligned_min_k() -> int:
-    """Smallest K for which the 16-row (moe_align_block_size) path beats Triton."""
-    return int(os.environ.get("VLLM_MOET_SM120_MOE_GEMV_ALIGNED_MIN_K", "512"))
+    """Smallest K for which the 16-row (moe_align_block_size) path beats Triton.
+    With V2 EF128 enabled, K=160 aligned w2 beats Triton at M=16/32 (-6..-7%, 0 diffs)."""
+    default = "160" if v2_enabled() else "512"
+    return int(os.environ.get("VLLM_MOET_SM120_MOE_GEMV_ALIGNED_MIN_K", default))
 
 
 def moe_gemv_applicable(
@@ -166,6 +173,24 @@ def fused_moe_gemv(
         if M < block_m_cfg:
             EM = min(EM, M * top_k * block_m_cfg)
         m_blocks = (EM + MMA_ROWS - 1) // MMA_ROWS
+    if cfg is None and v2_enabled() and ((sorted_token_ids is None and A.size(1) % 64 == 0) or (sorted_token_ids is not None and A.size(1) == 160)):
+        _ext().fused_moe_gemv_v2(
+            A,
+            A_scale,
+            B,
+            B_scale,
+            C,
+            topk_weights if mul_routed_weight else None,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            num_valid_tokens,
+            top_k,
+            m_blocks,
+            block_m_cfg,
+            C.stride(1),
+        )
+        return
     ksplit, unroll = cfg if cfg is not None else kernel_cfg(A.size(1), sorted_token_ids is not None)
     _ext().fused_moe_gemv(
         A,
@@ -251,6 +276,22 @@ def fused_moe_gemv_act(
     """Down GEMM of the naive path with the activation + quantization fused:
     C[pair] = quant32(silu(X[pair, :K]) * X[pair, K:]) @ w2[expert_ids[pair]]^T (* topk_weights[pair])."""
     pairs = X.size(0)
+    if cfg is None and v2_enabled() and w2.size(2) == 160:
+        _ext().fused_moe_gemv_act_v2(
+            X,
+            w2,
+            w2_scale,
+            C,
+            topk_weights if mul_routed_weight else None,
+            expert_ids,
+            num_tokens_post_padded,
+            pairs,
+            pairs,
+            int(config["BLOCK_SIZE_M"]),
+            C.stride(1),
+            act_scale_ue8m0(),
+        )
+        return
     ksplit, unroll = cfg if cfg is not None else kernel_cfg(w2.size(2), False)
     if ksplit > 2:
         ksplit, unroll = 1, 5

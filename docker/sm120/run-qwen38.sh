@@ -22,7 +22,7 @@
 set -euo pipefail
 
 : "${MODEL_DIR:?MODEL_DIR (Qwen3.8-Flash-Next-FP8 checkpoint directory) is required}"
-IMAGE="${IMAGE:-vllm-moet-sm120:qwen38-20073}"
+IMAGE="${IMAGE:-vllm-moet-sm120:qwen38-20073-r2}"
 NAME="${NAME:-qwen38}"
 GPUS="${GPUS:-0,1,2,3}"
 TP="${TP:-4}"
@@ -35,6 +35,8 @@ MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY-34359738368}"
 SPEC_TOKENS="${SPEC_TOKENS:-3}"
+MOE_GEMV_V2="${MOE_GEMV_V2:-1}"
+P2P_AR="${P2P_AR:-1}"
 PROFILER="${PROFILER:-0}"
 PROFILE_DIR="${PROFILE_DIR:-$PWD/profiles-$NAME}"
 NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
@@ -73,7 +75,15 @@ docker run -d --init --name "$NAME" --restart no \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -e VLLM_LOGGING_LEVEL=INFO \
   -e HF_HUB_OFFLINE=1 \
+  -e NCCL_P2P_DISABLE=0 \
   -e NCCL_P2P_LEVEL="$NCCL_P2P_LEVEL" \
+  -e VLLM_MOET_SM120_MOE_GEMV_V2="$MOE_GEMV_V2" \
+  -e VLLM_MOET_P2P_AR="$P2P_AR" \
+  -e VLLM_MOET_P2P_AR_H=2560 \
+  -e VLLM_MOET_P2P_XOR=1 \
+  -e VLLM_MOET_P2P_AR_PDL=1 \
+  -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=12 \
+  -e VLLM_MOET_P2P_AR_MAX_ROWS=64 \
   ${EXTRA_DOCKER_ARGS} \
   "$IMAGE" \
   /models/Qwen3.8-Flash-Next-FP8 \
