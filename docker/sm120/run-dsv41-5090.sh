@@ -207,17 +207,21 @@ if [[ "$STORE_DRAM_RECORDS" == "auto" || -n "$STORE_DRAM_GIB" ]]; then
   fi
 fi
 NVME_TIER=0; [[ "$ENGRAM_MODE" == "nvme" || "$STORE_NVME" == "1" ]] && NVME_TIER=1
-# the baked image by default (Dockerfile step 43 built in; the NVMe modes need step 44 too: the -hyb-engram tag); the dev flow
+# the baked image by default (Dockerfile steps 43+44 + Wave-2 -r39 SASS built in); the dev flow
 # (BAKED=0) mounts the checkout and runs the patcher(s) at start
 if [[ "$BAKED" == "1" ]]; then
-  if [[ "$NVME_TIER" == "1" ]]; then
-    IMAGE="${IMAGE:-vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb-engram}"
-  else
-    IMAGE="${IMAGE:-vllm-moet-sm120:dsv41-nightly-df3bd094-r23-hyb}"
-  fi
+  IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:dsv41-hybrid-znver4-r39}"
 else
-  IMAGE="${IMAGE:-vllm-moet-sm120:dsv41-nightly-df3bd094-r23}"
+  IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39}"
 fi
+# Wave-2 (-r39) SM120 cubit SASS & hardware levers compatible with cpu_tier (HYB_WAVE2=0 reverts to -r23 defaults):
+#   - sparse_mla_prefill_v46.cubin (HMMA-shadow KV gathers + 16x LDSM.16.M88.4)
+#   - bit-exact woa_fused_v3c MXFP8 GEMV+quant (T=1..64) + BF16 small-M GEMM + GEMV_EVICT_FIRST=2
+#   - GDDR7 VMM compression (VLLM_MOET_VMM_COMPRESS=1) on resident W4A8 UE8M0 scales
+#   - 2 MiB GMMU UVM host PTEs for host-RAM Engram when ENGRAM_MODE=ram (5.90x lookup, -124 MiB/GPU)
+#   - P2P push AR with PDL + XOR (when TP==4), det_topk V2, SWA decode batched, MHC MXFP8 RM
+HYB_WAVE2="${HYB_WAVE2:-1}"
+case "$HYB_WAVE2" in 0|1) ;; *) echo "HYB_WAVE2 must be 0 or 1, got $HYB_WAVE2" >&2; exit 1 ;; esac
 SPARE="${SPARE:-$D_SPARE}"
 PROMOTIONS="${PROMOTIONS:-$D_PROMOTIONS}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-$D_MAX_MODEL_LEN}"
@@ -299,6 +303,55 @@ else
   TIER_ENV+=(-e VLLM_MOET_CPU_TIER_PLACEMENT=/placement.json)
 fi
 
+WAVE2_ENV=()
+if [[ "$HYB_WAVE2" == "1" ]]; then
+  WAVE2_ENV+=(
+    -e VLLM_MOET_SPARSE_MLA_LDG=1
+    -e VLLM_MOET_SPARSE_MLA_LDG_SWA=1
+    -e VLLM_MOET_TARGET_LM_HEAD_MXFP8=1
+    -e VLLM_MOET_BF16_GEMM_SITES=indexer,wk,router
+    -e VLLM_MOET_BF16_GEMM_WEIGHT_CS=1
+    -e VLLM_MOET_GEMV_EVICT_FIRST=2
+    -e VLLM_MOET_GEMV_V3_SERVER_TABLE=1
+    -e VLLM_MOET_WOA_DEQUANT_FUSED=1
+    -e VLLM_MOET_WOA_FUSED_QUANT=1
+    -e VLLM_MOET_WOA_FUSED_QUANT_MIN_T=1
+    -e VLLM_MOET_WOA_FUSED_V3C=1
+    -e VLLM_MOET_MHC_MXFP8=1
+    -e VLLM_MOET_MHC_MXFP8_RM=1
+    -e VLLM_MOET_MHC_PROJ_EF=1
+    -e VLLM_MOET_MHC_SIDE_DEFER=1
+    -e VLLM_MOET_SPARSE_MLA_PREFILL_BF16=1
+    -e VLLM_MOET_SPARSE_MLA_PREFILL_SASS=1
+    -e VLLM_MOET_SPARSE_MLA_PREFILL_SASS_CUBIN=/opt/vllm-moet/kernels/cubins-sm120/sparse_mla_prefill_v46.cubin
+    -e VLLM_MOET_DET_TOPK_V2=1
+    -e VLLM_MOET_CANDIDATE_DET_TOPK=1
+    -e VLLM_MOET_CANDIDATE_MASK_BOUNDED=1
+    -e VLLM_MOET_SWA_DECODE_BATCHED=1
+    -e VLLM_MOET_SWA_DECODE_BUILD=1
+    -e VLLM_MOET_EAGER_PREP_BATCHED=1
+    -e VLLM_MOET_VMM_COMPRESS=1
+    -e VLLM_MOET_GC_IDLE_FREEZE=1
+    -e PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:256
+  )
+  if [[ "$ENGRAM_MODE" == "ram" ]]; then
+    WAVE2_ENV+=(-e VLLM_MOET_HOST_2M_PTE="${HOST_2M_PTE:-uvm}" -e VLLM_MOET_ENGRAM_BG_CTAS=32)
+  fi
+  if [[ "$TP" == "4" ]]; then
+    WAVE2_ENV+=(
+      -e VLLM_MOET_P2P_AR=1
+      -e VLLM_MOET_P2P_AR_FUSED_MAX_ROWS=8
+      -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8
+      -e VLLM_MOET_P2P_XOR=1
+      -e VLLM_MOET_P2P_AR_PDL=1
+      -e VLLM_MOET_P2P_AR_CTAS=20
+      -e VLLM_MOET_P2P_PUSH_CTAS=16
+      -e VLLM_MOET_EMBED_P2P_AR=1
+      -e VLLM_MOET_ENGRAM_P2P_AG=1
+    )
+  fi
+fi
+
 # the GPUs' power cap (see the header): re-applied here when a card is above it (the launcher runs as root on the host)
 if [[ -z "${POWER_CAP_W:-}" ]]; then
   POWER_CAP_W=$( (. /etc/default/gpu-power-cap 2>/dev/null; echo "${CAP_W:-400}") )
@@ -337,6 +390,7 @@ docker run -d --name "$NAME" --restart no \
   ${VRANKS:+-e VLLM_MOET_CPU_TIER_VRANKS=$VRANKS} \
   ${VRANK_CPUS:+-e VLLM_MOET_CPU_TIER_VRANK_CPUS=$VRANK_CPUS} ${VRANK_DISPATCHERS:+-e VLLM_MOET_CPU_TIER_VRANK_DISPATCHERS=$VRANK_DISPATCHERS} \
   "${TIER_ENV[@]}" \
+  ${WAVE2_ENV[@]+"${WAVE2_ENV[@]}"} \
   ${EXTRA_DOCKER_ARGS} \
   --entrypoint bash "$IMAGE" \
   "$ENTRY" /model "$PORT" ${EXTRA_ARGS}
