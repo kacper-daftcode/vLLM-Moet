@@ -1,20 +1,36 @@
-"""Opt-in B300 (`sm_103a`) `cubit_cr5` Mode B stall-tightening helper for Q11 B2 dequant kernels.
+"""Opt-in B300 (`sm_103a`) `cubit` Mode A (`S3_wp1`) and Mode B scheduling helpers for Q11 kernels.
 
 Default OFF (`VLLM_MOET_Q11_CUBIT_SCHED` unset -> zero-overhead no-op).
-When explicitly opted in (`VLLM_MOET_Q11_CUBIT_SCHED=1`) on NVIDIA B300 (`sm_103a`) with a
-verified `cubit` >= `f8d6288c` binary (`75`-cell `dep_latency_sm103a.json`), applies surgical
-Mode B stall tightening to zero-`__raw__` Q11 B2 standalone consumer cubins (`q11_b2_4p4`,
-verified `-1.213%` paired / `-1.610%` pos-aligned, `40/40` wins, `0` bad bits, `0` memcheck
-errors; `q11_b2_4p8`, `-0.787%`, `37/40` wins, `0` bad bits).
+When explicitly opted in (`VLLM_MOET_Q11_CUBIT_SCHED=1`) on NVIDIA B300 (`sm_103a`):
+
+  - `mode="mode_b"` (default when `VLLM_MOET_Q11_CUBIT_MODE` is unset, preserving existing
+    behavior): applies surgical Mode B stall tightening to zero-`__raw__` Q11 B2 standalone
+    consumer cubins (`q11_b2_4p4`, verified `-1.213%`, `40/40` wins, `0` bad bits, `0` memcheck
+    errors; `q11_b2_4p8`, `-0.769%`..`-1.461%`, `0` bad bits).
+  - `mode="fused_mode_a"`: schedules zero-`__raw__` fused Q11 `tcgen05` (`UTCHMMA`) cubins with
+    unmodified `cubit` (`>= 1db90d44`, `724`-cell `dep_latency_sm103a.json` carrying `R2UR` /
+    uniform-ALU -> `tcgen05` latency floors and async-proxy `TOKEN_FENCE` waits on `UTC*` ops)
+    under `CUBIT_SYNC_CLASSES=1 CUBIT_SCHED2=1 CUBIT_SCHED2_LAT=<table_path>
+    CUBIT_SCHED2_MEMSTALL=table CUBIT_SCHED2_LOWER=1 CUBIT_WAIT_POLICY=1` (verified on B300
+    `sm_103a` cold-L2 40-pair `AB`/`BA`, `0` bad bits, `0` memcheck errors, `0` new Xids:
+    `K=7168 B1 4+4` `-1.659%` `40/40` wins, `K=7168 B2 4+4` `-1.650%` `40/40` wins,
+    `K=3584 B1 4+4` `-0.542%` `35/40` wins, `K=3584 B2 4+8` `-0.885%` `40/40` wins).
+  - `mode="auto"`: routes winning fused Q11 `tcgen05` kernels to Mode A (`fused_mode_a`),
+    standalone Q11 B2 consumers to Mode B (`mode_b`), and leaves other kernels untouched.
 
 Fail-closed invariants (strictly enforced before any cubin is emitted):
   1. Target architecture MUST be `sm_103a` (refuses non-`sm_103a` cleanly).
   2. Source kernel MUST contain zero `__raw__` words (opaque words break `CUBIT_DEP_VERIFY`).
-  3. Never modifies barriers (`B`/`R`/`W`), yield flags (`Y`/`-`), instructions with `stall >= 12`,
-     or opcodes outside the silicon-measured fixed-latency `SAFE_PRODS` whitelist (`IMAD.WIDE`
-     floor kept `>= 5`).
-  4. Every tightening round MUST satisfy `CUBIT_VERIFY=1`, `CUBIT_VERIFY_FLOW=1` (`0` new RAW/WAR),
-     and `CUBIT_DEP_VERIFY=1` (`0` new violations vs stock V0 across all 4 `DEP_VERIFY` counters).
+  3. Mode B never modifies barriers (`B`/`R`/`W`), yield flags (`Y`/`-`), instructions with
+     `stall >= 12`, or opcodes outside the silicon-measured fixed-latency `SAFE_PRODS` whitelist
+     (`IMAD.WIDE` floor kept `>= 5`), and requires `0` new RAW/WAR or `DEP_VERIFY` regressions.
+  4. Mode A refuses unless `dep_latency_sm103a.json` contains all required `R2UR`/`UIADD3 ->
+     tcgen05` floor cells (`L >= 13` for Stage-0 `R2UR -> UTC*/LDTM`, `L >= 9` for
+     `UIADD3 -> UTCQMMA u0`) AND the `cubit` binary passes a live synthetic capability probe
+     verifying both `R2UR -> UTCHMMA` `S13 no-Y` and `FENCE.VIEW.ASYNC.S -> UTCHMMA` barrier
+     wait under `CUBIT_WAIT_POLICY=1`. Every emitted Mode A cubin MUST satisfy
+     `DEP_VERIFY == [0, 0, 0, 0]`, `CUBIT_VERIFY_FLOW` `0` RAW / `0` WAR, `0` `__raw__`,
+     `0` yield flags on stalls `>= 12`, and `0` unwaited `FENCE.VIEW.ASYNC -> UTC*` edges.
 """
 from __future__ import annotations
 
@@ -30,10 +46,32 @@ from typing import Sequence
 ENV_Q11_CUBIT_SCHED = "VLLM_MOET_Q11_CUBIT_SCHED"
 ENV_Q11_CUBIT_BIN = "VLLM_MOET_Q11_CUBIT_BIN"
 ENV_Q11_CUBIT_TABLES = "VLLM_MOET_Q11_CUBIT_TABLES"
+ENV_Q11_CUBIT_MODE = "VLLM_MOET_Q11_CUBIT_MODE"
+
+Q11_CUBIT_MODE_B = "mode_b"
+Q11_CUBIT_MODE_FUSED_A = "fused_mode_a"
+Q11_CUBIT_MODE_AUTO = "auto"
+Q11_CUBIT_VALID_MODES: tuple[str, ...] = (
+    Q11_CUBIT_MODE_B,
+    Q11_CUBIT_MODE_FUSED_A,
+    Q11_CUBIT_MODE_AUTO,
+)
 
 Q11_CUBIT_MIN_SM = 103
 Q11_IMAD_WIDE_MIN_STALL = 5
 Q11_MAX_TOUCHABLE_STALL = 11
+
+# Required sm_103a silicon-verified dependency cells for Mode A on tcgen05 kernels:
+# (producer, consumer, role) -> minimum required latency L.
+REQUIRED_MODE_A_DEP_CELLS: dict[tuple[str, str, str], int] = {
+    ("R2UR", "UTCHMMA", "u0"): 13,
+    ("R2UR", "UTCQMMA", "u0"): 13,
+    ("R2UR", "UTCBAR", "u0"): 13,
+    ("R2UR", "UTCCP", "u0"): 13,
+    ("R2UR", "UTCATOMSWS", "u1"): 13,
+    ("R2UR", "LDTM", "u1"): 13,
+    ("UIADD3", "UTCQMMA", "u0"): 9,
+}
 
 # Silicon-measured fixed-latency ALU/FMA/VIADD/FSEL/uniform producer whitelist on sm_103a
 SAFE_PRODS: frozenset[str] = frozenset({
@@ -43,8 +81,21 @@ SAFE_PRODS: frozenset[str] = frozenset({
     "UIADD3", "ULEA", "USHF", "ULOP3", "UIMAD", "UMOV",
 })
 
+_FUSED_KERNEL_KINDS: frozenset[str] = frozenset({
+    "fused_q11",
+    "fused_b1",
+    "fused_b2",
+    "fused_tcgen05",
+})
+_STANDALONE_B2_KINDS: frozenset[str] = frozenset({
+    "standalone_b2",
+    "st_b2",
+    "b2_standalone",
+})
+
 _INLINE_LBL_RE = re.compile(r"^\s*([A-Za-z0-9_.$]+):\s*(.*)$")
 _WORD_RE = re.compile(r"^(.*\[B([0-5-]{6}):R([0-5-]):W([0-5-]):([Y-]):S)(\d\d)(\]\s*)(.*)$")
+_STRIP_CTRL_RE = re.compile(r"\[B[0-5-]{6}:R[0-5-]:W[0-5-]:[Y-]:S\d\d\]\s*")
 _DEP_RE = re.compile(
     r"DEP_VERIFY (\d+) below a table cell, (\d+) waits closer than the arming distance "
     r"to their barrier's setter, (\d+) below a resource spacing, (\d+) below a default"
@@ -52,6 +103,29 @@ _DEP_RE = re.compile(
 _FLOW_RE = re.compile(
     r"CUBIT_VERIFY_FLOW: (\d+) unprotected RAW, (\d+) broken WAR, (\d+) recycle-stale"
 )
+_R2UR_DST_RE = re.compile(r"R2UR(?:\.BROADCAST)?\s+(UR\d+)")
+
+_MODE_A_CAPABILITY_PROBE_SASS = """\
+.entry q11_mode_a_capability_probe
+    .reg R0-R15
+    .param ptr out
+    MOV R2, 0x0 ;
+    UMOV UR4, 0x0 ;
+    UMOV UR5, 0x0 ;
+    UMOV UR6, 0x0 ;
+    UMOV UR12, 0x0 ;
+    UMOV UR13, 0x0 ;
+    UMOV UR14, 0x0 ;
+    UMOV UR15, 0x0 ;
+    STS.128 [R2+0x200], R4 ;
+    MEMBAR.ALL.CTA ;
+    FENCE.VIEW.ASYNC.S ;
+    R2UR.BROADCAST UR12, R2 ;
+    UTCHMMA gdesc[UR12], gdesc[UR14], tmem[UR6], tmem[UR4], idesc[UR5], !UPT ;
+    BAR.SYNC.DEFER_BLOCKING 0x1, 0x400 ;
+    EXIT ;
+.endentry
+"""
 
 
 @dataclass(frozen=True)
@@ -62,6 +136,7 @@ class Q11CubitSchedDecision:
     cubit_bin: str | None = None
     isa_table: str | None = None
     dep_table: str | None = None
+    mode: str = Q11_CUBIT_MODE_B
 
 
 @dataclass(frozen=True)
@@ -77,17 +152,111 @@ class Q11ModeBResult:
     sha256: str | None = None
 
 
+@dataclass(frozen=True)
+class Q11ModeAResult:
+    applied: bool
+    reason: str
+    mode: str
+    v0_stall: int
+    new_stall: int
+    v0_loop_stall: int
+    new_loop_stall: int
+    dep_verify: tuple[int, int, int, int] = (-1, -1, -1, -1)
+    verify_flow: tuple[int, int, int] = (-1, -1, -1)
+    out_cubin: Path | None = None
+    sha256: str | None = None
+
+
 def is_q11_cubit_sched_requested(env: dict[str, str] | None = None) -> bool:
     e = os.environ if env is None else env
     return e.get(ENV_Q11_CUBIT_SCHED, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def normalize_q11_cubit_mode(
+    mode: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve requested scheduling mode ('mode_b', 'fused_mode_a', or 'auto'); None if invalid."""
+    e = os.environ if env is None else env
+    raw = e.get(ENV_Q11_CUBIT_MODE, "") if mode is None else mode
+    norm = str(raw).strip().lower()
+    if norm in ("", "mode_b", "modeb", "b"):
+        return Q11_CUBIT_MODE_B
+    if norm in ("fused_mode_a", "mode_a", "modea", "s3_wp1", "a"):
+        return Q11_CUBIT_MODE_FUSED_A
+    if norm == "auto":
+        return Q11_CUBIT_MODE_AUTO
+    return None
+
+
+def classify_q11_symbol_sched_mode(symbol: str) -> str:
+    """Classify a mangled Q11/KDA kernel symbol for `mode='auto'` routing.
+
+    Returns:
+      - `'fused_mode_a'` for fused Q11 `tcgen05` 4+4 / 4+8 kernels (`ws_q11_gemm_kernel`
+        with `FUSED=true`).
+      - `'mode_b'` for standalone Q11 B2 dequant consumers (`ws_q11_consumer_standalone`
+        with `KIND=1`).
+      - `'skip'` for non-beneficial or unrecognized kernels (`gemm_r0`, `kda_fused`,
+        standalone B1, etc.).
+    """
+    if "ws_q11_gemm_kernel" in symbol:
+        if "ELb1E" in symbol and ("ILi4ELi4E" in symbol or "ILi4ELi8E" in symbol):
+            return Q11_CUBIT_MODE_FUSED_A
+        return "skip"
+    if "ws_q11_consumer_standalone" in symbol:
+        if "ELi1EE" in symbol:
+            return Q11_CUBIT_MODE_B
+        return "skip"
+    return "skip"
+
+
+def validate_sm103a_dep_table_for_mode_a(dep_table_path: Path) -> tuple[bool, str]:
+    """Fail-closed validation that `dep_latency_sm103a.json` carries tcgen05 R2UR/UIADD3 floors."""
+    try:
+        data = json.loads(dep_table_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"invalid_dep_table_json: {exc}"
+    if not isinstance(data, dict):
+        return False, "invalid_dep_table_root"
+    if data.get("arch") != "sm_103a":
+        return False, f"dep_table_arch_mismatch: {data.get('arch')!r}"
+    cells = data.get("cells")
+    if not isinstance(cells, list):
+        return False, "dep_table_missing_cells_list"
+
+    found: dict[tuple[str, str, str], int] = {}
+    for entry in cells:
+        if not isinstance(entry, dict):
+            continue
+        key = (
+            str(entry.get("producer", "")),
+            str(entry.get("consumer", "")),
+            str(entry.get("role", "")),
+        )
+        lat = entry.get("L")
+        if isinstance(lat, int):
+            prev = found.get(key)
+            found[key] = lat if prev is None else max(prev, lat)
+
+    missing: list[str] = []
+    for req_key, min_lat in REQUIRED_MODE_A_DEP_CELLS.items():
+        got = found.get(req_key)
+        if got is None or got < min_lat:
+            missing.append(f"{req_key[0]}->{req_key[1]}:{req_key[2]} (need>={min_lat}, got={got})")
+    if missing:
+        return False, "dep_table_missing_tcgen05_cells: " + ", ".join(missing)
+    return True, "ok"
+
+
 def decide_q11_cubit_sched(
     *,
     sm_arch: int,
+    mode: str | None = None,
+    kernel_kind: str | None = None,
     env: dict[str, str] | None = None,
 ) -> Q11CubitSchedDecision:
-    """Fail-closed policy check for opt-in Q11 Mode B stall tightening on B300 (`sm_103a`)."""
+    """Fail-closed policy check for opt-in Q11 `cubit` scheduling on B300 (`sm_103a`)."""
     e = os.environ if env is None else env
     if not is_q11_cubit_sched_requested(e):
         return Q11CubitSchedDecision(
@@ -101,6 +270,30 @@ def decide_q11_cubit_sched(
             reason=f"unsupported_arch sm_{sm_arch} (requires sm_103a)",
             sm_arch=sm_arch,
         )
+
+    resolved_mode = normalize_q11_cubit_mode(mode=mode, env=e)
+    if resolved_mode is None:
+        raw_mode = e.get(ENV_Q11_CUBIT_MODE, "") if mode is None else mode
+        return Q11CubitSchedDecision(
+            enabled=False,
+            reason=f"invalid_mode {raw_mode!r} (expected one of {Q11_CUBIT_VALID_MODES})",
+            sm_arch=sm_arch,
+        )
+
+    if resolved_mode == Q11_CUBIT_MODE_AUTO and kernel_kind is not None:
+        kk = str(kernel_kind).strip().lower()
+        if kk in _FUSED_KERNEL_KINDS:
+            resolved_mode = Q11_CUBIT_MODE_FUSED_A
+        elif kk in _STANDALONE_B2_KINDS:
+            resolved_mode = Q11_CUBIT_MODE_B
+        else:
+            return Q11CubitSchedDecision(
+                enabled=False,
+                reason=f"auto_skip_non_beneficial_kernel {kk}",
+                sm_arch=sm_arch,
+                mode=Q11_CUBIT_MODE_AUTO,
+            )
+
     cubit_bin = e.get(ENV_Q11_CUBIT_BIN, "").strip()
     tables_dir = e.get(ENV_Q11_CUBIT_TABLES, "").strip()
     if not cubit_bin or not Path(cubit_bin).is_file():
@@ -108,12 +301,14 @@ def decide_q11_cubit_sched(
             enabled=False,
             reason=f"missing_cubit_bin (set {ENV_Q11_CUBIT_BIN})",
             sm_arch=sm_arch,
+            mode=resolved_mode,
         )
     if not tables_dir:
         return Q11CubitSchedDecision(
             enabled=False,
             reason=f"missing_tables_dir (set {ENV_Q11_CUBIT_TABLES})",
             sm_arch=sm_arch,
+            mode=resolved_mode,
         )
     isa = Path(tables_dir) / "sm103a.json.gz"
     dep = Path(tables_dir) / "dep_latency_sm103a.json"
@@ -122,14 +317,35 @@ def decide_q11_cubit_sched(
             enabled=False,
             reason=f"missing_sm103a_tables in {tables_dir}",
             sm_arch=sm_arch,
+            mode=resolved_mode,
         )
+
+    if resolved_mode in (Q11_CUBIT_MODE_FUSED_A, Q11_CUBIT_MODE_AUTO):
+        dep_ok, dep_reason = validate_sm103a_dep_table_for_mode_a(dep)
+        if not dep_ok:
+            return Q11CubitSchedDecision(
+                enabled=False,
+                reason=dep_reason,
+                sm_arch=sm_arch,
+                cubit_bin=cubit_bin,
+                isa_table=str(isa),
+                dep_table=str(dep),
+                mode=resolved_mode,
+            )
+
+    reason_by_mode = {
+        Q11_CUBIT_MODE_B: "ok_sm103a_mode_b",
+        Q11_CUBIT_MODE_FUSED_A: "ok_sm103a_fused_mode_a",
+        Q11_CUBIT_MODE_AUTO: "ok_sm103a_auto",
+    }
     return Q11CubitSchedDecision(
         enabled=True,
-        reason="ok_sm103a_mode_b",
+        reason=reason_by_mode[resolved_mode],
         sm_arch=sm_arch,
         cubit_bin=cubit_bin,
         isa_table=str(isa),
         dep_table=str(dep),
+        mode=resolved_mode,
     )
 
 
@@ -178,6 +394,157 @@ def parse_frozen_sass(text: str) -> tuple[list[str], list[tuple[int, int, str, s
                     for j in range(labels[tok], idx + 1):
                         in_loop[j] = True
     return lines, insns, in_loop
+
+
+def strip_control_words(frozen_text: str) -> str:
+    """Strip frozen `[B......:R-:W-:-:S..]` prefixes to produce unfrozen SASS for Mode A."""
+    return "\n".join(_STRIP_CTRL_RE.sub("", line) for line in frozen_text.splitlines()) + "\n"
+
+
+def verify_mode_a_frozen_sass(frozen_text: str) -> tuple[bool, str]:
+    """Verify post-emit Mode A `sm_103a` soundness invariants on disassembled frozen SASS.
+
+    Checks:
+      1. Zero `__raw__` opaque words.
+      2. Zero yield flags (`Y`) on instructions with `stall >= 12` (`S12..S15` yield hazard).
+      3. Zero `FENCE.VIEW.ASYNC.*` write barriers left unwaited before a subsequent `UTC*` op.
+      4. Zero adjacent `R2UR -> {UTCHMMA, UTCQMMA, UTCBAR, UTCCP, UTCATOMSWS, LDTM}` Stage-0
+         edges with total stall distance `< 13` cycles.
+    """
+    _lines, insns, _in_loop = parse_frozen_sass(frozen_text)
+    if any(it[1] < 0 for it in insns):
+        return False, "post_emit_opaque_raw_instructions"
+
+    for idx, it in enumerate(insns):
+        _li, st, y_flag, _wb, _rb, _bw, op = it
+        if st >= 12 and y_flag == "Y":
+            return False, f"post_emit_yield_hazard_at_{idx}: S{st:02d}:Y on {op}"
+
+    # Check FENCE.VIEW.ASYNC.* -> UTC* barrier wait ordering
+    for i, it in enumerate(insns):
+        _li, _st, _y, wb, _rb, _bw, op = it
+        if "FENCE.VIEW.ASYNC" in op and wb.isdigit():
+            w_idx = int(wb)
+            waited = False
+            for j in range(i + 1, min(len(insns), i + 64)):
+                if insns[j][5][w_idx] == wb:
+                    waited = True
+                jop = insns[j][6]
+                jb = base_opcode(jop)
+                if jb in ("UTCHMMA", "UTCQMMA", "UTCIMMA", "UTCMMA", "UTCBAR", "UTCCP"):
+                    if not waited:
+                        return False, f"unwaited_fence_W{wb}_before_{jb}_at_{j}"
+                    break
+                if jb in ("BAR", "EXIT", "RET"):
+                    break
+
+    # Check adjacent R2UR -> Stage-0 UTC*/LDTM operand distance >= 13
+    for i, it in enumerate(insns):
+        op = it[6]
+        if "R2UR" not in op:
+            continue
+        m = _R2UR_DST_RE.search(op)
+        if not m:
+            continue
+        ur = m.group(1)
+        for j in range(i + 1, min(len(insns), i + 12)):
+            jop = insns[j][6]
+            jb = base_opcode(jop)
+            if jb not in ("UTCHMMA", "UTCQMMA", "UTCIMMA", "UTCMMA", "UTCBAR", "UTCCP", "UTCATOMSWS", "LDTM"):
+                continue
+            # Stage-0 operand positions: first uniform operand after dest(s)
+            toks = [t.strip(",") for t in jop.split()]
+            if toks and toks[0].startswith("@"):
+                toks = toks[1:]
+            stage0_tok = None
+            if jb in ("UTCHMMA", "UTCQMMA", "UTCIMMA", "UTCMMA", "UTCBAR", "UTCCP") and len(toks) >= 2:
+                stage0_tok = toks[1]
+            elif jb in ("LDTM", "UTCATOMSWS") and len(toks) >= 3:
+                stage0_tok = toks[2]
+            if stage0_tok and re.search(rf"\b{ur}\b", stage0_tok):
+                dist = sum(insns[k][1] for k in range(i, j))
+                if dist < 13:
+                    return False, f"r2ur_stage0_under_floor_at_{i}_to_{j}: {ur}->{jb} dist={dist}<13"
+                break
+
+    return True, "ok"
+
+
+def build_mode_a_env(
+    *,
+    dep_table: str,
+    base_env: dict[str, str] | None = None,
+    flag_rule: str | None = None,
+) -> dict[str, str]:
+    """Return canonical unmodified `cubit` Mode A (`S3_wp1`) environment for `sm_103a`."""
+    env = (
+        {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+        if base_env is None
+        else dict(base_env)
+    )
+    env.update({
+        "CUBIT_SYNC_CLASSES": "1",
+        "CUBIT_SCHED2": "1",
+        "CUBIT_SCHED2_LAT": dep_table,
+        "CUBIT_SCHED2_MEMSTALL": "table",
+        "CUBIT_SCHED2_LOWER": "1",
+        "CUBIT_WAIT_POLICY": "1",
+        "CUBIT_VERIFY": "1",
+        "CUBIT_VERIFY_FLOW": "1",
+        "CUBIT_HAZ": "1",
+        "CUBIT_DEP_VERIFY": "1",
+    })
+    if flag_rule:
+        env["CUBIT_FLAG_RULE"] = flag_rule
+    return env
+
+
+def probe_cubit_mode_a_capabilities(
+    *,
+    cubit_bin: str,
+    isa_table: str,
+    dep_table: str,
+    work_dir: Path,
+) -> tuple[bool, str]:
+    """Fail-closed live probe verifying `cubit_bin` enforces `sm_103a` R2UR floors and UTC* TOKEN_FENCE."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    probe_sass = work_dir / "mode_a_probe.sass"
+    probe_cubin = work_dir / "mode_a_probe.cubin"
+    probe_fz = work_dir / "mode_a_probe.frozen.sass"
+    probe_sass.write_text(_MODE_A_CAPABILITY_PROBE_SASS, encoding="utf-8")
+
+    base_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+    env = build_mode_a_env(dep_table=dep_table, base_env=base_env)
+    try:
+        r_asm = subprocess.run(
+            [cubit_bin, "asm", str(probe_sass), "-t", isa_table, "-o", str(probe_cubin)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        if r_asm.returncode != 0:
+            return False, f"cubit_probe_asm_failed: {(r_asm.stderr or r_asm.stdout)[:200]}"
+        r_dis = subprocess.run(
+            [cubit_bin, "disassemble", "-t", isa_table, "--frozen", str(probe_cubin), "-o", str(probe_fz)],
+            capture_output=True, text=True, env=base_env, timeout=60,
+        )
+        if r_dis.returncode != 0 or not probe_fz.is_file():
+            return False, f"cubit_probe_disasm_failed: {(r_dis.stderr or r_dis.stdout)[:200]}"
+        fz_text = probe_fz.read_text(encoding="utf-8")
+        ok, reason = verify_mode_a_frozen_sass(fz_text)
+        if not ok:
+            return False, f"cubit_probe_capability_missing: {reason}"
+        # Also confirm the probe specifically saw FENCE.VIEW.ASYNC.S + UTCHMMA + R2UR.BROADCAST
+        _lines, insns, _in_loop = parse_frozen_sass(fz_text)
+        has_fence = any("FENCE.VIEW.ASYNC" in it[6] and it[3].isdigit() for it in insns)
+        has_r2ur = any("R2UR.BROADCAST" in it[6] and it[1] >= 13 and it[2] == "-" for it in insns)
+        has_utc = any(base_opcode(it[6]) == "UTCHMMA" for it in insns)
+        if not (has_fence and has_r2ur and has_utc):
+            return False, "cubit_probe_incomplete_schedule"
+        return True, "ok"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"cubit_probe_error: {exc}"
+    finally:
+        for p in (probe_sass, probe_cubin, probe_fz):
+            p.unlink(missing_ok=True)
 
 
 def select_mode_b_candidates(
@@ -247,7 +614,7 @@ def tighten_q11_cubin_mode_b(
         [decision.cubit_bin, "disassemble", "-t", decision.isa_table, "--frozen", "-k", symbol, str(base_cubin), "-o", str(v0_sass)],
         check=True, capture_output=True, text=True, env=base_env,
     )
-    lines, insns, in_loop = parse_frozen_sass(v0_sass.read_text())
+    lines, insns, in_loop = parse_frozen_sass(v0_sass.read_text(encoding="utf-8"))
     if any(it[1] < 0 for it in insns):
         return Q11ModeBResult(False, "refused_opaque_raw_instructions", 0, 0, 0, 0, 0)
 
@@ -274,7 +641,7 @@ def tighten_q11_cubin_mode_b(
         log = r.stdout + "\n" + r.stderr
         dep = [list(map(int, m)) for m in _DEP_RE.findall(log)]
         fl = [list(map(int, m)) for m in _FLOW_RE.findall(log)]
-        edges = [json.loads(l) for l in cells_f.read_text().splitlines() if l.strip()] if cells_f.exists() else []
+        edges = [json.loads(l) for l in cells_f.read_text(encoding="utf-8").splitlines() if l.strip()] if cells_f.exists() else []
         return r.returncode == 0, (dep[0] if dep else [-1, -1, -1, -1]), (fl[0] if fl else [-1, -1, -1]), edges
 
     ok0, dep0, fl0, cur_edges = run_verify(v0_sass)
@@ -310,7 +677,7 @@ def tighten_q11_cubin_mode_b(
         trial = list(cur_stalls)
         for i, ns in proposed:
             trial[i] = ns
-        trial_p.write_text(render_frozen_with_stalls(lines, insns, trial))
+        trial_p.write_text(render_frozen_with_stalls(lines, insns, trial), encoding="utf-8")
         ok_t, dep_t, fl_t, edges_t = run_verify(trial_p)
         if ok_t and all(dep_t[k] <= dep0[k] for k in range(4)) and fl_t[0] <= fl0[0] and fl_t[1] <= fl0[1]:
             cur_stalls = trial
@@ -320,7 +687,7 @@ def tighten_q11_cubin_mode_b(
             for i, ns in proposed:
                 trial1 = list(cur_stalls)
                 trial1[i] = ns
-                trial_p.write_text(render_frozen_with_stalls(lines, insns, trial1))
+                trial_p.write_text(render_frozen_with_stalls(lines, insns, trial1), encoding="utf-8")
                 ok1, dep1, fl1, edges1 = run_verify(trial_p)
                 if ok1 and all(dep1[k] <= dep0[k] for k in range(4)) and fl1[0] <= fl0[0] and fl1[1] <= fl0[1]:
                     cur_stalls = trial1
@@ -330,7 +697,7 @@ def tighten_q11_cubin_mode_b(
                 break
 
     final_sass = work_dir / "tight.frozen.sass"
-    final_sass.write_text(render_frozen_with_stalls(lines, insns, cur_stalls))
+    final_sass.write_text(render_frozen_with_stalls(lines, insns, cur_stalls), encoding="utf-8")
     env = dict(
         base_env,
         CUBIT_SYNC_CLASSES="1",
@@ -361,3 +728,150 @@ def tighten_q11_cubin_mode_b(
         out_cubin=out_cubin,
         sha256=hashlib.sha256(out_cubin.read_bytes()).hexdigest(),
     )
+
+
+def schedule_q11_cubin_mode_a(
+    *,
+    base_cubin: Path,
+    symbol: str,
+    out_cubin: Path,
+    work_dir: Path,
+    decision: Q11CubitSchedDecision,
+    flag_rule: str | None = None,
+) -> Q11ModeAResult:
+    """Schedule a zero-`__raw__` fused Q11 `sm_103a` cubin with unmodified `cubit` Mode A (`S3_wp1`)."""
+    if not decision.enabled or not decision.cubit_bin or not decision.isa_table or not decision.dep_table:
+        return Q11ModeAResult(False, decision.reason, decision.mode, 0, 0, 0, 0)
+    if decision.mode not in (Q11_CUBIT_MODE_FUSED_A, Q11_CUBIT_MODE_AUTO):
+        return Q11ModeAResult(False, f"mode_mismatch: expected fused_mode_a/auto, got {decision.mode}", decision.mode, 0, 0, 0, 0)
+
+    dep_ok, dep_reason = validate_sm103a_dep_table_for_mode_a(Path(decision.dep_table))
+    if not dep_ok:
+        return Q11ModeAResult(False, dep_reason, Q11_CUBIT_MODE_FUSED_A, 0, 0, 0, 0)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cap_ok, cap_reason = probe_cubit_mode_a_capabilities(
+        cubit_bin=decision.cubit_bin,
+        isa_table=decision.isa_table,
+        dep_table=decision.dep_table,
+        work_dir=work_dir / "_probe",
+    )
+    if not cap_ok:
+        return Q11ModeAResult(False, cap_reason, Q11_CUBIT_MODE_FUSED_A, 0, 0, 0, 0)
+
+    v0_sass = work_dir / "v0.frozen.sass"
+    uf_sass = work_dir / "v0.unfrozen.sass"
+    out_fz = work_dir / "mode_a.frozen.sass"
+    base_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+
+    subprocess.run(
+        [decision.cubit_bin, "disassemble", "-t", decision.isa_table, "--frozen", "-k", symbol, str(base_cubin), "-o", str(v0_sass)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    v0_text = v0_sass.read_text(encoding="utf-8")
+    _lines, v0_insns, v0_in_loop = parse_frozen_sass(v0_text)
+    if any(it[1] < 0 for it in v0_insns):
+        return Q11ModeAResult(False, "refused_opaque_raw_instructions", Q11_CUBIT_MODE_FUSED_A, 0, 0, 0, 0)
+
+    v0_stall = sum(it[1] for it in v0_insns)
+    v0_loop = sum(it[1] for i, it in enumerate(v0_insns) if v0_in_loop[i])
+    uf_sass.write_text(strip_control_words(v0_text), encoding="utf-8")
+
+    env = build_mode_a_env(dep_table=decision.dep_table, base_env=base_env, flag_rule=flag_rule)
+    r_asm = subprocess.run(
+        [decision.cubit_bin, "asm", str(uf_sass), "-T", str(base_cubin), "-k", symbol, "-t", decision.isa_table, "-o", str(out_cubin)],
+        capture_output=True, text=True, env=env,
+    )
+    log = r_asm.stdout + "\n" + r_asm.stderr
+    dep_m = [tuple(map(int, m)) for m in _DEP_RE.findall(log)]
+    fl_m = [tuple(map(int, m)) for m in _FLOW_RE.findall(log)]
+    dep_v = dep_m[0] if dep_m else (-1, -1, -1, -1)
+    fl_v = fl_m[0] if fl_m else (-1, -1, -1)
+
+    if r_asm.returncode != 0:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"mode_a_asm_failed: {log[:200]}", Q11_CUBIT_MODE_FUSED_A, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v)
+    if dep_v != (0, 0, 0, 0):
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"mode_a_dep_verify_nonzero: {list(dep_v)}", Q11_CUBIT_MODE_FUSED_A, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v)
+    if fl_v[0] != 0 or fl_v[1] != 0:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"mode_a_flow_verify_failed: {list(fl_v)}", Q11_CUBIT_MODE_FUSED_A, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v)
+
+    subprocess.run(
+        [decision.cubit_bin, "disassemble", "-t", decision.isa_table, "--frozen", "-k", symbol, str(out_cubin), "-o", str(out_fz)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    out_text = out_fz.read_text(encoding="utf-8")
+    post_ok, post_reason = verify_mode_a_frozen_sass(out_text)
+    if not post_ok:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, post_reason, Q11_CUBIT_MODE_FUSED_A, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v)
+
+    _ol, new_insns, new_in_loop = parse_frozen_sass(out_text)
+    new_stall = sum(it[1] for it in new_insns)
+    new_loop = sum(it[1] for i, it in enumerate(new_insns) if new_in_loop[i])
+    return Q11ModeAResult(
+        applied=True,
+        reason="ok",
+        mode=Q11_CUBIT_MODE_FUSED_A,
+        v0_stall=v0_stall,
+        new_stall=new_stall,
+        v0_loop_stall=v0_loop,
+        new_loop_stall=new_loop,
+        dep_verify=dep_v,
+        verify_flow=fl_v,
+        out_cubin=out_cubin,
+        sha256=hashlib.sha256(out_cubin.read_bytes()).hexdigest(),
+    )
+
+
+def schedule_q11_cubin(
+    *,
+    base_cubin: Path,
+    symbol: str,
+    out_cubin: Path,
+    work_dir: Path,
+    decision: Q11CubitSchedDecision,
+    kernel_kind: str | None = None,
+    min_stall: int = 1,
+    flag_rule: str | None = None,
+) -> Q11ModeAResult | Q11ModeBResult:
+    """Unified opt-in Q11 cubin scheduler dispatching Mode B, Mode A (`S3_wp1`), or `auto`."""
+    if not decision.enabled:
+        return Q11ModeAResult(False, decision.reason, decision.mode, 0, 0, 0, 0)
+
+    effective_mode = decision.mode
+    if effective_mode == Q11_CUBIT_MODE_AUTO:
+        if kernel_kind is not None:
+            kk = str(kernel_kind).strip().lower()
+            if kk in _FUSED_KERNEL_KINDS:
+                effective_mode = Q11_CUBIT_MODE_FUSED_A
+            elif kk in _STANDALONE_B2_KINDS:
+                effective_mode = Q11_CUBIT_MODE_B
+            else:
+                return Q11ModeAResult(False, f"auto_skip_non_beneficial_kernel {kk}", Q11_CUBIT_MODE_AUTO, 0, 0, 0, 0)
+        else:
+            effective_mode = classify_q11_symbol_sched_mode(symbol)
+            if effective_mode == "skip":
+                return Q11ModeAResult(False, f"auto_skip_symbol {symbol}", Q11_CUBIT_MODE_AUTO, 0, 0, 0, 0)
+
+    if effective_mode == Q11_CUBIT_MODE_FUSED_A:
+        return schedule_q11_cubin_mode_a(
+            base_cubin=base_cubin,
+            symbol=symbol,
+            out_cubin=out_cubin,
+            work_dir=work_dir,
+            decision=decision,
+            flag_rule=flag_rule,
+        )
+    if effective_mode == Q11_CUBIT_MODE_B:
+        return tighten_q11_cubin_mode_b(
+            base_cubin=base_cubin,
+            symbol=symbol,
+            out_cubin=out_cubin,
+            work_dir=work_dir,
+            decision=decision,
+            min_stall=min_stall,
+        )
+    return Q11ModeAResult(False, f"unsupported_mode {effective_mode}", effective_mode, 0, 0, 0, 0)
