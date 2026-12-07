@@ -253,8 +253,8 @@
       "reference_doc": "docs/qwen4-sm120.md",
       "latest_benchmark": "docs/benchmarks/qwen4-35b-a3b-rtx5090-600w-2026-12-06.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1",
-        "local_tag": "vllm-moet-sm120:qwen4-exl3-tkv",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r2",
+        "local_tag": "vllm-moet-sm120:qwen4-exl3-tkv-r2",
         "dockerfile": "Dockerfile.sm120-qwen4",
         "launcher": "docker/sm120/run-qwen4-5090.sh"
       },
@@ -284,7 +284,7 @@
         "quality_gate": "KL 0.01184 (beats official FP8+NVFP4 KV by −19%; 2.22× lower KV KL), 1M needle PASS",
         "short_summary": "**392** (404 peak) C=1 · **1,308** C=8 · **1M ctx** on 1× 32 GB card (`trellis-kv`)"
       },
-      "agent_prompt": "Deploy Qwen4-35B-A3B EXL3 5.75-d7 with 4-bit trellis-kv on my RTX 5090 using `recipes/qwen4-35b-exl3-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check GPU memory and host RAM (pick 262K VRAM or 1M Cold-RAM preset), pull `ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1`, download `thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7`, start `run-qwen4-5090.sh`, and verify."
+      "agent_prompt": "Deploy Qwen4-35B-A3B EXL3 5.75-d7 with 4-bit trellis-kv on my RTX 5090 using `recipes/qwen4-35b-exl3-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check GPU memory and host RAM (pick 262K VRAM or 1M Cold-RAM preset), pull `ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r2`, download `thepiratelab/Qwen4-35B-A3B-EXL3-5.75-d7`, start `run-qwen4-5090.sh`, and verify."
     },
     {
       "id": "qwen38-flash-4xpro6000",
@@ -298,8 +298,8 @@
       "reference_doc": "docs/qwen38-sm120.md",
       "latest_benchmark": "tools/qwen38_sm120/README.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073",
-        "local_tag": "vllm-moet-sm120:qwen38-20073",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073-r2",
+        "local_tag": "vllm-moet-sm120:qwen38-20073-r2",
         "dockerfile": "Dockerfile.sm120-qwen38",
         "launcher": "docker/sm120/run-qwen38.sh"
       },
@@ -327,7 +327,7 @@
         "quality_gate": "bit-exact vs Triton FP8 MoE (0 diffs), needle PASS @ 27.6K / 91.9K",
         "short_summary": "**346** code / **243** prose C=1 (`98.5` vs `65` steps/s) · **13.2K** PF · **2.28M** KV"
       },
-      "agent_prompt": "Deploy Qwen3.8-Flash-Next-FP8 on my 4× RTX PRO 6000 using `recipes/qwen38-flash-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 4 free GPUs and PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073`, download `Qwen/Qwen3.8-Flash-Next-FP8`, launch `run-qwen38.sh` (GPU PLE + SM120 skinny GEMM + fused FP8 MoE GEMV), and verify 97–99 steps/s."
+      "agent_prompt": "Deploy Qwen3.8-Flash-Next-FP8 on my 4× RTX PRO 6000 using `recipes/qwen38-flash-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 4 free GPUs and PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073-r2`, download `Qwen/Qwen3.8-Flash-Next-FP8`, launch `run-qwen38.sh` (GPU PLE + SM120 skinny GEMM + fused FP8 MoE GEMV), and verify 97–99 steps/s."
     },
     {
       "id": "ripple-65b-4xpro6000",

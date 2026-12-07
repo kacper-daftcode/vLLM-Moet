@@ -2,8 +2,8 @@
 id: qwen38-flash-4xpro6000
 model: Qwen/Qwen3.8-Flash-Next-FP8
 hardware: 4x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073
-local_tag: vllm-moet-sm120:qwen38-20073
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073-r2
+local_tag: vllm-moet-sm120:qwen38-20073-r2
 dockerfile: Dockerfile.sm120-qwen38
 launcher: docker/sm120/run-qwen38.sh
 hf_models:
@@ -41,14 +41,14 @@ free -g && df -h /srv
 Primary (pre-built GHCR image):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:qwen38-20073-r2
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally, ~4 min after base pull):
 
 ```bash
-export IMAGE=vllm-moet-sm120:qwen38-20073
+export IMAGE=vllm-moet-sm120:qwen38-20073-r2
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-qwen38 -t "$IMAGE" .
 ```
 
