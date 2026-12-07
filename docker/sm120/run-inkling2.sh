@@ -61,7 +61,7 @@
 set -euo pipefail
 
 : "${MODEL_DIR:?MODEL_DIR (Inkling-2-Small checkpoint directory) is required}"
-IMAGE="${IMAGE:-vllm-moet-sm120:inkling2-b974b306-r13}"
+IMAGE="${IMAGE:-vllm-moet-sm120:inkling2-b974b306-r14}"
 NAME="${NAME:-inkling2-small}"
 : "${GPUS:?GPUS (the four cards of this server, e.g. GPUS=4,5,6,7) is required: there is no default}"
 GPU_CHECK="${GPU_CHECK:-1}"
@@ -152,7 +152,7 @@ if [[ "$SPEC_TOKENS" != "0" ]]; then
 fi
 DOCKER_OPTS=()
 if [[ "$P2P_AR" == "1" ]]; then
-  DOCKER_OPTS+=(-e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX="$P2P_AR_ROWS" -e VLLM_MOET_P2P_AR_MAX_ROWS="$P2P_AR_ROWS")
+  DOCKER_OPTS+=(-e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX="$P2P_AR_ROWS" -e VLLM_MOET_P2P_AR_MAX_ROWS="$P2P_AR_ROWS" -e VLLM_MOET_P2P_XOR=1 -e VLLM_MOET_P2P_AR_PDL=1 -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8)
 fi
 [[ -n "$CPUS" ]] && DOCKER_OPTS+=(--cpuset-cpus "$CPUS")
 [[ -n "$CPUSET_MEMS" ]] && DOCKER_OPTS+=(--cpuset-mems "$CPUSET_MEMS")

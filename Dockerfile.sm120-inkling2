@@ -13,7 +13,7 @@
 # a com.vllm-moet.inkling2.* label the launcher and the tests read); patchers are anchored on the installed files'
 # text and refuse any other version; the kernels are compiled here so that no serving process builds them.
 #
-#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-inkling2 -t vllm-moet-sm120:inkling2-b974b306-r13 .
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-inkling2 -t vllm-moet-sm120:inkling2-b974b306-r14 .
 #   MODEL_DIR=/srv/models/Inkling-2-Small docker/sm120/run-inkling2.sh
 
 ARG BASE_IMAGE=vllm/vllm-openai:inkling-2-small@sha256:a710ed3b5eba4e205fa1904cae57444446ead088bac575423f9b4a392a9a80a5
