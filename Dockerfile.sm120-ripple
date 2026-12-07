@@ -8,7 +8,7 @@
 # the base's; the compiled _C / _moe_C / cumem ops come with the wheel, built against the same torch). The base's Rust
 # frontend binary stays at a2bcb565 and is not used (Python frontend).
 #
-#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-ripple -t vllm-moet-sm120:ripple-nightly-a2bcb565-r6 .
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-ripple -t vllm-moet-sm120:ripple-nightly-a2bcb565-r7 .
 #   MODEL_DIR=/srv/models/Ripple-65B-Preview-NVFP4 DRAFT_DIR=/srv/models/Ripple-65B-Preview-DFlash2 docker/sm120/run-ripple.sh
 #
 # Steps are numbered like Dockerfile.sm120-dsv41-nightly's (a build arg each, a com.vllm-moet.ripple.* label the launcher

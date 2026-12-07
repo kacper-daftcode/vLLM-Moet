@@ -22,7 +22,8 @@
 #            NCCL_P2P_LEVEL (SYS)    P2P over PCIe also in KVM guests NCCL classifies as PHB
 #            EXTRA_ARGS / EXTRA_DOCKER_ARGS   appended to `vllm serve` / `docker run`
 #            DECODE_UBATCH (0)  2 = two-microbatch decode (step 3) for uniform decodes >= DECODE_UBATCH_MIN_TOKENS (128) tokens
-#            VMM_COMPRESS (0)   1 = opt-in sm_120 GDDR7 VMM compression on MXFP8 attention UE8M0 scales (step 4; default off)
+#            VMM_COMPRESS (1)   1 = sm_120 GDDR7 VMM compression on MXFP8 attention UE8M0 scales (step 4; 0 disables)
+#            P2P_AR (1)         1 = sm_120 P2P all-reduce (PDL+XOR, one-shot <= 8, two-shot <= 128; 0 = PyNCCL)
 #
 # Engine:    MAX_MODEL_LEN (524288)  the checkpoint allows 2,097,152; the drafter's positions are configured to 131,072
 #            MAX_NUM_SEQS (32)       MAX_NUM_BATCHED_TOKENS (8192: the prefill chunk)  GPU_MEM_UTIL (0.92)
@@ -41,7 +42,7 @@
 set -euo pipefail
 
 : "${MODEL_DIR:?MODEL_DIR (Ripple-65B Preview checkpoint directory) is required}"
-IMAGE="${IMAGE:-vllm-moet-sm120:ripple-nightly-a2bcb565-r6}"
+IMAGE="${IMAGE:-vllm-moet-sm120:ripple-nightly-a2bcb565-r7}"
 NAME="${NAME:-ripple-65b}"
 GPUS="${GPUS:-4,5,6,7}"
 TP="${TP:-4}"
@@ -77,12 +78,19 @@ DECODE_UBATCH_MIN_TOKENS="${DECODE_UBATCH_MIN_TOKENS:-128}"
 if [[ "$DECODE_UBATCH" == "2" ]]; then
   EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_DECODE_UBATCH=2 -e VLLM_MOET_DECODE_UBATCH_MIN_TOKENS=$DECODE_UBATCH_MIN_TOKENS -e VLLM_USE_V2_MODEL_RUNNER=1"
 fi
-# Step 4: VMM_COMPRESS=1 re-homes MXFP8 attention UE8M0 scales into sm_120 VMM COMP_GENERIC=1 (opt-in; default off).
-VMM_COMPRESS="${VMM_COMPRESS:-0}"
+# Step 4: VMM_COMPRESS=1 re-homes MXFP8 attention UE8M0 scales into sm_120 VMM COMP_GENERIC=1 (100% bit-exact, 54/54 grants/GPU).
+VMM_COMPRESS="${VMM_COMPRESS:-1}"
 case "$VMM_COMPRESS" in
   0) ;;
   1) EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_VMM_COMPRESS=1" ;;
   *) echo "VMM_COMPRESS must be 0 or 1, got $VMM_COMPRESS" >&2; exit 1 ;;
+esac
+# Step 1 (-r7): SM120 P2P all-reduce with Wave-2 PDL + XOR + one-shot push for M <= 8 (11.54 us vs 18.74 us NCCL at 6x5120, 0/50 mismatches).
+P2P_AR="${P2P_AR:-1}"
+case "$P2P_AR" in
+  0) EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_P2P_AR=0" ;;
+  1) EXTRA_DOCKER_ARGS="$EXTRA_DOCKER_ARGS -e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX=128 -e VLLM_MOET_P2P_AR_MAX_ROWS=128 -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8 -e VLLM_MOET_P2P_XOR=1 -e VLLM_MOET_P2P_AR_PDL=1" ;;
+  *) echo "P2P_AR must be 0 or 1, got $P2P_AR" >&2; exit 1 ;;
 esac
 
 [[ -f "$MODEL_DIR/config.json" ]] || { echo "no config.json in MODEL_DIR=$MODEL_DIR" >&2; exit 1; }
