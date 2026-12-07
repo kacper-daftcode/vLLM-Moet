@@ -297,7 +297,9 @@ def main() -> int:
     outputs: dict[Path, str] = {}
     for path, edits in files.items():
         src = path.read_text()
-        if MARKER in src:
+        if MARKER in src or (
+            path.name == "p2p_allreduce_sm120.py" and "out: torch.Tensor | None = None" in src
+        ):
             print(f"{path}: already patched")
             continue
         if path.name == "parallel_state.py" and "_moet_p2p_try_all_reduce" not in src:

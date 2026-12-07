@@ -220,8 +220,9 @@ def _init() -> dict | None:
         return None
 
 
-def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str) -> torch.Tensor:
-    out = torch.empty_like(x)
+def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str, out: torch.Tensor | None = None) -> torch.Tensor:
+    if out is None:
+        out = torch.empty_like(x)
     ext = st["ext"]
     if how == "oneshot":
         ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
