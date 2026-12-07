@@ -73,7 +73,6 @@ python3 tools/ripple_sm120/make_mxfp8_attn_checkpoint.py \
 GPUS=0,1,2,3 PORT=8002 IMAGE="$IMAGE" \
   MODEL_DIR="$MODEL_DIR" DRAFT_DIR="$DRAFT_DIR" \
   SPEC_TOKENS=15 SPEC_SCHEDULE='[[1,2,15],[3,8,11],[9,32,7]]' DECODE_UBATCH=2 \
-  EXTRA_DOCKER_ARGS="-e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX=128 -e VLLM_MOET_P2P_AR_MAX_ROWS=128" \
   docker/sm120/run-ripple.sh
 ```
 
@@ -94,3 +93,5 @@ tok/s (attn-MXFP8).
 - Always pass previous `reasoning_content` and `tool_calls` back verbatim in multi-turn agent loops so
   prefix caching hits cleanly.
 - Keep `VLLM_MOET_P2P_AR_M_MAX=128` — above 128 rows NCCL beats the P2P push kernel.
+- `docker/sm120/run-ripple.sh` enables `P2P_AR=1` (PDL + XOR, one-shot <= 8, two-shot <= 128) and `VMM_COMPRESS=1` by default on `-r7`; when using `DECODE_UBATCH=2`, ensure the image was built from `Dockerfile.sm120-ripple` with `_run(..., out=None)` in `p2p_allreduce_sm120.py`.
+- On 12.5 GHz GDDR7 cards (`1.6 TB/s`), `DECODE_UBATCH=0` beats `DECODE_UBATCH=2` at C=32 (+3.3 %) because re-streaming weights twice costs more than the hidden PCIe all-reduce.
