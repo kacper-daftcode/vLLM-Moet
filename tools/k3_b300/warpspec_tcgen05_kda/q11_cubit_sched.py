@@ -59,7 +59,12 @@ Q11_CUBIT_VALID_MODES: tuple[str, ...] = (
 
 Q11_CUBIT_MIN_SM = 103
 Q11_IMAD_WIDE_MIN_STALL = 5
+Q11_FFMA2_ANTIPAIR_MIN_STALL = 2  # B300 sm_103a: FFMA2 x IMAD/HFMA2 has 0% overlap (2-cy occupancy)
 Q11_MAX_TOUCHABLE_STALL = 11
+
+# B300 (sm_103a) packed FP32 vs IMAD/HFMA2 0%-overlap anti-pairing sets
+PACKED_FP32_OPS: frozenset[str] = frozenset({"FFMA2", "FMUL2", "FADD2"})
+FFMA2_ANTI_PAIR_OPS: frozenset[str] = frozenset({"IMAD", "HFMA2", "HMUL2", "HADD2"})
 
 # Required sm_103a silicon-verified dependency cells for Mode A on tcgen05 kernels:
 # (producer, consumer, role) -> minimum required latency L.
@@ -401,7 +406,82 @@ def strip_control_words(frozen_text: str) -> str:
     return "\n".join(_STRIP_CTRL_RE.sub("", line) for line in frozen_text.splitlines()) + "\n"
 
 
-def verify_mode_a_frozen_sass(frozen_text: str) -> tuple[bool, str]:
+def find_ffma2_anti_pairing_hazards(
+    insns: Sequence[tuple[int, int, str, str, str, str, str]],
+    lines: Sequence[str] | None = None,
+) -> list[tuple[int, str, int, str, bool]]:
+    """Detect `d=1` `FFMA2/FMUL2/FADD2 <-> {IMAD, HFMA2, HMUL2, HADD2}` B300 serialization pairs.
+
+    On B300 (`sm_103a`), packed FP32 ops (`FFMA2`/`FMUL2`/`FADD2`) occupy both 16-wide FP32 paths
+    for 2 cycles and exhibit 0% overlap with directly adjacent (`d=1`) `IMAD` (including `IMAD.MOV`)
+    or `HFMA2`/`HMUL2`/`HADD2` instructions in the same basic block. Returns tuples of
+    `(fp2_idx, fp2_op, hazard_idx, hazard_op, is_imad_mov)`.
+    """
+    n = len(insns)
+    bb_id = [0] * n
+    cur_bb = 0
+    for i, it in enumerate(insns):
+        li = it[0]
+        if i > 0 and lines is not None and 0 <= li < len(lines):
+            if _INLINE_LBL_RE.match(lines[li].strip()):
+                cur_bb += 1
+        bb_id[i] = cur_bb
+        if base_opcode(it[6]) in ("BRA", "BRX", "EXIT", "RET", "BSYNC"):
+            cur_bb += 1
+
+    hazards: list[tuple[int, str, int, str, bool]] = []
+    for i, it in enumerate(insns):
+        op_i = it[6]
+        if base_opcode(op_i) not in PACKED_FP32_OPS:
+            continue
+        for d in (-1, 1):
+            j = i + d
+            if j < 0 or j >= n or bb_id[j] != bb_id[i]:
+                continue
+            op_j = insns[j][6]
+            if base_opcode(op_j) in FFMA2_ANTI_PAIR_OPS:
+                toks_j = op_j.split()
+                mnem_j = toks_j[1] if (toks_j and toks_j[0].startswith("@") and len(toks_j) > 1) else (toks_j[0] if toks_j else "")
+                is_mov = mnem_j.startswith("IMAD.MOV")
+                hazards.append((i, op_i, j, op_j, is_mov))
+    return hazards
+
+
+def is_ffma2_anti_pair_index(
+    insns: Sequence[tuple[int, int, str, str, str, str, str]],
+    idx: int,
+    lines: Sequence[str] | None = None,
+) -> bool:
+    """Return True if instruction `idx` participates in a B300 `d=1` `FFMA2 x IMAD/HFMA2` pair."""
+    if idx < 0 or idx >= len(insns):
+        return False
+    b_cur = base_opcode(insns[idx][6])
+    if b_cur not in PACKED_FP32_OPS and b_cur not in FFMA2_ANTI_PAIR_OPS:
+        return False
+    for fp2_i, _fp2_op, haz_i, _haz_op, _is_mov in find_ffma2_anti_pairing_hazards(insns, lines):
+        if idx == fp2_i or idx == haz_i:
+            return True
+    return False
+
+
+def check_sm103a_ffma2_antipair_budget(frozen_text: str) -> dict[str, int]:
+    """Count `d=1` `FFMA2/FMUL2/FADD2 x IMAD/HFMA2` anti-pairing collisions in frozen SASS."""
+    lines, insns, _in_loop = parse_frozen_sass(frozen_text)
+    hazards = find_ffma2_anti_pairing_hazards(insns, lines)
+    n_mov = sum(1 for _i, _oi, _j, _oj, is_mov in hazards if is_mov)
+    n_arith = len(hazards) - n_mov
+    return {
+        "d1_arith": n_arith,
+        "d1_imad_mov": n_mov,
+        "d1_total": len(hazards),
+    }
+
+
+def verify_mode_a_frozen_sass(
+    frozen_text: str,
+    *,
+    reject_ffma2_antipair: bool = False,
+) -> tuple[bool, str]:
     """Verify post-emit Mode A `sm_103a` soundness invariants on disassembled frozen SASS.
 
     Checks:
@@ -410,8 +490,10 @@ def verify_mode_a_frozen_sass(frozen_text: str) -> tuple[bool, str]:
       3. Zero `FENCE.VIEW.ASYNC.*` write barriers left unwaited before a subsequent `UTC*` op.
       4. Zero adjacent `R2UR -> {UTCHMMA, UTCQMMA, UTCBAR, UTCCP, UTCATOMSWS, LDTM}` Stage-0
          edges with total stall distance `< 13` cycles.
+      5. Optional (`reject_ffma2_antipair=True`): zero `d=1` arithmetic `FFMA2/FMUL2/FADD2 x
+         {IMAD, HFMA2, HMUL2, HADD2}` anti-pairing serialization collisions.
     """
-    _lines, insns, _in_loop = parse_frozen_sass(frozen_text)
+    lines, insns, _in_loop = parse_frozen_sass(frozen_text)
     if any(it[1] < 0 for it in insns):
         return False, "post_emit_opaque_raw_instructions"
 
@@ -466,6 +548,15 @@ def verify_mode_a_frozen_sass(frozen_text: str) -> tuple[bool, str]:
                 if dist < 13:
                     return False, f"r2ur_stage0_under_floor_at_{i}_to_{j}: {ur}->{jb} dist={dist}<13"
                 break
+
+    if reject_ffma2_antipair:
+        arith_haz = [h for h in find_ffma2_anti_pairing_hazards(insns, lines) if not h[4]]
+        if arith_haz:
+            i, op_i, j, op_j, _ = arith_haz[0]
+            return False, (
+                f"post_emit_ffma2_antipair_hazard: {len(arith_haz)} d=1 pair(s), "
+                f"first @{i} ({base_opcode(op_i)}) <-> @{j} ({base_opcode(op_j)})"
+            )
 
     return True, "ok"
 
@@ -568,9 +659,18 @@ def select_mode_b_candidates(
     return cands
 
 
-def compute_safe_target_stall(op_text: str, cur_stall: int, slack: int, min_stall: int = 1) -> int:
-    """Compute conservative Mode B target stall honoring the IMAD.WIDE floor >= 5."""
+def compute_safe_target_stall(
+    op_text: str,
+    cur_stall: int,
+    slack: int,
+    min_stall: int = 1,
+    *,
+    ffma2_anti_pair: bool = False,
+) -> int:
+    """Compute conservative Mode B target stall honoring IMAD.WIDE (>=5) & FFMA2 anti-pairing (>=2)."""
     floor_i = Q11_IMAD_WIDE_MIN_STALL if "IMAD.WIDE" in op_text else min_stall
+    if ffma2_anti_pair:
+        floor_i = max(floor_i, Q11_FFMA2_ANTIPAIR_MIN_STALL)
     if slack <= 0:
         return cur_stall
     return max(floor_i, cur_stall - slack)
@@ -668,7 +768,13 @@ def tighten_q11_cubin_mode_b(
         last_i = -10
         for i in cands:
             if sl_arr[i] > 0 and cur_stalls[i] > min_stall and (i - last_i) >= 4:
-                new_s = compute_safe_target_stall(insns[i][6], cur_stalls[i], sl_arr[i], min_stall=min_stall)
+                new_s = compute_safe_target_stall(
+                    insns[i][6],
+                    cur_stalls[i],
+                    sl_arr[i],
+                    min_stall=min_stall,
+                    ffma2_anti_pair=is_ffma2_anti_pair_index(insns, i, lines),
+                )
                 if new_s < cur_stalls[i]:
                     proposed.append((i, new_s))
                     last_i = i
