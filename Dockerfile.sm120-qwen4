@@ -23,7 +23,7 @@ FROM ${BASE_IMAGE}
 
 ARG TORCH_CUDA_ARCH_LIST=12.0
 ARG VLLM_MOET_BUILD_EXL3=1
-ARG EXL3_REPO_URL=https://github.com/turboderp-org/exllamav3.git
+ARG EXL3_ARCHIVE_URL=https://github.com/turboderp-org/exllamav3/archive
 ARG EXL3_COMMIT=f03031093cc5be96026c1c8faad37f94d55155ca
 ARG MAX_JOBS=12
 
@@ -35,15 +35,14 @@ ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
     VLLM_MOET_QWEN4_CUBIN_DIR=/opt/vllm-moet/qwen4_sm120/sass/out \
     VLLM_MOET_EXL3_REPO=/opt/exllamav3
 
-# 0. Prebuilt exllamav3 (pinned commit) baked into /opt/exllamav3 so serving needs no host repo mount
+# 0. Prebuilt exllamav3 (pinned commit tarball; no git required) baked into /opt/exllamav3
 RUN if [ "${VLLM_MOET_BUILD_EXL3}" = "1" ]; then \
-      git clone --filter=blob:none --no-checkout "${EXL3_REPO_URL}" /opt/exllamav3 \
-      && git -C /opt/exllamav3 fetch --depth 1 origin "${EXL3_COMMIT}" \
-      && git -C /opt/exllamav3 checkout --detach "${EXL3_COMMIT}" \
+      python3 -c "import io, os, tarfile, urllib.request; url='${EXL3_ARCHIVE_URL}/${EXL3_COMMIT}.tar.gz'; data=urllib.request.urlopen(url, timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/exl3_src'); top=os.listdir('/tmp/exl3_src')[0]; os.rename(os.path.join('/tmp/exl3_src', top), '/opt/exllamav3')" \
+      && rm -rf /tmp/exl3_src \
       && cd /opt/exllamav3 \
       && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
          python3 setup.py build_ext --inplace \
-      && rm -rf /opt/exllamav3/build /opt/exllamav3/.git \
+      && rm -rf /opt/exllamav3/build \
       && ls -lh /opt/exllamav3/exllamav3_ext*.so; \
     fi
 

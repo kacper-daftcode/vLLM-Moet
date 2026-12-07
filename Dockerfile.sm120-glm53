@@ -26,20 +26,23 @@
 ARG BASE_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm53-base-2026.09.19-rc2
 FROM ${BASE_IMAGE}
 
-ARG FD_REPO_URL=https://github.com/kacper-daftcode/flying-dutchman.git
-ARG FD_REF=main
+ARG FD_ARCHIVE_URL=https://github.com/kacper-daftcode/flying-dutchman/archive
+ARG FD_REF=v1.5.0-glm53
 ARG TORCH_CUDA_ARCH_LIST=12.0a
 ARG MAX_JOBS=12
 
-# 1. Clone and build flying-dutchman exllamav3_ext (requires wide/x4c MUL1 launchers)
-RUN git clone --depth 1 --branch "${FD_REF}" "${FD_REPO_URL}" /opt/fd \
+ENV CPATH=/usr/local/lib/python3.12/dist-packages/nvidia/cu13/include
+
+# 1. Fetch and build flying-dutchman exllamav3_ext (requires wide/x4c MUL1 launchers; tarball fetch needs no git)
+RUN python3 -c "import io, os, tarfile, urllib.request; url='${FD_ARCHIVE_URL}/${FD_REF}.tar.gz'; data=urllib.request.urlopen(url, timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/fd_src'); top=os.listdir('/tmp/fd_src')[0]; os.rename(os.path.join('/tmp/fd_src', top), '/opt/fd')" \
+    && rm -rf /tmp/fd_src \
     && mkdir -p /opt/exl3ext \
     && cd /opt/fd \
     && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
        python3 setup.py build_ext --inplace \
     && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
-    && rm -rf /opt/fd/build /opt/fd/.git \
-    && PYTHONPATH=/opt/exl3ext python3 -c "import exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'flying-dutchman missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"
+    && rm -rf /opt/fd/build \
+    && PYTHONPATH=/opt/exl3ext python3 -c "import torch, exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'flying-dutchman missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"
 
 # 2. Build deterministic x4c_out + mixed K3/K4 WIDE/x4c library (pure CUDA runtime + driver dlopen)
 COPY tools/glm53_sm120/exl3_x4c_fast.cu /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu

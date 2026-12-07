@@ -400,13 +400,9 @@ def patch_all(vllm_root: Path, dry_run: bool = False) -> dict[str, str]:
         vllm_root / "models" / "qwen4_exp" / "common" / "ngram_embedding.py",
         [
             (
-                '    def process_weights_after_loading(self, layer: nn.Module) -> None:\n'
-                '        """Bind disk-offloaded tables once every checkpoint shard is loaded."""\n'
                 '        if isinstance(layer, Qwen4ExpPLEEmbedding):\n'
                 '            layer.bind_file_shards()\n',
-                f'    def process_weights_after_loading(self, layer: nn.Module) -> None:  {MARKER}\n'
-                '        """Bind disk-offloaded tables and eagerly map 2 MiB host-PTE PLE tables after load."""\n'
-                '        if isinstance(layer, Qwen4ExpPLEEmbedding):\n'
+                f'        if isinstance(layer, Qwen4ExpPLEEmbedding):  {MARKER}\n'
                 '            layer.bind_file_shards()\n'
                 '        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):\n'
                 '            import os, sys\n'
