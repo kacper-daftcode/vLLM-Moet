@@ -79,7 +79,7 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 ## Deep-dive documentation
 
 - **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md)
-- **Hardware & kernels:** [`kernels/MANIFEST.md`](kernels/MANIFEST.md) · [`docs/sm120-alu-subunits.md`](docs/sm120-alu-subunits.md) · [`tools/sm120_perf/`](tools/sm120_perf/README.md)
+- **Hardware & kernels:** [`kernels/MANIFEST.md`](kernels/MANIFEST.md) · [`docs/sm120-alu-subunits.md`](docs/sm120-alu-subunits.md) · [`docs/sm103a-microarch.md`](docs/sm103a-microarch.md) · [`tools/sm120_perf/`](tools/sm120_perf/README.md)
 - **Releases & rules:** [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md)
 
 ## Archived / superseded lines

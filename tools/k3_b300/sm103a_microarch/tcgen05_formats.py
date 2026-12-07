@@ -1,0 +1,537 @@
+"""Opt-in B300 (`sm_103a`) `tcgen05` runtime `idesc` format selectors and reference quantizers.
+
+Default behavior is 100% preserved (`VLLM_MOET_B300_TCGEN05_FORMAT` unset -> official MXFP8 /
+NVFP4 / MXFP4 formats). When opted in on B300 (`sm_103a`), constructs bit-exact 32-bit `idesc`
+descriptors and enforces silicon guardrails:
+
+  - `mx_e3m4` (`UTCQMMA`, `af=2, bf=2`, block32 `UE8M0`): mandatory `[-30.0, +30.0]` hard clamp
+    (`0x7E`/`0xFE`) preventing hardware `0x7F`/`0xFF` NaN emission (`+6.02 dB` / `4.00x` lower MSE
+    vs MXFP8 at 100% throughput).
+  - `nvint4` (`UTCOMMA`, `E0M3`, `af=0, bf=0`, block16 `UE4M3` or `UE8M0`): sign-magnitude
+    `{-7..+7}`, strictly forbidding `block32` `.E8` 2X (hardware trap `CUDA 715`).
+  - `mix_fp4_e0m3_e2m1` / `mix_fp4_e2m1_e0m3` (`UTCOMMA`, `af=0, bf=1` / `af=1, bf=0`, block16):
+    single-instruction mixed `E0M3 x E2M1` at full NVFP4 throughput.
+  - `mxfp4_k96` (`UTCOMMA`, `kind::mxf4.block_scale.block32`, `af=1, bf=1, sf=1, k_size=1`):
+    `K=96` per instruction (`-33%` UTCOMMA issues vs `K=64`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import os
+import struct
+from typing import Mapping
+
+ENV_B300_TCGEN05_FORMAT = "VLLM_MOET_B300_TCGEN05_FORMAT"
+
+B300_COMPUTE_CAPABILITY: tuple[int, int] = (10, 3)
+
+# Operand format codes (`idesc[9:7]` and `idesc[12:10]`)
+TCGEN05_FP8_E4M3 = 0
+TCGEN05_FP8_E5M2 = 1
+TCGEN05_FP8_E3M4 = 2  # Hardware NaN at 0x7F / 0xFF -> hard clamp +-30.0!
+
+TCGEN05_FP4_E0M3 = 0  # NVINT4 sign-magnitude integer (block16 ONLY!)
+TCGEN05_FP4_E2M1 = 1  # Official NVFP4 / MXFP4
+
+# Block-scale format (`idesc[23]`)
+TCGEN05_SF_UE4M3 = 0
+TCGEN05_SF_UE8M0 = 1
+
+# Numerical max finite ceilings
+B300_E4M3_MAX_FINITE = 448.0
+B300_E3M4_MAX_FINITE = 30.0  # 0x7E = +30.0, 0xFE = -30.0; 0x7F / 0xFF = hardware NaN
+B300_E2M1_MAX_FINITE = 6.0
+B300_E0M3_MAX_FINITE = 7.0
+
+_E2M1_LUT: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+@dataclass(frozen=True)
+class Tcgen05FormatSpec:
+    """Verified B300 `tcgen05` block-scaled format specification."""
+
+    name: str
+    mma_kind: str  # "mxf8f6f4.block_scale" | "mxf4nvf4.block_scale.block16" | "mxf4.block_scale.block32"
+    a_format: int
+    b_format: int
+    sf_format: int
+    block_size: int
+    k_per_mma: int
+    k_size_bit: int
+    a_clamp_max: float
+    b_clamp_max: float
+    is_experimental: bool
+    notes: str
+
+
+TCGEN05_FORMAT_SPECS: dict[str, Tcgen05FormatSpec] = {
+    "mxfp8": Tcgen05FormatSpec(
+        name="mxfp8",
+        mma_kind="mxf8f6f4.block_scale",
+        a_format=TCGEN05_FP8_E4M3,
+        b_format=TCGEN05_FP8_E4M3,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=32,
+        k_size_bit=0,
+        a_clamp_max=B300_E4M3_MAX_FINITE,
+        b_clamp_max=B300_E4M3_MAX_FINITE,
+        is_experimental=False,
+        notes="Official OCP MXFP8 (E4M3 x E4M3, block32 UE8M0)",
+    ),
+    "mx_e3m4": Tcgen05FormatSpec(
+        name="mx_e3m4",
+        mma_kind="mxf8f6f4.block_scale",
+        a_format=TCGEN05_FP8_E3M4,
+        b_format=TCGEN05_FP8_E3M4,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=32,
+        k_size_bit=0,
+        a_clamp_max=B300_E3M4_MAX_FINITE,
+        b_clamp_max=B300_E3M4_MAX_FINITE,
+        is_experimental=True,
+        notes="B300 MX-E3M4 (af=2, bf=2, block32 UE8M0); mandatory +-30.0 clamp avoids 0x7F/0xFF NaN",
+    ),
+    "mix_fp8_e3m4_e4m3": Tcgen05FormatSpec(
+        name="mix_fp8_e3m4_e4m3",
+        mma_kind="mxf8f6f4.block_scale",
+        a_format=TCGEN05_FP8_E3M4,
+        b_format=TCGEN05_FP8_E4M3,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=32,
+        k_size_bit=0,
+        a_clamp_max=B300_E3M4_MAX_FINITE,
+        b_clamp_max=B300_E4M3_MAX_FINITE,
+        is_experimental=True,
+        notes="Mixed FP8 (E3M4 weights x E4M3 activations, block32 UE8M0)",
+    ),
+    "mix_fp8_e3m4_e5m2": Tcgen05FormatSpec(
+        name="mix_fp8_e3m4_e5m2",
+        mma_kind="mxf8f6f4.block_scale",
+        a_format=TCGEN05_FP8_E3M4,
+        b_format=TCGEN05_FP8_E5M2,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=32,
+        k_size_bit=0,
+        a_clamp_max=B300_E3M4_MAX_FINITE,
+        b_clamp_max=57344.0,
+        is_experimental=True,
+        notes="Mixed FP8 (E3M4 x E5M2 gradients, block32 UE8M0)",
+    ),
+    "nvfp4": Tcgen05FormatSpec(
+        name="nvfp4",
+        mma_kind="mxf4nvf4.block_scale.block16",
+        a_format=TCGEN05_FP4_E2M1,
+        b_format=TCGEN05_FP4_E2M1,
+        sf_format=TCGEN05_SF_UE4M3,
+        block_size=16,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E2M1_MAX_FINITE,
+        b_clamp_max=B300_E2M1_MAX_FINITE,
+        is_experimental=False,
+        notes="Official NVFP4 (E2M1 x E2M1, block16 UE4M3)",
+    ),
+    "nvint4": Tcgen05FormatSpec(
+        name="nvint4",
+        mma_kind="mxf4nvf4.block_scale.block16",
+        a_format=TCGEN05_FP4_E0M3,
+        b_format=TCGEN05_FP4_E0M3,
+        sf_format=TCGEN05_SF_UE4M3,
+        block_size=16,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E0M3_MAX_FINITE,
+        b_clamp_max=B300_E0M3_MAX_FINITE,
+        is_experimental=True,
+        notes="B300 NVINT4 (E0M3 x E0M3, block16 UE4M3); block32 forbidden (traps CUDA 715)",
+    ),
+    "nvint4_ue8m0": Tcgen05FormatSpec(
+        name="nvint4_ue8m0",
+        mma_kind="mxf4nvf4.block_scale.block16",
+        a_format=TCGEN05_FP4_E0M3,
+        b_format=TCGEN05_FP4_E0M3,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=16,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E0M3_MAX_FINITE,
+        b_clamp_max=B300_E0M3_MAX_FINITE,
+        is_experimental=True,
+        notes="B300 NVINT4 with block16 UE8M0 scales (af=0, bf=0, sf=1)",
+    ),
+    "mix_fp4_e0m3_e2m1": Tcgen05FormatSpec(
+        name="mix_fp4_e0m3_e2m1",
+        mma_kind="mxf4nvf4.block_scale.block16",
+        a_format=TCGEN05_FP4_E0M3,
+        b_format=TCGEN05_FP4_E2M1,
+        sf_format=TCGEN05_SF_UE4M3,
+        block_size=16,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E0M3_MAX_FINITE,
+        b_clamp_max=B300_E2M1_MAX_FINITE,
+        is_experimental=True,
+        notes="Single-instruction MIX-FP4 (E0M3 weights x E2M1 activations, af=0 bf=1)",
+    ),
+    "mix_fp4_e2m1_e0m3": Tcgen05FormatSpec(
+        name="mix_fp4_e2m1_e0m3",
+        mma_kind="mxf4nvf4.block_scale.block16",
+        a_format=TCGEN05_FP4_E2M1,
+        b_format=TCGEN05_FP4_E0M3,
+        sf_format=TCGEN05_SF_UE4M3,
+        block_size=16,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E2M1_MAX_FINITE,
+        b_clamp_max=B300_E0M3_MAX_FINITE,
+        is_experimental=True,
+        notes="Single-instruction MIX-FP4 (E2M1 x E0M3, af=1 bf=0)",
+    ),
+    "mxfp4_k64": Tcgen05FormatSpec(
+        name="mxfp4_k64",
+        mma_kind="mxf4.block_scale.block32",
+        a_format=TCGEN05_FP4_E2M1,
+        b_format=TCGEN05_FP4_E2M1,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=64,
+        k_size_bit=0,
+        a_clamp_max=B300_E2M1_MAX_FINITE,
+        b_clamp_max=B300_E2M1_MAX_FINITE,
+        is_experimental=False,
+        notes="Official MXFP4 block32 K=64 (k_size=0)",
+    ),
+    "mxfp4_k96": Tcgen05FormatSpec(
+        name="mxfp4_k96",
+        mma_kind="mxf4.block_scale.block32",
+        a_format=TCGEN05_FP4_E2M1,
+        b_format=TCGEN05_FP4_E2M1,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=96,
+        k_size_bit=1,
+        a_clamp_max=B300_E2M1_MAX_FINITE,
+        b_clamp_max=B300_E2M1_MAX_FINITE,
+        is_experimental=True,
+        notes="B300 MXFP4 block32 k_size=1 (K=96 per UTCOMMA, -33% issue count)",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Tcgen05FormatSelection:
+    """Resolved opt-in B300 `tcgen05` format + prebuilt `idesc` word."""
+
+    enabled: bool
+    spec: Tcgen05FormatSpec
+    idesc: int
+    reason: str
+
+
+def build_tcgen05_block_scale_idesc(
+    *,
+    a_format: int,
+    b_format: int,
+    sf_format: int,
+    m_tile: int,
+    n_tile: int,
+    mma_kind: str = "mxf8f6f4.block_scale",
+    sfa_id: int = 0,
+    sfb_id: int = 0,
+    k_size: int = 0,
+    sparse: int = 0,
+    a_major: int = 0,
+    b_major: int = 0,
+) -> int:
+    """Build a validated 32-bit B300 `tcgen05` block-scaled instruction descriptor (`idesc`).
+
+    Hard guardrails:
+      - Rejects `E0M3` (`a_format==0` or `b_format==0`) with `mxf4.block_scale.block32` (traps
+        `CUDA_ERROR_ILLEGAL_INSTRUCTION 715` on silicon).
+      - Rejects `k_size == 1` outside `mxf4.block_scale.block32` or with non-zero `sfa_id`/`sfb_id`.
+      - Validates `m_tile` (positive multiple of 16) and `n_tile` (positive multiple of 8).
+    """
+    if m_tile <= 0 or m_tile % 16 != 0:
+        raise ValueError(f"tcgen05_formats: m_tile must be a positive multiple of 16, got {m_tile}")
+    if n_tile <= 0 or n_tile % 8 != 0:
+        raise ValueError(f"tcgen05_formats: n_tile must be a positive multiple of 8, got {n_tile}")
+    if not (0 <= sfa_id <= 3 and 0 <= sfb_id <= 3):
+        raise ValueError(f"tcgen05_formats: sfa_id/sfb_id must be in 0..3, got {sfa_id}, {sfb_id}")
+    if k_size not in (0, 1):
+        raise ValueError(f"tcgen05_formats: k_size must be 0 or 1, got {k_size}")
+    if sparse not in (0, 1):
+        raise ValueError(f"tcgen05_formats: sparse must be 0 or 1, got {sparse}")
+
+    if mma_kind == "mxf4.block_scale.block32" and (a_format == TCGEN05_FP4_E0M3 or b_format == TCGEN05_FP4_E0M3):
+        raise ValueError(
+            "tcgen05_formats: E0M3 (NVINT4) is illegal with block32 (.E8 2X traps CUDA 715); "
+            "use kind::mxf4nvf4.block_scale.block16."
+        )
+    if k_size == 1:
+        if mma_kind != "mxf4.block_scale.block32":
+            raise ValueError(
+                f"tcgen05_formats: k_size=1 (K=96) requires mxf4.block_scale.block32, got {mma_kind!r}"
+            )
+        if sfa_id != 0 or sfb_id != 0:
+            raise ValueError("tcgen05_formats: k_size=1 requires sfa_id=0 and sfb_id=0")
+
+    m_dim = (m_tile // 16) & 0x1F
+    n_dim = (n_tile // 8) & 0x3F
+    return (
+        ((sparse & 1) << 2)
+        | ((sfb_id & 3) << 4)
+        | ((a_format & 7) << 7)
+        | ((b_format & 7) << 10)
+        | ((a_major & 1) << 15)
+        | ((b_major & 1) << 16)
+        | (n_dim << 17)
+        | ((sf_format & 1) << 23)
+        | (m_dim << 24)
+        | ((sfa_id & 3) << 29)
+        | ((k_size & 1) << 31)
+    )
+
+
+def resolve_tcgen05_format(
+    format_name: str | None = None,
+    *,
+    default_format: str = "mxfp8",
+    m_tile: int = 128,
+    n_tile: int = 256,
+    sfa_id: int = 0,
+    sfb_id: int = 0,
+    sparse: int = 0,
+    compute_capability: tuple[int, int] | None = B300_COMPUTE_CAPABILITY,
+    env: Mapping[str, str] | None = None,
+) -> Tcgen05FormatSelection:
+    """Resolve opt-in B300 `tcgen05` format with fail-closed fallback to `default_format`."""
+    if default_format not in TCGEN05_FORMAT_SPECS:
+        raise ValueError(f"tcgen05_formats: unknown default_format={default_format!r}")
+    default_spec = TCGEN05_FORMAT_SPECS[default_format]
+    default_idesc = build_tcgen05_block_scale_idesc(
+        a_format=default_spec.a_format,
+        b_format=default_spec.b_format,
+        sf_format=default_spec.sf_format,
+        m_tile=m_tile,
+        n_tile=n_tile,
+        mma_kind=default_spec.mma_kind,
+        sfa_id=sfa_id if default_spec.k_size_bit == 0 else 0,
+        sfb_id=sfb_id if default_spec.k_size_bit == 0 else 0,
+        k_size=default_spec.k_size_bit,
+        sparse=sparse,
+    )
+
+    e = os.environ if env is None else env
+    raw = e.get(ENV_B300_TCGEN05_FORMAT, "") if format_name is None else format_name
+    norm = str(raw).strip().lower()
+    if norm in ("", "default", "off", "0"):
+        return Tcgen05FormatSelection(
+            enabled=False,
+            spec=default_spec,
+            idesc=default_idesc,
+            reason="default_official_format",
+        )
+
+    if compute_capability != B300_COMPUTE_CAPABILITY:
+        return Tcgen05FormatSelection(
+            enabled=False,
+            spec=default_spec,
+            idesc=default_idesc,
+            reason=f"unsupported_arch(cc={compute_capability}, requires sm_103a)",
+        )
+
+    spec = TCGEN05_FORMAT_SPECS.get(norm)
+    if spec is None:
+        return Tcgen05FormatSelection(
+            enabled=False,
+            spec=default_spec,
+            idesc=default_idesc,
+            reason=f"unknown_format({norm!r})",
+        )
+
+    idesc = build_tcgen05_block_scale_idesc(
+        a_format=spec.a_format,
+        b_format=spec.b_format,
+        sf_format=spec.sf_format,
+        m_tile=m_tile,
+        n_tile=n_tile,
+        mma_kind=spec.mma_kind,
+        sfa_id=0 if spec.k_size_bit == 1 else sfa_id,
+        sfb_id=0 if spec.k_size_bit == 1 else sfb_id,
+        k_size=spec.k_size_bit,
+        sparse=sparse,
+    )
+    return Tcgen05FormatSelection(
+        enabled=True,
+        spec=spec,
+        idesc=idesc,
+        reason=f"ok_sm103a_{spec.name}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact Python reference encoders / decoders (mirror `tcgen05_formats.cuh`)
+# ---------------------------------------------------------------------------
+
+
+def _f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def _round_nearest_even_int(x: float) -> int:
+    return int(round(x))
+
+
+def encode_ue8m0_from_amax(amax: float, max_val: float) -> int:
+    if amax <= 0.0:
+        return 127
+    e = int(math.ceil(math.log2(amax / max_val)))
+    e = max(-126, min(127, e))
+    return e + 127
+
+
+def decode_e4m3(byte_val: int) -> float:
+    x = int(byte_val) & 0xFF
+    s = (x >> 7) & 1
+    e = (x >> 3) & 0xF
+    m = x & 0x7
+    if e == 15 and m == 7:
+        return float("nan")
+    v = math.ldexp(float(m), -9) if e == 0 else math.ldexp(float(8 + m), e - 10)
+    return -v if s else v
+
+
+def encode_e4m3_rn(x: float) -> int:
+    if math.isnan(x):
+        return 0
+    s = 0x80 if x < 0.0 else 0x00
+    ax = abs(float(x))
+    if ax >= B300_E4M3_MAX_FINITE:
+        return s | 0x7E
+    if ax == 0.0:
+        return 0x00
+    if ax < 0.015625:
+        q = _round_nearest_even_int(ax * 512.0)
+        if q >= 8:
+            return s | 0x08
+        return 0x00 if q == 0 else (s | q)
+    u = _f32_bits(ax)
+    ef = ((u >> 23) & 0xFF) - 127
+    mf = u & 0x7FFFFF
+    m3 = mf >> 20
+    rem = mf & 0xFFFFF
+    if rem > 0x80000 or (rem == 0x80000 and (m3 & 1)):
+        m3 += 1
+        if m3 == 8:
+            m3 = 0
+            ef += 1
+    e = ef + 7
+    if e > 15 or (e == 15 and m3 >= 7):
+        return s | 0x7E
+    if e <= 0:
+        return s | 0x08
+    return s | ((e << 3) | m3)
+
+
+def encode_ue4m3_rn(x: float) -> int:
+    if x <= 0.0:
+        return 0x38
+    if x >= B300_E4M3_MAX_FINITE:
+        return 0x7E
+    c = encode_e4m3_rn(x) & 0x7F
+    if c == 0:
+        c = 1
+    return min(0x7E, c)
+
+
+def decode_e3m4(byte_val: int) -> float:
+    x = int(byte_val) & 0xFF
+    s = (x >> 7) & 1
+    e = (x >> 4) & 0x7
+    m = x & 0xF
+    if e == 7 and m == 15:
+        return float("nan")
+    v = math.ldexp(float(m), -6) if e == 0 else math.ldexp(float(16 + m), e - 7)
+    return -v if s else v
+
+
+def encode_e3m4_rn(x: float) -> int:
+    """Encode float -> E3M4 byte with mandatory [-30.0, +30.0] clamp (never emits 0x7F / 0xFF NaN)."""
+    if math.isnan(x):
+        return 0x00
+    s = 0x80 if x < 0.0 else 0x00
+    ax = abs(float(x))
+    if ax >= B300_E3M4_MAX_FINITE:
+        return s | 0x7E
+    if ax == 0.0:
+        return 0x00
+    if ax < 0.25:
+        q = _round_nearest_even_int(ax * 64.0)
+        if q >= 16:
+            return s | 0x10
+        return 0x00 if q == 0 else (s | q)
+    u = _f32_bits(ax)
+    ef = ((u >> 23) & 0xFF) - 127
+    mf = u & 0x7FFFFF
+    m4 = mf >> 19
+    rem = mf & 0x7FFFF
+    if rem > 0x40000 or (rem == 0x40000 and (m4 & 1)):
+        m4 += 1
+        if m4 == 16:
+            m4 = 0
+            ef += 1
+    e = ef + 3
+    if e > 7 or (e == 7 and m4 >= 15):
+        return s | 0x7E
+    if e <= 0:
+        return s | 0x10
+    return s | ((e << 4) | m4)
+
+
+def decode_e2m1(nibble: int) -> float:
+    nib = int(nibble) & 0xF
+    v = _E2M1_LUT[nib & 7]
+    return -v if (nib & 8) else v
+
+
+def encode_e2m1_rn(x: float) -> int:
+    if math.isnan(x):
+        return 0
+    s = 8 if x < 0.0 else 0
+    ax = abs(float(x))
+    if ax <= 0.25:
+        code = 0
+    elif ax < 0.75:
+        code = 1
+    elif ax <= 1.25:
+        code = 2
+    elif ax < 1.75:
+        code = 3
+    elif ax <= 2.50:
+        code = 4
+    elif ax < 3.50:
+        code = 5
+    elif ax <= 5.00:
+        code = 6
+    else:
+        code = 7
+    return 0 if code == 0 else (s | code)
+
+
+def decode_e0m3(nibble: int) -> float:
+    nib = int(nibble) & 0xF
+    v = float(nib & 7)
+    return -v if (nib & 8) else v
+
+
+def encode_e0m3_rn(x: float) -> int:
+    if math.isnan(x):
+        return 0
+    s = 8 if x < 0.0 else 0
+    q = min(7, _round_nearest_even_int(abs(float(x))))
+    return 0 if q == 0 else (s | q)

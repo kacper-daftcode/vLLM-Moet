@@ -30,12 +30,28 @@ Silicon-verified B300 (NVIDIA B300 SXM6 AC, sm_103a, 148 SMs, driver 580.126.09)
             -2.66..-4.68% and yields 0.00% combined wall gain).
           - Unverified shapes default to EF OFF (no blanket global EF).
   - OPT Q12 co-residency cap (`Q12_B300_SAFE_L2_PERSIST_MB = 48`):
-      * When `VLLM_MOET_B300_VMM_COMPRESS=1` (or explicit `q12_co_resident=True`) runs
-        alongside heavy zero-padded MoE scratch writes (448 MiB/layer) on B300 (126.5 MiB L2),
-        reserving 64 MiB (> 50% L2) triggers a +40.9% L2 write-partition cliff (+8.83% 12-layer
-        prefill regression). Capping persisting L2 to <= 48 MiB eliminates the write cliff
-        (+0.0%) while preserving the full -25.0% KDA re-read speedup on both decode and prefill.
+      * Physical 16-way mechanism on B300 (`126.5 MiB` total L2 = `16` ways x `7.90625 MiB/way`,
+        `8,290,304 B/way`; hardware max persisting cap = `10/16` ways = `79.0625 MiB`): the
+        half-L2 write-partition cliff sits at `8/16` ways (`63.25 MiB`). Reserving `>= 64 MiB`
+        locks `>= 9/16` ways (`> 50%` of L2) into the persisting partition, starving streaming
+        write-allocate / eviction ways and collapsing streaming `STG` throughput by `-38%..-49%`
+        (`+40.9%` MoE scratch write latency, `+8.83%` 12-layer prefill regression). Capping
+        persisting L2 to `<= 48 MiB` (`<= 7/16` ways, strictly `< 63.25 MiB`) keeps `>= 9/16`
+        ways free for streaming writes (`+0.0%` write overhead) while preserving the full `-25.0%`
+        KDA re-read speedup on both decode and prefill.
       * Legacy default (`VLLM_MOET_B300_VMM_COMPRESS` unset / `0`) stays 100% untouched.
+  - Opt-in streaming-write RFO bypass (`VLLM_MOET_B300_STREAMING_WRITE_WINDOW_MB`, default `0`):
+      * Legal range `4..20 MiB` on `sm_103a`, configured with `hitProp = CU_ACCESS_PROPERTY_PERSISTING`
+        and `missProp = CU_ACCESS_PROPERTY_STREAMING` (1). Large streaming `STG` writes outside the
+        small anchor window inherit `missProp = STREAMING` and bypass L2 write-allocate
+        Read-For-Ownership (RFO), accelerating global stores while staying strictly below the
+        `48 MiB` safe cap and `63.25 MiB` half-L2 cliff. Fails closed outside `4..20 MiB` or when
+        combined persisting reservations exceed the safe budget.
+  - Dynamic per-device dual-die probing (`probe_smid_to_die_map()`):
+      * B300 (`sm_103a`) is a dual-die package connected over NV-HBI (`~+75` cycle cross-die hop).
+        Because per-card binning/floorsweep shifts `%smid -> die` assignments across parts, never
+        hardcode static `% 16` or `< 74` splits; probe SM-to-SM acquire/release latency dynamically
+        once per device and cache the resulting `SmidDieMap`.
   - sm_120 (RTX PRO 6000 Blackwell Server, stock 610.43.02):
       * LIVE VERIFIED: 64 MiB KDA state pool under 128 MiB MoE FC1 weight streaming drops
         51.20 -> 18.43 us (-64.0%, 2.78x). Opt-in via VLLM_MOET_K3_L2_PERSIST_MB=<int>.
@@ -45,8 +61,14 @@ from __future__ import annotations
 import contextlib
 import ctypes
 from dataclasses import dataclass
+import hashlib
 import os
-from typing import Iterator
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+from typing import Iterator, Mapping, Sequence
 import warnings
 
 try:
@@ -57,6 +79,7 @@ except ImportError:  # Allow policy/driver-API use in torch-free environments
 CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06
 CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1
 CU_ACCESS_PROPERTY_NORMAL = 0
+CU_ACCESS_PROPERTY_STREAMING = 1
 CU_ACCESS_PROPERTY_PERSISTING = 2
 CU_STREAM_CAPTURE_STATUS_NONE = 0
 CU_STREAM_CAPTURE_STATUS_ACTIVE = 1
@@ -66,17 +89,25 @@ _CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76
 # Verified NVIDIA B300 SXM6 AC (sm_103a) hardware constants (OPT Q5 / Q7 / Q9 / Q12).
 B300_COMPUTE_CAPABILITY: tuple[int, int] = (10, 3)
 B300_SM_COUNT: int = 148
-B300_L2_CACHE_BYTES: int = 132_644_864          # 126.5 MiB
-B300_MAX_PERSISTING_L2_BYTES: int = 82_903_040  # 79.0625 MiB (79.06 MiB)
+B300_L2_CACHE_BYTES: int = 132_644_864          # 126.5 MiB (16 ways x 7.90625 MiB/way)
+B300_L2_NUM_WAYS: int = 16
+B300_L2_WAY_BYTES: int = B300_L2_CACHE_BYTES // B300_L2_NUM_WAYS  # 8,290,304 B (7.90625 MiB/way)
+B300_L2_HALF_BYTES: int = B300_L2_CACHE_BYTES // 2                # 66,322,432 B (63.25 MiB = 8/16 ways)
+B300_MAX_PERSISTING_L2_BYTES: int = 82_903_040  # 79.0625 MiB (10/16 ways)
 B300_MAX_WINDOW_BYTES: int = 134_217_728        # 128 MiB
 B300_DEFAULT_PERSIST_MB: int = 64               # OPT Q5 frozen selection (64 MiB)
-Q12_B300_SAFE_L2_PERSIST_MB: int = 48           # OPT Q12 co-resident cap (<= 48 MiB)
+Q12_B300_SAFE_L2_PERSIST_MB: int = 48           # OPT Q12 co-resident cap (<= 7/16 ways, < 63.25 MiB cliff)
+B300_STREAMING_WRITE_WINDOW_MIN_MB: int = 4     # Opt-in STG RFO-bypass minimum window (MiB)
+B300_STREAMING_WRITE_WINDOW_MAX_MB: int = 20    # Opt-in STG RFO-bypass maximum window (MiB)
 
 ENV_B300_VMM_COMPRESS: str = "VLLM_MOET_B300_VMM_COMPRESS"
 ENV_B300_Q12_L2_PERSIST_MB: str = "VLLM_MOET_B300_Q12_L2_PERSIST_MB"
+ENV_B300_STREAMING_WRITE_WINDOW_MB: str = "VLLM_MOET_B300_STREAMING_WRITE_WINDOW_MB"
 
 _CU: ctypes.CDLL | None = None
 _LIMITS: dict[int, int] = {}
+_SMID_PROBE_LIB_CACHE: dict[str, ctypes.CDLL] = {}
+_SMID_DIE_MAP_CACHE: dict[tuple[int, int], "SmidDieMap"] = {}
 
 
 @dataclass(frozen=True)
@@ -91,10 +122,23 @@ class B300L2HardwareProfile:
     default_persist_mb: int = B300_DEFAULT_PERSIST_MB
     cctl_pf2_allowed: bool = False
     q12_safe_persist_mb: int = Q12_B300_SAFE_L2_PERSIST_MB
+    l2_num_ways: int = B300_L2_NUM_WAYS
+    l2_way_bytes: int = B300_L2_WAY_BYTES
+    l2_half_bytes: int = B300_L2_HALF_BYTES
+    streaming_write_window_min_mb: int = B300_STREAMING_WRITE_WINDOW_MIN_MB
+    streaming_write_window_max_mb: int = B300_STREAMING_WRITE_WINDOW_MAX_MB
 
     @property
     def l2_cache_mib(self) -> float:
         return self.l2_cache_bytes / float(1 << 20)
+
+    @property
+    def l2_way_mib(self) -> float:
+        return self.l2_way_bytes / float(1 << 20)
+
+    @property
+    def l2_half_mib(self) -> float:
+        return self.l2_half_bytes / float(1 << 20)
 
     @property
     def max_persisting_l2_mib(self) -> float:
@@ -106,6 +150,36 @@ class B300L2HardwareProfile:
 
 
 B300_SM103A_HW_PROFILE = B300L2HardwareProfile()
+
+
+@dataclass(frozen=True)
+class StreamingWriteWindowDecision:
+    """Fail-closed resolution for opt-in B300 streaming-write RFO bypass (`missProp=STREAMING`)."""
+
+    enabled: bool
+    window_mb: int
+    hit_prop: int
+    miss_prop: int
+    safe_budget_mb: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class SmidDieMap:
+    """Dynamically probed per-device `%smid -> die` mapping (never hardcoded across binned cards)."""
+
+    device: int
+    sm_count: int
+    anchor_smid: int
+    smid_to_die: dict[int, int]
+    die0_smids: tuple[int, ...]
+    die1_smids: tuple[int, ...]
+    threshold_cycles: float
+    gap_cycles: float
+    intra_die_median_cycles: float
+    cross_die_median_cycles: float
+    dual_die_detected: bool
+    latencies_cycles: dict[int, float]
 
 
 @dataclass(frozen=True)
@@ -236,10 +310,13 @@ def apply_q12_co_residency_cap(
 ) -> int:
     """Clamp persisting L2 budget to `<= Q12_B300_SAFE_L2_PERSIST_MB` (48 MiB) when Q12-active on B300.
 
-    On B300 (sm_103a, 126.5 MiB L2), reserving 64 MiB (> 50% L2) alongside Q12 compressed
-    zero-padded MoE scratch writes (448 MiB/layer) hits a +40.9% L2 write-partition cliff
-    (+8.83% 12-layer prefill regression). Capping to 48 MiB avoids the cliff (+0.0%) while
-    preserving the full -25.0% KDA re-read gain. Non-sm_103a devices and legacy default
+    Physical mechanism on B300 (`sm_103a`, `126.5 MiB` L2 = `16` ways x `7.90625 MiB/way`):
+    `8/16` ways = `63.25 MiB` is the half-L2 write-partition cliff. Reserving `>= 64 MiB` locks
+    `>= 9/16` ways (`> 50%` L2) into the persisting partition alongside Q12 compressed zero-padded
+    MoE scratch writes (`448 MiB/layer`), starving streaming write ways (`-38%..-49%` streaming
+    write collapse; `+40.9%` MoE scratch write latency; `+8.83%` 12-layer prefill regression).
+    Capping to `48 MiB` (`<= 7/16` ways, strictly `< 63.25 MiB`) avoids the write cliff (`+0.0%`)
+    while preserving the full `-25.0%` KDA re-read gain. Non-sm_103a devices and legacy default
     (`VLLM_MOET_B300_VMM_COMPRESS` unset / `0` and `q12_co_resident` not True) pass through
     untouched.
     """
@@ -810,3 +887,774 @@ def k3_capture_baked_l2_persist_window(
     finally:
         if pinned > 0 and clear_on_exit:
             clear_window(stream=stream, reset_lines=False)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in B300 Streaming-Write RFO Bypass (`missProp = CU_ACCESS_PROPERTY_STREAMING`)
+# ---------------------------------------------------------------------------
+
+
+def resolve_streaming_write_rfo_bypass(
+    window_mb: int | None = None,
+    *,
+    device: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    active_persist_mb: int = 0,
+    safe_budget_mb: int = Q12_B300_SAFE_L2_PERSIST_MB,
+    env: Mapping[str, str] | None = None,
+    warn_on_reject: bool = False,
+) -> StreamingWriteWindowDecision:
+    """Fail-closed policy check for B300 streaming-write RFO bypass (`missProp=STREAMING`).
+
+    Default OFF (`VLLM_MOET_B300_STREAMING_WRITE_WINDOW_MB` unset or `"0"`).
+    Legal window size on B300 (`sm_103a`) is `4..20 MiB`. When active, accesses outside the small
+    anchor window inherit `missProp = CU_ACCESS_PROPERTY_STREAMING`, bypassing L2 write-allocate
+    Read-For-Ownership (RFO) on large streaming `STG` buffers while remaining strictly below the
+    `48 MiB` safe cap (`<= 7/16` ways) and `63.25 MiB` (`8/16` ways) half-L2 cliff.
+    """
+    effective_safe_cap = min(max(0, int(safe_budget_mb)), int(B300_L2_HALF_BYTES >> 20))
+    if window_mb is None:
+        e = os.environ if env is None else env
+        raw = e.get(ENV_B300_STREAMING_WRITE_WINDOW_MB, "").strip()
+        if raw == "" or raw == "0":
+            return StreamingWriteWindowDecision(
+                enabled=False,
+                window_mb=0,
+                hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+                miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+                safe_budget_mb=effective_safe_cap,
+                reason="disabled_by_default",
+            )
+        try:
+            mb = int(raw)
+        except ValueError:
+            reason = f"invalid_env_value({raw!r})"
+            if warn_on_reject:
+                warnings.warn(
+                    f"l2_persist_k3: streaming-write RFO bypass disabled: {reason}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            return StreamingWriteWindowDecision(
+                enabled=False,
+                window_mb=0,
+                hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+                miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+                safe_budget_mb=effective_safe_cap,
+                reason=reason,
+            )
+    else:
+        mb = int(window_mb)
+        if mb == 0:
+            return StreamingWriteWindowDecision(
+                enabled=False,
+                window_mb=0,
+                hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+                miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+                safe_budget_mb=effective_safe_cap,
+                reason="explicitly_disabled",
+            )
+
+    cc = _detect_compute_capability(device, compute_capability)
+    if cc != B300_COMPUTE_CAPABILITY:
+        reason = f"unsupported_arch(cc={cc}, requires sm_103a)"
+        if warn_on_reject:
+            warnings.warn(
+                f"l2_persist_k3: streaming-write RFO bypass disabled: {reason}",
+                UserWarning,
+                stacklevel=2,
+            )
+        return StreamingWriteWindowDecision(
+            enabled=False,
+            window_mb=0,
+            hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+            safe_budget_mb=effective_safe_cap,
+            reason=reason,
+        )
+
+    if mb < B300_STREAMING_WRITE_WINDOW_MIN_MB or mb > B300_STREAMING_WRITE_WINDOW_MAX_MB:
+        reason = (
+            f"window_mb_out_of_range({mb} MiB; legal range "
+            f"{B300_STREAMING_WRITE_WINDOW_MIN_MB}..{B300_STREAMING_WRITE_WINDOW_MAX_MB} MiB)"
+        )
+        if warn_on_reject:
+            warnings.warn(
+                f"l2_persist_k3: streaming-write RFO bypass disabled: {reason}",
+                UserWarning,
+                stacklevel=2,
+            )
+        return StreamingWriteWindowDecision(
+            enabled=False,
+            window_mb=0,
+            hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+            safe_budget_mb=effective_safe_cap,
+            reason=reason,
+        )
+
+    act_mb = int(active_persist_mb)
+    if act_mb < 0:
+        reason = f"invalid_active_persist_mb({act_mb})"
+        if warn_on_reject:
+            warnings.warn(
+                f"l2_persist_k3: streaming-write RFO bypass disabled: {reason}",
+                UserWarning,
+                stacklevel=2,
+            )
+        return StreamingWriteWindowDecision(
+            enabled=False,
+            window_mb=0,
+            hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+            safe_budget_mb=effective_safe_cap,
+            reason=reason,
+        )
+
+    total_mb = act_mb + mb
+    if total_mb > effective_safe_cap or (total_mb << 20) >= B300_L2_HALF_BYTES:
+        reason = (
+            f"exceeds_safe_l2_budget(active={act_mb}+window={mb}={total_mb}MiB > "
+            f"safe_cap={effective_safe_cap}MiB, half_l2=63.25MiB)"
+        )
+        if warn_on_reject:
+            warnings.warn(
+                f"l2_persist_k3: streaming-write RFO bypass disabled: {reason}",
+                UserWarning,
+                stacklevel=2,
+            )
+        return StreamingWriteWindowDecision(
+            enabled=False,
+            window_mb=0,
+            hit_prop=CU_ACCESS_PROPERTY_NORMAL,
+            miss_prop=CU_ACCESS_PROPERTY_NORMAL,
+            safe_budget_mb=effective_safe_cap,
+            reason=reason,
+        )
+
+    return StreamingWriteWindowDecision(
+        enabled=True,
+        window_mb=mb,
+        hit_prop=CU_ACCESS_PROPERTY_PERSISTING,
+        miss_prop=CU_ACCESS_PROPERTY_STREAMING,
+        safe_budget_mb=effective_safe_cap,
+        reason=(
+            f"ok_sm103a_rfo_bypass(window={mb}MiB, total={total_mb}MiB<={effective_safe_cap}MiB, "
+            "missProp=CU_ACCESS_PROPERTY_STREAMING)"
+        ),
+    )
+
+
+def configured_streaming_write_window_mb(
+    *,
+    device: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    active_persist_mb: int = 0,
+    safe_budget_mb: int = Q12_B300_SAFE_L2_PERSIST_MB,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Return validated streaming-write RFO-bypass window in MiB (`0` when disabled or rejected)."""
+    return resolve_streaming_write_rfo_bypass(
+        window_mb=None,
+        device=device,
+        compute_capability=compute_capability,
+        active_persist_mb=active_persist_mb,
+        safe_budget_mb=safe_budget_mb,
+        env=env,
+        warn_on_reject=False,
+    ).window_mb
+
+
+def apply_streaming_write_rfo_bypass(
+    anchor_ptr: int,
+    anchor_nbytes: int,
+    *,
+    window_mb: int | None = None,
+    stream: torch.cuda.Stream | int | None = None,
+    device: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    active_persist_mb: int = 0,
+    safe_budget_mb: int = Q12_B300_SAFE_L2_PERSIST_MB,
+    hit_ratio: float = 1.0,
+    warn_on_reject: bool = True,
+) -> int:
+    """Bind a small `4..20 MiB` persisting window with `missProp = CU_ACCESS_PROPERTY_STREAMING`.
+
+    Fails closed (returns `0` with no driver calls) when disabled, outside `4..20 MiB`, on
+    non-`sm_103a`, or when total persisting L2 budget would exceed `safe_budget_mb` (`<= 48 MiB`).
+    """
+    dev = _resolve_device_index(device)
+    dec = resolve_streaming_write_rfo_bypass(
+        window_mb=window_mb,
+        device=dev,
+        compute_capability=compute_capability,
+        active_persist_mb=active_persist_mb,
+        safe_budget_mb=safe_budget_mb,
+        warn_on_reject=warn_on_reject,
+    )
+    if not dec.enabled or anchor_ptr == 0 or int(anchor_nbytes) <= 0:
+        return 0
+
+    caps = query_device_l2(dev)
+    if caps["max_persisting_l2_bytes"] <= 0 or caps["max_window_bytes"] <= 0:
+        return 0
+
+    req_bytes = dec.window_mb << 20
+    total_limit_bytes = (int(active_persist_mb) + dec.window_mb) << 20
+    if (
+        total_limit_bytes > caps["max_persisting_l2_bytes"]
+        or req_bytes > caps["max_window_bytes"]
+        or total_limit_bytes >= B300_L2_HALF_BYTES
+    ):
+        if warn_on_reject:
+            warnings.warn(
+                f"l2_persist_k3: streaming-write RFO bypass rejected by device caps "
+                f"(total={total_limit_bytes}, max_persist={caps['max_persisting_l2_bytes']}).",
+                UserWarning,
+                stacklevel=2,
+            )
+        return 0
+
+    st_h = _stream_handle(stream)
+    if not is_stream_capturing(stream):
+        set_persisting_l2_limit(total_limit_bytes, device=dev)
+
+    win = min(int(anchor_nbytes), req_bytes, caps["max_window_bytes"])
+    val = _CuStreamAttrValue()
+    val.accessPolicyWindow.base_ptr = ctypes.c_void_p(int(anchor_ptr))
+    val.accessPolicyWindow.num_bytes = ctypes.c_size_t(win)
+    val.accessPolicyWindow.hitRatio = ctypes.c_float(max(0.0, min(1.0, float(hit_ratio))))
+    val.accessPolicyWindow.hitProp = ctypes.c_int(dec.hit_prop)
+    val.accessPolicyWindow.missProp = ctypes.c_int(dec.miss_prop)
+    _chk(
+        _driver().cuStreamSetAttribute(
+            ctypes.c_void_p(st_h),
+            ctypes.c_int(CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW),
+            ctypes.byref(val),
+        ),
+        "cuStreamSetAttribute(streaming_write_rfo_bypass)",
+    )
+    return win
+
+
+@contextlib.contextmanager
+def k3_streaming_write_rfo_bypass_window(
+    anchor_tensor: torch.Tensor | None = None,
+    *,
+    anchor_ptr: int | None = None,
+    anchor_nbytes: int | None = None,
+    window_mb: int | None = None,
+    stream: torch.cuda.Stream | int | None = None,
+    device: int | None = None,
+    compute_capability: tuple[int, int] | None = None,
+    active_persist_mb: int = 0,
+    safe_budget_mb: int = Q12_B300_SAFE_L2_PERSIST_MB,
+    hit_ratio: float = 1.0,
+    clear_on_exit: bool = True,
+) -> Iterator[int]:
+    """Context manager enabling opt-in B300 streaming-write RFO bypass on `stream`.
+
+    Accepts either a CUDA `anchor_tensor` (recommended) or raw `(anchor_ptr, anchor_nbytes)` for
+    driver-API callers without PyTorch. No-op yielding `0` when disabled or rejected.
+    """
+    ptr = 0
+    nbytes = 0
+    dev = device
+    if anchor_tensor is not None:
+        if anchor_tensor.is_cuda and anchor_tensor.nbytes > 0:
+            ptr = int(anchor_tensor.data_ptr())
+            nbytes = int(anchor_tensor.nbytes)
+            if dev is None and anchor_tensor.device.index is not None:
+                dev = int(anchor_tensor.device.index)
+    elif anchor_ptr is not None and anchor_nbytes is not None:
+        ptr = int(anchor_ptr)
+        nbytes = int(anchor_nbytes)
+
+    applied = (
+        apply_streaming_write_rfo_bypass(
+            ptr,
+            nbytes,
+            window_mb=window_mb,
+            stream=stream,
+            device=dev,
+            compute_capability=compute_capability,
+            active_persist_mb=active_persist_mb,
+            safe_budget_mb=safe_budget_mb,
+            hit_ratio=hit_ratio,
+        )
+        if ptr != 0 and nbytes > 0
+        else 0
+    )
+    try:
+        yield applied
+    finally:
+        if applied > 0 and clear_on_exit:
+            clear_window(stream=stream, reset_lines=False)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Per-Device `%smid -> die` Probing (No Hardcoded `%16` / `<74` Maps)
+# ---------------------------------------------------------------------------
+
+_SMID_PROBE_CU_SRC = r"""
+#include <cuda_runtime.h>
+#include <cstdint>
+
+extern "C" {
+
+__global__ void collect_active_smids_kernel(int* out_smids) {
+    if (threadIdx.x != 0) return;
+    uint32_t smid = 0;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    out_smids[blockIdx.x] = static_cast<int>(smid);
+}
+
+__global__ void sm_pingpong_probe_kernel(
+    volatile int* flag,
+    int smA,
+    int smB,
+    int iters,
+    uint64_t* out_cyc,
+    int* out_found
+) {
+    if (threadIdx.x != 0) return;
+    uint32_t smid = 0;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    if (static_cast<int>(smid) != smA && static_cast<int>(smid) != smB) return;
+
+    const uint64_t kMaxSpin = 50000000ULL;
+    if (static_cast<int>(smid) == smA) {
+        atomicOr(out_found, 1);
+        int v = 0;
+        uint64_t guard = 0;
+        do {
+            asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(flag));
+            if (++guard > kMaxSpin) { out_cyc[0] = 0; return; }
+        } while (v != 1);
+
+        for (int r = 0; r < 16; ++r) {
+            int send = 2 + r * 2;
+            asm volatile("st.global.release.gpu.b32 [%0], %1;" :: "l"(flag), "r"(send));
+            guard = 0;
+            do {
+                asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(flag));
+                if (++guard > kMaxSpin) { out_cyc[0] = 0; return; }
+            } while (v != send + 1);
+        }
+        uint64_t t0 = 0, t1 = 0;
+        asm volatile("mov.u64 %0, %%clock64;" : "=l"(t0));
+        for (int r = 16; r < 16 + iters; ++r) {
+            int send = 2 + r * 2;
+            asm volatile("st.global.release.gpu.b32 [%0], %1;" :: "l"(flag), "r"(send));
+            guard = 0;
+            do {
+                asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(flag));
+                if (++guard > kMaxSpin) { out_cyc[0] = 0; return; }
+            } while (v != send + 1);
+        }
+        asm volatile("mov.u64 %0, %%clock64;" : "=l"(t1));
+        out_cyc[0] = t1 - t0;
+    } else if (static_cast<int>(smid) == smB) {
+        atomicOr(out_found, 2);
+        asm volatile("st.global.release.gpu.b32 [%0], 1;" :: "l"(flag));
+        int v = 0;
+        for (int r = 0; r < 16 + iters; ++r) {
+            int want = 2 + r * 2;
+            uint64_t guard = 0;
+            do {
+                asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(flag));
+                if (++guard > kMaxSpin) return;
+            } while (v != want);
+            asm volatile("st.global.release.gpu.b32 [%0], %1;" :: "l"(flag), "r"(want + 1));
+        }
+    }
+}
+
+int b300_probe_smid_latencies(
+    int device,
+    int anchor_smid,
+    int iters,
+    int max_sms,
+    int* out_smids,
+    double* out_lats,
+    int* out_count
+) {
+    if (cudaSetDevice(device) != cudaSuccess) return -1;
+    cudaDeviceProp dp{};
+    if (cudaGetDeviceProperties(&dp, device) != cudaSuccess) return -2;
+    const int n_sms = dp.multiProcessorCount;
+    if (n_sms <= 0 || n_sms > max_sms) return -3;
+
+    // Force strictly 1 CTA per SM via dynamic SMEM > half sharedMemPerMultiprocessor so
+    // every physical SM runs concurrently with zero co-scheduling deadlocks.
+    size_t smem_bytes = (dp.sharedMemPerMultiprocessor / 2) + 4096;
+    if (smem_bytes > dp.sharedMemPerBlockOptin) {
+        smem_bytes = dp.sharedMemPerBlockOptin;
+    }
+    cudaFuncSetAttribute(
+        collect_active_smids_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)
+    );
+    cudaFuncSetAttribute(
+        sm_pingpong_probe_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)
+    );
+
+    int* d_smids = nullptr;
+    int* d_flag = nullptr;
+    int* d_found = nullptr;
+    uint64_t* d_cyc = nullptr;
+    if (cudaMalloc(&d_smids, static_cast<size_t>(n_sms) * sizeof(int)) != cudaSuccess) return -4;
+    if (cudaMalloc(&d_flag, 64) != cudaSuccess) { cudaFree(d_smids); return -4; }
+    if (cudaMalloc(&d_found, 16) != cudaSuccess) { cudaFree(d_smids); cudaFree(d_flag); return -4; }
+    if (cudaMalloc(&d_cyc, 32) != cudaSuccess) { cudaFree(d_smids); cudaFree(d_flag); cudaFree(d_found); return -4; }
+
+    collect_active_smids_kernel<<<n_sms, 32, smem_bytes>>>(d_smids);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        cudaFree(d_smids); cudaFree(d_flag); cudaFree(d_found); cudaFree(d_cyc);
+        return -5;
+    }
+    cudaMemcpy(out_smids, d_smids, static_cast<size_t>(n_sms) * sizeof(int), cudaMemcpyDeviceToHost);
+
+    // Deduplicate and sort observed physical SMIDs.
+    int count = 0;
+    for (int i = 0; i < n_sms; ++i) {
+        int s = out_smids[i];
+        bool seen = false;
+        for (int j = 0; j < count; ++j) {
+            if (out_smids[j] == s) { seen = true; break; }
+        }
+        if (!seen) out_smids[count++] = s;
+    }
+    for (int i = 0; i < count; ++i) {
+        for (int j = i + 1; j < count; ++j) {
+            if (out_smids[j] < out_smids[i]) {
+                int tmp = out_smids[i]; out_smids[i] = out_smids[j]; out_smids[j] = tmp;
+            }
+        }
+    }
+
+    int eff_anchor = anchor_smid;
+    bool anchor_present = false;
+    for (int i = 0; i < count; ++i) {
+        if (out_smids[i] == eff_anchor) { anchor_present = true; break; }
+    }
+    if (!anchor_present && count > 0) eff_anchor = out_smids[0];
+
+    auto measure_pair = [&](int smA, int smB, int n_it) -> double {
+        cudaMemset(d_flag, 0, 16);
+        cudaMemset(d_found, 0, 16);
+        cudaMemset(d_cyc, 0, 16);
+        sm_pingpong_probe_kernel<<<n_sms, 32, smem_bytes>>>(d_flag, smA, smB, n_it, d_cyc, d_found);
+        if (cudaDeviceSynchronize() != cudaSuccess) return -1.0;
+        uint64_t cyc = 0;
+        int fnd = 0;
+        cudaMemcpy(&cyc, d_cyc, sizeof(uint64_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(&fnd, d_found, sizeof(int), cudaMemcpyDeviceToHost);
+        return (fnd == 3 && cyc > 0)
+            ? (static_cast<double>(cyc) / (2.0 * static_cast<double>(n_it)))
+            : -1.0;
+    };
+
+    // Pass 1: sample up to 16 SMs from eff_anchor to locate an SM on d_flag's home L2 die.
+    // Anchoring on d_flag's home die turns the cross-die NV-HBI cliff from ~75 cyc into ~660 cyc
+    // (~800 cyc intra-die vs ~1460 cyc cross-die) for 100% deterministic bimodal separation.
+    int home_anchor = eff_anchor;
+    double best_sample_lat = 1e30;
+    const int sample_step = (count > 16) ? (count / 16) : 1;
+    for (int i = 0; i < count; i += sample_step) {
+        int s = out_smids[i];
+        if (s == eff_anchor) continue;
+        double lat = measure_pair(eff_anchor, s, 64);
+        if (lat > 0.0 && lat < best_sample_lat) {
+            best_sample_lat = lat;
+            home_anchor = s;
+        }
+    }
+    // Check if eff_anchor itself is also fast to home_anchor (same die as d_flag)
+    if (home_anchor != eff_anchor) {
+        int alt = (count > 2 && out_smids[0] != home_anchor && out_smids[0] != eff_anchor)
+            ? out_smids[0]
+            : ((count > 1) ? out_smids[count - 1] : home_anchor);
+        double lat_ha_ea = measure_pair(home_anchor, eff_anchor, 64);
+        double lat_ha_alt = (alt != home_anchor) ? measure_pair(home_anchor, alt, 64) : lat_ha_ea;
+        if (lat_ha_ea > 0.0 && lat_ha_ea <= lat_ha_alt && lat_ha_ea < best_sample_lat * 0.85) {
+            home_anchor = eff_anchor;
+        }
+    }
+
+    // Pass 2: measure median-of-3 ping-pong latency from home_anchor to every active SMID.
+    for (int i = 0; i < count; ++i) {
+        int s = out_smids[i];
+        if (s == home_anchor) {
+            out_lats[i] = 0.0;
+            continue;
+        }
+        double t0 = measure_pair(home_anchor, s, iters);
+        double t1 = measure_pair(home_anchor, s, iters);
+        double t2 = measure_pair(home_anchor, s, iters);
+        if (t0 > t1) { double tmp = t0; t0 = t1; t1 = tmp; }
+        if (t1 > t2) { double tmp = t1; t1 = t2; t2 = tmp; }
+        if (t0 > t1) { double tmp = t0; t0 = t1; t1 = tmp; }
+        out_lats[i] = t1;
+    }
+
+    *out_count = count;
+    cudaFree(d_smids);
+    cudaFree(d_flag);
+    cudaFree(d_found);
+    cudaFree(d_cyc);
+    return 0;
+}
+
+} // extern "C"
+"""
+
+
+def _find_nvcc_for_probe(nvcc_path: str | None = None) -> str:
+    if nvcc_path:
+        return nvcc_path
+    for cand in (shutil.which("nvcc"), "/usr/local/cuda/bin/nvcc"):
+        if cand and os.path.isfile(cand):
+            return cand
+    raise FileNotFoundError("l2_persist_k3: nvcc not found for dynamic smid-to-die probe")
+
+
+def _build_or_load_smid_probe_lib(
+    cc: tuple[int, int],
+    *,
+    cache_dir: Path | None = None,
+    nvcc_path: str | None = None,
+) -> ctypes.CDLL:
+    arch = "sm_103a" if cc == B300_COMPUTE_CAPABILITY else f"sm_{cc[0]}{cc[1]}"
+    digest = hashlib.sha256(f"{arch}:{_SMID_PROBE_CU_SRC}".encode("utf-8")).hexdigest()[:16]
+    base_dir = (
+        Path(cache_dir)
+        if cache_dir is not None
+        else Path(
+            os.environ.get(
+                "VLLM_MOET_K3_CACHE_DIR",
+                str(Path.home() / ".cache" / "vllm_moet_b300_smid_probe"),
+            )
+        )
+    )
+    base_dir.mkdir(parents=True, exist_ok=True)
+    so_path = base_dir / f"libb300_smid_die_probe_{arch}_{digest}.so"
+    key = str(so_path)
+    if key in _SMID_PROBE_LIB_CACHE and so_path.is_file():
+        return _SMID_PROBE_LIB_CACHE[key]
+
+    if not so_path.is_file():
+        nvcc = _find_nvcc_for_probe(nvcc_path)
+        cu_path = base_dir / f"b300_smid_die_probe_{arch}_{digest}.cu"
+        cu_path.write_text(_SMID_PROBE_CU_SRC, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            dir=str(base_dir), prefix=".tmp_smid_", suffix=".so", delete=False
+        ) as tf:
+            tmp_so = Path(tf.name)
+        compute = arch.replace("sm_", "compute_")
+        cmd = [
+            nvcc,
+            "-gencode",
+            f"arch={compute},code={arch}",
+            "-O3",
+            "-std=c++17",
+            "--shared",
+            "-Xcompiler",
+            "-fPIC",
+            str(cu_path),
+            "-o",
+            str(tmp_so),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            tmp_so.unlink(missing_ok=True)
+            raise RuntimeError(f"l2_persist_k3: failed to compile smid-to-die probe:\n{proc.stderr}")
+        os.replace(tmp_so, so_path)
+
+    lib = ctypes.CDLL(str(so_path))
+    lib.b300_probe_smid_latencies.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.b300_probe_smid_latencies.restype = ctypes.c_int
+    _SMID_PROBE_LIB_CACHE[key] = lib
+    return lib
+
+
+def cluster_smid_latencies_to_dies(
+    latencies_cycles: Mapping[int, float] | Sequence[float],
+    *,
+    device: int = 0,
+    anchor_smid: int = 0,
+    min_gap_cycles: float = 20.0,
+) -> SmidDieMap:
+    """Partition per-SMID one-way ping-pong latencies into Die 0 vs Die 1 dynamically.
+
+    Uses the largest gap in sorted positive one-way sync latencies rather than any hardcoded
+    `% 16` or `< 74` pattern, honoring per-card floorsweeping and binning across dual-die B300
+    parts while gracefully reporting `dual_die_detected=False` on single-die GPUs.
+    """
+    if isinstance(latencies_cycles, Mapping):
+        lat_map: dict[int, float] = {int(k): float(v) for k, v in sorted(latencies_cycles.items())}
+    else:
+        lat_map = {idx: float(v) for idx, v in enumerate(latencies_cycles)}
+
+    if not lat_map:
+        raise ValueError("l2_persist_k3: latencies_cycles must be non-empty")
+
+    # Identify the probe anchor (latency == 0.0 if present, else requested anchor_smid or min SMID).
+    zero_smids = [s for s, v in lat_map.items() if v == 0.0]
+    if zero_smids:
+        eff_anchor = zero_smids[0]
+    else:
+        eff_anchor = int(anchor_smid) if int(anchor_smid) in lat_map else min(lat_map)
+    valid_vals = sorted(
+        v for smid, v in lat_map.items() if smid != eff_anchor and v > 0.0
+    )
+
+    # Exact 1D 2-means (Otsu within-class SSE minimization) over sorted latencies, paired with
+    # both the boundary gap and cluster-median separation for noise-resistant dual-die detection.
+    best_gap = 0.0
+    threshold = 0.0
+    if len(valid_vals) >= 2:
+        m = len(valid_vals)
+        psum = [0.0] * (m + 1)
+        psum2 = [0.0] * (m + 1)
+        for i, v in enumerate(valid_vals):
+            psum[i + 1] = psum[i] + v
+            psum2[i + 1] = psum2[i] + v * v
+        best_sse = float("inf")
+        best_split = m // 2
+        for s in range(1, m):
+            n0 = float(s)
+            n1 = float(m - s)
+            mu0 = psum[s] / n0
+            mu1 = (psum[m] - psum[s]) / n1
+            sse0 = psum2[s] - n0 * mu0 * mu0
+            sse1 = (psum2[m] - psum2[s]) - n1 * mu1 * mu1
+            if sse0 + sse1 < best_sse:
+                best_sse = sse0 + sse1
+                best_split = s
+        threshold = 0.5 * (valid_vals[best_split - 1] + valid_vals[best_split])
+        best_gap = valid_vals[best_split] - valid_vals[best_split - 1]
+        low_med = float(statistics.median(valid_vals[:best_split]))
+        high_med = float(statistics.median(valid_vals[best_split:]))
+        cluster_sep = high_med - low_med
+    else:
+        cluster_sep = 0.0
+
+    smid_to_die: dict[int, int] = {}
+    die0_list: list[int] = []
+    die1_list: list[int] = []
+
+    if valid_vals and (best_gap >= float(min_gap_cycles) or cluster_sep >= float(min_gap_cycles) * 2.0):
+        for smid in sorted(lat_map):
+            if smid == eff_anchor or lat_map[smid] <= threshold:
+                smid_to_die[smid] = 0
+                die0_list.append(smid)
+            else:
+                smid_to_die[smid] = 1
+                die1_list.append(smid)
+        dual_die = bool(die0_list and die1_list)
+    else:
+        for smid in sorted(lat_map):
+            smid_to_die[smid] = 0
+            die0_list.append(smid)
+        dual_die = False
+
+    d0_lats = [lat_map[s] for s in die0_list if s != eff_anchor and lat_map[s] > 0.0]
+    d1_lats = [lat_map[s] for s in die1_list if lat_map[s] > 0.0]
+    intra_med = float(statistics.median(d0_lats)) if d0_lats else 0.0
+    cross_med = float(statistics.median(d1_lats)) if d1_lats else 0.0
+
+    return SmidDieMap(
+        device=int(device),
+        sm_count=len(lat_map),
+        anchor_smid=eff_anchor,
+        smid_to_die=smid_to_die,
+        die0_smids=tuple(die0_list),
+        die1_smids=tuple(die1_list),
+        threshold_cycles=float(threshold),
+        gap_cycles=float(best_gap),
+        intra_die_median_cycles=intra_med,
+        cross_die_median_cycles=cross_med,
+        dual_die_detected=dual_die,
+        latencies_cycles=lat_map,
+    )
+
+
+def probe_smid_to_die_map(
+    device: int | None = None,
+    *,
+    anchor_smid: int = 0,
+    iters: int = 128,
+    min_gap_cycles: float = 20.0,
+    use_cache: bool = True,
+    cache_dir: Path | None = None,
+    nvcc_path: str | None = None,
+    latencies_override: Mapping[int, float] | Sequence[float] | None = None,
+) -> SmidDieMap:
+    """Dynamically probe `%smid -> die` topology on `device` (never hardcodes `%16` / `<74`).
+
+    Runs an acquire/release GPU ping-pong micro-probe from `anchor_smid` to every active physical
+    SMID on `device` and clusters the resulting one-way cycle latencies by the largest latency
+    cliff (NV-HBI adds ~75 cycles across dies on dual-die B300). Results are cached per
+    `(device, anchor_smid)` for the lifetime of the process. Pass `latencies_override` to run the
+    clustering logic directly on CPU in unit tests.
+    """
+    dev = _resolve_device_index(device)
+    if latencies_override is not None:
+        return cluster_smid_latencies_to_dies(
+            latencies_override,
+            device=dev,
+            anchor_smid=anchor_smid,
+            min_gap_cycles=min_gap_cycles,
+        )
+
+    cache_key = (dev, int(anchor_smid))
+    if use_cache and cache_key in _SMID_DIE_MAP_CACHE:
+        return _SMID_DIE_MAP_CACHE[cache_key]
+
+    cc = _detect_compute_capability(dev)
+    if cc is None:
+        raise RuntimeError(
+            f"l2_persist_k3: CUDA device {dev} unavailable for probe_smid_to_die_map()"
+        )
+
+    lib = _build_or_load_smid_probe_lib(cc, cache_dir=cache_dir, nvcc_path=nvcc_path)
+    max_sms = 512
+    c_smids = (ctypes.c_int * max_sms)()
+    c_lats = (ctypes.c_double * max_sms)()
+    c_count = ctypes.c_int(0)
+    rc = lib.b300_probe_smid_latencies(
+        ctypes.c_int(dev),
+        ctypes.c_int(anchor_smid),
+        ctypes.c_int(max(16, int(iters))),
+        ctypes.c_int(max_sms),
+        c_smids,
+        c_lats,
+        ctypes.byref(c_count),
+    )
+    if rc != 0 or c_count.value <= 0:
+        raise RuntimeError(
+            f"l2_persist_k3: b300_probe_smid_latencies failed (rc={rc}, count={c_count.value})"
+        )
+
+    lat_map = {int(c_smids[i]): float(c_lats[i]) for i in range(int(c_count.value))}
+    result = cluster_smid_latencies_to_dies(
+        lat_map,
+        device=dev,
+        anchor_smid=anchor_smid,
+        min_gap_cycles=min_gap_cycles,
+    )
+    if use_cache:
+        _SMID_DIE_MAP_CACHE[cache_key] = result
+    return result

@@ -316,6 +316,184 @@ class TestQ12CoResidencyL2Cap(unittest.TestCase):
                     self.assertTrue(any("48 MiB" in str(w.message) for w in caught))
 
 
+class TestB300StreamingWriteRfoAndDieProbe(unittest.TestCase):
+    """CPU unit tests for 16-way L2 constants, streaming-write RFO bypass, and dynamic die probing."""
+
+    def test_16way_half_l2_physical_constants(self) -> None:
+        prof = k3l2.B300_SM103A_HW_PROFILE
+        self.assertEqual(k3l2.B300_L2_NUM_WAYS, 16)
+        self.assertEqual(k3l2.B300_L2_WAY_BYTES, 8_290_304)
+        self.assertEqual(k3l2.B300_L2_HALF_BYTES, 66_322_432)
+        self.assertAlmostEqual(prof.l2_way_mib, 7.90625, places=5)
+        self.assertAlmostEqual(prof.l2_half_mib, 63.25, places=5)
+        self.assertEqual(prof.l2_num_ways, 16)
+        # Safe cap (48 MiB) must remain strictly below the 63.25 MiB (8/16 ways) half-L2 cliff
+        self.assertLess(k3l2.Q12_B300_SAFE_L2_PERSIST_MB << 20, k3l2.B300_L2_HALF_BYTES)
+        # Hardware max persisting L2 equals exactly 10 of 16 ways (79.0625 MiB)
+        self.assertEqual(k3l2.B300_MAX_PERSISTING_L2_BYTES, 10 * k3l2.B300_L2_WAY_BYTES)
+
+    def test_streaming_write_rfo_bypass_policy_and_fail_closed(self) -> None:
+        # Default OFF when unset or "0"
+        d_off = k3l2.resolve_streaming_write_rfo_bypass(compute_capability=(10, 3), env={})
+        self.assertFalse(d_off.enabled)
+        self.assertEqual(d_off.window_mb, 0)
+        self.assertEqual(k3l2.configured_streaming_write_window_mb(compute_capability=(10, 3), env={}), 0)
+
+        d_zero = k3l2.resolve_streaming_write_rfo_bypass(
+            compute_capability=(10, 3),
+            env={k3l2.ENV_B300_STREAMING_WRITE_WINDOW_MB: "0"},
+        )
+        self.assertFalse(d_zero.enabled)
+        self.assertEqual(d_zero.window_mb, 0)
+
+        # Legal range 4..20 MiB on sm_103a sets missProp = CU_ACCESS_PROPERTY_STREAMING
+        for mb in (4, 8, 16, 20):
+            dec = k3l2.resolve_streaming_write_rfo_bypass(
+                compute_capability=(10, 3),
+                env={k3l2.ENV_B300_STREAMING_WRITE_WINDOW_MB: str(mb)},
+            )
+            self.assertTrue(dec.enabled)
+            self.assertEqual(dec.window_mb, mb)
+            self.assertEqual(dec.hit_prop, k3l2.CU_ACCESS_PROPERTY_PERSISTING)
+            self.assertEqual(dec.miss_prop, k3l2.CU_ACCESS_PROPERTY_STREAMING)
+            self.assertEqual(
+                k3l2.configured_streaming_write_window_mb(
+                    compute_capability=(10, 3),
+                    env={k3l2.ENV_B300_STREAMING_WRITE_WINDOW_MB: str(mb)},
+                ),
+                mb,
+            )
+
+        # Out of legal range (<4 or >20 or invalid) fails closed
+        for bad in ("-4", "2", "3", "21", "48", "64", "bogus"):
+            dec_bad = k3l2.resolve_streaming_write_rfo_bypass(
+                compute_capability=(10, 3),
+                env={k3l2.ENV_B300_STREAMING_WRITE_WINDOW_MB: bad},
+            )
+            self.assertFalse(dec_bad.enabled, f"expected fail-closed for {bad!r}")
+            self.assertEqual(dec_bad.window_mb, 0)
+
+        # Non-sm_103a fails closed
+        for cc in ((12, 0), (9, 0), None):
+            dec_arch = k3l2.resolve_streaming_write_rfo_bypass(window_mb=16, compute_capability=cc)
+            self.assertFalse(dec_arch.enabled)
+            self.assertEqual(dec_arch.window_mb, 0)
+            self.assertIn("unsupported_arch", dec_arch.reason)
+
+        # Co-residency safe budget check: active_persist_mb + window_mb <= 48 MiB
+        dec_fit = k3l2.resolve_streaming_write_rfo_bypass(
+            window_mb=16, compute_capability=(10, 3), active_persist_mb=32
+        )
+        self.assertTrue(dec_fit.enabled)
+        self.assertEqual(dec_fit.window_mb, 16)
+
+        dec_over = k3l2.resolve_streaming_write_rfo_bypass(
+            window_mb=16, compute_capability=(10, 3), active_persist_mb=40
+        )
+        self.assertFalse(dec_over.enabled)
+        self.assertEqual(dec_over.window_mb, 0)
+        self.assertIn("exceeds_safe_l2_budget", dec_over.reason)
+
+    def test_streaming_write_rfo_bypass_context_manager_driver_args(self) -> None:
+        b300_caps = {
+            "l2_cache_bytes": k3l2.B300_L2_CACHE_BYTES,
+            "max_persisting_l2_bytes": k3l2.B300_MAX_PERSISTING_L2_BYTES,
+            "max_window_bytes": k3l2.B300_MAX_WINDOW_BYTES,
+        }
+        fake_tensor = _FakeCudaTensor(32 << 20)
+        fake_stream = _FakeCudaStream()
+        recorded_miss_props: list[int] = []
+        recorded_hit_props: list[int] = []
+
+        def fake_set_attr(_st, _attr, val_ptr):
+            # ctypes.byref(_CuStreamAttrValue) -> _obj
+            val = val_ptr._obj
+            if val.accessPolicyWindow.num_bytes > 0:
+                recorded_hit_props.append(int(val.accessPolicyWindow.hitProp))
+                recorded_miss_props.append(int(val.accessPolicyWindow.missProp))
+            return 0
+
+        fake_drv = mock.MagicMock()
+        fake_drv.cuStreamSetAttribute.side_effect = fake_set_attr
+
+        with mock.patch.object(k3l2, "query_device_l2", return_value=b300_caps), \
+             mock.patch.object(k3l2, "is_stream_capturing", return_value=False), \
+             mock.patch.object(k3l2, "set_persisting_l2_limit", side_effect=lambda b, device=0: b) as m_lim, \
+             mock.patch.object(k3l2, "_driver", return_value=fake_drv):
+            # Default off (window_mb=0) is a clean no-op
+            with k3l2.k3_streaming_write_rfo_bypass_window(
+                fake_tensor, window_mb=0, stream=fake_stream, compute_capability=(10, 3)
+            ) as w0:
+                self.assertEqual(w0, 0)
+            m_lim.assert_not_called()
+
+            # Valid 16 MiB streaming-write RFO bypass binds missProp = CU_ACCESS_PROPERTY_STREAMING
+            with k3l2.k3_streaming_write_rfo_bypass_window(
+                fake_tensor, window_mb=16, stream=fake_stream, compute_capability=(10, 3)
+            ) as w16:
+                self.assertEqual(w16, 16 << 20)
+            m_lim.assert_called_with(16 << 20, device=0)
+            self.assertEqual(recorded_hit_props, [k3l2.CU_ACCESS_PROPERTY_PERSISTING])
+            self.assertEqual(recorded_miss_props, [k3l2.CU_ACCESS_PROPERTY_STREAMING])
+
+            # Raw pointer mode (torch-free driver callers)
+            with k3l2.k3_streaming_write_rfo_bypass_window(
+                anchor_ptr=0x8000000000,
+                anchor_nbytes=8 << 20,
+                window_mb=8,
+                stream=fake_stream,
+                device=0,
+                compute_capability=(10, 3),
+            ) as w8:
+                self.assertEqual(w8, 8 << 20)
+
+            # Fail-closed when exceeding safe budget (no driver call)
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                with k3l2.k3_streaming_write_rfo_bypass_window(
+                    fake_tensor,
+                    window_mb=20,
+                    active_persist_mb=40,
+                    stream=fake_stream,
+                    compute_capability=(10, 3),
+                ) as wrej:
+                    self.assertEqual(wrej, 0)
+
+    def test_dynamic_smid_to_die_clustering_honors_asymmetric_binning(self) -> None:
+        # Simulate an asymmetrically binned 148-SM B300 card (76 SMs Die 0, 72 SMs Die 1)
+        # where neither `% 16` nor `< 74` matches physical dies.
+        die0_expected = set(range(2, 10)) | set(range(18, 26)) | set(range(34, 42)) | set(range(50, 58))
+        # Remaining SMs up to 76 on Die 0 using non-power-of-two stride (asymmetric 76/72 binning)
+        for s in range(66, 148):
+            if len(die0_expected) < 76 and ((s - 66) % 14) in (0, 1, 2, 3, 4, 5, 6, 7):
+                die0_expected.add(s)
+        anchor = 2
+        lats = {}
+        for s in range(148):
+            if s == anchor:
+                lats[s] = 0.0
+            elif s in die0_expected:
+                lats[s] = 860.0 + float((s * 7) % 55)   # intra-die 860..914 cyc
+            else:
+                lats[s] = 1440.0 + float((s * 11) % 75)  # cross-die 1440..1514 cyc
+
+        dm = k3l2.probe_smid_to_die_map(device=0, anchor_smid=anchor, latencies_override=lats)
+        self.assertTrue(dm.dual_die_detected)
+        self.assertEqual(dm.sm_count, 148)
+        self.assertEqual(set(dm.die0_smids), die0_expected)
+        self.assertEqual(len(dm.die0_smids), 76)
+        self.assertEqual(len(dm.die1_smids), 72)
+        self.assertGreater(dm.gap_cycles, 400.0)
+        self.assertGreater(dm.cross_die_median_cycles - dm.intra_die_median_cycles, 500.0)
+
+        # Single-die GPU (uniform latency spread < min_gap_cycles) -> dual_die_detected=False
+        single_lats = {s: (0.0 if s == 0 else 420.0 + float(s % 12)) for s in range(188)}
+        dm_single = k3l2.cluster_smid_latencies_to_dies(single_lats, device=0, anchor_smid=0)
+        self.assertFalse(dm_single.dual_die_detected)
+        self.assertEqual(len(dm_single.die0_smids), 188)
+        self.assertEqual(len(dm_single.die1_smids), 0)
+
+
 def run_gpu_l2_persist_test() -> int:
     if torch is None or not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU unavailable for GPU test")
@@ -386,7 +564,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if not args.gpu_only:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestQ12CoResidencyL2Cap)
+        suite = unittest.TestSuite([
+            unittest.defaultTestLoader.loadTestsFromTestCase(TestQ12CoResidencyL2Cap),
+            unittest.defaultTestLoader.loadTestsFromTestCase(TestB300StreamingWriteRfoAndDieProbe),
+        ])
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         if not res.wasSuccessful():
             return 1

@@ -270,6 +270,45 @@ class TestQ11CubitSchedCPU(unittest.TestCase):
             self.assertEqual(env["CUBIT_SCHED2_LOWER"], "1")
             self.assertEqual(env["CUBIT_WAIT_POLICY"], "1")
 
+    def test_ffma2_imad_hfma2_antipairing_rule(self) -> None:
+        sass = "\n".join([
+            ".entry antipair_k",
+            "    [B------:R-:W-:-:S04] FFMA2 R4, R4, R2, R3 ;",
+            "    [B------:R-:W-:-:S04] IMAD.U32 R8, R8, R9, R10 ;",
+            "    [B------:R-:W-:-:S02] LOP3.LUT R12, R12, R13, RZ, 0x96, !PT ;",
+            "    [B------:R-:W-:-:S04] FMUL2 R6, R6, R2 ;",
+            "    [B------:R-:W-:-:S04] IMAD.MOV.U32 R14, RZ, RZ, R15 ;",
+            "    [B------:R-:W-:-:S04] FADD2 R16, R16, R2 ;",
+            "    [B------:R-:W-:-:S04] HFMA2 R18, R18, R19, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        lines, insns, _in_loop = qcs.parse_frozen_sass(sass)
+        hazards = qcs.find_ffma2_anti_pairing_hazards(insns, lines)
+        # Bidirectional d=1 pairs: (0<->1 arith), (3<->4 mov), (5<->4 mov), (5<->6 arith)
+        self.assertEqual(len(hazards), 4)
+        budget = qcs.check_sm103a_ffma2_antipair_budget(sass)
+        self.assertEqual(budget, {"d1_arith": 2, "d1_imad_mov": 2, "d1_total": 4})
+
+        # Mode B stall floor protects d=1 FFMA2 x IMAD/HFMA2 pairs at >= Q11_FFMA2_ANTIPAIR_MIN_STALL (2)
+        self.assertTrue(qcs.is_ffma2_anti_pair_index(insns, 0, lines))
+        self.assertFalse(qcs.is_ffma2_anti_pair_index(insns, 2, lines))
+        self.assertEqual(
+            qcs.compute_safe_target_stall("FFMA2 R4, R4, R2, R3", 4, 4, min_stall=1, ffma2_anti_pair=True),
+            qcs.Q11_FFMA2_ANTIPAIR_MIN_STALL,
+        )
+        self.assertEqual(
+            qcs.compute_safe_target_stall("FFMA2 R4, R4, R2, R3", 4, 4, min_stall=1, ffma2_anti_pair=False),
+            1,
+        )
+
+        # Mode A verify remains backward-compatible by default, and rejects when reject_ffma2_antipair=True
+        ok_default, _ = qcs.verify_mode_a_frozen_sass(sass)
+        self.assertTrue(ok_default)
+        ok_strict, reason_strict = qcs.verify_mode_a_frozen_sass(sass, reject_ffma2_antipair=True)
+        self.assertFalse(ok_strict)
+        self.assertIn("post_emit_ffma2_antipair_hazard", reason_strict)
+
 
     def test_legacy_k3_env_alias_and_explicit_disable(self) -> None:
         self.assertTrue(qcs.is_q11_cubit_sched_requested({qcs.ENV_Q11_CUBIT_SCHED_LEGACY: "1"}))
