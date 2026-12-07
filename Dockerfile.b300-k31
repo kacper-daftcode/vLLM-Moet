@@ -109,9 +109,41 @@ RUN if [ "$VLLM_MOET_K31_API_PATCH" = "1" ]; then python3 /opt/vllm-moet/k3_b300
       renderers/kimi_k3.py entrypoints/openai/responses/utils.py \
  && rm -rf renderers/__pycache__ entrypoints/openai/responses/__pycache__; fi
 
-LABEL org.opencontainers.image.title="vLLM-Moet B300 Kimi-K3.1" \
-      org.opencontainers.image.description="vllm/vllm-openai:kimi-k31 + the specialized decode's experts grid capped at the device's SM count (B300: 148) + the patch sets named by the com.vllm-moet.k31.r2 / .r3 / .api labels (1 = applied): the DSpark drafter and MoE tail, the sharded Markov head and sampler chain, the developer role and tool results of API clients" \
+# 5. (-r4) Opt-in B300 (sm_103a) cubit_cr5/cr7 + Q11/Q12 hardware-lever modules:
+#    - hw_levers: HBM3e VMM compression (libvmm_comp_alloc_b300.so) + 2 MiB host PTEs (libhost_2m_pte_b300.so)
+#    - q12_moe_comp: VMM-compressed UE8M0 scale-apply & padded MoE scratch arena (libmoe_q12_b300.so, sm_103a)
+#    - l2_persist_k3.py: capture-baked L2 persisting window with safe 48 MiB co-resident cap (Q12_B300_SAFE_L2_PERSIST_MB)
+#    - warpspec_tcgen05_kda: Q11 4+4/4+8 tcgen05+KDA regimes + cubit_cr5 Mode B stall-tightening helper (q11_cubit_sched.py)
+#    All default OFF at runtime; enabled via VLLM_MOET_B300_VMM_COMPRESS=1 / VLLM_MOET_L2_PERSIST_MB=48 / VLLM_MOET_HOST_2M_PTE=uvm.
+ARG VLLM_MOET_K31_R4_HW_LEVERS=1
+COPY tools/k3_b300/l2_persist_k3.py /opt/vllm-moet/k3_b300/l2_persist_k3.py
+COPY tools/k3_b300/hw_levers/ /opt/vllm-moet/k3_b300/hw_levers/
+COPY tools/k3_b300/q12_moe_comp/ /opt/vllm-moet/k3_b300/q12_moe_comp/
+COPY tools/k3_b300/warpspec_tcgen05_kda/ /opt/vllm-moet/k3_b300/warpspec_tcgen05_kda/
+RUN if [ "$VLLM_MOET_K31_R4_HW_LEVERS" = "1" ]; then \
+      gcc -O2 -Wall -Wextra -shared -fPIC /opt/vllm-moet/k3_b300/hw_levers/vmm_comp_alloc_b300.c \
+          -ldl -pthread -o /opt/vllm-moet/k3_b300/hw_levers/libvmm_comp_alloc_b300.so \
+      && gcc -O2 -Wall -Wextra -shared -fPIC /opt/vllm-moet/k3_b300/hw_levers/host_2m_pte_b300.c \
+          -ldl -pthread -o /opt/vllm-moet/k3_b300/hw_levers/libhost_2m_pte_b300.so \
+      && nvcc -O3 -std=c++17 -gencode arch=compute_103a,code=sm_103a --compiler-options -fPIC -shared \
+          /opt/vllm-moet/k3_b300/q12_moe_comp/moe_q12_b300.cu \
+          -o /opt/vllm-moet/k3_b300/q12_moe_comp/libmoe_q12_b300.so \
+      && python3 -m py_compile \
+          /opt/vllm-moet/k3_b300/l2_persist_k3.py \
+          /opt/vllm-moet/k3_b300/hw_levers/vmm_compress_b300.py \
+          /opt/vllm-moet/k3_b300/hw_levers/host_2m_pte_b300.py \
+          /opt/vllm-moet/k3_b300/q12_moe_comp/q12_policy.py \
+          /opt/vllm-moet/k3_b300/q12_moe_comp/q12_vllm_wiring.py \
+          /opt/vllm-moet/k3_b300/warpspec_tcgen05_kda/q11_policy.py \
+          /opt/vllm-moet/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py \
+      && ls -lh /opt/vllm-moet/k3_b300/hw_levers/*.so /opt/vllm-moet/k3_b300/q12_moe_comp/*.so; fi
+
+ENV PYTHONPATH=/opt/vllm-moet/k3_b300:${PYTHONPATH}
+
+LABEL org.opencontainers.image.title="vLLM-Moet B300 Kimi-K3.1 (-r4)" \
+      org.opencontainers.image.description="vllm/vllm-openai:kimi-k31 + 148-SM B300 grid cap + r2/r3/api patch sets + r4 opt-in sm_103a Q11/Q12 HBM3e VMM compression, 48 MiB L2 persist & 2 MiB host PTE modules" \
       org.opencontainers.image.source="https://github.com/kacper-daftcode/vLLM-Moet" \
       com.vllm-moet.k31.r2="${VLLM_MOET_K31_R2_PATCH}" \
       com.vllm-moet.k31.r3="${VLLM_MOET_K31_R3_PATCH}" \
-      com.vllm-moet.k31.api="${VLLM_MOET_K31_API_PATCH}"
+      com.vllm-moet.k31.api="${VLLM_MOET_K31_API_PATCH}" \
+      com.vllm-moet.k31.r4-hw-levers="${VLLM_MOET_K31_R4_HW_LEVERS}"
