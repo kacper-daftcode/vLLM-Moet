@@ -162,7 +162,8 @@ def main() -> int:
             d_cubin = OUT_DIR / f"dense_k7_m{M}_k{K_dim}.cubin"
             _run(
                 [sys.executable, str(dense_gen), str(d_sass)],
-                env={"K7_M": str(M), "K7_KDIM": str(K_dim), "K7_WK": str(wk), "K7_ENTRY": entry},
+                env={"K7_M": str(M), "K7_KDIM": str(K_dim), "K7_WK": str(wk), "K7_ENTRY": entry,
+                     "K7_HOIST_UR": os.environ.get("K7_HOIST_UR", "1")},
             )
             _run(
                 [str(CUBIT), "asm", str(d_sass), "-o", str(d_cubin),

@@ -71,7 +71,7 @@ SERVED_NAME="${SERVED_NAME:-qwen4-35b-a3b}"
 KV_DTYPE="${KV_DTYPE:-trellis}"
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE:-fp8}"
 TRELLIS_CPU_RAM="${TRELLIS_CPU_RAM:-0}"
-HOST_2M_PTE="${HOST_2M_PTE:-off}"
+HOST_2M_PTE="${HOST_2M_PTE:-uvm}"
 case "$HOST_2M_PTE" in
   off|uvm|vmm) ;;
   *) echo "HOST_2M_PTE must be off, uvm, or vmm, got '$HOST_2M_PTE'" >&2; exit 1 ;;
