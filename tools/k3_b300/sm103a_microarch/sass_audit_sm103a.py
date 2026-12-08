@@ -31,9 +31,24 @@ against the silicon-verified B300 microarchitecture laws:
   9. `LDG128_HBM3E_BW_GAP`: advisory when a streaming hot loop relies solely on `LDG.E.128`
      (`>= 4` ops) with `0` `LDG.E.256` / `UTMALDG` (`LDG.256 .cs` reaches `7,338 GB/s` vs
      `6,215 GB/s` for `LDG.128`, `+18.1%` on B300 HBM3e).
+  10. `RLVR_K96_DIVERGENCE`: flags `UTCOMMA` `K=96` / `k_size=1` (`idesc` bit 31 = 1), which
+      diverges on `19.92%` (`204/1,024`, `max_ulp=16`) of varying-scale MXFP4 vectors vs `K=64`
+      and SM120 `OMMA.SF` (`info` advisory by default; `error` under `--rlvr-deterministic`).
+  11. `ACOLLECTOR_COMMIT_FLUSH`: flags `UTCBAR` / `UTCCOMMIT` / `TCGEN05.COMMIT` issued inside an
+      active `.A_KEEP` -> `.A_REUSE` sequence (`error`, flushes the 1-slot A-Collector back to
+      SMEM immediately), plus advisory when multi-MMA inner loops (`>= 4` MMAs) omit `.A_KEEP` /
+      `.A_REUSE`.
+  12. `TWO_CTA_LDS128_CONTENTION`: flags `LDS.128` inside an inner loop containing `2CTA` MMA
+      (symmetric `2.13x` SMEM read cliff on both Leader and Follower SMs).
+  13. `SETMAXNREG_SPILL_MERGE_TRAP`: flags `USETMAXREG` kernels exhibiting high `LDL`/`STL` spill
+      counts (`>= 16` ops), indicating `ptxas` CFG reconvergence merging `min(inc, dec)` at
+      `__syncthreads()`.
+  14. `LDL_STL_L1_SPILL_CLIFF`: flags heavy `LDL`/`STL` local-memory spill loops risking B300's
+      `5.04x` L1->L2 spill cliff (`47.8 -> 241.1 cy/sector`) past ~56 spilled regs/thread under
+      `>= 192 KB` SMEM (`3.25x` on SM120).
 
 CLI usage:
-    python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict]
+    python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
 """
 from __future__ import annotations
 
@@ -136,6 +151,16 @@ class KernelAuditResult:
     ldg_128_loop: int = 0
     ldg_256_loop: int = 0
     utmaldg_loop: int = 0
+    utcomma_k96: int = 0
+    acollector_keep: int = 0
+    acollector_reuse: int = 0
+    acollector_commit_flush: int = 0
+    two_cta_mma_loop: int = 0
+    lds128_in_2cta_loop: int = 0
+    usetmaxnreg_ops: int = 0
+    ldl_total: int = 0
+    stl_total: int = 0
+    ldl_stl_loop: int = 0
 
     @property
     def error_count(self) -> int:
@@ -501,6 +526,10 @@ def audit_parsed_entry(
     scalar_fp32_loop_threshold: int = 32,
     ffma2_no_reuse_loop_threshold: int = 4,
     ldg128_loop_threshold: int = 4,
+    rlvr_deterministic: bool = False,
+    setmaxnreg_spill_threshold: int = 16,
+    ldl_stl_loop_threshold: int = 16,
+    acollector_missing_mma_threshold: int = 4,
 ) -> KernelAuditResult:
     """Audit a single parsed kernel entry against the B300 (`sm_103a`) silicon laws."""
     insns: list[dict[str, Any]] = entry["insns"]
@@ -557,6 +586,29 @@ def audit_parsed_entry(
 
     loop_utccp_indices: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
     loop_mma_counts: dict[tuple[int, int], int] = collections.defaultdict(int)
+    loop_mma_first_idx: dict[tuple[int, int], int] = {}
+    loop_acollector_ops: dict[tuple[int, int], int] = collections.defaultdict(int)
+    loop_2cta_mma_counts: dict[tuple[int, int], int] = collections.defaultdict(int)
+    loop_lds128_indices: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+
+    utcomma_k96 = 0
+    acollector_keep = 0
+    acollector_reuse = 0
+    acollector_commit_flush = 0
+    two_cta_mma_loop = 0
+    usetmaxnreg_ops = 0
+    ldl_total = 0
+    stl_total = 0
+    ldl_stl_loop = 0
+    first_ldl_stl_loop_idx: int | None = None
+    first_usetmaxnreg_idx: int | None = None
+
+    # Track uniform register constants for UTCOMMA bit-31 (`k_size=1` / `K=96`) detection.
+    ureg_consts: dict[str, int] = {}
+    # Track active `.A_KEEP` collector state within a basic block / inner loop.
+    a_keep_active = False
+    commit_after_keep_idx: int | None = None
+    prev_bb = -1
 
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
@@ -565,9 +617,120 @@ def audit_parsed_entry(
         op = insn["op"]
         op_parts = op.split(".")
         base = op_parts[0]
+        rest = insn["rest"]
+        op_upper = op.upper()
+        rest_upper = rest.upper()
+        full_upper = f"{op_upper} {rest_upper}"
         il = in_loop[i]
         if il:
             loop_hw_cycles += int(insn["hw_stall"])
+
+        if bb_id[i] != prev_bb:
+            prev_bb = bb_id[i]
+            # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
+            if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
+                a_keep_active = False
+                commit_after_keep_idx = None
+
+        # Track UMOV URx, 0x... immediate constants (used for tcgen05 idesc registers).
+        if base == "UMOV":
+            um_m = re.match(r"^(UR\d+)\s*,\s*0x([0-9a-fA-F]+)", rest.strip())
+            if um_m:
+                ureg_consts[um_m.group(1)] = int(um_m.group(2), 16)
+            else:
+                dst_m = re.match(r"^(UR\d+)\b", rest.strip())
+                if dst_m:
+                    ureg_consts.pop(dst_m.group(1), None)
+        elif base.startswith("U") and base not in ("UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCBAR", "UTCCOMMIT"):
+            dst_m = re.match(r"^(UR\d+)\b", rest.strip())
+            if dst_m:
+                ureg_consts.pop(dst_m.group(1), None)
+
+        # Law 13 & 14 counters: USETMAXREG and LDL/STL local-memory spills.
+        if base == "USETMAXREG":
+            usetmaxnreg_ops += 1
+            if first_usetmaxnreg_idx is None:
+                first_usetmaxnreg_idx = i
+        elif base == "LDL":
+            ldl_total += 1
+            if il:
+                ldl_stl_loop += 1
+                if first_ldl_stl_loop_idx is None:
+                    first_ldl_stl_loop_idx = i
+        elif base == "STL":
+            stl_total += 1
+            if il:
+                ldl_stl_loop += 1
+                if first_ldl_stl_loop_idx is None:
+                    first_ldl_stl_loop_idx = i
+
+        # Law 10: RLVR_K96_DIVERGENCE on UTCOMMA K=96 / k_size=1 (idesc bit 31 == 1).
+        if base == "UTCOMMA":
+            is_k96 = (
+                "K96" in op_upper
+                or "K=96" in rest_upper
+                or "K_SIZE=1" in rest_upper
+                or bool(re.search(r"\b0X[89A-F][0-9A-F]{7}\b", rest_upper))
+            )
+            if not is_k96:
+                for ur_tok in re.findall(r"\bUR\d+\b", rest_upper):
+                    if ur_tok in ureg_consts and (ureg_consts[ur_tok] & 0x80000000) != 0:
+                        is_k96 = True
+                        break
+            if is_k96:
+                utcomma_k96 += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="RLVR_K96_DIVERGENCE",
+                        severity="error" if rlvr_deterministic else "info",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            "UTCOMMA K=96 (k_size=1) shifts FP32 RTZ block-scale rounding boundaries and "
+                            "diverges on 19.92% (204/1,024, max_ulp=16) of varying-scale MXFP4 vectors vs "
+                            "K=64 and SM120 OMMA.SF; pin k_size=0 (K=64) for deterministic cross-arch RLVR."
+                        ),
+                    )
+                )
+
+        # Law 11: A-Collector (.A_KEEP / .A_REUSE) commit-flush detection.
+        if base in TCGEN05_MMA_OPS:
+            has_keep = ".A_KEEP" in full_upper
+            has_reuse = ".A_REUSE" in full_upper
+            if has_keep:
+                acollector_keep += 1
+            if has_reuse:
+                acollector_reuse += 1
+            if has_reuse and commit_after_keep_idx is not None:
+                acollector_commit_flush += 1
+                commit_insn = insns[commit_after_keep_idx]
+                findings.append(
+                    AuditFinding(
+                        law_id="ACOLLECTOR_COMMIT_FLUSH",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=commit_after_keep_idx,
+                        location=_format_loc(commit_insn),
+                        opcode=f"{commit_insn['op']} -> {op}",
+                        message=(
+                            "tcgen05.commit (UTCBAR/UTCCOMMIT) issued between .A_KEEP and .A_REUSE "
+                            "immediately flushes B300's 1-slot A-Collector back to SMEM; defer commit "
+                            "until after the final .A_REUSE (.lastuse) MMA."
+                        ),
+                    )
+                )
+            if has_keep:
+                a_keep_active = True
+                commit_after_keep_idx = None
+            elif has_reuse:
+                # `.A_REUSE` without `.A_KEEP` is `.lastuse`, releasing the collector cleanly.
+                a_keep_active = False
+                commit_after_keep_idx = None
+        elif base in ("UTCBAR", "UTCCOMMIT") or op_upper.startswith("TCGEN05.COMMIT"):
+            if a_keep_active and commit_after_keep_idx is None:
+                commit_after_keep_idx = i
 
         if base in SCALAR_FP32_OPS:
             scalar_fp32_all += 1
@@ -589,7 +752,7 @@ def audit_parsed_entry(
                         if first_ffma2_no_reuse_idx is None:
                             first_ffma2_no_reuse_idx = i
 
-        # Track innermost-loop UTCCP vs tcgen05 MMA interleaving
+        # Track innermost-loop UTCCP, A-Collector coverage, and 2CTA MMA vs LDS.128 contention
         inner = innermost_loop[i]
         if inner is not None:
             if base == "UTCCP":
@@ -597,6 +760,16 @@ def audit_parsed_entry(
             elif base in TCGEN05_MMA_OPS:
                 tcgen05_mma_loop += 1
                 loop_mma_counts[inner] += 1
+                if inner not in loop_mma_first_idx:
+                    loop_mma_first_idx[inner] = i
+                if ".A_KEEP" in full_upper or ".A_REUSE" in full_upper:
+                    loop_acollector_ops[inner] += 1
+                if "2CTA" in op_upper or "CTA_GROUP_2" in op_upper or "2CTA" in rest_upper:
+                    two_cta_mma_loop += 1
+                    loop_2cta_mma_counts[inner] += 1
+            elif base == "LDS":
+                if set(op_parts[1:]) & {"128", "U128", "B128"}:
+                    loop_lds128_indices[inner].append(i)
 
         # Track streaming global loads inside hot loops (LDG.E.128 vs LDG.E.256 / UTMALDG)
         if il:
@@ -871,6 +1044,95 @@ def audit_parsed_entry(
             )
         )
 
+    # Law 11b: Multi-MMA inner loop missing .A_KEEP / .A_REUSE A-Collector bypass
+    for span, mma_cnt in sorted(loop_mma_counts.items()):
+        if mma_cnt >= acollector_missing_mma_threshold and loop_acollector_ops.get(span, 0) == 0:
+            m_idx = loop_mma_first_idx[span]
+            m_insn = insns[m_idx]
+            findings.append(
+                AuditFinding(
+                    law_id="ACOLLECTOR_COMMIT_FLUSH",
+                    severity="info",
+                    entry=entry_name,
+                    insn_index=m_idx,
+                    location=_format_loc(m_insn),
+                    opcode=m_insn["op"],
+                    message=(
+                        f"Multi-MMA inner loop issues {mma_cnt} tcgen05 MMA op(s) with 0 .A_KEEP/.A_REUSE "
+                        "modifiers; enabling .collector::a::{fill, use, lastuse} when sharing Operand A "
+                        "across N-tiles yields +5.6%..+7.7% E2E throughput and -6.6%..-11.4% energy."
+                    ),
+                )
+            )
+
+    # Law 12: 2CTA MMA + LDS.128 inner-loop symmetric 2.13x SMEM read cliff
+    lds128_in_2cta_loop = 0
+    first_lds128_2cta_idx: int | None = None
+    for span, lds_idxs in sorted(loop_lds128_indices.items()):
+        if loop_2cta_mma_counts.get(span, 0) > 0 and lds_idxs:
+            lds128_in_2cta_loop += len(lds_idxs)
+            if first_lds128_2cta_idx is None or lds_idxs[0] < first_lds128_2cta_idx:
+                first_lds128_2cta_idx = lds_idxs[0]
+    if lds128_in_2cta_loop > 0 and first_lds128_2cta_idx is not None:
+        first_lds = insns[first_lds128_2cta_idx]
+        findings.append(
+            AuditFinding(
+                law_id="TWO_CTA_LDS128_CONTENTION",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_lds128_2cta_idx,
+                location=_format_loc(first_lds),
+                opcode=first_lds["op"],
+                message=(
+                    f"Inner loop executes {lds128_in_2cta_loop} LDS.128 op(s) concurrently with 2CTA MMA; "
+                    "B300 cta_group::2 incurs a symmetric 2.13x SMEM read cliff on both Leader and "
+                    "Follower SMs (STS.128, LDTM, and MUFU remain uncontended)."
+                ),
+            )
+        )
+
+    # Law 13: USETMAXREG + high LDL/STL spill count (ptxas CFG-reconvergence trap)
+    total_spills = ldl_total + stl_total
+    if usetmaxnreg_ops > 0 and total_spills >= setmaxnreg_spill_threshold and first_usetmaxnreg_idx is not None:
+        u_insn = insns[first_usetmaxnreg_idx]
+        findings.append(
+            AuditFinding(
+                law_id="SETMAXNREG_SPILL_MERGE_TRAP",
+                severity="error",
+                entry=entry_name,
+                insn_index=first_usetmaxnreg_idx,
+                location=_format_loc(u_insn),
+                opcode=u_insn["op"],
+                message=(
+                    f"Kernel emits {usetmaxnreg_ops} USETMAXREG op(s) alongside {total_spills} LDL/STL "
+                    f"({ldl_total} LDL, {stl_total} STL) spill ops; indicates ptxas CFG reconvergence "
+                    "taking min(inc, dec) at __syncthreads() — separate warpgroups into disjoint "
+                    "non-reconverging CFGs synchronized via named bar.sync barriers for 0 LDL/STL."
+                ),
+            )
+        )
+
+    # Law 14: Heavy LDL/STL local-memory spill loop risking 5.04x L1->L2 spill cliff
+    if ldl_stl_loop >= ldl_stl_loop_threshold or (usetmaxnreg_ops == 0 and total_spills >= 64):
+        spill_idx = first_ldl_stl_loop_idx if first_ldl_stl_loop_idx is not None else 0
+        spill_insn = insns[spill_idx] if insns else None
+        findings.append(
+            AuditFinding(
+                law_id="LDL_STL_L1_SPILL_CLIFF",
+                severity="warn",
+                entry=entry_name,
+                insn_index=spill_idx,
+                location=_format_loc(spill_insn) if spill_insn is not None else entry_name,
+                opcode=spill_insn["op"] if spill_insn is not None else "LDL/STL",
+                message=(
+                    f"Heavy local-memory register spilling ({ldl_stl_loop} in-loop, {total_spills} total "
+                    f"LDL/STL) risks B300's 5.04x L1->L2 spill cliff (47.8 -> 241.1 cy/sector) past "
+                    "~56 spilled regs/thread under >= 192 KB SMEM (3.25x on SM120); apply disjoint-CFG "
+                    "setmaxnreg phase-morphing or reduce live registers."
+                ),
+            )
+        )
+
     # Compute MUFU.EX2 burst hardware cycles per EX2 op
     hw_cyc_per_ex2 = 0.0
     if ex2_indices:
@@ -927,6 +1189,16 @@ def audit_parsed_entry(
         ldg_128_loop=ldg_128_loop,
         ldg_256_loop=ldg_256_loop,
         utmaldg_loop=utmaldg_loop,
+        utcomma_k96=utcomma_k96,
+        acollector_keep=acollector_keep,
+        acollector_reuse=acollector_reuse,
+        acollector_commit_flush=acollector_commit_flush,
+        two_cta_mma_loop=two_cta_mma_loop,
+        lds128_in_2cta_loop=lds128_in_2cta_loop,
+        usetmaxnreg_ops=usetmaxnreg_ops,
+        ldl_total=ldl_total,
+        stl_total=stl_total,
+        ldl_stl_loop=ldl_stl_loop,
     )
 
 
@@ -938,6 +1210,10 @@ def audit_sass_text(
     scalar_fp32_loop_threshold: int = 32,
     ffma2_no_reuse_loop_threshold: int = 4,
     ldg128_loop_threshold: int = 4,
+    rlvr_deterministic: bool = False,
+    setmaxnreg_spill_threshold: int = 16,
+    ldl_stl_loop_threshold: int = 16,
+    acollector_missing_mma_threshold: int = 4,
 ) -> SassAuditReport:
     """Audit raw `cubit` or `cuobjdump -sass` text against the B300 silicon laws."""
     entries = parse_sass_entries(text)
@@ -948,6 +1224,10 @@ def audit_sass_text(
             scalar_fp32_loop_threshold=scalar_fp32_loop_threshold,
             ffma2_no_reuse_loop_threshold=ffma2_no_reuse_loop_threshold,
             ldg128_loop_threshold=ldg128_loop_threshold,
+            rlvr_deterministic=rlvr_deterministic,
+            setmaxnreg_spill_threshold=setmaxnreg_spill_threshold,
+            ldl_stl_loop_threshold=ldl_stl_loop_threshold,
+            acollector_missing_mma_threshold=acollector_missing_mma_threshold,
         )
         for e in entries
     )
@@ -959,6 +1239,7 @@ def audit_sass_file(
     *,
     b2b_ex2_stall_threshold: int = 6,
     scalar_fp32_loop_threshold: int = 32,
+    rlvr_deterministic: bool = False,
 ) -> SassAuditReport:
     """Audit a `.sass` text file on disk."""
     p = Path(path)
@@ -967,6 +1248,7 @@ def audit_sass_file(
         source=str(p),
         b2b_ex2_stall_threshold=b2b_ex2_stall_threshold,
         scalar_fp32_loop_threshold=scalar_fp32_loop_threshold,
+        rlvr_deterministic=rlvr_deterministic,
     )
 
 
@@ -976,6 +1258,7 @@ def audit_cubin_file(
     cuobjdump_bin: str | None = None,
     b2b_ex2_stall_threshold: int = 6,
     scalar_fp32_loop_threshold: int = 32,
+    rlvr_deterministic: bool = False,
 ) -> SassAuditReport:
     """Disassemble a `.cubin` or fatbin executable via `cuobjdump -sass` and audit it."""
     p = Path(cubin_path)
@@ -997,6 +1280,7 @@ def audit_cubin_file(
         source=str(p),
         b2b_ex2_stall_threshold=b2b_ex2_stall_threshold,
         scalar_fp32_loop_threshold=scalar_fp32_loop_threshold,
+        rlvr_deterministic=rlvr_deterministic,
     )
 
 
@@ -1056,6 +1340,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Exit with code 1 if any error or warning finding is detected",
     )
     parser.add_argument(
+        "--rlvr-deterministic",
+        action="store_true",
+        help="Upgrade UTCOMMA K=96 (k_size=1) RLVR divergence findings to error severity",
+    )
+    parser.add_argument(
         "--cuobjdump",
         default=None,
         help="Explicit path to cuobjdump when auditing a cubin or CUDA executable",
@@ -1064,9 +1353,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     target = Path(args.target)
     if target.suffix.lower() in (".sass", ".asm", ".txt"):
-        report = audit_sass_file(target)
+        report = audit_sass_file(target, rlvr_deterministic=args.rlvr_deterministic)
     else:
-        report = audit_cubin_file(target, cuobjdump_bin=args.cuobjdump)
+        report = audit_cubin_file(
+            target, cuobjdump_bin=args.cuobjdump, rlvr_deterministic=args.rlvr_deterministic
+        )
 
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))

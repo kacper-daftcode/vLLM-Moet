@@ -16,7 +16,7 @@ from sm103a_microarch import tcgen05_formats as tf  # noqa: E402
 
 
 class TestSassAuditSm103a(unittest.TestCase):
-    """Validates all 9 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
+    """Validates all 14 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
 
     def test_clean_b300_kernel_zero_findings(self) -> None:
         clean_frozen = "\n".join([
@@ -381,6 +381,161 @@ class TestSassAuditSm103a(unittest.TestCase):
         d = rep.to_dict()
         self.assertEqual(d["total_errors"], kr.error_count)
 
+    def test_rlvr_k96_divergence_advisory_and_strict_modes(self) -> None:
+        # Positive 1: explicit .K96 modifier on UTCOMMA
+        k96_mod = "\n".join([
+            ".entry utcomma_k96_mod",
+            "    [B------:R-:W0:-:S02] UTCOMMA.MXF4.K96 tmem[UR4], UR6, UR8, UR10 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_adv = sa.audit_sass_text(k96_mod, rlvr_deterministic=False).kernels[0]
+        f_adv = [f for f in kr_adv.findings if f.law_id == "RLVR_K96_DIVERGENCE"]
+        self.assertEqual(len(f_adv), 1)
+        self.assertEqual(f_adv[0].severity, "info")
+        self.assertEqual(kr_adv.utcomma_k96, 1)
+
+        kr_strict = sa.audit_sass_text(k96_mod, rlvr_deterministic=True).kernels[0]
+        f_strict = [f for f in kr_strict.findings if f.law_id == "RLVR_K96_DIVERGENCE"]
+        self.assertEqual(len(f_strict), 1)
+        self.assertEqual(f_strict[0].severity, "error")
+        self.assertIn("19.92%", f_strict[0].message)
+
+        # Positive 2: UMOV UR17, 0x88c00480 (bit 31 k_size=1) feeding UTCOMMA idesc[UR17]
+        k96_umov = "\n".join([
+            ".entry utcomma_k96_umov",
+            "    [B------:R-:W-:-:S01] UMOV UR17, 0x88c00480 ;",
+            "    [B------:R-:W0:-:S02] UTCOMMA gdesc[UR8], gdesc[UR10], tmem[UR12], idesc[UR17] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_u = sa.audit_sass_text(k96_umov, rlvr_deterministic=True).kernels[0]
+        self.assertEqual(kr_u.utcomma_k96, 1)
+        self.assertEqual(kr_u.error_count, 1)
+
+        # Negative: k_size=0 (0x08c00480) -> 0 findings
+        k64_clean = "\n".join([
+            ".entry utcomma_k64_clean",
+            "    [B------:R-:W-:-:S01] UMOV UR17, 0x08c00480 ;",
+            "    [B------:R-:W0:-:S02] UTCOMMA gdesc[UR8], gdesc[UR10], tmem[UR12], idesc[UR17] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_k64 = sa.audit_sass_text(k64_clean, rlvr_deterministic=True).kernels[0]
+        self.assertEqual(kr_k64.utcomma_k96, 0)
+        self.assertEqual(len(kr_k64.findings), 0)
+
+    def test_acollector_commit_flush_and_missing_advisory(self) -> None:
+        # Positive 1: UTCBAR / UTCCOMMIT between .A_KEEP and .A_REUSE -> error
+        pos_flush = "\n".join([
+            ".entry acoll_commit_flush_pos",
+            "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR8].A_KEEP, gdesc[UR16], tmem[UR10], idesc[UR17] ;",
+            "    [B------:R-:W1:-:S02] UTCBAR [UR4], URZ ;",
+            "    [B------:R-:W2:-:S02] UTCHMMA gdesc[UR8].A_REUSE, gdesc[UR16], tmem[UR12], idesc[UR17] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_f = sa.audit_sass_text(pos_flush).kernels[0]
+        f_flush = [f for f in kr_f.findings if f.law_id == "ACOLLECTOR_COMMIT_FLUSH" and f.severity == "error"]
+        self.assertEqual(len(f_flush), 1)
+        self.assertEqual(kr_f.acollector_commit_flush, 1)
+
+        # Negative 1: clean .A_KEEP -> .A_REUSE.A_KEEP -> .A_REUSE -> UTCBAR -> 0 findings
+        neg_clean = "\n".join([
+            ".entry acoll_clean_seq",
+            "L_k: [B------:R-:W0:-:S02] UTCHMMA gdesc[UR8].A_KEEP, gdesc[UR16], tmem[UR10], idesc[UR17] ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR8].A_REUSE.A_KEEP, gdesc[UR18], tmem[UR11], idesc[UR17] ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR8].A_REUSE, gdesc[UR20], tmem[UR12], idesc[UR17] ;",
+            "    [B------:R-:W1:-:S02] UTCBAR [UR4], URZ ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ok = sa.audit_sass_text(neg_clean).kernels[0]
+        self.assertEqual(kr_ok.acollector_commit_flush, 0)
+        self.assertEqual(kr_ok.acollector_keep, 2)
+        self.assertEqual(kr_ok.acollector_reuse, 2)
+        self.assertEqual(len(kr_ok.findings), 0)
+
+        # Positive 2: multi-MMA loop (>=4 MMAs) with 0 .A_KEEP/.A_REUSE -> info advisory
+        pos_miss = "\n".join([
+            ".entry acoll_missing_loop",
+            "L_k: [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR16], tmem[UR10], idesc[UR17] ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR18], tmem[UR11], idesc[UR17] ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR20], tmem[UR12], idesc[UR17] ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR22], tmem[UR13], idesc[UR17] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_m = sa.audit_sass_text(pos_miss).kernels[0]
+        f_miss = [f for f in kr_m.findings if f.law_id == "ACOLLECTOR_COMMIT_FLUSH" and f.severity == "info"]
+        self.assertEqual(len(f_miss), 1)
+
+    def test_two_cta_lds128_contention_positive_and_negative(self) -> None:
+        pos = "\n".join([
+            ".entry two_cta_lds128_pos",
+            "L_k: [B------:R-:W0:-:S02] UTCHMMA.2CTA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W1:-:S02] LDS.128 R4, [R2] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_p = sa.audit_sass_text(pos).kernels[0]
+        f_2c = [f for f in kr_p.findings if f.law_id == "TWO_CTA_LDS128_CONTENTION"]
+        self.assertEqual(len(f_2c), 1)
+        self.assertEqual(f_2c[0].severity, "warn")
+        self.assertIn("2.13x", f_2c[0].message)
+        self.assertEqual(kr_p.lds128_in_2cta_loop, 1)
+
+        # Negative: STS.128 + LDTM inside 2CTA loop (no LDS.128) -> clean
+        neg = "\n".join([
+            ".entry two_cta_sts_ldtm_ok",
+            "L_k: [B------:R-:W0:-:S02] UTCHMMA.2CTA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W1:-:S02] STS.128 [R2], R4 ;",
+            "    [B------:R-:W2:-:S02] LDTM.32x32b.x32 R8, tmem[UR4] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_n = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_n.lds128_in_2cta_loop, 0)
+        self.assertEqual(len(kr_n.findings), 0)
+
+    def test_setmaxnreg_spill_merge_trap_and_ldl_stl_l1_cliff(self) -> None:
+        # Positive 1: USETMAXREG with 20 LDL/STL spills -> SETMAXNREG_SPILL_MERGE_TRAP error
+        bad_morph = [".entry morph_cfg_merge_trap", "    [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL 0xd0 ;"]
+        bad_morph.append("L_t: [B------:R-:W0:-:S02] LDL R4, [R1+0x10] ;")
+        for j in range(10):
+            bad_morph.append(f"    [B------:R-:W0:-:S02] LDL R4, [R1+0x{(j+2)*16:x}] ;")
+            bad_morph.append(f"    [B------:R-:W1:-:S02] STL [R1+0x{(j+2)*16:x}], R4 ;")
+        bad_morph += [
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_t ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ]
+        kr_bad = sa.audit_sass_text("\n".join(bad_morph)).kernels[0]
+        laws_bad = {f.law_id for f in kr_bad.findings}
+        self.assertIn("SETMAXNREG_SPILL_MERGE_TRAP", laws_bad)
+        self.assertIn("LDL_STL_L1_SPILL_CLIFF", laws_bad)
+        self.assertEqual(kr_bad.usetmaxnreg_ops, 1)
+        self.assertEqual(kr_bad.ldl_total, 11)
+        self.assertEqual(kr_bad.stl_total, 10)
+
+        # Negative: clean disjoint-CFG USETMAXREG with 0 LDL/STL -> 0 findings!
+        clean_morph = "\n".join([
+            ".entry morph_disjoint_clean",
+            "    [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL 0xd0 ;",
+            "    [B------:R-:W-:-:S02] USETMAXREG.DEALLOC.CTAPOOL 0x28 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ok = sa.audit_sass_text(clean_morph).kernels[0]
+        self.assertEqual(kr_ok.usetmaxnreg_ops, 2)
+        self.assertEqual(kr_ok.ldl_total, 0)
+        self.assertEqual(kr_ok.stl_total, 0)
+        self.assertEqual(len(kr_ok.findings), 0)
+
 
 class TestTcgen05Formats(unittest.TestCase):
     """Validates B300 tcgen05 runtime idesc bitfields, E3M4 clamp, and NVINT4 guardrails."""
@@ -397,6 +552,8 @@ class TestTcgen05Formats(unittest.TestCase):
             "mxfp4_k64": 0x08C00480,
             "mxfp4_k96": 0x88C00480,
             "w6a8_e2m3_e3m4": 0x08C00980,  # af=3 (E2M3), bf=2 (E3M4), sf=1 (UE8M0), M=128, N=256
+            "w4a8_e2m1_e3m4": 0x08C00A80,  # af=5 (E2M1), bf=2 (E3M4), sf=1 (UE8M0), M=128, N=256
+            "w4a8_e2m1_e4m3": 0x08C00280,  # af=5 (E2M1), bf=0 (E4M3), sf=1 (UE8M0), M=128, N=256
         }
         for name, want_idesc in expected.items():
             sel = tf.resolve_tcgen05_format(name, m_tile=128, n_tile=256, compute_capability=(10, 3))
@@ -543,8 +700,88 @@ class TestTcgen05Formats(unittest.TestCase):
             "validate_tcgen05_sparse_idesc_ct",
             "assert_tcgen05_sparse_idesc",
             "make_tcgen05_sparse_block_scale_idesc",
+            "kTcgen05Mxf8E2M1",
+            "kTma16U4Tile128x128TxBytes",
+            "kW4A8E2M1xE3M4",
+            "kW4A8E2M1xE4M3",
+            "is_rlvr_cross_arch_deterministic",
+            "encode_ue8m0_e2m1_mse_block32",
         ):
             self.assertIn(sym, cuh_text)
+
+    def test_w4a8_mse_quantizer_beats_rtn_and_packs_exact_nibbles(self) -> None:
+        self.assertEqual(tf.TCGEN05_MXF8_E2M1, 5)
+        self.assertEqual(tf.B300_TMA_16U4_TILE_128X128_TX_BYTES, 8192)
+
+        # Leptokurtic block with 1 outlier slightly above 3.0 -> amax-ceil RTN wastes half the E2M1 grid,
+        # while MSE-optimal UE8M0 drops exponent by 1 and strictly lowers squared error!
+        blk = [3.15] + [0.18 * ((-1) ** i) * (1.0 + (i % 5) * 0.25) for i in range(31)]
+        res = tf.quantize_w4a8_e2m1_mse_block32(blk)
+        self.assertEqual(len(res.nibbles), 32)
+        self.assertEqual(len(res.packed_bytes), 16)
+        self.assertEqual(len(res.ue8m0_scales), 1)
+        self.assertLess(res.mse, res.rtn_mse)
+
+        # Verify bit-exact 2-nibbles-per-byte packing (lo = even k, hi = odd k)
+        for i in range(16):
+            b = res.packed_bytes[i]
+            self.assertEqual(b & 0xF, res.nibbles[2 * i])
+            self.assertEqual((b >> 4) & 0xF, res.nibbles[2 * i + 1])
+
+        # Zero block -> scale 127, all zeros
+        res_z = tf.quantize_w4a8_e2m1_mse_block32([0.0] * 32)
+        self.assertEqual(res_z.ue8m0_scales, (127,))
+        self.assertEqual(res_z.packed_bytes, bytes(16))
+        self.assertEqual(res_z.mse, 0.0)
+
+        # Invalid length rejected fail-closed
+        with self.assertRaises(ValueError):
+            tf.quantize_w4a8_e2m1_mse_block32([1.0] * 16)
+
+    def test_rlvr_cross_arch_determinism_validator_and_det_header(self) -> None:
+        # Certified 0-ULP formats pass with split_k=1 and k_size_bit=0/None
+        for name, want_k in (
+            ("bf16", 16),
+            ("mxfp8", 32),
+            ("mx_e3m4", 32),
+            ("w4a8_e2m1_e3m4", 32),
+            ("w4a8_e2m1_e4m3", 32),
+            ("nvfp4", 64),
+            ("mxfp4_k64", 64),
+        ):
+            v = tf.validate_rlvr_cross_arch_determinism(name, split_k=1, k_size_bit=0)
+            self.assertTrue(v.certified_zero_ulp)
+            self.assertEqual(v.split_k, 1)
+            self.assertEqual(v.k_size_bit, 0)
+            self.assertEqual(v.k_atom, want_k)
+            self.assertIn("A_COLLECTOR", v.b300_modes)
+
+        # Hard-reject Split-K != 1
+        for bad_sk in (0, 2, 4, True):
+            with self.assertRaises(ValueError):
+                tf.validate_rlvr_cross_arch_determinism("bf16", split_k=bad_sk)  # type: ignore[arg-type]
+
+        # Hard-reject mxfp4_k96 and k_size_bit == 1 (19.92% / 204 of 1,024 divergence!)
+        with self.assertRaises(ValueError) as ctx_k96:
+            tf.validate_rlvr_cross_arch_determinism("mxfp4_k96", split_k=1)
+        self.assertIn("19.92%", str(ctx_k96.exception))
+
+        with self.assertRaises(ValueError):
+            tf.validate_rlvr_cross_arch_determinism("mxfp4_k64", split_k=1, k_size_bit=1)
+
+        with self.assertRaises(ValueError):
+            tf.validate_rlvr_cross_arch_determinism("unknown_fmt", split_k=1)
+
+        # Verify standalone det_rlvr_gemm.cuh header exists and defines both arch kernels
+        det_hdr = (_THIS_DIR / "sm103a_microarch" / "det_rlvr_gemm.cuh").read_text(encoding="utf-8")
+        for sym in (
+            "DetRlvrFormat",
+            "det_rlvr_gemm_sm103a_kernel",
+            "det_rlvr_gemm_sm120a_kernel",
+            "launch_det_rlvr_gemm_sm103a",
+            "launch_det_rlvr_gemm_sm120a",
+        ):
+            self.assertIn(sym, det_hdr)
 
 
 if __name__ == "__main__":

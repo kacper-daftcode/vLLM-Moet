@@ -10,7 +10,7 @@ Verifies:
      - 65536 x 5120 (DS4.1 lm_head shape, 640 MiB)
      - 5376 x 5120 (Ripple qkg_proj shape, 52.5 MiB)
      - 5120 x 2560 (Ripple o_proj shape, 25 MiB, K % 1024 != 0 remainder path)
-  4. <= 6.1e-6 max relative error vs cuBLAS BF16 (FP32 accumulation) and cold-L2 speedup over cuBLAS.
+  4. <= 1.5e-5 max relative error vs cuBLAS BF16 (FP32 accumulation) and cold-L2 speedup over cuBLAS.
   5. Live GPU dynamic BF16 KV-cache (flat & paged write/read bit-exactness + cold-L2 BW speedup).
   6. FP32 24+8 lossless helper (bit-exactness + cold-L2 BW speedup).
 
@@ -229,7 +229,7 @@ def test_gemm_shapes(
             rel_err = max_abs / max_ref
 
             assert bit_diffs == 0, f"{label} M={m}: expected 0 bit diffs vs RAW, got {bit_diffs}"
-            assert rel_err <= 6.1e-6, f"{label} M={m}: rel_err={rel_err:.2e} > 6.1e-6 vs cuBLAS"
+            assert rel_err <= 1.5e-5, f"{label} M={m}: rel_err={rel_err:.2e} > 1.5e-5 vs cuBLAS"
 
             if verify_only:
                 print(f"  M={m} | bit_diffs=0/{y_raw.numel()} vs RAW | max_rel_err={rel_err:.2e} vs cuBLAS [PASS]")

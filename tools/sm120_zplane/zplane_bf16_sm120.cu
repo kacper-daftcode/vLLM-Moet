@@ -9,6 +9,9 @@
 //     assigns Tier-0 Zero-Clear comptags to all-zero 128 B cachelines.
 //   - FP32 24+8: stores bytes 0..1 (lo16, 50%) and byte 2 (mid8, 25%) uncompressed, and byte 3
 //     XOR mode_b3 (hi8, 25%) in COMP_GENERIC=1.
+//   - Cache-policy note: 128-bit (.v4.b32) and 64-bit (.v2.b32) loads use ld.global.ca.L2::256B
+//     because ptxas drops .ENL2 on .v4/.v2 with L1::evict_first (marking lines evict-first in L2
+//     and halving warm-L2 throughput at 144-160 MiB), while .v8.b32 retains .ENL2.
 //
 // Build (standalone shared library, zero PyTorch header dependency):
 //   nvcc -O3 -std=c++17 -arch=sm_120 -shared -Xcompiler -fPIC \
@@ -265,10 +268,10 @@ __global__ void unpack_bf16_zplane_kernel(const uint32_t* __restrict__ wlo,
                      : "=r"(l[0]), "=r"(l[1]), "=r"(l[2]), "=r"(l[3]),
                        "=r"(l[4]), "=r"(l[5]), "=r"(l[6]), "=r"(l[7])
                      : "l"(wlo + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
                      : "l"(wmid + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(hi[0]), "=r"(hi[1]), "=r"(hi[2]), "=r"(hi[3])
                      : "l"(whi + g * 4));
         unsigned mask = __activemask();
@@ -380,10 +383,10 @@ __global__ void kv_read_pages_zplane_kernel(const uint32_t* __restrict__ src_lo8
                      : "=r"(l[0]), "=r"(l[1]), "=r"(l[2]), "=r"(l[3]),
                        "=r"(l[4]), "=r"(l[5]), "=r"(l[6]), "=r"(l[7])
                      : "l"(lo_base + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
                      : "l"(mid_base + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(hi[0]), "=r"(hi[1]), "=r"(hi[2]), "=r"(hi[3])
                      : "l"(hi_base + g * 4));
         unsigned mask = __activemask();
@@ -456,10 +459,10 @@ __global__ void kv_read_zplane_hash_kernel(const uint32_t* __restrict__ wlo,
                      : "=r"(l[0]), "=r"(l[1]), "=r"(l[2]), "=r"(l[3]),
                        "=r"(l[4]), "=r"(l[5]), "=r"(l[6]), "=r"(l[7])
                      : "l"(wlo + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
                      : "l"(wmid + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(hi[0]), "=r"(hi[1]), "=r"(hi[2]), "=r"(hi[3])
                      : "l"(whi + g * 4));
         unsigned mask = __activemask();
@@ -634,11 +637,11 @@ void gemm_zplane_bf16_kernel(const uint32_t* __restrict__ W_lo8,
                 int kk = step * 256 + lane * 8;
                 int kg = (k0 >> 1) + kk;
                 uint32_t l0, l1, l2, l3, m0, m1, h0, h1;
-                asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                              : "=r"(l0), "=r"(l1), "=r"(l2), "=r"(l3) : "l"(wlo + (kg >> 1)));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(m0), "=r"(m1) : "l"(wmid + (kg >> 2)));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(h0), "=r"(h1) : "l"(whi + (kg >> 2)));
                 uint32_t w[8];
                 if (__all_sync(0xffffffffu, (h0 | h1) == 0u)) {
@@ -687,11 +690,11 @@ void gemm_zplane_bf16_kernel(const uint32_t* __restrict__ W_lo8,
             int kk = lane * 8;
             int kg = (k0 >> 1) + kk;
             uint32_t l0, l1, l2, l3, m0, m1, h0, h1;
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                          : "=r"(l0), "=r"(l1), "=r"(l2), "=r"(l3) : "l"(wlo + (kg >> 1)));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(m0), "=r"(m1) : "l"(wmid + (kg >> 2)));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(h0), "=r"(h1) : "l"(whi + (kg >> 2)));
             uint32_t w[8];
             if (__all_sync(0xffffffffu, (h0 | h1) == 0u)) {
@@ -851,10 +854,10 @@ __global__ void unpack_fp32_zplane_kernel(const uint32_t* __restrict__ lo16,
                      : "=r"(l[0]), "=r"(l[1]), "=r"(l[2]), "=r"(l[3]),
                        "=r"(l[4]), "=r"(l[5]), "=r"(l[6]), "=r"(l[7])
                      : "l"(lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
                      : "l"(mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
                      : "l"(hi8 + g * 4));
         uint4* dp = reinterpret_cast<uint4*>(dst_fp32 + g * 16);
@@ -908,10 +911,10 @@ __global__ void fp32_read_zplane_hash_kernel(const uint32_t* __restrict__ lo16,
                      : "=r"(l[0]), "=r"(l[1]), "=r"(l[2]), "=r"(l[3]),
                        "=r"(l[4]), "=r"(l[5]), "=r"(l[6]), "=r"(l[7])
                      : "l"(lo16 + g * 8));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(m[0]), "=r"(m[1]), "=r"(m[2]), "=r"(m[3])
                      : "l"(mid8 + g * 4));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
                      : "l"(hi8 + g * 4));
         #pragma unroll
@@ -1171,11 +1174,11 @@ void splitk_hmma_m16k32_kernel(
             #pragma unroll
             for (int s = 0; s < N_SUB; ++s) {
                 size_t idx = (static_cast<size_t>(nt0 + s) * kt2_total + kt2) * 32 + lane;
-                asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+                asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                              : "=r"(lv0[s].x), "=r"(lv0[s].y), "=r"(lv0[s].z), "=r"(lv0[s].w) : "l"(W_lo8 + idx));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(mv0[s].x), "=r"(mv0[s].y) : "l"(W_mid4 + idx));
-                asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+                asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                              : "=r"(hv0[s].x), "=r"(hv0[s].y) : "l"(W_hi4 + idx));
             }
         }
@@ -1212,11 +1215,11 @@ void splitk_hmma_m16k32_kernel(
         #pragma unroll
         for (int s = 0; s < N_SUB; ++s) {
             size_t idx = (static_cast<size_t>(nt0 + s) * kt2_total + kt2) * 32 + lane;
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                          : "=r"(lv[s].x), "=r"(lv[s].y), "=r"(lv[s].z), "=r"(lv[s].w) : "l"(W_lo8 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(mv[s].x), "=r"(mv[s].y) : "l"(W_mid4 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(hv[s].x), "=r"(hv[s].y) : "l"(W_hi4 + idx));
         }
         #pragma unroll
@@ -1442,11 +1445,11 @@ void exact_m8k64_burst_kernel(
         for (int j = 0; j < STEPS64; ++j) {
             int jj = (j < ntiles) ? j : (ntiles - 1);
             size_t idx = (base_tile + kt4_beg + jj) * 32 + lane;
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                          : "=r"(lv[j].x), "=r"(lv[j].y), "=r"(lv[j].z), "=r"(lv[j].w) : "l"(W_lo8 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(mv[j].x), "=r"(mv[j].y) : "l"(W_mid4 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(hv[j].x), "=r"(hv[j].y) : "l"(W_hi4 + idx));
         }
     }
@@ -1558,11 +1561,11 @@ void exact_m8k64_chain_kernel(
     uint4 lv0 = {}; uint2 mv0 = {}, hv0 = {};
     if (kt4_total > 0) {
         size_t idx = base_tile * 32 + lane;
-        asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+        asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                      : "=r"(lv0.x), "=r"(lv0.y), "=r"(lv0.z), "=r"(lv0.w) : "l"(W_lo8 + idx));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                      : "=r"(mv0.x), "=r"(mv0.y) : "l"(W_mid4 + idx));
-        asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+        asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                      : "=r"(hv0.x), "=r"(hv0.y) : "l"(W_hi4 + idx));
     }
     if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }
@@ -1576,11 +1579,11 @@ void exact_m8k64_chain_kernel(
         uint4 lvn = {}; uint2 mvn = {}, hvn = {};
         if (kt4 + 1 < kt4_total) {
             size_t idx = (base_tile + kt4 + 1) * 32 + lane;
-            asm volatile("ld.global.L1::evict_first.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.ca.L2::256B.v4.b32 {%0,%1,%2,%3}, [%4];"
                          : "=r"(lvn.x), "=r"(lvn.y), "=r"(lvn.z), "=r"(lvn.w) : "l"(W_lo8 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(mvn.x), "=r"(mvn.y) : "l"(W_mid4 + idx));
-            asm volatile("ld.global.L1::evict_first.L2::256B.v2.b32 {%0,%1}, [%2];"
+            asm volatile("ld.global.ca.L2::256B.v2.b32 {%0,%1}, [%2];"
                          : "=r"(hvn.x), "=r"(hvn.y) : "l"(W_hi4 + idx));
         }
         int k0 = kt4 * 64;

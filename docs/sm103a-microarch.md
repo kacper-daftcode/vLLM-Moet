@@ -90,6 +90,7 @@ live on 148-SM B300 silicon (`compute-sanitizer --tool memcheck` `0 errors`, exa
 | `mix_fp4_e0m3_e2m1` | `mxf4nvf4.block_scale.block16` (`0, 1, UE4M3, 0`) | `0/16` nibble diffs (`E0M3 × E2M1` in 1 MMA) | `8,816.8 TFLOPS` (`K=64`, 100%) | block16 only |
 | `mxfp4_k64` → `mxfp4_k96` | `mxf4.block_scale.block32` (`1, 1, UE8M0, 0→1`) | `64.0` → `96.0` exact dot product | `8,818.7` → **`8,918.4 TFLOPS`** (`+1.13%`, `-33%` issues) | requires `sfa_id = sfb_id = 0`, `mxf4.block32` only |
 | `w6a8_e2m3_e3m4` | `mxf8f6f4.block_scale` (`3, 2, UE8M0, 0`) + TMA `16U6_ALIGN16B` (`SWIZZLE_128B`) | **`8,192/8,192`** BF16 exact vs FP64 (`max_abs=0`); 800-step eager `4.3966` (`+0.69%` vs BF16) | **`8,456 Gelem/s`** TMA (`1.258×`); `1.03–1.04×` E2E (`74/75`) @ `-24.2%` weight VRAM | **`af=3` = `E2M3`**, `af=4` = `E3M2`; `expect_tx = 12,288` (GMEM bytes, NOT `16,384` SMEM!) |
+| `w4a8_e2m1_e3m4` / `w4a8_e2m1_e4m3` | `mxf8f6f4.block_scale` (`5, 2/0, UE8M0, 0`) + TMA `16U4_ALIGN16B` (`SWIZZLE_128B`) | **`0/65,536`** FP32 & **`0/196,608`** BF16 diffs vs FP64; offline MSE-optimal `UE8M0` beats `NVFP4` & `NVINT4+H16` | **`9,560 Gelem/s`** TMA (`1.427×`); `1.30–1.34×` cold-HBM decode; **`2.463 PF`** prefill (`+13.4%` w/ `A_COLLECTOR`) @ `-50%` VRAM | **`af=5` = `E2M1`** inside `UTCQMMA`; `expect_tx = 8,192` (GMEM bytes); use `quantize_w4a8_e2m1_mse_block32` (no Hadamard on `E2M1`) |
 
 - **`tcgen05.mma.sp` `idesc` bit-2 (`0x4`) silent-dense trap and 2:4 sparse metadata crossbar:**
   bit 2 (`0x4`, `sparsity_enable`) **must** be `1` whenever issuing `tcgen05.mma.sp`. Clearing bit 2
@@ -102,6 +103,35 @@ live on 148-SM B300 silicon (`compute-sanitizer --tool memcheck` `0 errors`, exa
   **`QMMA.SP`** (FP8) identically across all **`16/16`** metadata nibbles, including **`(1,1)`**
   (`meta=0x5`) and **`(2,2)`** (`meta=0xA`) pair-wise broadcast (`(2,1)` at `meta=0x6`, slot 0
   clamping `3→2`, slot 1 clamping `0→1`).
+- **Cross-architecture RLVR determinism (`sm_103a` == `sm_120a`, `det_rlvr_gemm.cuh`):**
+  Across `7,168` adversarial `K=192` cancellation vectors (`BF16`, `MXFP8`, `MX-E3M4`, `W4A8`,
+  `NVFP4`, `MXFP4`) and `768` SFU probes (`ex2.approx.ftz`, `rsqrt.approx.ftz`, `expf`), B300
+  `tcgen05` (`1-CTA SS`, `1-CTA TS`, `2-CTA SS`, `.WS`, and `A_COLLECTOR`) matches SM120
+  (`HMMA`/`QMMA.SF`/`OMMA.SF`) with **`0` ULP** (`0 / 524,288` logit diffs across a 6-layer GQA +
+  SwiGLU Transformer, `KL = 0.000000`, batch-invariant across `B ∈ {1, 4, 16}`). Two mechanisms
+  break parity: stock `cuBLASLt` Split-K (`100%` logit mismatch, `2.34–6.25%` Top-1 flips at
+  decode batches) and B300 `UTCOMMA` `k_size=1` (`K=96`, which shifts FP32 `RTZ` rounding and
+  diverges on **`19.92%` / `204/1,024`**, `max_ulp=16`, of varying-scale `MXFP4` vectors).
+  `validate_rlvr_cross_arch_determinism()` enforces `split_k == 1` and `k_size == 0` fail-closed.
+- **Hardware A-Collector (`.collector::a`), zero-SMEM `TS` mode, `2-CTA` `LDS.128` cliff, and `setmaxnreg` phase-morphing:**
+  - **A-Collector (`.A_KEEP` / `.A_REUSE`):** single-slot untagged `128×32B` latch (`N_reuse = 256`
+    cached across BF16/MXFP8/NVFP4), flushed immediately by `tcgen05.commit` (`UTCBAR`) or idle
+    queue drain (`Δt_issue > T_MMA ∈ {32, 64, 128} cy`). In verified `8192×12288×8192` TMA GEMMs
+    (`NT=3`, `0` bit diffs), delivers **`+7.66%`** dense BF16 (`-6.6%` energy) and **`+5.62%`**
+    MXFP8 with concurrent `LDS.128` (`-11.4%` energy), stacking to **`+27.2%–+29.1%`** with Port-B
+    sparsity.
+  - **Zero-SMEM `TS` mode & `2-CTA` `LDS.128` cliff:** `TS` mode (`A` in TMEM) matches `SS`
+    throughput (`+0.00%` MMA slowdown under 3-way TMEM concurrency: `1,201.5 B/cy/SM` `LDTM` +
+    `142.3 B/cy/SM` `STTM`), freeing `32–64 KB` SMEM for **`+18.19%`** cold-HBM3e fused 2-layer
+    BF16 MLPs (`1→2` TMA stages) and **`+9.22%–+11.43%`** warm multi-slice MLPs (`0` bit diffs).
+    Under `cta_group::2` (`2-CTA`), **both** Leader and Follower SMs incur a symmetric **`2.13×`**
+    `LDS.128` SMEM read cliff (`STS.128`, `LDTM`, and `MUFU` remain uncontended).
+  - **Dynamic `setmaxnreg` & `LDL`/`STL` L1 cliff:** `232 ↔ 40` register handoff costs **`122.3 cy`**
+    (`~60 ns`) on B300 and **`124.3 cy`** (`~43 ns`) on SM120. Under heavy SMEM (`228 KB` B300 /
+    `64–96 KB` SMEM SM120), spilling past `~56` regs/thread triggers a **`5.04×`** (`47.8 → 241.1 cy`,
+    B300) / **`3.25×`** (SM120) L1→L2 cliff. Keeping warpgroups in disjoint non-reconverging CFGs
+    synchronized via named `bar.sync` avoids the `ptxas` `min(inc, dec)` CFG-merge spill trap
+    (`0` `LDL`/`STL`, **`2.41×`** B300 / **`3.22×`** SM120 persistent megakernel speedup).
 
 ### Epilogue, Q-pipe ALU and Cluster-Fabric Laws (`sm103a_epilogue_and_fabric.cuh`)
 
@@ -206,15 +236,36 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
   interleaved wins at `400 W`, `-0.03% / -0.23%` ΔPPL over `17,374` tokens). Offers **`~0%` gain**
   on memory-bound decode or EXL3/NVFP4 lines (where `tools/sm120_zplane/` provides bit-exact BF16
   speedup; hybrid linear-attention models with non-GEMM bottlenecks cap E2E gain to `+0.52–0.55%`).
+- **Opt-in Port-Aware GEMM orientation (`tools/sm103a_port_aware_gemm.py` + `tools/test_port_aware_gemm.py`):**
+  Default OFF (`VLLM_MOET_PORT_AWARE_GEMM=0`, 100% inert). Implements the Bit-Transition Entropy
+  and Shape-Dependent Port Orientation Law for `tcgen05` Port-B streaming asymmetry (`+25.4%` BF16
+  / `+36.1%` MXFP8 when Port B is frozen vs `+1.2–4.2%` Port A): swaps `w_bf12`/`w_bf13`
+  (`+3.4–4.8%`) and unstructured 35–50%-zero BF16 (`swiglu_pruned` / `bernoulli_50z`, `+4.2–4.7%`
+  exponent-toggle anomaly) onto Port A while keeping `relu2_90z` and structured `2:4` on Port B
+  (`+5.4–10.2%`); swaps BF16 backward `dW` (`+8.2–9.5%`, zero transpose cost in AdamW); handles
+  B300 `cuBLASLt` NVFP4's shape-dependent polarity flip (`M <= N` swap `+9.7–16.4%`, `M > N`
+  standard `+12.9%`) with a net-gain standalone transpose guard; warns on tall-K FP8 double-cold
+  shapes; and keeps `standard` (`B_lt` hot port) across all formats on `sm_120a`.
+- **Opt-in Power-Pace Interleaving (`tools/sm103a_power_pace.py` + `tools/test_power_pace.py`):**
+  Default OFF (`VLLM_MOET_POWER_PACE=0`, 100% inert). Encodes silicon-measured hardware governor
+  models (`sm_103a`: `50 ms` BF16/MXFP8 and `60 ms` NVFP4 smooth turbo window, `τ_rec ≈ 42 ms`,
+  recharges during active HBM3e reads at `~640 W`; `sm_120a`: `58 ms` turbo window before a `-51%`
+  `1,168 MHz` PID undershoot, `τ_rec ≈ 22 ms` idle, blocked during `374 W` GDDR7 reads). Fails
+  closed when `ΔP < 50 W` or when memory reads cannot recharge the integrator, rejects concurrent
+  `GEMM || HBM` 2-stream overlap under power cap (`+24–33%` wall-clock and `+26–27%` energy
+  regression), and partitions bursts below `turbo_window_ms` for wall-clock (`-5.8–7.7%` vs
+  contiguous, `-24.6–28.9%` vs concurrent) or energy (`~28 ms`, `-11.1%` energy/tok).
 
 ## 6. Toolkit & scheduler guardrails
 
-- **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict]`
+- **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict] [--rlvr-deterministic]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y` stalls) and audits all nine detectors (`LDTM_16X256B_CLIFF`,
+  words for exact `S`/`Y` stalls) and audits all 14 detectors (`LDTM_16X256B_CLIFF`,
   `STTM_16X256B_CLIFF`, `FFMA2_IMAD_HFMA2_HAZARD`, `FFMA2_NO_REUSE_RF_WALL`,
   `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`, `SCALAR_FP32_OR_SHFL_MAX`,
-  `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`).
+  `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`, `RLVR_K96_DIVERGENCE`,
+  `ACOLLECTOR_COMMIT_FLUSH`, `TWO_CTA_LDS128_CONTENTION`, `SETMAXNREG_SPILL_MERGE_TRAP`,
+  `LDL_STL_L1_SPILL_CLIFF`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
   Mode B preserves `Q11_FFMA2_ANTIPAIR_MIN_STALL = 2` on any `d=1` `FFMA2/FMUL2/FADD2 ×
   {IMAD, HFMA2, HMUL2, HADD2}` pair, and Mode A provides `check_sm103a_ffma2_antipair_budget()` and

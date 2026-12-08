@@ -24,16 +24,19 @@ namespace moet_b300 {
 // ---------------------------------------------------------------------------
 
 // UTCQMMA (`kind::mxf8f6f4.block_scale`) operand format codes (`idesc[9:7]`, `idesc[12:10]`)
-// Silicon-verified on B300 (`sm_103a`): af=3 is E2M3 (6-bit) and af=4 is E3M2 (6-bit)!
+// Silicon-verified on B300 (`sm_103a`): af=3 is E2M3 (6-bit), af=4 is E3M2 (6-bit), af=5 is E2M1 (4-bit W4A8).
 constexpr int kTcgen05Fp8E4M3 = 0;
 constexpr int kTcgen05Fp8E5M2 = 1;
 constexpr int kTcgen05Fp8E3M4 = 2;  // MX-E3M4: 0x7F / 0xFF are hardware NaN -> max finite = 30.0!
 constexpr int kTcgen05Fp6E2M3 = 3;  // OCP E2M3 (6-bit, max finite = 7.5, 3 mantissa bits, no NaN)
 constexpr int kTcgen05Fp6E3M2 = 4;  // OCP E3M2 (6-bit, max finite = 28.0, 2 mantissa bits, no NaN)
+constexpr int kTcgen05Mxf8E2M1 = 5;  // OCP E2M1 (4-bit, max finite = 6.0) inside mxf8f6f4.block_scale (native W4A8!)
 
 // TMA `CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B` unpacks 16x6-bit (12 B GMEM) -> 16 B SMEM (4 B gap untouched).
-// CRITICAL: `mbarrier.arrive.expect_tx` MUST pass global bytes (`12,288` for 128x128), NOT SMEM bytes (`16,384`)!
+// TMA `CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B` unpacks 16x4-bit (8 B GMEM) -> 16 B SMEM (8 B gap untouched).
+// CRITICAL: `mbarrier.arrive.expect_tx` MUST pass global bytes (`12,288` for 16U6 / `8,192` for 16U4 on 128x128), NOT SMEM bytes (`16,384`)!
 constexpr uint32_t kTma16U6Tile128x128TxBytes = 12288u;
+constexpr uint32_t kTma16U4Tile128x128TxBytes = 8192u;
 
 // UTCOMMA (`kind::mxf4nvf4.block_scale.block16` / `kind::mxf4.block_scale.block32`) format codes
 constexpr int kTcgen05Fp4E0M3 = 0;  // NVINT4 sign-magnitude integer (block16 ONLY!)
@@ -63,6 +66,8 @@ enum class Tcgen05FormatId : int {
     kMxfp4B32K64 = 9,        // Official MXFP4 (E2M1 x E2M1, b32 UE8M0, k_size=0 K=64)
     kMxfp4B32K96 = 10,       // B300 MXFP4 k_size=1 (E2M1 x E2M1, b32 UE8M0, K=96)
     kW6A8E2M3xE3M4 = 11,     // B300 W6A8 (af=3 E2M3 6-bit W via TMA 16U6 x bf=2 E3M4 8-bit A, b32 UE8M0)
+    kW4A8E2M1xE3M4 = 12,     // B300 W4A8 (af=5 E2M1 4-bit W via TMA 16U4 x bf=2 E3M4 8-bit A, b32 UE8M0)
+    kW4A8E2M1xE4M3 = 13,     // B300/SM120 W4A8-E4M3 (af=5 E2M1 4-bit W via TMA 16U4 x bf=0 E4M3 8-bit A, b32 UE8M0)
 };
 
 // ---------------------------------------------------------------------------
@@ -214,8 +219,53 @@ __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_idesc_for_fo
         case Tcgen05FormatId::kW6A8E2M3xE3M4:
             return make_tcgen05_block_scale_idesc(
                 kTcgen05Fp6E2M3, kTcgen05Fp8E3M4, kTcgen05ScaleUE8M0, m_tile, n_tile, sfa_id, sfb_id, 0, sparse);
+        case Tcgen05FormatId::kW4A8E2M1xE3M4:
+            return make_tcgen05_block_scale_idesc(
+                kTcgen05Mxf8E2M1, kTcgen05Fp8E3M4, kTcgen05ScaleUE8M0, m_tile, n_tile, sfa_id, sfb_id, 0, sparse);
+        case Tcgen05FormatId::kW4A8E2M1xE4M3:
+            return make_tcgen05_block_scale_idesc(
+                kTcgen05Mxf8E2M1, kTcgen05Fp8E4M3, kTcgen05ScaleUE8M0, m_tile, n_tile, sfa_id, sfb_id, 0, sparse);
     }
     return 0u;
+}
+
+// Fail-closed cross-architecture (`sm_103a` == `sm_120a`) RLVR determinism predicate.
+// Enforces zero Split-K (`split_k == 1`) and hard-rejects `kMxfp4B32K96` / `k_size == 1`
+// (`19.92%` varying-scale divergence vs `K=64` & SM120 `OMMA.SF`).
+__host__ __device__ __forceinline__ constexpr bool is_rlvr_cross_arch_deterministic(
+    Tcgen05FormatId fmt,
+    int split_k = 1,
+    int k_size = 0
+) {
+    if (split_k != 1 || k_size != 0) {
+        return false;
+    }
+    switch (fmt) {
+        case Tcgen05FormatId::kMxfp8E4M3:
+        case Tcgen05FormatId::kMxE3M4:
+        case Tcgen05FormatId::kNvfp4E2M1:
+        case Tcgen05FormatId::kMxfp4B32K64:
+        case Tcgen05FormatId::kW4A8E2M1xE3M4:
+        case Tcgen05FormatId::kW4A8E2M1xE4M3:
+            return true;
+        case Tcgen05FormatId::kMxfp4B32K96:
+        default:
+            return false;
+    }
+}
+
+__host__ __device__ __forceinline__ void assert_rlvr_cross_arch_deterministic(
+    Tcgen05FormatId fmt,
+    int split_k = 1,
+    int k_size = 0
+) {
+    if (!is_rlvr_cross_arch_deterministic(fmt, split_k, k_size)) {
+#if defined(__CUDA_ARCH__)
+        __trap();
+#else
+        __builtin_trap();
+#endif
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +445,53 @@ __host__ __device__ __forceinline__ uint8_t encode_e0m3_rn(float x) {
     int q = static_cast<int>(rintf(fabsf(x)));
     if (q > 7) q = 7;
     return (q == 0) ? 0u : static_cast<uint8_t>(s | static_cast<uint8_t>(q));
+}
+
+// Offline MSE-optimal `UE8M0` scale selector + packed 16-byte `E2M1` encoder for one 32-weight block.
+// Evaluates `e_ceil + {0, -1, -2}` and returns the optimal `UE8M0` byte while packing 32 nibbles
+// (`lo = even k`, `hi = odd k`) into `out_packed16[0..15]` for `TMA 16U4_ALIGN16B` + `UTCQMMA af=5`.
+__host__ __device__ __forceinline__ uint8_t encode_ue8m0_e2m1_mse_block32(
+    const float* block32,
+    uint8_t* out_packed16
+) {
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+        const float ax = fabsf(block32[i]);
+        if (ax > amax) amax = ax;
+    }
+    if (amax == 0.0f) {
+        for (int i = 0; i < 16; ++i) out_packed16[i] = 0u;
+        return 127u;
+    }
+    int e_ceil = static_cast<int>(ceilf(log2f(amax / kE2M1MaxFinite)));
+    if (e_ceil < -126) e_ceil = -126;
+    if (e_ceil > 127) e_ceil = 127;
+
+    float best_err = 3.402823466e+38f;
+    int best_e = e_ceil;
+    for (int d = 0; d >= -2; --d) {
+        int e = e_ceil + d;
+        if (e < -126) e = -126;
+        const float sc = ldexpf(1.0f, e);
+        const float inv_sc = ldexpf(1.0f, -e);
+        float err = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float dq = decode_e2m1(encode_e2m1_rn(block32[i] * inv_sc)) * sc;
+            const float diff = block32[i] - dq;
+            err += diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best_e = e;
+        }
+    }
+    const float inv_best = ldexpf(1.0f, -best_e);
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t n0 = encode_e2m1_rn(block32[2 * i] * inv_best) & 0xFu;
+        const uint8_t n1 = encode_e2m1_rn(block32[2 * i + 1] * inv_best) & 0xFu;
+        out_packed16[i] = static_cast<uint8_t>(n0 | (n1 << 4));
+    }
+    return static_cast<uint8_t>(best_e + 127);
 }
 
 }  // namespace moet_b300
