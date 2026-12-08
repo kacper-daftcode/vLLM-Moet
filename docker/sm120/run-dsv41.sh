@@ -66,6 +66,8 @@
 # Experiments: PREFILL_DBO (0)  1 = --enable-dbo (two prefill microbatches; needs an image built with step 15; measured
 #                        slower on 4x RTX PRO 6000), DBO_PREFILL_THRESHOLD (1024), DBO_DECODE_THRESHOLD (4096)
 #            PROFILER (0)            1 = torch profiler endpoints (/start_profile, /stop_profile), traces in PROFILE_DIR
+#            P2P_AR_TWOSHOT_W2 (0)   1 = Wave-2 SM120 two-shot TP4 all-reduce (PDL + XOR + contiguous slice +
+#                        low-CTA / 3-kernel fusion; +2.5..+3.1 % C4/C8/C16 decode, bit-identical to NCCL)
 #
 # Reasoning effort: the image renders the checkpoint's tiers (low 50 / high 75 / max 100, default high; the OpenAI
 # aliases minimal 25 / medium 62 / xhigh 87 are accepted) - chat_template_kwargs {"reasoning_effort": 1..100} or the
@@ -174,6 +176,7 @@ KV_OFFLOAD_GIB="${KV_OFFLOAD_GIB:-0}"
 KV_OFFLOAD_FS_DIR="${KV_OFFLOAD_FS_DIR:-}"
 KV_OFFLOAD_PROMPT_ONLY="${KV_OFFLOAD_PROMPT_ONLY:-1}"
 PROFILER="${PROFILER:-0}"
+P2P_AR_TWOSHOT_W2="${P2P_AR_TWOSHOT_W2:-0}"
 PROFILE_DIR="${PROFILE_DIR:-$PWD/profiles-$NAME}"
 NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
@@ -188,6 +191,10 @@ if [[ "$SERVED" == "1" ]]; then
   for kv in "${SERVED_SWITCHES[@]}"; do SERVED_ENV+=(-e "$kv"); done
   ARGS+=(--enable-prompt-tokens-details)
 fi
+case "$P2P_AR_TWOSHOT_W2" in
+  0|1) SERVED_ENV+=(-e "VLLM_MOET_P2P_AR_TWOSHOT_W2=${P2P_AR_TWOSHOT_W2}") ;;
+  *) echo "P2P_AR_TWOSHOT_W2 must be 0 or 1, got $P2P_AR_TWOSHOT_W2" >&2; exit 1 ;;
+esac
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
 if [[ "$SPEC_TOKENS" != "0" ]]; then
   SPEC_MOE=""

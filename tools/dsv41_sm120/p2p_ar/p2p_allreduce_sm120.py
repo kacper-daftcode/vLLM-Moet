@@ -122,8 +122,13 @@ def push_ctas() -> int:
     return int(v) if v else ar_ctas()
 
 
+def twoshot_w2_enabled() -> bool:
+    """Gate Wave-2 SM120 two-shot PDL+XOR+contiguous-slice path (default 1 when PDL/XOR is enabled; 0 forces legacy cyclic two-shot)."""
+    return os.environ.get("VLLM_MOET_P2P_AR_TWOSHOT_W2", "1") != "0"
+
+
 def twoshot_ctas() -> int:
-    """Max CTAs/dest for two-shot all-reduce (0 = auto-tuned by slice bytes when PDL/XOR is enabled, 64 on legacy path)."""
+    """Max CTAs/dest for two-shot all-reduce (0 = auto-tuned by slice bytes when Wave-2 is enabled, 64 on legacy path)."""
     return int(os.environ.get("VLLM_MOET_P2P_TWOSHOT_CTAS", "0"))
 
 
@@ -236,11 +241,15 @@ def _init() -> dict | None:
         _state["orders"] = _measure_orders(tp, rank)
         kept = sorted(_state["orders"])
         span = ("none" if not kept else f"{kept[0]}-{kept[-1]}" if len(kept) == kept[-1] - kept[0] + 1 else str(kept))
+        w2 = twoshot_w2_enabled()
+        tw_pdl = int(w2 and pdl_enabled())
+        tw_xor = xor_enabled() if w2 else 0
+        tw_ctas = twoshot_ctas() if w2 else 64
         logger.info("vllm-moet sm_120 P2P all-reduce: rank %d of %d, NCCL's summation order reproduced for %d of %d row "
                     "counts (%s); one-shot push for M <= %d rows, two-shot (reduce-scatter + all-gather) up to %d rows "
-                    "(twoshot_pdl=%d, twoshot_xor=%d, twoshot_ctas=%d), NCCL otherwise (VLLM_MOET_P2P_AR=0 turns it off)",
+                    "(twoshot_w2=%d, twoshot_pdl=%d, twoshot_xor=%d, twoshot_ctas=%d), NCCL otherwise (VLLM_MOET_P2P_AR=0 turns it off)",
                     rank, ws, len(kept), M_MAX, span, oneshot_max_rows(), max_rows(),
-                    int(pdl_enabled()), xor_enabled(), twoshot_ctas())
+                    int(w2), tw_pdl, tw_xor, tw_ctas)
         return _state
     except Exception as exc:  # noqa: BLE001
         _state = None
@@ -253,15 +262,20 @@ def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str, out: torch.Te
     if out is None:
         out = torch.empty_like(x)
     ext = st["ext"]
+    w2 = twoshot_w2_enabled()
     pdl = pdl_enabled()
     ux = xor_enabled()
     if how == "oneshot":
         ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), ux, pdl)
         ext.wait_reduce(x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"], order, out, None, None, None, 0.0,
-                        st["timeout"], pdl)
+                        st["timeout"], w2 and pdl)
     else:
-        ext.all_reduce_twoshot(x, out, M_MAX, st["rank"], st["data2"], st["flags2"], st["peers_data2"], st["peers_flags2"],
-                               st["ctrl2"], order, st["timeout"], twoshot_ctas(), ux, pdl)
+        if w2:
+            ext.all_reduce_twoshot(x, out, M_MAX, st["rank"], st["data2"], st["flags2"], st["peers_data2"], st["peers_flags2"],
+                                   st["ctrl2"], order, st["timeout"], twoshot_ctas(), ux, pdl)
+        else:
+            ext.all_reduce_twoshot(x, out, M_MAX, st["rank"], st["data2"], st["flags2"], st["peers_data2"], st["peers_flags2"],
+                                   st["ctrl2"], order, st["timeout"], 64, 0, False)
     return out
 
 
@@ -360,7 +374,7 @@ def all_reduce(x: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(x)
         st["ext"].wait_reduce(
             x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"],
-            st["orders"][pp_m], out, None, None, None, 0.0, st["timeout"], pdl_enabled(),
+            st["orders"][pp_m], out, None, None, None, 0.0, st["timeout"], twoshot_w2_enabled() and pdl_enabled(),
         )
         return out
     how = mode(x) if st is not None else "nccl"
