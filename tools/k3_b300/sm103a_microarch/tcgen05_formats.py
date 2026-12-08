@@ -41,6 +41,12 @@ TCGEN05_FP4_E2M1 = 1  # Official NVFP4 / MXFP4
 TCGEN05_SF_UE4M3 = 0
 TCGEN05_SF_UE8M0 = 1
 
+# `tcgen05.mma.sp` sparsity enable bit (`idesc[2] == 0x4`):
+# Setting bit 2 = 0 on `tcgen05.mma.sp` does NOT trap on `sm_103a` hardware — it silently ignores
+# sparsity metadata and executes dense `(0, 1)`.
+TCGEN05_IDESC_SPARSE_BIT = 2
+TCGEN05_IDESC_SPARSE_MASK = 1 << TCGEN05_IDESC_SPARSE_BIT  # 0x4
+
 # Numerical max finite ceilings
 B300_E4M3_MAX_FINITE = 448.0
 B300_E3M4_MAX_FINITE = 30.0  # 0x7E = +30.0, 0xFE = -30.0; 0x7F / 0xFF = hardware NaN
@@ -256,6 +262,29 @@ class Tcgen05FormatSelection:
     reason: str
 
 
+def validate_tcgen05_sparse_idesc(idesc: int, *, sparse: bool = True) -> int:
+    """Fail-closed validator for `tcgen05.mma.sp` vs dense `tcgen05.mma` `idesc` bit 2 (`0x4`).
+
+    On B300 (`sm_103a`), bit 2 (`0x4`, `sparsity_enable`) MUST be `1` whenever issuing
+    `tcgen05.mma.sp`. Setting bit 2 = `0` does NOT trap on hardware — it silently ignores
+    sparsity metadata and executes dense `(0, 1)`.
+    """
+    word = int(idesc)
+    bit2_set = (word & TCGEN05_IDESC_SPARSE_MASK) != 0
+    if sparse and not bit2_set:
+        raise ValueError(
+            f"tcgen05_formats: sparse=True requires idesc bit 2 (0x4, sparsity_enable) == 1, "
+            f"got 0x{word:08x}; sm_103a tcgen05.mma.sp with bit 2 == 0 does NOT trap and "
+            "silently ignores metadata, executing dense (0, 1)."
+        )
+    if not sparse and bit2_set:
+        raise ValueError(
+            f"tcgen05_formats: sparse=False (dense tcgen05.mma) requires idesc bit 2 (0x4) == 0, "
+            f"got 0x{word:08x}."
+        )
+    return word
+
+
 def build_tcgen05_block_scale_idesc(
     *,
     a_format: int,
@@ -267,7 +296,7 @@ def build_tcgen05_block_scale_idesc(
     sfa_id: int = 0,
     sfb_id: int = 0,
     k_size: int = 0,
-    sparse: int = 0,
+    sparse: int | bool = 0,
     a_major: int = 0,
     b_major: int = 0,
 ) -> int:
@@ -277,6 +306,8 @@ def build_tcgen05_block_scale_idesc(
       - Rejects `E0M3` (`a_format==0` or `b_format==0`) with `mxf4.block_scale.block32` (traps
         `CUDA_ERROR_ILLEGAL_INSTRUCTION 715` on silicon).
       - Rejects `k_size == 1` outside `mxf4.block_scale.block32` or with non-zero `sfa_id`/`sfb_id`.
+      - Enforces `idesc[2]` (`0x4`, `sparsity_enable`) == `1` when `sparse` is enabled (prevents
+        the silent dense `(0, 1)` fallback of `tcgen05.mma.sp` on `sm_103a`).
       - Validates `m_tile` (positive multiple of 16) and `n_tile` (positive multiple of 8).
     """
     if m_tile <= 0 or m_tile % 16 != 0:
@@ -287,8 +318,12 @@ def build_tcgen05_block_scale_idesc(
         raise ValueError(f"tcgen05_formats: sfa_id/sfb_id must be in 0..3, got {sfa_id}, {sfb_id}")
     if k_size not in (0, 1):
         raise ValueError(f"tcgen05_formats: k_size must be 0 or 1, got {k_size}")
-    if sparse not in (0, 1):
-        raise ValueError(f"tcgen05_formats: sparse must be 0 or 1, got {sparse}")
+    if isinstance(sparse, bool):
+        sparse_bit = 1 if sparse else 0
+    elif isinstance(sparse, int) and sparse in (0, 1):
+        sparse_bit = sparse
+    else:
+        raise ValueError(f"tcgen05_formats: sparse must be 0, 1, or bool, got {sparse!r}")
 
     if mma_kind == "mxf4.block_scale.block32" and (a_format == TCGEN05_FP4_E0M3 or b_format == TCGEN05_FP4_E0M3):
         raise ValueError(
@@ -305,8 +340,8 @@ def build_tcgen05_block_scale_idesc(
 
     m_dim = (m_tile // 16) & 0x1F
     n_dim = (n_tile // 8) & 0x3F
-    return (
-        ((sparse & 1) << 2)
+    idesc = (
+        ((sparse_bit & 1) << TCGEN05_IDESC_SPARSE_BIT)
         | ((sfb_id & 3) << 4)
         | ((a_format & 7) << 7)
         | ((b_format & 7) << 10)
@@ -318,6 +353,38 @@ def build_tcgen05_block_scale_idesc(
         | ((sfa_id & 3) << 29)
         | ((k_size & 1) << 31)
     )
+    return validate_tcgen05_sparse_idesc(idesc, sparse=bool(sparse_bit))
+
+
+def make_tcgen05_sparse_idesc(
+    *,
+    a_format: int,
+    b_format: int,
+    sf_format: int,
+    m_tile: int,
+    n_tile: int,
+    mma_kind: str = "mxf8f6f4.block_scale",
+    sfa_id: int = 0,
+    sfb_id: int = 0,
+    k_size: int = 0,
+    a_major: int = 0,
+    b_major: int = 0,
+) -> int:
+    """Build a fail-closed `tcgen05.mma.sp` `idesc` with bit 2 (`0x4`, `sparsity_enable`) == 1."""
+    return build_tcgen05_block_scale_idesc(
+        a_format=a_format,
+        b_format=b_format,
+        sf_format=sf_format,
+        m_tile=m_tile,
+        n_tile=n_tile,
+        mma_kind=mma_kind,
+        sfa_id=sfa_id,
+        sfb_id=sfb_id,
+        k_size=k_size,
+        sparse=True,
+        a_major=a_major,
+        b_major=b_major,
+    )
 
 
 def resolve_tcgen05_format(
@@ -328,7 +395,7 @@ def resolve_tcgen05_format(
     n_tile: int = 256,
     sfa_id: int = 0,
     sfb_id: int = 0,
-    sparse: int = 0,
+    sparse: int | bool = 0,
     compute_capability: tuple[int, int] | None = B300_COMPUTE_CAPABILITY,
     env: Mapping[str, str] | None = None,
 ) -> Tcgen05FormatSelection:

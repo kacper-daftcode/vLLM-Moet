@@ -16,7 +16,7 @@ from sm103a_microarch import tcgen05_formats as tf  # noqa: E402
 
 
 class TestSassAuditSm103a(unittest.TestCase):
-    """Validates all 5 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
+    """Validates all 9 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
 
     def test_clean_b300_kernel_zero_findings(self) -> None:
         clean_frozen = "\n".join([
@@ -68,6 +68,7 @@ class TestSassAuditSm103a(unittest.TestCase):
         kr = rep.kernels[0]
         laws = {f.law_id for f in kr.findings}
         self.assertIn("LDTM_16X256B_CLIFF", laws)
+        self.assertIn("STTM_16X256B_CLIFF", laws)
         self.assertIn("FFMA2_IMAD_HFMA2_HAZARD", laws)
         self.assertIn("MUFU_EX2_B2B_STALL", laws)
         self.assertIn("MUFU_EX2_BF16X2_TRAP", laws)
@@ -78,6 +79,263 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertEqual(kr.mufu_ex2_b2b_s6, 2)
         self.assertEqual(kr.shfl_bfly_fmnmx, 1)
         self.assertGreaterEqual(kr.ffma2_imad_hfma2_d1_arith, 2)
+
+    def test_ffma2_no_reuse_rf_wall_positive_and_negative(self) -> None:
+        # Positive: 12 hot-loop FFMA2 ops with 3 distinct vector register sources & 0% .reuse
+        pos_lines = [".entry ffma2_rf_wall_pos", "L_0: [B------:R-:W-:-:S02] FFMA2 R4, R4, R2, R6 ;"]
+        for i in range(11):
+            r = 8 + (i % 4) * 2
+            pos_lines.append(f"    [B------:R-:W-:-:S02] FFMA2 R{r}, R{r}, R2, R6 ;")
+        pos_lines += [
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ]
+        rep_pos = sa.audit_sass_text("\n".join(pos_lines), source="ffma2_pos.sass")
+        kr_pos = rep_pos.kernels[0]
+        rf_findings = [f for f in kr_pos.findings if f.law_id == "FFMA2_NO_REUSE_RF_WALL"]
+        self.assertEqual(len(rf_findings), 1)  # Aggregated single summary warning, no spam
+        self.assertEqual(rf_findings[0].severity, "warn")
+        self.assertEqual(kr_pos.ffma2_3vec_no_reuse_loop, 12)
+        self.assertEqual(kr_pos.ffma2_3vec_with_reuse_loop, 0)
+        self.assertIn("3.00 cy/FFMA2", rf_findings[0].message)
+        self.assertIn("2.125 cy/FFMA2", rf_findings[0].message)
+        self.assertIn("FFMA2_R_R_UR_R", rf_findings[0].message)
+        self.assertIn("2.00 cy/FFMA2", rf_findings[0].message)
+
+        # Positive 2: .reuse with Y (yield=0) nullifies .reuse 100% on sm_103a -> still triggers
+        pos_yield0 = "\n".join([
+            ".entry ffma2_rf_wall_yield0_nullifies_reuse",
+            "L_0: [B------:R-:W-:Y:S02] FFMA2 R4, R4, R2.reuse, R6 ;",
+            "    [B------:R-:W-:Y:S02] FFMA2 R8, R8, R2.reuse, R6 ;",
+            "    [B------:R-:W-:Y:S02] FFMA2 R10, R10, R2.reuse, R6 ;",
+            "    [B------:R-:W-:Y:S02] FFMA2 R12, R12, R2.reuse, R6 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_y0 = sa.audit_sass_text(pos_yield0).kernels[0]
+        self.assertEqual(kr_y0.ffma2_3vec_with_reuse_loop, 0)
+        self.assertEqual(kr_y0.ffma2_3vec_no_reuse_loop, 4)
+        self.assertTrue(any(f.law_id == "FFMA2_NO_REUSE_RF_WALL" for f in kr_y0.findings))
+
+        # Negative 1: .reuse present with NO-YIELD (yield=1) -> no RF wall finding
+        neg_reuse = "\n".join([
+            ".entry ffma2_rf_wall_reuse_ok",
+            "L_0: [B------:R-:W-:-:S02] FFMA2 R4, R4, R2.reuse, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R8, R8, R2.reuse, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R10, R10, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R12, R12, R2, R6 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_reuse = sa.audit_sass_text(neg_reuse).kernels[0]
+        self.assertEqual(kr_reuse.ffma2_3vec_with_reuse_loop, 2)
+        self.assertFalse(any(f.law_id == "FFMA2_NO_REUSE_RF_WALL" for f in kr_reuse.findings))
+
+        # Negative 2: UR / RZ / constant bank / duplicate register sources do not count as 3 distinct vec regs
+        neg_nonvec = "\n".join([
+            ".entry ffma2_rf_wall_nonvec_ok",
+            "L_0: [B------:R-:W-:-:S02] FFMA2 R4, R4, R2, UR4 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R6, R6, R2, RZ ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R8, R8, R2, c[0x0][0x160] ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R10, R2, R2, R12 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R14, R14, R2, 0x3f800000 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_nonvec = sa.audit_sass_text(neg_nonvec).kernels[0]
+        self.assertEqual(kr_nonvec.ffma2_3vec_no_reuse_loop, 0)
+        self.assertFalse(any(f.law_id == "FFMA2_NO_REUSE_RF_WALL" for f in kr_nonvec.findings))
+
+        # Negative 3: fewer than 4 ops in loop (3 ops) -> no warning
+        neg_few = "\n".join([
+            ".entry ffma2_rf_wall_few_ok",
+            "L_0: [B------:R-:W-:-:S02] FFMA2 R4, R4, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R8, R8, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R10, R10, R2, R6 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_few = sa.audit_sass_text(neg_few).kernels[0]
+        self.assertEqual(kr_few.ffma2_3vec_no_reuse_loop, 3)
+        self.assertFalse(any(f.law_id == "FFMA2_NO_REUSE_RF_WALL" for f in kr_few.findings))
+
+    def test_sttm_16x256b_cliff_positive_and_negative(self) -> None:
+        pos = "\n".join([
+            ".entry sttm_cliff_pos",
+            "    [B------:R-:W0:-:S04] STTM.16dp256bit.x8 tmem[UR4], R4 ;",
+            "    [B------:R-:W0:-:S04] STTM.16x256b.x16 tmem[UR8], R8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        sttm_findings = [f for f in kr_pos.findings if f.law_id == "STTM_16X256B_CLIFF"]
+        self.assertEqual(kr_pos.sttm_16x256b, 2)
+        self.assertEqual(len(sttm_findings), 2)
+        self.assertEqual(sttm_findings[0].severity, "error")
+        self.assertIn("3.24x", sttm_findings[0].message)
+        self.assertIn("247.4", sttm_findings[0].message)
+        self.assertIn("800.4", sttm_findings[0].message)
+
+        # Also check LDTM.16dp256bit reports the equal-16KB 2.78x cliff (218.6 vs 607.9 B/cy/SM)
+        ldtm_pos = "\n".join([
+            ".entry ldtm_cliff_pos",
+            "    [B------:R-:W0:-:S04] LDTM.16dp256bit.x8 R4, tmem[UR4] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ldtm = sa.audit_sass_text(ldtm_pos).kernels[0]
+        ldtm_findings = [f for f in kr_ldtm.findings if f.law_id == "LDTM_16X256B_CLIFF"]
+        self.assertEqual(len(ldtm_findings), 1)
+        self.assertIn("2.78x", ldtm_findings[0].message)
+        self.assertIn("218.6", ldtm_findings[0].message)
+        self.assertIn("607.9", ldtm_findings[0].message)
+
+        neg = "\n".join([
+            ".entry sttm_32x32b_clean",
+            "    [B------:R-:W0:-:S02] STTM.32x32b.x32 tmem[UR4], R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_neg = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_neg.sttm_16x256b, 0)
+        self.assertEqual(kr_neg.sttm_32x32b, 1)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_utccp_mma_contention_positive_and_negative(self) -> None:
+        # Positive: UTCCP interleaved inside hot loop with UTCQMMA / UTCOMMA
+        pos = "\n".join([
+            ".entry utccp_interleaved_pos",
+            "L_k: [B------:R-:W0:-:S02] UTCCP.128x256b tmem[UR4], smem[UR6] ;",
+            "    [B------:R-:W1:-:S02] UTCQMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W2:-:S02] UTCOMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        utccp_findings = [f for f in kr_pos.findings if f.law_id == "UTCCP_MMA_CONTENTION"]
+        self.assertEqual(len(utccp_findings), 1)
+        self.assertEqual(utccp_findings[0].severity, "warn")
+        self.assertEqual(kr_pos.utccp_in_mma_loop, 1)
+        self.assertEqual(kr_pos.tcgen05_mma_loop, 2)
+        self.assertIn("53.7-63.7", utccp_findings[0].message)
+        self.assertIn("+37.2%", utccp_findings[0].message)
+
+        # Negative 1: UTCCP batched in prologue outside the MMA loop
+        neg_prologue = "\n".join([
+            ".entry utccp_batched_prologue_ok",
+            "    [B------:R-:W0:-:S02] UTCCP.128x256b tmem[UR4], smem[UR6] ;",
+            "L_k: [B------:R-:W1:-:S02] UTCHMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pro = sa.audit_sass_text(neg_prologue).kernels[0]
+        self.assertEqual(kr_pro.utccp_in_mma_loop, 0)
+        self.assertFalse(any(f.law_id == "UTCCP_MMA_CONTENTION" for f in kr_pro.findings))
+
+        # Negative 2: UTCCP batched in an outer loop, separate from the inner MMA loop
+        neg_outer = "\n".join([
+            ".entry utccp_outer_batched_ok",
+            "L_outer: [B------:R-:W0:-:S02] UTCCP.128x256b tmem[UR4], smem[UR6] ;",
+            "L_inner: [B------:R-:W1:-:S02] UTCQMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_inner ;",
+            "    [B------:R-:W-:Y:S05] @P1 BRA L_outer ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_outer = sa.audit_sass_text(neg_outer).kernels[0]
+        self.assertEqual(kr_outer.utccp_in_mma_loop, 0)
+        self.assertFalse(any(f.law_id == "UTCCP_MMA_CONTENTION" for f in kr_outer.findings))
+
+        # Negative 3: LDS + STTM.32x32b inside MMA loop (no UTCCP)
+        neg_sttm = "\n".join([
+            ".entry sttm_feed_mma_ok",
+            "L_k: [B------:R-:W0:-:S02] LDS.128 R4, [R2] ;",
+            "    [B------:R-:W1:-:S02] STTM.32x32b.x32 tmem[UR4], R4 ;",
+            "    [B------:R-:W2:-:S02] UTCQMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_sttm = sa.audit_sass_text(neg_sttm).kernels[0]
+        self.assertEqual(kr_sttm.utccp_in_mma_loop, 0)
+        self.assertEqual(len(kr_sttm.findings), 0)
+
+    def test_ldg128_hbm3e_bw_gap_positive_and_negative(self) -> None:
+        # Positive: streaming loop with >= 4 LDG.E.128 and 0 LDG.E.256 / UTMALDG
+        pos = "\n".join([
+            ".entry ldg128_streaming_pos",
+            "L_s: [B------:R-:W0:-:S02] LDG.E.128 R4, [R2.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.128.EF R8, [R2.64+0x10] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.LTC128B.128 R12, [R2.64+0x20] ;",
+            "    [B------:R-:W3:-:S02] LDG.E.128 R16, [R2.64+0x30] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_s ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        ldg_findings = [f for f in kr_pos.findings if f.law_id == "LDG128_HBM3E_BW_GAP"]
+        self.assertEqual(len(ldg_findings), 1)
+        self.assertEqual(ldg_findings[0].severity, "info")
+        self.assertEqual(kr_pos.ldg_128_loop, 4)
+        self.assertEqual(kr_pos.ldg_256_loop, 0)
+        self.assertEqual(kr_pos.utmaldg_loop, 0)
+        self.assertIn("7,338", ldg_findings[0].message)
+        self.assertIn("6,215", ldg_findings[0].message)
+        self.assertIn("+18.1%", ldg_findings[0].message)
+
+        # Negative 1: LDG.E.256 present (including LTC128B modifier not misclassified as 128-bit!)
+        neg_256 = "\n".join([
+            ".entry ldg256_streaming_ok",
+            "L_s: [B------:R-:W0:-:S02] LDG.E.LTC128B.256 R4, [R2.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.128 R12, [R2.64+0x20] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.128 R16, [R2.64+0x30] ;",
+            "    [B------:R-:W3:-:S02] LDG.E.128 R20, [R2.64+0x40] ;",
+            "    [B------:R-:W4:-:S02] LDG.E.128 R24, [R2.64+0x50] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_s ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_256 = sa.audit_sass_text(neg_256).kernels[0]
+        self.assertEqual(kr_256.ldg_256_loop, 1)
+        self.assertEqual(kr_256.ldg_128_loop, 4)
+        self.assertFalse(any(f.law_id == "LDG128_HBM3E_BW_GAP" for f in kr_256.findings))
+
+        # Negative 2: UTMALDG present -> TMA kernel, no advisory
+        neg_tma = "\n".join([
+            ".entry utmaldg_streaming_ok",
+            "L_s: [B------:R-:W0:-:S02] UTMALDG.2D [UR4], [UR6] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.128 R12, [R2.64+0x20] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.128 R16, [R2.64+0x30] ;",
+            "    [B------:R-:W3:-:S02] LDG.E.128 R20, [R2.64+0x40] ;",
+            "    [B------:R-:W4:-:S02] LDG.E.128 R24, [R2.64+0x50] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_s ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_tma = sa.audit_sass_text(neg_tma).kernels[0]
+        self.assertEqual(kr_tma.utmaldg_loop, 1)
+        self.assertFalse(any(f.law_id == "LDG128_HBM3E_BW_GAP" for f in kr_tma.findings))
+
+        # Negative 3: fewer than 4 LDG.E.128 ops in loop -> no advisory
+        neg_few = "\n".join([
+            ".entry ldg128_few_ok",
+            "L_s: [B------:R-:W0:-:S02] LDG.E.128 R4, [R2.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.128 R8, [R2.64+0x10] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.128 R12, [R2.64+0x20] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_s ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_few = sa.audit_sass_text(neg_few).kernels[0]
+        self.assertEqual(kr_few.ldg_128_loop, 3)
+        self.assertFalse(any(f.law_id == "LDG128_HBM3E_BW_GAP" for f in kr_few.findings))
 
     def test_catches_scalar_fp32_loop_without_ffma2(self) -> None:
         lines = [".entry k3_scalar_loop", "L_0: [B------:R-:W1:-:S04] MUFU.EX2 R4, R4 ;"]
@@ -229,6 +487,64 @@ class TestTcgen05Formats(unittest.TestCase):
                 self.assertEqual(tf.encode_e2m1_rn(v2), nib)
         self.assertEqual(tf.encode_e0m3_rn(99.0), 0x7)
         self.assertEqual(tf.encode_e0m3_rn(-99.0), 0xF)
+
+    def test_tcgen05_sparse_idesc_bit2_guard(self) -> None:
+        # sparse=True MUST set bit 2 (0x4, sparsity_enable)
+        dense_idesc = tf.build_tcgen05_block_scale_idesc(
+            a_format=tf.TCGEN05_FP8_E4M3,
+            b_format=tf.TCGEN05_FP8_E4M3,
+            sf_format=tf.TCGEN05_SF_UE8M0,
+            m_tile=128,
+            n_tile=256,
+            sparse=False,
+        )
+        sparse_idesc = tf.build_tcgen05_block_scale_idesc(
+            a_format=tf.TCGEN05_FP8_E4M3,
+            b_format=tf.TCGEN05_FP8_E4M3,
+            sf_format=tf.TCGEN05_SF_UE8M0,
+            m_tile=128,
+            n_tile=256,
+            sparse=True,
+        )
+        helper_sparse = tf.make_tcgen05_sparse_idesc(
+            a_format=tf.TCGEN05_FP8_E4M3,
+            b_format=tf.TCGEN05_FP8_E4M3,
+            sf_format=tf.TCGEN05_SF_UE8M0,
+            m_tile=128,
+            n_tile=256,
+        )
+        self.assertEqual(dense_idesc & tf.TCGEN05_IDESC_SPARSE_MASK, 0)
+        self.assertEqual(sparse_idesc & tf.TCGEN05_IDESC_SPARSE_MASK, 0x4)
+        self.assertEqual(sparse_idesc, dense_idesc | 0x4)
+        self.assertEqual(helper_sparse, sparse_idesc)
+
+        # resolve_tcgen05_format(..., sparse=True) sets bit 2 = 1
+        sel_sp = tf.resolve_tcgen05_format(
+            "mxfp8", m_tile=128, n_tile=256, sparse=True, compute_capability=(10, 3)
+        )
+        self.assertEqual(sel_sp.idesc & 0x4, 0x4)
+
+        # Validator accepts matching polarity and rejects bit-2 mismatch fail-closed
+        self.assertEqual(tf.validate_tcgen05_sparse_idesc(sparse_idesc, sparse=True), sparse_idesc)
+        self.assertEqual(tf.validate_tcgen05_sparse_idesc(dense_idesc, sparse=False), dense_idesc)
+
+        with self.assertRaises(ValueError):
+            tf.validate_tcgen05_sparse_idesc(dense_idesc, sparse=True)
+        with self.assertRaises(ValueError):
+            tf.validate_tcgen05_sparse_idesc(sparse_idesc & ~0x4, sparse=True)
+        with self.assertRaises(ValueError):
+            tf.validate_tcgen05_sparse_idesc(sparse_idesc, sparse=False)
+
+        # C++ header mirrors the bit-2 constant and fail-closed validators
+        cuh_text = (_THIS_DIR / "sm103a_microarch" / "tcgen05_formats.cuh").read_text(encoding="utf-8")
+        for sym in (
+            "kTcgen05IdescSparseMask",
+            "is_valid_tcgen05_sparse_idesc",
+            "validate_tcgen05_sparse_idesc_ct",
+            "assert_tcgen05_sparse_idesc",
+            "make_tcgen05_sparse_block_scale_idesc",
+        ):
+            self.assertIn(sym, cuh_text)
 
 
 if __name__ == "__main__":

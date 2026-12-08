@@ -16,6 +16,7 @@ scheduler with 2 warps of class B) and verified end-to-end on paired cold-L2 AB/
 |---|---|---|
 | `FFMA2` / `FMUL2` / `FADD2` \| `MUFU.EX2` (FP32) | **`1.85×`** overlap; `1× FFMA2 : 2× MUFU.EX2` sustains **`4.12–5.46` hw cy/EX2** (`0` `S>=6` drain stalls) | Always pack FP32 softmax/rescale math into `fma/mul/add.rn.f32x2` around FP32 `MUFU.EX2`. |
 | `FFMA2` / `FMUL2` / `FADD2` × `IMAD` / `HFMA2` (`d=1`) | **`0%` overlap** (full serialization; `FFMA2` occupies both 16-wide FP32 pipes for 2 cycles) | Keep `IMAD` (including `IMAD.MOV`) and `HFMA2`/`HMUL2`/`HADD2` separated from `FFMA2` loops. |
+| `FFMA2_R_R_R_R` (3 distinct vector register sources, no `.reuse`) | **`3.00 cy/FFMA2`** RF read-port wall (`6.00/12.00 cy` at `2w/4w`, zero mod-8 bank conflict); any single `.reuse` + `yield=1` hits **`2.125 cy/FFMA2`** (`4.25/8.53 cy`, **`+41.2%`**; `yield=0` nullifies `.reuse`); **`FFMA2_R_R_UR_R`** hits the **`2.00 cy/FFMA2`** floor (`4.00/8.02 cy`, **`+50.5%`** vs `r=0`, **`+6.4%`** over `.reuse`) | Hoist invariants to `UR` (`FFMA2_R_R_UR_R`, zero `.reuse` needed) or apply `.reuse` with `yield=1` (NO-YIELD). |
 | `IMAD` \| `LOP3` and `IMAD` \| `SHF` | **`0.94`** (`IMAD\|LOP3`) and **`0.92`** (`IMAD\|SHF`) dual-issue (vs `0.66` `IMAD\|LOP3` on `sm_120`) | Same-SMSP `IMAD\|LOP3` runs **`1.3891×`** faster (`-28.01%`, `15/15` AB/BA) than serialized `FFMA2\|IMAD`. |
 | `MUFU.EX2.BF16x2` / `F16x2` | **`1.00×`** raw element rate, **`+30%` latency** (`18.69` vs `14.38 cy`), **`-9.86%` FA4 / `-18.75%` K3 softmax regression** (`0/15` wins) | Never emit `MUFU.EX2.BF16x2`/`F16x2`; accuracy also degrades by `2,238×–10,870×` vs FP32 `MUFU.EX2`. |
 | `CREDUX.MAX.F32` (`redux.sync.max.f32`) | **`3.68×–4.04×`** faster than 5-stage `SHFL.BFLY + FMNMX` (`0.000e+00` bit diff, `15/15` wins) | Replace cross-lane warp-max `SHFL.BFLY + FMNMX` trees with `redux.sync.max.f32`. |
@@ -42,13 +43,31 @@ CTAs, `UBLKCP + UTCHMMA` + TMEM double-buffering), the three isolated steps (`LD
 
 ## 2. TMEM (`tcgen05`) bandwidth, dual-port overlap and `E8M25` accumulation
 
-- **`LDTM.16x256b` `2.25×` readback cliff:** `LDTM.32x32b.x32` sustains **`435.6 B/cy/SM`**
-  (and `LDTM.32x32b.x32.F32.MAX.STAT` fuses hardware row-max during the read), whereas
-  `LDTM.16dp256bit.x8` drops to **`181.8–193.6 B/cy/SM`** (`2.25×` slower). Split half-warp
-  `LDTM.16dp32bit_t0_t15`/`t16_t31` doubles TMEM load issue count.
-- **Dual-port TMEM concurrency:** issuing `tcgen05` MMA (`UTCHMMA` / `UTCQMMA` / `UTCOMMA`) on
-  1 tensor warp concurrently with 4 epilogue/softmax warps streaming `LDTM.32x32b.x32` at
-  `408 B/cy/SM` causes **`+0.0%`** slowdown on the Tensor Core pipe.
+- **`STTM.16x256b` `3.24×` write cliff and `LDTM.16x256b` `2.78×` readback cliff (equal `16 KB/it`):**
+  Measured across all 148 SMs (`4 warps/CTA`, `1,000` iters) at equal `16 KB` payload per iteration:
+  `STTM.32x32b.x32` sustains **`800.4 B/cy/SM`** (`20.47 cy`) vs **`247.4 B/cy/SM`** (`66.23 cy`)
+  for `STTM.16x256b.x8` (**`3.24×` slower**; `8 KB/it` `STTM.16x256b.x4` hits the same
+  `250.3 B/cy/SM` ceiling). On the read side, `LDTM.32x32b.x32` sustains **`607.9 B/cy/SM`**
+  (`26.95 cy`, and `LDTM.32x32b.x32.F32.MAX.STAT` fuses hardware row-max during the read) vs
+  **`218.6 B/cy/SM`** (`74.95 cy`) for `LDTM.16x256b.x8` (**`2.78×` slower**; `LDTM.16x256b.x4` =
+  `236.1 B/cy/SM`). Split half-warp `LDTM.16dp32bit_t0_t15`/`t16_t31` doubles TMEM load issue count.
+- **Dual-port TMEM concurrency (`LDTM` and `STTM`):** issuing `tcgen05` MMA (`UTCHMMA` / `UTCQMMA` /
+  `UTCOMMA`) on 1 tensor warp concurrently with 4 epilogue/softmax warps streaming `LDTM.32x32b.x32`
+  at `408 B/cy/SM` causes **`+0.0%`** slowdown on the Tensor Core pipe; concurrent `STTM.32x32b.x32`
+  incurs only **`+1.7%`** MMA slowdown.
+- **`tcgen05.cp.128x256b` (`UTCCP`) bottleneck and `tcgen05.alloc`/`dealloc` latency:** SMEM→TMEM
+  `tcgen05.cp.128x256b` (`UTCCP`) sustains only **`53.7–63.7 B/cy/SM`** (`12.6–14.9×` slower than
+  `STTM.32x32b.x32`) and stalls concurrent `tcgen05.mma` by **`+37.2%`** (vs **`+1.7%`** for
+  dual-port `STTM`). Batch scale-factor copies outside the MMA inner loop or feed TMEM through
+  `LDS + STTM.32x32b` for bulk writes. Dynamic TMEM `tcgen05.alloc` / `tcgen05.dealloc` latency
+  measures **`172–208 cy`**.
+- **Clean zero-atomic SMEM priority under `tcgen05` MMA:** under concurrent 4-warp
+  `LDS.128`/`STS.128` traffic (`%clock64`-verified nesting, zero polling atomics), `tcgen05.mma`
+  suffers **`+0.00%`** slowdown (`128.14 cy/MMA` for `M128xN256 FP8`, `64.14 cy/MMA` for
+  `M128xN128 FP8`), while `LDS.128` retains **`96.3%`** bandwidth under `M128xN256`
+  (`229.0 → 220.5 B/cy/SM`, `1.038×`; **`87.3%`** / `199.9 B/cy/SM`, `1.145×` under `M128xN128`)
+  and `STS.128` retains **`99.6%`** bandwidth (`108.1 → 107.7 B/cy/SM`, `1.004×`). There is **no
+  `5.8×` SMEM starvation** when polling atomics (`atomicAdd`) are absent from the SMEM loop.
 - **Hardware-sleeping `mbarrier`:** use 3-operand `mbarrier.try_wait.parity ..., 10000000`
   instead of 2-operand busy-poll loops to eliminate SMEM/SMSP spin contention.
 - **Native FP8 `E8M25` accumulator:** B300 `UTCQMMA` carries a 25-bit mantissa accumulator
@@ -71,6 +90,18 @@ live on 148-SM B300 silicon (`compute-sanitizer --tool memcheck` `0 errors`, exa
 | `mix_fp4_e0m3_e2m1` | `mxf4nvf4.block_scale.block16` (`0, 1, UE4M3, 0`) | `0/16` nibble diffs (`E0M3 × E2M1` in 1 MMA) | `8,816.8 TFLOPS` (`K=64`, 100%) | block16 only |
 | `mxfp4_k64` → `mxfp4_k96` | `mxf4.block_scale.block32` (`1, 1, UE8M0, 0→1`) | `64.0` → `96.0` exact dot product | `8,818.7` → **`8,918.4 TFLOPS`** (`+1.13%`, `-33%` issues) | requires `sfa_id = sfb_id = 0`, `mxf4.block32` only |
 | `w6a8_e2m3_e3m4` | `mxf8f6f4.block_scale` (`3, 2, UE8M0, 0`) + TMA `16U6_ALIGN16B` (`SWIZZLE_128B`) | **`8,192/8,192`** BF16 exact vs FP64 (`max_abs=0`); 800-step eager `4.3966` (`+0.69%` vs BF16) | **`8,456 Gelem/s`** TMA (`1.258×`); `1.03–1.04×` E2E (`74/75`) @ `-24.2%` weight VRAM | **`af=3` = `E2M3`**, `af=4` = `E3M2`; `expect_tx = 12,288` (GMEM bytes, NOT `16,384` SMEM!) |
+
+- **`tcgen05.mma.sp` `idesc` bit-2 (`0x4`) silent-dense trap and 2:4 sparse metadata crossbar:**
+  bit 2 (`0x4`, `sparsity_enable`) **must** be `1` whenever issuing `tcgen05.mma.sp`. Clearing bit 2
+  to `0` does **not** trap on `sm_103a` silicon — hardware silently ignores the sparsity metadata
+  and executes dense `(0, 1)`. Both `tcgen05_formats.py` (`validate_tcgen05_sparse_idesc`,
+  `make_tcgen05_sparse_idesc`) and `tcgen05_formats.cuh` (`is_valid_tcgen05_sparse_idesc`,
+  `validate_tcgen05_sparse_idesc_ct`, `assert_tcgen05_sparse_idesc`,
+  `make_tcgen05_sparse_block_scale_idesc`) enforce bit 2 fail-closed. Across Blackwell 2:4 sparse
+  Tensor Cores, **`OMMA.SF.SP`** (NVFP4 pair-wise 2:4) matches **`HMMA.SP`** (BF16) and
+  **`QMMA.SP`** (FP8) identically across all **`16/16`** metadata nibbles, including **`(1,1)`**
+  (`meta=0x5`) and **`(2,2)`** (`meta=0xA`) pair-wise broadcast (`(2,1)` at `meta=0x6`, slot 0
+  clamping `3→2`, slot 1 clamping `0→1`).
 
 ### Epilogue, Q-pipe ALU and Cluster-Fabric Laws (`sm103a_epilogue_and_fabric.cuh`)
 
@@ -124,14 +155,66 @@ Implemented in `tools/k3_b300/l2_persist_k3.py` (100% backward-compatible defaul
   on the flag's home L2 die separates intra-die (`886.9 cyc` median) from cross-die NV-HBI
   (`1,474.0 cyc` median) with a **`455.4 cyc`** clean boundary gap and **`0/16` cross-die 8-CTA
   hardware clusters**. Never hardcode static `% 16` or `< 74` die maps.
+- **256-bit streaming HBM3e loads and `>= 4 KB` KV block sizing:** `LDG.256 .cs` sustains
+  **`7,338 GB/s`** vs **`6,215 GB/s`** for `LDG.128` (**`+18.1%`** on B300 HBM3e); streaming
+  kernels should prefer `LDG.E.256` or TMA (`UTMALDG`) over `LDG.E.128`-only inner loops. For
+  paged KV-cache layouts on B300, enforce **`>= 4 KB` contiguous KV blocks**: `1 KB` blocks drop
+  HBM3e bandwidth by **`-29%`** to **`4,440 GB/s`**.
+- **Dual-die `1 KiB` L2 homing, symmetric NV-HBI bandwidth, 50/50 striping, and green-context limits:**
+  L2 homing operates at strict **`1 KiB` single-die zero-replication** granularity (no cross-die L2
+  line duplication). Equal-block-count probing (`N = 512, 1024, 2048` 1-KiB blocks, `4 CTAs/SM`,
+  median of 3 runs via `%globaltimer`) confirms symmetric local die bandwidth (`70.6` vs
+  `71.1 GB/s/SM`), **`4.97–5.43 TB/s`** unidirectional NV-HBI (`97–102%` of local die bandwidth —
+  NV-HBI is not a bandwidth cliff; single-die L2 fan-in at `~10.5 TB/s` is the bottleneck), and a
+  **`+65–70%`** single-die boost when striping 50/50 across both dies (`5.1 → 8.6 TB/s` Die 0,
+  `5.4 → 8.9 TB/s` Die 1; **`16.37 TB/s`** full-chip L2 across 148 SMs vs `~10.5 TB/s` single-die
+  L2 slice ceiling). `cuGreenCtxCreate` fails to isolate dies or cross-partition L2/HBM3e contention
+  across all three `cuDevSmResourceSplitByCount` flags (`0x0`, `0x1`, `0x2`).
+- **HBM3e power under `COMP_GENERIC=1`:** Tier-0 compressible streams
+  (`CU_MEM_ALLOCATION_COMP_GENERIC = 1`) drop HBM3e memory power from **`233.6 W → 47.3 W`**
+  (**`4.94×`**, **`-186.3 W`**).
 
-## 5. Toolkit & scheduler guardrails
+## 5. `1100 W` power-wall ratios (`NVFP4`/`NVINT4`) and opt-in thermodynamic BF16 rounding
+
+Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-state median):
+
+- **Full HBM-backed `cuBLASLt 8192³` (8-copy L2 rotation = `1.6–3.0 GiB`, Box-Muller Gaussian, 3 interleaved rounds):**
+
+| config (`cuBLASLt 8192³`, 8-copy HBM) | median `SM MHz` | median `Real TF` | ratio / `% vs BF16` |
+|---|---:|---:|---:|
+| `BF16 full` | `1177 MHz` | **`1,367.8 TF`** | `1.000× (+0.00%)` |
+| `W-ONLY BF13` (`zbits=3`, overflow-safe RNE) | `1260 MHz` | **`1,469.2 TF`** | **`+7.41%`** |
+| `W-ONLY BF12` (`zbits=4`, overflow-safe RNE) | `1275 MHz` | **`1,502.5 TF`** | **`+9.85%`** |
+| `BF13 A+W` (`zbits=3`, overflow-safe RNE) | `1305 MHz` | **`1,510.7 TF`** | **`+10.45%`** |
+| `BF12 A+W` (`zbits=4`, overflow-safe RNE) | `1327 MHz` | **`1,562.3 TF`** | **`+14.22%`** |
+| `FP8 E4M3` | `1125 MHz` | **`2,609.8 TF`** | **`1.91×`** |
+| `NVFP4 E2M1` (`VEC16_UE4M3`) | `1327 MHz` | **`6,673.4 TF`** | **`4.88×`** (`2.56×` vs FP8) |
+
+- **SMEM-only `k_tc1100` (`M128xN256`, real random data at `1100 W`, all formats in the same harness):**
+  `BF16` **`1.872 PF`** (`1.71 PF/kW`) → `MXFP8` **`3.667 PF`** (`1.96×`, `3.38 PF/kW`) → `NVFP4`
+  **`8.801 PF`** (`4.70×` vs BF16, `2.40×` vs MXFP8, `8.07 PF/kW`) → `NVINT4` **`8.852 PF`**
+  (**`4.73×`** vs BF16, **`2.41×`** vs MXFP8, `8.17 PF/kW`) → `2:4 SP NVFP4` / `2:4 SP NVINT4`
+  **`14.614 PF`** (`7.81×` vs BF16, **`98.8%`** of constant-data peak `14.776 PF`, `13.38–13.49 PF/kW`).
+- **Opt-in thermodynamic BF16 weight rounding (`tools/sm103a_thermo_bf16.py` + `tools/test_thermo_bf16.py`):**
+  Default OFF (`VLLM_MOET_THERMO_BF16_ZBITS=0`, 100% inert). Rounds the lowest `zbits` mantissa bits
+  of eligible 2D BF16 `nn.Linear` weights via exact overflow-safe IEEE-754 RNE (`65,536/65,536`
+  `uint16` bit patterns verified, zero `±Inf` overflow, exact CPU==GPU parity). Intended **strictly
+  for sustained compute-bound dense BF16 prefill or training** under a power ceiling: yields
+  **`+7.41% / +9.85%`** (`W-ONLY BF13 / BF12`) on B300 `cuBLASLt`, **`+4.56% / +5.52%`** on SM120
+  4-copy `cuBLASLt` at `400 W` (`265.62 → 277.72 / 280.27 TF`), and **`+3.29% / +4.47%`** end-to-end
+  on dense 8B-scale Transformer prefill (`B=16, S=1024`, RMSNorm + GQA SDPA + SwiGLU, `5/5`
+  interleaved wins at `400 W`, `-0.03% / -0.23%` ΔPPL over `17,374` tokens). Offers **`~0%` gain**
+  on memory-bound decode or EXL3/NVFP4 lines (where `tools/sm120_zplane/` provides bit-exact BF16
+  speedup; hybrid linear-attention models with non-GEMM bottlenecks cap E2E gain to `+0.52–0.55%`).
+
+## 6. Toolkit & scheduler guardrails
 
 - **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y` stalls) and audits all five laws (`LDTM_16X256B_CLIFF`,
-  `FFMA2_IMAD_HFMA2_HAZARD`, `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`,
-  `SCALAR_FP32_OR_SHFL_MAX`).
+  words for exact `S`/`Y` stalls) and audits all nine detectors (`LDTM_16X256B_CLIFF`,
+  `STTM_16X256B_CLIFF`, `FFMA2_IMAD_HFMA2_HAZARD`, `FFMA2_NO_REUSE_RF_WALL`,
+  `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`, `SCALAR_FP32_OR_SHFL_MAX`,
+  `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
   Mode B preserves `Q11_FFMA2_ANTIPAIR_MIN_STALL = 2` on any `d=1` `FFMA2/FMUL2/FADD2 ×
   {IMAD, HFMA2, HMUL2, HADD2}` pair, and Mode A provides `check_sm103a_ffma2_antipair_budget()` and

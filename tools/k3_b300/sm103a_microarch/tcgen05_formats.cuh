@@ -70,7 +70,11 @@ enum class Tcgen05FormatId : int {
 // ---------------------------------------------------------------------------
 // Bit layout for `kind::mxf8f6f4.block_scale`, `kind::mxf4nvf4.block_scale.block16`,
 // and `kind::mxf4.block_scale.block32`:
-//   [2]     sparse (0 = dense, 1 = 2:4 sparse)
+//   [2]     sparse (`0x4`, `sparsity_enable`: 0 = dense, 1 = 2:4 sparse)
+//           CRITICAL `sm_103a` hardware trap: issuing `tcgen05.mma.sp` with `idesc[2] == 0`
+//           does NOT trap — hardware silently ignores sparsity metadata and executes dense (0, 1).
+//           Always set `sparse=1` (or validate via `is_valid_tcgen05_sparse_idesc` /
+//           `assert_tcgen05_sparse_idesc`) whenever issuing `tcgen05.mma.sp`.
 //   [5:4]   sfb_id (0..3)
 //   [9:7]   a_format (af)
 //   [12:10] b_format (bf)
@@ -81,6 +85,45 @@ enum class Tcgen05FormatId : int {
 //   [28:24] m_dim = M / 16
 //   [30:29] sfa_id (0..3)
 //   [31]    k_size (0 = K=32/64; 1 = K=96 for mxf4.b32)
+constexpr uint32_t kTcgen05IdescSparseBit = 2u;
+constexpr uint32_t kTcgen05IdescSparseMask = (1u << kTcgen05IdescSparseBit);  // 0x4
+
+__host__ __device__ __forceinline__ constexpr bool is_valid_tcgen05_sparse_idesc(
+    uint32_t idesc,
+    bool sparse = true
+) {
+    return sparse ? ((idesc & kTcgen05IdescSparseMask) != 0u)
+                  : ((idesc & kTcgen05IdescSparseMask) == 0u);
+}
+
+// Fail-closed compile-time validator for `tcgen05.mma.sp` / dense `tcgen05.mma` descriptors.
+template <uint32_t kIdesc, bool kSparse = true>
+__host__ __device__ __forceinline__ constexpr uint32_t validate_tcgen05_sparse_idesc_ct() {
+    static_assert(
+        !kSparse || ((kIdesc & kTcgen05IdescSparseMask) != 0u),
+        "tcgen05.mma.sp requires idesc bit 2 (0x4, sparsity_enable) == 1; "
+        "bit 2 == 0 silently ignores metadata and executes dense (0, 1) on sm_103a");
+    static_assert(
+        kSparse || ((kIdesc & kTcgen05IdescSparseMask) == 0u),
+        "dense tcgen05.mma requires idesc bit 2 (0x4, sparsity_enable) == 0");
+    return kIdesc;
+}
+
+// Fail-closed runtime guard for dynamic `idesc` words before issuing `tcgen05.mma.sp`.
+__host__ __device__ __forceinline__ uint32_t assert_tcgen05_sparse_idesc(
+    uint32_t idesc,
+    bool sparse = true
+) {
+    if (!is_valid_tcgen05_sparse_idesc(idesc, sparse)) {
+#if defined(__CUDA_ARCH__)
+        __trap();
+#else
+        __builtin_trap();
+#endif
+    }
+    return idesc;
+}
+
 __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_block_scale_idesc(
     int a_format,
     int b_format,
@@ -96,7 +139,7 @@ __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_block_scale_
 ) {
     const uint32_t m_dim = static_cast<uint32_t>(m_tile / 16) & 0x1Fu;
     const uint32_t n_dim = static_cast<uint32_t>(n_tile / 8) & 0x3Fu;
-    return (static_cast<uint32_t>(sparse & 1) << 2)
+    return (static_cast<uint32_t>(sparse & 1) << kTcgen05IdescSparseBit)
          | (static_cast<uint32_t>(sfb_id & 3) << 4)
          | (static_cast<uint32_t>(a_format & 7) << 7)
          | (static_cast<uint32_t>(b_format & 7) << 10)
@@ -107,6 +150,23 @@ __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_block_scale_
          | (m_dim << 24)
          | (static_cast<uint32_t>(sfa_id & 3) << 29)
          | (static_cast<uint32_t>(k_size & 1) << 31);
+}
+
+// Sparse-only builder: unconditionally sets `idesc[2]` (`0x4`, `sparsity_enable`) = 1.
+__host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_sparse_block_scale_idesc(
+    int a_format,
+    int b_format,
+    int sf_format,
+    int m_tile,
+    int n_tile,
+    int sfa_id = 0,
+    int sfb_id = 0,
+    int k_size = 0,
+    int a_major = 0,
+    int b_major = 0
+) {
+    return make_tcgen05_block_scale_idesc(
+        a_format, b_format, sf_format, m_tile, n_tile, sfa_id, sfb_id, k_size, /*sparse=*/1, a_major, b_major);
 }
 
 __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_idesc_for_format(

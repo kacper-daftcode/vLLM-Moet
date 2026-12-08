@@ -2,20 +2,35 @@
 """Reusable B300 (`sm_103a`) SASS linter & microarchitecture auditor.
 
 Checks any `sm_103a` (or `sm_100a`) cubin, `cubit --frozen` SASS dump, or `cuobjdump -sass` dump
-against the five silicon-verified B300 microarchitecture laws:
+against the silicon-verified B300 microarchitecture laws:
 
-  1. `LDTM_16X256B_CLIFF`: flags `LDTM.16dp256bit*` / `STTM.16dp256bit*` (`2.25x` TMEM readback
-     cliff: `181.8-193.6 B/cy/SM` vs `435.6 B/cy/SM` for `32x32b.x32`) and split half-warp
+  1. `LDTM_16X256B_CLIFF`: flags `LDTM.16dp256bit*` (`2.78x` TMEM readback cliff at equal 16 KB/it:
+     `218.6 B/cy/SM` vs `607.9 B/cy/SM` for `LDTM.32x32b.x32`) and split half-warp
      `LDTM.16dp32bit_t0_t15`/`t16_t31`.
-  2. `FFMA2_IMAD_HFMA2_HAZARD`: flags `d=1` same-basic-block adjacencies between packed FP32
+  2. `STTM_16X256B_CLIFF`: flags `STTM.16dp256bit*` / `STTM.16x256b*` (`3.24x` TMEM write cliff at
+     equal 16 KB/it: `247.4 B/cy/SM` vs `800.4 B/cy/SM` for `STTM.32x32b.x32`, dual-port `+1.7%`
+     with MMA).
+  3. `FFMA2_IMAD_HFMA2_HAZARD`: flags `d=1` same-basic-block adjacencies between packed FP32
      (`FFMA2`/`FMUL2`/`FADD2`) and `{IMAD, HFMA2, HMUL2, HADD2}` (`0%` overlap on B300 SMSP).
-  3. `MUFU_EX2_B2B_STALL`: flags back-to-back `MUFU.EX2` instructions with `S >= 6` unoverlapped
+  4. `FFMA2_NO_REUSE_RF_WALL`: flags hot loops with `>= 4` packed FP32 (`FFMA2`/`FMUL2`/`FADD2`)
+     ops reading 3 distinct vector registers (`Ra`, `Rb`, `Rc`, excluding `UR`/`RZ`/immediates)
+     with `0%` effective `.reuse` coverage (`3.00 cy/FFMA2` RF read-port wall: `6.00/12.00 cy` at
+     `2w/4w`, zero mod-8 bank conflict; any single `.reuse` + `yield=1` hits `2.125 cy/FFMA2`
+     [`4.25/8.53 cy`, `+41.2%`; `yield=0` nullifies `.reuse`]; `FFMA2_R_R_UR_R` hits the exact
+     `2.00 cy/FFMA2` floor [`4.00/8.02 cy`, `+50.5%` vs `RRR r=0`, `+6.4%` over `RRR .reuse`]).
+  5. `MUFU_EX2_B2B_STALL`: flags back-to-back `MUFU.EX2` instructions with `S >= 6` unoverlapped
      SFU drain stalls (target `1x FFMA2 : 2x MUFU.EX2` interleave at `~5.3-5.5 hw cy/EX2`).
-  4. `MUFU_EX2_BF16X2_TRAP`: flags `MUFU.EX2.BF16x2` / `MUFU.EX2.F16x2` (`1.00x` element rate,
+  6. `MUFU_EX2_BF16X2_TRAP`: flags `MUFU.EX2.BF16x2` / `MUFU.EX2.F16x2` (`1.00x` element rate,
      `+30%` latency `18.69` vs `14.38 cy`, `10,870x` error vs FP32, `-9.86%` FA4 E2E regression).
-  5. `SCALAR_FP32_OR_SHFL_MAX`: flags multi-stage `SHFL.BFLY + FMNMX` warp-max trees missing
+  7. `SCALAR_FP32_OR_SHFL_MAX`: flags multi-stage `SHFL.BFLY + FMNMX` warp-max trees missing
      `CREDUX.MAX.F32` (`4.04x` slower in 32-lane row-coop) and hot loops dominated by scalar
      `FFMA`/`FMUL`/`FADD` alongside `MUFU.EX2` without packed `FFMA2`/`FMUL2`/`FADD2`.
+  8. `UTCCP_MMA_CONTENTION`: flags `UTCCP` (`tcgen05.cp` SMEM->TMEM) interleaved inside a hot loop
+     containing `UTCHMMA` / `UTCQMMA` / `UTCOMMA` (`53.7-63.7 B/cy/SM`, `12.6-14.9x` slower than
+     `STTM.32x32b.x32`, stalls concurrent `tcgen05.mma` by `+37.2%`; `STTM` dual-port adds `+1.7%`).
+  9. `LDG128_HBM3E_BW_GAP`: advisory when a streaming hot loop relies solely on `LDG.E.128`
+     (`>= 4` ops) with `0` `LDG.E.256` / `UTMALDG` (`LDG.256 .cs` reaches `7,338 GB/s` vs
+     `6,215 GB/s` for `LDG.128`, `+18.1%` on B300 HBM3e).
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict]
@@ -37,6 +52,10 @@ from typing import Any, Sequence
 SCALAR_FP32_OPS: frozenset[str] = frozenset({"FFMA", "FMUL", "FADD"})
 PACKED_FP32_OPS: frozenset[str] = frozenset({"FFMA2", "FMUL2", "FADD2"})
 FFMA2_HAZARD_OPS: frozenset[str] = frozenset({"IMAD", "HFMA2", "HMUL2", "HADD2"})
+TCGEN05_MMA_OPS: frozenset[str] = frozenset({"UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA"})
+TMA_LOAD_OPS: frozenset[str] = frozenset({"UTMALDG", "UBLKCP"})
+
+_VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
 
 # Frozen cubit SASS: optional label + [B......:R-:W-:-:S05] + optional predicate + opcode + rest ;
 _FROZEN_INSN_RE = re.compile(
@@ -109,6 +128,14 @@ class KernelAuditResult:
     ffma2_imad_hfma2_d1_imad_mov: int
     ffma2_imad_hfma2_d1_total: int
     findings: tuple[AuditFinding, ...]
+    sttm_32x32b: int = 0
+    ffma2_3vec_no_reuse_loop: int = 0
+    ffma2_3vec_with_reuse_loop: int = 0
+    utccp_in_mma_loop: int = 0
+    tcgen05_mma_loop: int = 0
+    ldg_128_loop: int = 0
+    ldg_256_loop: int = 0
+    utmaldg_loop: int = 0
 
     @property
     def error_count(self) -> int:
@@ -117,6 +144,10 @@ class KernelAuditResult:
     @property
     def warning_count(self) -> int:
         return sum(1 for f in self.findings if f.severity == "warn")
+
+    @property
+    def info_count(self) -> int:
+        return sum(1 for f in self.findings if f.severity == "info")
 
 
 @dataclass(frozen=True)
@@ -137,6 +168,10 @@ class SassAuditReport:
     @property
     def total_warnings(self) -> int:
         return sum(k.warning_count for k in self.kernels)
+
+    @property
+    def total_infos(self) -> int:
+        return sum(k.info_count for k in self.kernels)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -173,7 +208,7 @@ def classify_ldtm_sttm(op: str) -> tuple[str, str, str, bool]:
     mods = parts[1:]
     shape = "32x32b"
     for m in mods:
-        if m == "16dp256bit" or m == "16x256b":
+        if m == "16dp256bit" or m == "16x256b" or m.startswith(("16dp256bit", "16x256b")):
             shape = "16x256b"
         elif m == "16dp128bit":
             shape = "16x128b"
@@ -393,11 +428,11 @@ def parse_sass_entries(text: str) -> list[dict[str, Any]]:
     return _parse_cubit_entries(text)
 
 
-def _find_loops(entry: dict[str, Any]) -> list[bool]:
+def _find_loop_spans(entry: dict[str, Any]) -> list[tuple[int, int]]:
     insns = entry["insns"]
     labels: dict[str, int] = entry["labels"]
     pc_to_idx: dict[int, int] = entry["pc_to_idx"]
-    in_loop = [False] * len(insns)
+    spans: list[tuple[int, int]] = []
 
     for insn in insns:
         op = insn["op"]
@@ -418,9 +453,39 @@ def _find_loops(entry: dict[str, Any]) -> list[bool]:
                 if pc in pc_to_idx:
                     tgt = pc_to_idx[pc]
         if tgt is not None and tgt <= insn["idx"]:
-            for j in range(tgt, insn["idx"] + 1):
-                in_loop[j] = True
+            spans.append((tgt, insn["idx"]))
+    return spans
+
+
+def _find_loops(entry: dict[str, Any]) -> list[bool]:
+    insns = entry["insns"]
+    in_loop = [False] * len(insns)
+    for start, end in _find_loop_spans(entry):
+        for j in range(start, end + 1):
+            in_loop[j] = True
     return in_loop
+
+
+def _analyze_packed_fp32_vec_sources(rest: str) -> tuple[int, bool]:
+    """Return `(n_distinct_vec_reg_sources, has_reuse)` for an `FFMA2`/`FMUL2`/`FADD2` operand list.
+
+    Excludes `Rd` (operand 0), uniform registers (`UR*`), `RZ`/`URZ`, constant-bank operands
+    (`c[...]`), predicates, and immediates. Only real vector register sources (`R0`, `R1`, ...)
+    consume vector register-file read ports.
+    """
+    parts = [p.strip() for p in rest.split(",") if p.strip()]
+    if len(parts) < 4:
+        return 0, False
+    sources = parts[1:]
+    vec_regs: set[str] = set()
+    has_reuse = False
+    for src in sources:
+        if ".reuse" in src.lower():
+            has_reuse = True
+        m = _VEC_REG_SRC_RE.match(src)
+        if m:
+            vec_regs.add(m.group(1))
+    return len(vec_regs), has_reuse
 
 
 def _format_loc(insn: dict[str, Any]) -> str:
@@ -434,11 +499,22 @@ def audit_parsed_entry(
     *,
     b2b_ex2_stall_threshold: int = 6,
     scalar_fp32_loop_threshold: int = 32,
+    ffma2_no_reuse_loop_threshold: int = 4,
+    ldg128_loop_threshold: int = 4,
 ) -> KernelAuditResult:
-    """Audit a single parsed kernel entry against the 5 B300 (`sm_103a`) silicon laws."""
+    """Audit a single parsed kernel entry against the B300 (`sm_103a`) silicon laws."""
     insns: list[dict[str, Any]] = entry["insns"]
     n = len(insns)
-    in_loop = _find_loops(entry)
+    loop_spans = _find_loop_spans(entry)
+    in_loop = [False] * n
+    innermost_loop: list[tuple[int, int] | None] = [None] * n
+    for start, end in loop_spans:
+        span_len = end - start
+        for j in range(start, end + 1):
+            in_loop[j] = True
+            prev = innermost_loop[j]
+            if prev is None or span_len < (prev[1] - prev[0]):
+                innermost_loop[j] = (start, end)
 
     # Assign basic-block ids
     bb_id = [0] * n
@@ -464,18 +540,31 @@ def audit_parsed_entry(
     ldtm_16x256b = 0
     ldtm_16x32b_split = 0
     sttm_16x256b = 0
+    sttm_32x32b = 0
     ldtm_max_stat = 0
     shfl_bfly_fmnmx = 0
     credux_max_f32 = 0
     ffma2_haz_d1_arith = 0
     ffma2_haz_d1_mov = 0
+    ffma2_3vec_no_reuse_loop = 0
+    ffma2_3vec_with_reuse_loop = 0
+    first_ffma2_no_reuse_idx: int | None = None
+    tcgen05_mma_loop = 0
+    ldg_128_loop = 0
+    ldg_256_loop = 0
+    utmaldg_loop = 0
+    first_ldg128_loop_idx: int | None = None
+
+    loop_utccp_indices: dict[tuple[int, int], list[int]] = collections.defaultdict(list)
+    loop_mma_counts: dict[tuple[int, int], int] = collections.defaultdict(int)
 
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
 
     for i, insn in enumerate(insns):
         op = insn["op"]
-        base = op.split(".")[0]
+        op_parts = op.split(".")
+        base = op_parts[0]
         il = in_loop[i]
         if il:
             loop_hw_cycles += int(insn["hw_stall"])
@@ -488,8 +577,41 @@ def audit_parsed_entry(
             packed_fp32_all += 1
             if il:
                 packed_fp32_loop += 1
+                n_vec, has_reuse = _analyze_packed_fp32_vec_sources(insn["rest"])
+                if n_vec >= 3:
+                    # On sm_103a, Y (hardware yield=0, bit45==0) nullifies .reuse 100%;
+                    # effective .reuse requires NO-YIELD (yield=1, bit45==1).
+                    effective_reuse = has_reuse and not (insn["has_ctrl"] and insn["y"])
+                    if effective_reuse:
+                        ffma2_3vec_with_reuse_loop += 1
+                    else:
+                        ffma2_3vec_no_reuse_loop += 1
+                        if first_ffma2_no_reuse_idx is None:
+                            first_ffma2_no_reuse_idx = i
 
-        # Law 1: LDTM / STTM 16x256b cliff & split 16x32b
+        # Track innermost-loop UTCCP vs tcgen05 MMA interleaving
+        inner = innermost_loop[i]
+        if inner is not None:
+            if base == "UTCCP":
+                loop_utccp_indices[inner].append(i)
+            elif base in TCGEN05_MMA_OPS:
+                tcgen05_mma_loop += 1
+                loop_mma_counts[inner] += 1
+
+        # Track streaming global loads inside hot loops (LDG.E.128 vs LDG.E.256 / UTMALDG)
+        if il:
+            if base == "LDG":
+                mods = set(op_parts[1:])
+                if mods & {"256", "U256", "B256"}:
+                    ldg_256_loop += 1
+                elif mods & {"128", "U128", "B128"}:
+                    ldg_128_loop += 1
+                    if first_ldg128_loop_idx is None:
+                        first_ldg128_loop_idx = i
+            elif base in TMA_LOAD_OPS:
+                utmaldg_loop += 1
+
+        # Law 1 & 2: LDTM / STTM 16x256b cliff & split 16x32b
         if base == "LDTM":
             _sig, shape, _vec, has_stat = classify_ldtm_sttm(op)
             if has_stat:
@@ -505,8 +627,8 @@ def audit_parsed_entry(
                         location=_format_loc(insn),
                         opcode=op,
                         message=(
-                            "LDTM.16dp256bit hits B300's 2.25x TMEM readback cliff "
-                            "(181.8-193.6 vs 435.6 B/cy/SM); use LDTM.32x32b.x16/x32/x64."
+                            "LDTM.16dp256bit hits B300's 2.78x TMEM readback cliff at equal 16 KB/it "
+                            "(218.6 vs 607.9 B/cy/SM for LDTM.32x32b.x32); use LDTM.32x32b.x16/x32/x64."
                         ),
                     )
                 )
@@ -534,20 +656,23 @@ def audit_parsed_entry(
                 sttm_16x256b += 1
                 findings.append(
                     AuditFinding(
-                        law_id="LDTM_16X256B_CLIFF",
+                        law_id="STTM_16X256B_CLIFF",
                         severity="error",
                         entry=entry_name,
                         insn_index=i,
                         location=_format_loc(insn),
                         opcode=op,
                         message=(
-                            "STTM.16dp256bit pays B300's 16x256b TMEM layout cliff; "
-                            "prefer STTM.32x32b.x16/x32."
+                            "STTM.16dp256bit/16x256b hits B300's 3.24x TMEM write cliff at equal 16 KB/it "
+                            "(247.4 vs 800.4 B/cy/SM for STTM.32x32b.x32, dual-port +1.7% with MMA); "
+                            "use STTM.32x32b.x16/x32."
                         ),
                     )
                 )
+            elif shape == "32x32b":
+                sttm_32x32b += 1
 
-        # Law 3 & Law 4: MUFU.EX2.BF16x2 regression trap & back-to-back MUFU.EX2 S>=6 stalls
+        # Law 5 & Law 6: MUFU.EX2.BF16x2 regression trap & back-to-back MUFU.EX2 S>=6 stalls
         if op.startswith("MUFU.EX2"):
             ex2_indices.append(i)
             if "BF16" in op or "F16" in op:
@@ -592,7 +717,7 @@ def audit_parsed_entry(
                     )
                 )
 
-        # Law 2: FFMA2/FMUL2/FADD2 x {IMAD, HFMA2, HMUL2, HADD2} d=1 0%-overlap hazard
+        # Law 3: FFMA2/FMUL2/FADD2 x {IMAD, HFMA2, HMUL2, HADD2} d=1 0%-overlap hazard
         if base in PACKED_FP32_OPS:
             for d in (-1, 1):
                 j = i + d
@@ -622,7 +747,7 @@ def audit_parsed_entry(
                         )
                     )
 
-        # Law 5a: SHFL.BFLY + FMNMX missing CREDUX.MAX.F32
+        # Law 7a: SHFL.BFLY + FMNMX missing CREDUX.MAX.F32
         if base == "CREDUX" and "MAX" in op and "F32" in op:
             credux_max_f32 += 1
         elif op.startswith("SHFL.BFLY"):
@@ -646,7 +771,7 @@ def audit_parsed_entry(
             )
         )
 
-    # Law 5b: Hot loops dominated by scalar FP32 alongside MUFU.EX2 with no FFMA2 packing
+    # Law 7b: Hot loops dominated by scalar FP32 alongside MUFU.EX2 with no FFMA2 packing
     sc_eff = scalar_fp32_loop if scalar_fp32_loop > 0 else scalar_fp32_all
     pk_eff = packed_fp32_loop if packed_fp32_loop > 0 else packed_fp32_all
     if mufu_ex2_f32 > 0 and sc_eff >= scalar_fp32_loop_threshold and pk_eff == 0:
@@ -662,6 +787,86 @@ def audit_parsed_entry(
                     f"Kernel issues {sc_eff} scalar FP32 ops alongside {mufu_ex2_f32} MUFU.EX2 "
                     "with 0 packed FFMA2/FMUL2/FADD2; pack into fma/mul/add.rn.f32x2 to "
                     "eliminate SMSP dispatch starvation."
+                ),
+            )
+        )
+
+    # Law 4: Hot-loop FFMA2/FMUL2/FADD2 3-distinct-vector-register RF read-port wall (0% .reuse)
+    if (
+        ffma2_3vec_no_reuse_loop >= ffma2_no_reuse_loop_threshold
+        and ffma2_3vec_with_reuse_loop == 0
+        and first_ffma2_no_reuse_idx is not None
+    ):
+        first_insn = insns[first_ffma2_no_reuse_idx]
+        findings.append(
+            AuditFinding(
+                law_id="FFMA2_NO_REUSE_RF_WALL",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_ffma2_no_reuse_idx,
+                location=_format_loc(first_insn),
+                opcode=first_insn["op"],
+                message=(
+                    f"Hot loop issues {ffma2_3vec_no_reuse_loop} packed FP32 ops with 3 distinct "
+                    "vector register sources (Ra, Rb, Rc) and 0% effective .reuse coverage "
+                    "(3.00 cy/FFMA2 RF read-port wall: 6.00/12.00 cy at 2w/4w, zero mod-8 bank conflict; "
+                    ".reuse + yield=1 hits 2.125 cy/FFMA2 [+41.2%; yield=0 nullifies .reuse]; "
+                    "FFMA2_R_R_UR_R hits the 2.00 cy/FFMA2 floor [4.00/8.02 cy, +50.5% vs r=0, +6.4% over .reuse])."
+                ),
+            )
+        )
+
+    # Law 8: UTCCP (tcgen05.cp) interleaved inside a hot loop containing tcgen05 MMA
+    utccp_in_mma_loop = 0
+    first_utccp_idx: int | None = None
+    interleaved_mma_total = 0
+    for span, utccp_idxs in sorted(loop_utccp_indices.items()):
+        mma_cnt = loop_mma_counts.get(span, 0)
+        if mma_cnt > 0 and utccp_idxs:
+            utccp_in_mma_loop += len(utccp_idxs)
+            interleaved_mma_total += mma_cnt
+            if first_utccp_idx is None or utccp_idxs[0] < first_utccp_idx:
+                first_utccp_idx = utccp_idxs[0]
+    if utccp_in_mma_loop > 0 and first_utccp_idx is not None:
+        first_utccp = insns[first_utccp_idx]
+        findings.append(
+            AuditFinding(
+                law_id="UTCCP_MMA_CONTENTION",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_utccp_idx,
+                location=_format_loc(first_utccp),
+                opcode=first_utccp["op"],
+                message=(
+                    f"Hot loop interleaves {utccp_in_mma_loop} UTCCP (tcgen05.cp) op(s) with "
+                    f"{interleaved_mma_total} tcgen05 MMA op(s); tcgen05.cp.128x256b sustains only "
+                    "53.7-63.7 B/cy/SM (12.6-14.9x slower than STTM.32x32b.x32) and stalls concurrent "
+                    "tcgen05.mma by +37.2% (STTM dual-port adds +1.7%) — batch scale-factor copies "
+                    "outside the MMA inner loop or feed TMEM via LDS + STTM.32x32b."
+                ),
+            )
+        )
+
+    # Law 9: Streaming hot loop relying solely on LDG.E.128 without LDG.E.256 / UTMALDG
+    if (
+        ldg_128_loop >= ldg128_loop_threshold
+        and ldg_256_loop == 0
+        and utmaldg_loop == 0
+        and first_ldg128_loop_idx is not None
+    ):
+        first_ldg = insns[first_ldg128_loop_idx]
+        findings.append(
+            AuditFinding(
+                law_id="LDG128_HBM3E_BW_GAP",
+                severity="info",
+                entry=entry_name,
+                insn_index=first_ldg128_loop_idx,
+                location=_format_loc(first_ldg),
+                opcode=first_ldg["op"],
+                message=(
+                    f"Hot loop relies solely on {ldg_128_loop} LDG.E.128 op(s) with 0 LDG.E.256 / "
+                    "UTMALDG; LDG.256 .cs reaches 7,338 GB/s vs 6,215 GB/s for LDG.128 "
+                    "(+18.1% on B300 HBM3e)."
                 ),
             )
         )
@@ -714,6 +919,14 @@ def audit_parsed_entry(
         ffma2_imad_hfma2_d1_imad_mov=ffma2_haz_d1_mov,
         ffma2_imad_hfma2_d1_total=ffma2_haz_d1_arith + ffma2_haz_d1_mov,
         findings=tuple(findings),
+        sttm_32x32b=sttm_32x32b,
+        ffma2_3vec_no_reuse_loop=ffma2_3vec_no_reuse_loop,
+        ffma2_3vec_with_reuse_loop=ffma2_3vec_with_reuse_loop,
+        utccp_in_mma_loop=utccp_in_mma_loop,
+        tcgen05_mma_loop=tcgen05_mma_loop,
+        ldg_128_loop=ldg_128_loop,
+        ldg_256_loop=ldg_256_loop,
+        utmaldg_loop=utmaldg_loop,
     )
 
 
@@ -723,14 +936,18 @@ def audit_sass_text(
     source: str = "<memory>",
     b2b_ex2_stall_threshold: int = 6,
     scalar_fp32_loop_threshold: int = 32,
+    ffma2_no_reuse_loop_threshold: int = 4,
+    ldg128_loop_threshold: int = 4,
 ) -> SassAuditReport:
-    """Audit raw `cubit` or `cuobjdump -sass` text against the 5 B300 silicon laws."""
+    """Audit raw `cubit` or `cuobjdump -sass` text against the B300 silicon laws."""
     entries = parse_sass_entries(text)
     results = tuple(
         audit_parsed_entry(
             e,
             b2b_ex2_stall_threshold=b2b_ex2_stall_threshold,
             scalar_fp32_loop_threshold=scalar_fp32_loop_threshold,
+            ffma2_no_reuse_loop_threshold=ffma2_no_reuse_loop_threshold,
+            ldg128_loop_threshold=ldg128_loop_threshold,
         )
         for e in entries
     )
@@ -807,8 +1024,9 @@ def format_report_table(report: SassAuditReport) -> str:
         )
     if report.total_findings > 0:
         lines.append("")
+        info_part = f", {report.total_infos} info" if report.total_infos > 0 else ""
         lines.append(
-            f"Findings ({report.total_errors} error(s), {report.total_warnings} warning(s)):"
+            f"Findings ({report.total_errors} error(s), {report.total_warnings} warning(s){info_part}):"
         )
         for kr in report.kernels:
             for f in kr.findings[:25]:
@@ -823,7 +1041,7 @@ def format_report_table(report: SassAuditReport) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Audit sm_103a SASS or cubin binaries against the 5 B300 silicon laws."
+        description="Audit sm_103a SASS or cubin binaries against the B300 silicon laws."
     )
     parser.add_argument("target", help="Path to a .sass text file, .cubin, or CUDA binary")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report")

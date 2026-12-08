@@ -12,6 +12,8 @@ from .sass_audit_sm103a import (
 from .tcgen05_formats import (
     B300_E3M4_MAX_FINITE,
     ENV_B300_TCGEN05_FORMAT,
+    TCGEN05_IDESC_SPARSE_BIT,
+    TCGEN05_IDESC_SPARSE_MASK,
     Tcgen05FormatSpec,
     Tcgen05FormatSelection,
     build_tcgen05_block_scale_idesc,
@@ -25,7 +27,9 @@ from .tcgen05_formats import (
     encode_e4m3_rn,
     encode_ue4m3_rn,
     encode_ue8m0_from_amax,
+    make_tcgen05_sparse_idesc,
     resolve_tcgen05_format,
+    validate_tcgen05_sparse_idesc,
 )
 
 __all__ = [
@@ -37,6 +41,8 @@ __all__ = [
     "audit_sass_text",
     "B300_E3M4_MAX_FINITE",
     "ENV_B300_TCGEN05_FORMAT",
+    "TCGEN05_IDESC_SPARSE_BIT",
+    "TCGEN05_IDESC_SPARSE_MASK",
     "Tcgen05FormatSpec",
     "Tcgen05FormatSelection",
     "build_tcgen05_block_scale_idesc",
@@ -50,5 +56,7 @@ __all__ = [
     "encode_e4m3_rn",
     "encode_ue4m3_rn",
     "encode_ue8m0_from_amax",
+    "make_tcgen05_sparse_idesc",
     "resolve_tcgen05_format",
+    "validate_tcgen05_sparse_idesc",
 ]
