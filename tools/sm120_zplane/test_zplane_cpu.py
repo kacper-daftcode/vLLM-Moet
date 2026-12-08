@@ -266,5 +266,48 @@ class TestZPlanePatchersCpu(unittest.TestCase):
             self.assertFalse(ns["_moet_zplane_kv_requested"]())
 
 
+class TestZPlaneSplitKRouterCpu(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.zp = _load_mod("zplane_bf16_sm120_splitk_cpu_test", "zplane_bf16_sm120.py")
+        bf16_path = HERE.parent / "dsv41_sm120" / "bf16_gemm" / "bf16_replica_gemm_sm120.py"
+        spec = importlib.util.spec_from_file_location("bf16_replica_gemm_sm120_cpu_test", str(bf16_path))
+        assert spec and spec.loader
+        cls.bf16_rep = importlib.util.module_from_spec(spec)
+        sys.modules["bf16_replica_gemm_sm120_cpu_test"] = cls.bf16_rep
+        spec.loader.exec_module(cls.bf16_rep)
+
+    def test_router_switches_default_off_and_exact_on(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.zp.zplane_router_sites(), frozenset())
+            self.assertTrue(self.zp.zplane_router_exact_enabled())
+            self.bf16_rep._zplane_router_sites.cache_clear()
+            self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset())
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VLLM_MOET_ZPLANE_ROUTER_SITES": "router, compressor",
+                "VLLM_MOET_ZPLANE_ROUTER_EXACT": "0",
+            },
+            clear=True,
+        ):
+            self.assertEqual(self.zp.zplane_router_sites(), frozenset({"router", "compressor"}))
+            self.assertFalse(self.zp.zplane_router_exact_enabled())
+            self.bf16_rep._zplane_router_sites.cache_clear()
+            self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset({"router", "compressor"}))
+        self.bf16_rep._zplane_router_sites.cache_clear()
+
+    def test_m8k64_and_m16k32_non_cuda_fallback(self) -> None:
+        g = torch.Generator().manual_seed(7)
+        w = (torch.randn((384, 5120), generator=g, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+        pw8 = self.zp.ZPlaneM8K64ExactWeight.from_tensor(w)
+        self.assertFalse(pw8.active)
+        self.assertEqual(pw8.fallback_reason, "non_cuda_tensor")
+        pw16 = self.zp.ZPlaneM16K32Weight.from_tensor(w)
+        self.assertFalse(pw16.active)
+        self.assertEqual(pw16.fallback_reason, "non_cuda_tensor")
+
+
 if __name__ == "__main__":
     unittest.main()

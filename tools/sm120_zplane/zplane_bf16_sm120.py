@@ -71,6 +71,23 @@ def zplane_kv_enabled() -> bool:
     return _env_flag("VLLM_MOET_ZPLANE_KV", default=False)
 
 
+def zplane_router_sites(raw_spec: str | None = None) -> frozenset[str]:
+    """Comma-separated bf16_gemm sites routed through bit-exact m8k64 Zero-Plane (default OFF)."""
+    raw = (
+        os.environ.get("VLLM_MOET_ZPLANE_ROUTER_SITES", "")
+        if raw_spec is None
+        else raw_spec
+    ).strip()
+    if not raw or raw.lower() in ("0", "none", "off", "false"):
+        return frozenset()
+    return frozenset(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+
+
+def zplane_router_exact_enabled() -> bool:
+    """Require strict bit-for-bit cuBLAS slice parity on router Zero-Plane (default ON)."""
+    return _env_flag("VLLM_MOET_ZPLANE_ROUTER_EXACT", default=True)
+
+
 def zplane_min_zero_line_frac() -> float:
     raw = os.environ.get("VLLM_MOET_ZPLANE_MIN_ZERO_LINE_FRAC", "").strip()
     if not raw:
@@ -318,6 +335,27 @@ def _load_lib() -> ctypes.CDLL:
 
     lib.zplane_fp32_read_hash.argtypes = [u64, u64, u64, sz, u32, u64, u64]
     lib.zplane_fp32_read_hash.restype = i32
+
+    lib.zplane_capture_id.argtypes = [u64]
+    lib.zplane_capture_id.restype = u64
+
+    lib.zplane_pack_m16k32.argtypes = [u64, u64, u64, u64, i32, i32, u32, u32, u64, u64]
+    lib.zplane_pack_m16k32.restype = i32
+
+    lib.zplane_gemm_m16k32.argtypes = [
+        u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, i32, i32, i32, i32, u32, u32, u64,
+    ]
+    lib.zplane_gemm_m16k32.restype = i32
+
+    lib.zplane_pack_m8k64.argtypes = [u64, u64, u64, u64, i32, i32, u32, u32, u64, u64]
+    lib.zplane_pack_m8k64.restype = i32
+
+    lib.zplane_gemm_m8k64_exact.argtypes = [
+        u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, i32, i32, i32, u32, u32, u64,
+    ]
+    lib.zplane_gemm_m8k64_exact.restype = i32
 
     _LIB = lib
     return _LIB
@@ -1174,3 +1212,381 @@ class ZPlaneFP32Tensor:
             _stream_u64(raw_fp32.device),
         )
         _chk_cuda(rc, "zplane_fp32_read_raw_hash")
+
+
+# -----------------------------------------------------------------------------
+# Split-K MMA-Native Zero-Plane 12+4:
+#   - ZPlaneM8K64ExactWeight : full-burst hoisted BIT-EXACT cuBLAS-slice router/compressor GEMM (M=1..16)
+#   - ZPlaneM16K32Weight     : wide-vectorized HMMA GEMM/GEMV for lm_head & general BF16 linears (M=1..16)
+# -----------------------------------------------------------------------------
+
+_SPLITK_WS_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_M8K64_WEIGHT_CACHE: dict[tuple[int, int], ZPlaneM8K64ExactWeight | bool] = {}
+_M8K64_SLICE_CAL: dict[tuple[int, int, int, bool, int], dict[int, int]] = {}
+_M16K32_WEIGHT_CACHE: dict[tuple[int, int], ZPlaneM16K32Weight | bool] = {}
+
+
+def _splitk_workspace(
+    device: torch.device,
+    stream_u64: int,
+    min_ws_floats: int,
+    min_tiles: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    lib = _load_lib()
+    cid = int(lib.zplane_capture_id(stream_u64))
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, stream_u64, cid)
+    entry = _SPLITK_WS_CACHE.get(key)
+    if entry is None or entry[0].numel() < min_ws_floats or entry[1].numel() < min_tiles:
+        ws_n = max(min_ws_floats, 524288)  # 2 MiB covers all router/compressor Split-K shapes
+        cnt_n = max(min_tiles, 256)
+        entry = (
+            torch.empty((ws_n,), dtype=torch.float32, device=device),
+            torch.zeros((cnt_n,), dtype=torch.int32, device=device),
+        )
+        _SPLITK_WS_CACHE[key] = entry
+    return entry
+
+
+def _pick_m16k32_config(n: int, k: int, m: int) -> tuple[int, int, int]:
+    kt2 = k >> 5
+    if n == 384 and k == 5120:
+        return (20, 4, 1) if m <= 8 else (20, 8, 1)
+    if n == 128 and k == 5120:
+        return (20, 4, 1) if m <= 8 else (20, 8, 1)
+    if n == 512 and k == 5120:
+        return (11, 4, 1)
+    if n == 1024 and k == 5120:
+        return (11, 4, 2) if m <= 8 else (11, 4, 1)
+    if n >= 16384 or (n // 16) >= 188:
+        return (1, 8, 1) if m <= 8 else (1, 4, 1)
+    w_cta = 4
+    max_sk = max(1, kt2 // w_cta)
+    target_sk = max(1, min(max_sk, 376 // max(1, n // 16)))
+    return (target_sk, w_cta, 1)
+
+
+class ZPlaneM16K32Weight:
+    """Wide-vectorized m16k32 HMMA Zero-Plane 12+4 BF16 weight (M = 1..16, K % 32 == 0, N % 16 == 0)."""
+
+    def __init__(
+        self,
+        *,
+        shape: tuple[int, int],
+        device: torch.device,
+        calib: BF16CalibResult,
+        active: bool,
+        w_lo8: torch.Tensor | None = None,
+        w_mid4: torch.Tensor | None = None,
+        w_hi4: torch.Tensor | None = None,
+        hi4_compressed: bool = False,
+        tile_zero_frac: float = 0.0,
+        fallback_reason: str = "",
+    ) -> None:
+        self.shape = shape
+        self.n, self.k = shape
+        self.device = device
+        self.calib = calib
+        self.active = active
+        self.w_lo8 = w_lo8
+        self.w_mid4 = w_mid4
+        self.w_hi4 = w_hi4
+        self.hi4_compressed = hi4_compressed
+        self.tile_zero_frac = tile_zero_frac
+        self.fallback_reason = fallback_reason
+
+    @classmethod
+    def from_tensor(
+        cls,
+        weight: torch.Tensor,
+        *,
+        min_zero_line_frac: float | None = None,
+        compress: bool = True,
+        require_grant: bool = True,
+    ) -> ZPlaneM16K32Weight:
+        if weight.dim() != 2 or weight.dtype != torch.bfloat16:
+            raise ValueError(f"Expected 2-D BF16 weight, got shape={tuple(weight.shape)} dtype={weight.dtype}")
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        w_c = weight.contiguous()
+        min_z = zplane_min_zero_line_frac() if min_zero_line_frac is None else float(min_zero_line_frac)
+        if not w_c.is_cuda:
+            cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason="non_cuda_tensor")
+        if (n % 16) != 0 or (k % 32) != 0:
+            cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason="unaligned_m16k32")
+        cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+        if not cal.should_use_zplane:
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason=cal.reason)
+
+        n_elem = n * k
+        w_lo8 = torch.empty((n_elem,), dtype=torch.uint8, device=w_c.device)
+        w_mid4 = torch.empty((n_elem // 2,), dtype=torch.uint8, device=w_c.device)
+        w_hi4, granted = alloc_compressed_plane(
+            (n_elem // 2,), torch.uint8, w_c.device, compress=compress, require_grant=require_grant
+        )
+        z_cnt = torch.zeros((1,), dtype=torch.int64, device=w_c.device)
+        stream_u64 = _stream_u64(w_c.device)
+        rc = _load_lib().zplane_pack_m16k32(
+            int(w_c.data_ptr()), int(w_lo8.data_ptr()), int(w_mid4.data_ptr()), int(w_hi4.data_ptr()),
+            n, k, int(cal.bias), int(cal.mode), int(z_cnt.data_ptr()), stream_u64,
+        )
+        _chk_cuda(rc, "zplane_pack_m16k32")
+        torch.cuda.current_stream(w_c.device).synchronize()
+        tile_zf = float(z_cnt.item()) / float(n_elem // 256)
+        if tile_zf < min_z:
+            return cls(
+                shape=(n, k), device=w_c.device, calib=cal, active=False,
+                tile_zero_frac=tile_zf, fallback_reason=f"m16k32_zero_frac={tile_zf:.4f}<{min_z:.4f}",
+            )
+        return cls(
+            shape=(n, k), device=w_c.device, calib=cal, active=True,
+            w_lo8=w_lo8, w_mid4=w_mid4, w_hi4=w_hi4, hi4_compressed=granted, tile_zero_frac=tile_zf,
+        )
+
+    def linear_into(self, x: torch.Tensor, out: torch.Tensor, *, pdl: bool = False) -> None:
+        assert self.active and self.w_lo8 is not None and self.w_mid4 is not None and self.w_hi4 is not None
+        m = int(x.shape[0])
+        ldx = int(x.stride(0))
+        sk, w_cta, n_sub = _pick_m16k32_config(self.n, self.k, m)
+        if (self.n % (16 * n_sub)) != 0:
+            n_sub = 1
+        stream_u64 = _stream_u64(self.device)
+        if sk > 1:
+            n_tiles = self.n // (16 * n_sub)
+            m_tile = 16 if m > 8 else 8
+            ws, cnt = _splitk_workspace(self.device, stream_u64, n_tiles * sk * n_sub * m_tile * 16, n_tiles)
+            ws_ptr, cnt_ptr = int(ws.data_ptr()), int(cnt.data_ptr())
+        else:
+            ws_ptr, cnt_ptr = 0, 0
+        rc = _load_lib().zplane_gemm_m16k32(
+            int(self.w_lo8.data_ptr()), int(self.w_mid4.data_ptr()), int(self.w_hi4.data_ptr()),
+            int(x.data_ptr()), int(out.data_ptr()), ws_ptr, cnt_ptr,
+            m, self.n, self.k, ldx, sk, w_cta, n_sub,
+            1 if out.dtype == torch.bfloat16 else 0, 1 if pdl else 0,
+            int(self.calib.bias), int(self.calib.mode), stream_u64,
+        )
+        _chk_cuda(rc, "zplane_gemm_m16k32")
+
+    def linear(self, x: torch.Tensor, *, out_dtype: torch.dtype | None = None, pdl: bool = False) -> torch.Tensor:
+        target_dtype = x.dtype if out_dtype is None else out_dtype
+        out = torch.empty((x.shape[0], self.n), dtype=target_dtype, device=self.device)
+        self.linear_into(x, out, pdl=pdl)
+        return out
+
+
+class ZPlaneM8K64ExactWeight:
+    """Full-burst hoisted m8k64 Zero-Plane 12+4 BF16 weight matching cuBLAS bit-for-bit per K-slice."""
+
+    def __init__(
+        self,
+        *,
+        shape: tuple[int, int],
+        device: torch.device,
+        calib: BF16CalibResult,
+        active: bool,
+        w_lo8: torch.Tensor | None = None,
+        w_mid4: torch.Tensor | None = None,
+        w_hi4: torch.Tensor | None = None,
+        hi4_compressed: bool = False,
+        tile_zero_frac: float = 0.0,
+        fallback_reason: str = "",
+    ) -> None:
+        self.shape = shape
+        self.n, self.k = shape
+        self.device = device
+        self.calib = calib
+        self.active = active
+        self.w_lo8 = w_lo8
+        self.w_mid4 = w_mid4
+        self.w_hi4 = w_hi4
+        self.hi4_compressed = hi4_compressed
+        self.tile_zero_frac = tile_zero_frac
+        self.fallback_reason = fallback_reason
+
+    @classmethod
+    def from_tensor(
+        cls,
+        weight: torch.Tensor,
+        *,
+        min_zero_line_frac: float | None = None,
+        compress: bool = True,
+        require_grant: bool = True,
+    ) -> ZPlaneM8K64ExactWeight:
+        if weight.dim() != 2 or weight.dtype != torch.bfloat16:
+            raise ValueError(f"Expected 2-D BF16 weight, got shape={tuple(weight.shape)} dtype={weight.dtype}")
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        w_c = weight.contiguous()
+        min_z = zplane_min_zero_line_frac() if min_zero_line_frac is None else float(min_zero_line_frac)
+        if not w_c.is_cuda:
+            cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason="non_cuda_tensor")
+        if (n % 8) != 0 or (k % 64) != 0:
+            cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason="unaligned_m8k64")
+        cal = calibrate_bf16(w_c, min_zero_line_frac=min_z)
+        if not cal.should_use_zplane:
+            return cls(shape=(n, k), device=w_c.device, calib=cal, active=False, fallback_reason=cal.reason)
+
+        n_elem = n * k
+        w_lo8 = torch.empty((n_elem,), dtype=torch.uint8, device=w_c.device)
+        w_mid4 = torch.empty((n_elem // 2,), dtype=torch.uint8, device=w_c.device)
+        w_hi4, granted = alloc_compressed_plane(
+            (n_elem // 2,), torch.uint8, w_c.device, compress=compress, require_grant=require_grant
+        )
+        z_cnt = torch.zeros((1,), dtype=torch.int64, device=w_c.device)
+        stream_u64 = _stream_u64(w_c.device)
+        rc = _load_lib().zplane_pack_m8k64(
+            int(w_c.data_ptr()), int(w_lo8.data_ptr()), int(w_mid4.data_ptr()), int(w_hi4.data_ptr()),
+            n, k, int(cal.bias), int(cal.mode), int(z_cnt.data_ptr()), stream_u64,
+        )
+        _chk_cuda(rc, "zplane_pack_m8k64")
+        torch.cuda.current_stream(w_c.device).synchronize()
+        tile_zf = float(z_cnt.item()) / float(n_elem // 256)
+        if tile_zf < min_z:
+            return cls(
+                shape=(n, k), device=w_c.device, calib=cal, active=False,
+                tile_zero_frac=tile_zf, fallback_reason=f"m8k64_zero_frac={tile_zf:.4f}<{min_z:.4f}",
+            )
+        return cls(
+            shape=(n, k), device=w_c.device, calib=cal, active=True,
+            w_lo8=w_lo8, w_mid4=w_mid4, w_hi4=w_hi4, hi4_compressed=granted, tile_zero_frac=tile_zf,
+        )
+
+    def run_exact_into(
+        self,
+        x: torch.Tensor,
+        out: torch.Tensor,
+        step: int,
+        *,
+        w_cta: int = 4,
+        pdl: bool = True,
+    ) -> None:
+        assert self.active and self.w_lo8 is not None and self.w_mid4 is not None and self.w_hi4 is not None
+        m = int(x.shape[0])
+        ldx = int(x.stride(0))
+        slices = (self.k + step - 1) // step
+        stream_u64 = _stream_u64(self.device)
+        if slices > 1:
+            n_tiles = self.n // 8
+            ws, cnt = _splitk_workspace(self.device, stream_u64, n_tiles * slices * 128, n_tiles)
+            ws_ptr, cnt_ptr = int(ws.data_ptr()), int(cnt.data_ptr())
+        else:
+            ws_ptr, cnt_ptr = 0, 0
+        rc = _load_lib().zplane_gemm_m8k64_exact(
+            int(self.w_lo8.data_ptr()), int(self.w_mid4.data_ptr()), int(self.w_hi4.data_ptr()),
+            int(x.data_ptr()), int(out.data_ptr()), ws_ptr, cnt_ptr,
+            m, self.n, self.k, ldx, int(step), int(w_cta),
+            1 if out.dtype == torch.bfloat16 else 0, 1 if pdl else 0,
+            int(self.calib.bias), int(self.calib.mode), stream_u64,
+        )
+        _chk_cuda(rc, "zplane_gemm_m8k64_exact")
+
+
+def _tensor_bits(t: torch.Tensor) -> torch.Tensor:
+    return t.view(torch.int32) if t.dtype == torch.float32 else t.view(torch.int16)
+
+
+def _wide_random_x(m: int, k: int, ldx: int, device: torch.device, seed: int) -> torch.Tensor:
+    g = torch.Generator(device=device).manual_seed(seed)
+    base = torch.empty(m, ldx, device=device, dtype=torch.bfloat16)
+    v = torch.randn(m, k, device=device, generator=g) * torch.exp2(
+        torch.randint(-6, 7, (m, k), device=device, generator=g).float()
+    )
+    base[:, :k] = v.to(torch.bfloat16)
+    return base[:, :k]
+
+
+def calibrate_m8k64_exact_slices(
+    pw: ZPlaneM8K64ExactWeight,
+    w: torch.Tensor,
+    out_f32: bool,
+    ldx: int,
+) -> dict[int, int]:
+    """Calibrate per-M cuBLAS K-slice widths matching cuBLAS bit-for-bit on wide-range activations."""
+    dev_idx = w.device.index if w.device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, pw.n, pw.k, bool(out_f32), int(ldx))
+    cached = _M8K64_SLICE_CAL.get(key)
+    if cached is not None:
+        return cached
+    if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+        return {}
+
+    cand_steps = [
+        st for st in (pw.k, 320, 192, 256, 384, 128)
+        if st <= pw.k and (st % 64) == 0 and ((pw.k + st - 1) // st) <= 32
+    ]
+    matches: dict[int, int] = {}
+    out_dtype = torch.float32 if out_f32 else torch.bfloat16
+    for m in range(1, 17):
+        trials = 8 if m * pw.n >= 4096 else 16
+        xs = [_wide_random_x(m, pw.k, ldx, w.device, (0x7A1E << 16) ^ (pw.n << 8) ^ (m << 4) ^ i) for i in range(trials)]
+        refs = [
+            _tensor_bits(torch.mm(x, w.T, out_dtype=torch.float32) if out_f32 else F.linear(x, w))
+            for x in xs
+        ]
+        out = torch.empty((m, pw.n), dtype=out_dtype, device=w.device)
+        for st in cand_steps:
+            ok = True
+            for x, ref in zip(xs, refs):
+                pw.run_exact_into(x, out, step=st, w_cta=4, pdl=False)
+                if not torch.equal(_tensor_bits(out), ref):
+                    ok = False
+                    break
+            if ok:
+                matches[m] = st
+                break
+    _M8K64_SLICE_CAL[key] = matches
+    return matches
+
+
+def get_or_pack_m8k64_exact(w: torch.Tensor) -> ZPlaneM8K64ExactWeight | None:
+    if not (w.dim() == 2 and w.dtype == torch.bfloat16 and w.is_cuda and w.is_contiguous()):
+        return None
+    if (w.shape[0] % 8) != 0 or (w.shape[1] % 64) != 0:
+        return None
+    dev_idx = w.device.index if w.device.index is not None else torch.cuda.current_device()
+    key = (int(w.data_ptr()), dev_idx)
+    entry = _M8K64_WEIGHT_CACHE.get(key)
+    if entry is False:
+        return None
+    if entry is None:
+        if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+            return None
+        try:
+            packed = ZPlaneM8K64ExactWeight.from_tensor(w, compress=True, require_grant=True)
+            if not packed.active:
+                _M8K64_WEIGHT_CACHE[key] = False
+                return None
+            _M8K64_WEIGHT_CACHE[key] = packed
+            entry = packed
+        except Exception:
+            _M8K64_WEIGHT_CACHE[key] = False
+            return None
+    return entry
+
+
+def get_or_pack_m16k32(w: torch.Tensor) -> ZPlaneM16K32Weight | None:
+    if not (w.dim() == 2 and w.dtype == torch.bfloat16 and w.is_cuda and w.is_contiguous()):
+        return None
+    if (w.shape[0] % 16) != 0 or (w.shape[1] % 32) != 0:
+        return None
+    dev_idx = w.device.index if w.device.index is not None else torch.cuda.current_device()
+    key = (int(w.data_ptr()), dev_idx)
+    entry = _M16K32_WEIGHT_CACHE.get(key)
+    if entry is False:
+        return None
+    if entry is None:
+        if torch.cuda.is_current_stream_capturing() or torch.compiler.is_compiling():
+            return None
+        try:
+            packed = ZPlaneM16K32Weight.from_tensor(w, compress=True, require_grant=True)
+            if not packed.active:
+                _M16K32_WEIGHT_CACHE[key] = False
+                return None
+            _M16K32_WEIGHT_CACHE[key] = packed
+            entry = packed
+        except Exception:
+            _M16K32_WEIGHT_CACHE[key] = False
+            return None
+    return entry

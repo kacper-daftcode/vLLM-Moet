@@ -387,6 +387,76 @@ def test_kv_cache_and_fp32(device: torch.device, *, verify_only: bool, reps: int
     torch.cuda.empty_cache()
 
 
+def test_m8k64_exact_and_m16k32_splitk(device: torch.device, verify_only: bool, reps: int) -> None:
+    """Verify bit-exact cuBLAS-slice m8k64 router Zero-Plane (PDL + CUDA Graph) and m16k32 HMMA (M=1..16)."""
+    def _wide_x(m: int, k: int, ldx: int, seed: int) -> torch.Tensor:
+        g = torch.Generator(device=device).manual_seed(seed)
+        base = torch.empty(m, ldx, device=device, dtype=torch.bfloat16)
+        v = torch.randn(m, k, device=device, generator=g) * torch.exp2(
+            torch.randint(-6, 7, (m, k), device=device, generator=g).float()
+        )
+        base[:, :k] = v.to(torch.bfloat16)
+        return base[:, :k]
+
+    # 1. Bit-exact cuBLAS-slice m8k64 on DS4.1 router [384, 5120], mtp [128, 5120], compressor [1024, 5120]
+    for name, n, k, check_ms in (
+        ("router_384x5120", 384, 5120, [6, 7, 8, 12, 16]),
+        ("mtp_128x5120", 128, 5120, [2, 3, 4, 8, 16]),
+        ("comp_1024x5120", 1024, 5120, [2, 8, 16]),
+    ):
+        w = _make_realistic_llm_weight(n, k, std=0.02, seed=400 + n, device=device)
+        pw = zp.ZPlaneM8K64ExactWeight.from_tensor(w, compress=True, require_grant=True)
+        assert pw.active and pw.hi4_compressed, f"expected active m8k64 weight for {name}: {pw.fallback_reason}"
+        slices = zp.calibrate_m8k64_exact_slices(pw, w, True, k)
+        for m in check_ms:
+            step = slices.get(m)
+            assert step is not None, f"expected exact cuBLAS slice match for {name} M={m}, got {slices}"
+            # Verify both contiguous (ldx=k) and strided (ldx=k+64) inputs bit-for-bit with PDL=True
+            for ldx in (k, k + 64):
+                x = _wide_x(m, k, ldx, 7000 + n + m + ldx)
+                out = torch.empty((m, n), dtype=torch.float32, device=device)
+                pw.run_exact_into(x, out, step=step, w_cta=4, pdl=True)
+                ref = torch.mm(x, w.T, out_dtype=torch.float32)
+                torch.cuda.synchronize()
+                assert torch.equal(out.view(torch.int32), ref.view(torch.int32)), (
+                    f"m8k64 bit mismatch on {name} M={m} ldx={ldx} step={step}"
+                )
+
+        # Non-empty CUDA Graph capture & 2x replay with PDL=True
+        m_g = check_ms[2]
+        x_g = _wide_x(m_g, k, k, 9000 + n)
+        out_g = torch.empty((m_g, n), dtype=torch.float32, device=device)
+        pw.run_exact_into(x_g, out_g, step=slices[m_g], w_cta=4, pdl=True)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            pw.run_exact_into(x_g, out_g, step=slices[m_g], w_cta=4, pdl=True)
+            pw.run_exact_into(x_g, out_g, step=slices[m_g], w_cta=4, pdl=True)
+        g.replay()
+        g.replay()
+        torch.cuda.synchronize()
+        ref_g = torch.mm(x_g, w.T, out_dtype=torch.float32)
+        assert torch.equal(out_g.view(torch.int32), ref_g.view(torch.int32)), f"CUDA Graph mismatch on {name}"
+        del pw, w
+        torch.cuda.empty_cache()
+
+    # 2. Split-K m16k32 HMMA Zero-Plane (M = 1, 8, 16)
+    w_qkg = _make_realistic_llm_weight(5376, 5120, std=0.02, seed=555, device=device)
+    pw16 = zp.ZPlaneM16K32Weight.from_tensor(w_qkg, compress=True, require_grant=True)
+    assert pw16.active and pw16.hi4_compressed
+    for m in (1, 8, 16):
+        x = _wide_x(m, 5120, 5120, 600 + m)
+        y_zp = pw16.linear(x, out_dtype=torch.float32, pdl=True)
+        y_ref = torch.mm(x, w_qkg.T, out_dtype=torch.float32)
+        torch.cuda.synchronize()
+        max_rel = float((y_zp - y_ref).abs().max().item() / (y_ref.abs().max().item() + 1e-12))
+        assert max_rel <= 1e-5, f"m16k32 max_rel={max_rel:.2e} > 1e-5 at M={m}"
+    del pw16, w_qkg
+    torch.cuda.empty_cache()
+
+    print("[PASS] Bit-exact cuBLAS-slice m8k64 (PDL + CUDA Graph, 0 bit diffs vs cuBLAS) and Split-K m16k32 HMMA (M=1..16)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify-only", action="store_true", help="fast correctness mode for compute-sanitizer memcheck")
@@ -408,6 +478,7 @@ def main() -> int:
     test_calibrator_and_fallback(device)
     records = test_gemm_shapes(device, verify_only=args.verify_only, weights_dir=args.weights_dir, reps=args.reps)
     test_kv_cache_and_fp32(device, verify_only=args.verify_only, reps=args.reps)
+    test_m8k64_exact_and_m16k32_splitk(device, verify_only=args.verify_only, reps=args.reps)
 
     if not args.verify_only:
         ds41_m1 = [r for r in records if r["shape"].startswith("DS4.1") and r["M"] == 1][0]

@@ -117,6 +117,42 @@ def _ext():
     return _ext_for(os.environ.get("VLLM_MOET_BF16_GEMM_WEIGHT_CS", "0") == "1")
 
 
+_ZPLANE_MOD = None
+
+
+@functools.lru_cache(maxsize=None)
+def _zplane_router_sites() -> frozenset[str]:
+    """Sites opted into bit-exact cuBLAS-slice m8k64 Zero-Plane 12+4 (default OFF)."""
+    raw = os.environ.get("VLLM_MOET_ZPLANE_ROUTER_SITES", "").strip()
+    if not raw or raw.lower() in ("0", "none", "off", "false"):
+        return frozenset()
+    return frozenset(s.strip().lower() for s in raw.split(",") if s.strip())
+
+
+def _load_zplane_mod():
+    global _ZPLANE_MOD
+    if _ZPLANE_MOD is not None:
+        return _ZPLANE_MOD or None
+    _ZPLANE_MOD = False
+    import sys as _sys
+
+    for d in (
+        os.environ.get("VLLM_MOET_ZPLANE_DIR", ""),
+        str(_HERE.parent.parent / "sm120_zplane"),
+        "/opt/vllm-moet/sm120_zplane",
+    ):
+        if d and os.path.isdir(d) and d not in _sys.path:
+            _sys.path.insert(0, d)
+    try:
+        import zplane_bf16_sm120 as _zp
+
+        _ZPLANE_MOD = _zp
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning("vllm-moet sm_120 BF16 GEMM: zplane_bf16_sm120 unavailable (%r); keeping Step 11", exc)
+        _ZPLANE_MOD = False
+    return _ZPLANE_MOD or None
+
+
 @functools.lru_cache(maxsize=None)
 def enabled_sites() -> frozenset[str]:
     return frozenset(s.strip() for s in os.environ.get("VLLM_MOET_BF16_GEMM_SITES", DEFAULT_SITES).split(",") if s.strip())
@@ -360,6 +396,46 @@ def run_pending_router_topk(rec, logits, bias, is_padding, out_w, out_ids, scale
 
 def replica_mm(x: torch.Tensor, w: torch.Tensor, out_f32: bool, site: str) -> torch.Tensor:
     """torch.mm(x, w.T, out_dtype=torch.float32) (out_f32) / F.linear(x, w) with cuBLAS's bits."""
+    if (
+        site in _zplane_router_sites()
+        and not (site == "router" and router_topk_fused())
+        and x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and w.dtype == torch.bfloat16
+        and x.is_cuda
+        and w.is_cuda
+        and x.stride(1) == 1
+        and w.is_contiguous()
+    ):
+        zp = _load_zplane_mod()
+        if zp is not None:
+            if zp.zplane_router_exact_enabled():
+                # Pack and calibrate on eager profile runs (even when M > 16) so CUDA graph capture hits warm cache.
+                pw = zp.get_or_pack_m8k64_exact(w)
+                if pw is not None:
+                    slices = zp.calibrate_m8k64_exact_slices(pw, w, out_f32, x.stride(0))
+                    step = slices.get(x.shape[0])
+                    if step is not None and (x.data_ptr() % 16) == 0 and (x.stride(0) % 8) == 0:
+                        out = torch.empty(
+                            x.shape[0], w.shape[0], device=x.device,
+                            dtype=torch.float32 if out_f32 else torch.bfloat16,
+                        )
+                        pw.run_exact_into(x, out, step=step, w_cta=4, pdl=pdl_for(site))
+                        return out
+            else:
+                pw16 = zp.get_or_pack_m16k32(w)
+                if (
+                    pw16 is not None
+                    and 1 <= x.shape[0] <= MAX_M
+                    and (x.data_ptr() % 16) == 0
+                    and (x.stride(0) % 8) == 0
+                ):
+                    out = torch.empty(
+                        x.shape[0], w.shape[0], device=x.device,
+                        dtype=torch.float32 if out_f32 else torch.bfloat16,
+                    )
+                    pw16.linear_into(x, out, pdl=pdl_for(site))
+                    return out
     if (
         site not in enabled_sites()
         or x.dim() != 2
