@@ -31,7 +31,9 @@
 #            NCCL_P2P_LEVEL (SYS)    P2P over PCIe also in KVM guests NCCL classifies as PHB
 #            EXTRA_ARGS / EXTRA_DOCKER_ARGS   appended to `vllm serve` / `docker run`
 #
-# Engine:    MAX_MODEL_LEN (524288)  MAX_NUM_SEQS (8)  MAX_NUM_BATCHED_TOKENS (4096: the prefill chunk; 8192 with PREFILL_PIPE=2)
+# Engine:    MAX_MODEL_LEN (524288)  MAX_NUM_SEQS (8)  MAX_CUDAGRAPH_CAPTURE_SIZE (64; set 256 with MAX_NUM_SEQS=32
+#                        and P2P_AR_M_MAX=256 for high-concurrency C=16..32 serving; 5.12M GPU KV tokens = 8.78 GiB)
+#            MAX_NUM_BATCHED_TOKENS (4096: the prefill chunk; 8192 with PREFILL_PIPE=2)
 #            PREFILL_PIPE (0; 2 with SERVED=1)  2 = step 47, the pipelined sequence-parallel prefill (two 4096-row groups of one
 #                        8192-token step one layer apart; needs the steps SERVED=1 turns on); MAX_NUM_BATCHED_TOKENS then defaults to 8192
 #            PREFILL_PIPE_REPLAY_GRAPHS (1 with PREFILL_PIPE=2, else 0)  the 128-row replay layers 20-39 of every step as CUDA graphs
@@ -69,6 +71,9 @@
 #            P2P_AR_TWOSHOT_W2 (1)   1 = Wave-2 SM120 two-shot TP4 all-reduce (PDL + XOR + contiguous slice +
 #                        low-CTA / 3-kernel fusion; +2.76 % batch / +2.67 % steady C4/C8/C16, +3.02 % C8,
 #                        -1.15 % 20K prefill, 20/20 bit-identical to NCCL on -r40+; 0 = legacy cyclic two-shot)
+#            P2P_AR_M_MAX ("")       opt-in row cap for P2P two-shot all-reduce (sets VLLM_MOET_P2P_AR_M_MAX and
+#                        VLLM_MOET_P2P_AR_MAX_ROWS; "" keeps module default 64; set 256 with MAX_NUM_SEQS=32
+#                        MAX_CUDAGRAPH_CAPTURE_SIZE=256 for +2.00 % steady / +1.46 % batch C32, +1.12 % C24)
 #
 # Reasoning effort: the image renders the checkpoint's tiers (low 50 / high 75 / max 100, default high; the OpenAI
 # aliases minimal 25 / medium 62 / xhigh 87 are accepted) - chat_template_kwargs {"reasoning_effort": 1..100} or the
@@ -87,6 +92,8 @@ CACHE_DIR="${CACHE_DIR:-$PWD/cache-$NAME}"
 SERVED_NAME="${SERVED_NAME:-deepseek-ai/DeepSeek-V4.1-Flash}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-524288}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-64}"
+[[ "$MAX_CUDAGRAPH_CAPTURE_SIZE" =~ ^[1-9][0-9]*$ ]] || { echo "MAX_CUDAGRAPH_CAPTURE_SIZE must be a positive integer, got $MAX_CUDAGRAPH_CAPTURE_SIZE" >&2; exit 1; }
 SERVED="${SERVED:-0}"
 case "$SERVED" in
   0|1) ;;
@@ -178,6 +185,7 @@ KV_OFFLOAD_FS_DIR="${KV_OFFLOAD_FS_DIR:-}"
 KV_OFFLOAD_PROMPT_ONLY="${KV_OFFLOAD_PROMPT_ONLY:-1}"
 PROFILER="${PROFILER:-0}"
 P2P_AR_TWOSHOT_W2="${P2P_AR_TWOSHOT_W2:-1}"
+P2P_AR_M_MAX="${P2P_AR_M_MAX:-}"
 PROFILE_DIR="${PROFILE_DIR:-$PWD/profiles-$NAME}"
 NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
@@ -196,6 +204,10 @@ case "$P2P_AR_TWOSHOT_W2" in
   0|1) SERVED_ENV+=(-e "VLLM_MOET_P2P_AR_TWOSHOT_W2=${P2P_AR_TWOSHOT_W2}") ;;
   *) echo "P2P_AR_TWOSHOT_W2 must be 0 or 1, got $P2P_AR_TWOSHOT_W2" >&2; exit 1 ;;
 esac
+if [[ -n "$P2P_AR_M_MAX" ]]; then
+  [[ "$P2P_AR_M_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "P2P_AR_M_MAX must be a positive integer, got $P2P_AR_M_MAX" >&2; exit 1; }
+  SERVED_ENV+=(-e "VLLM_MOET_P2P_AR_M_MAX=${P2P_AR_M_MAX}" -e "VLLM_MOET_P2P_AR_MAX_ROWS=${P2P_AR_M_MAX}")
+fi
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
 if [[ "$SPEC_TOKENS" != "0" ]]; then
   SPEC_MOE=""
@@ -360,7 +372,7 @@ docker run -d --name "$NAME" --restart no \
   --max-model-len "$MAX_MODEL_LEN" \
   --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
-  --max-cudagraph-capture-size 64 \
+  --max-cudagraph-capture-size "$MAX_CUDAGRAPH_CAPTURE_SIZE" \
   "${ARGS[@]}" \
   ${EXTRA_ARGS} \
   --host 0.0.0.0 --port "$PORT"
