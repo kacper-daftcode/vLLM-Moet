@@ -41,15 +41,17 @@ COPY tools/dsv41_sm120/p2p_ar/ /opt/vllm-moet/dsv41_sm120/p2p_ar/
 COPY tools/dsv41_sm120/moe_l2/ /opt/vllm-moet/dsv41_sm120/moe_l2/
 
 # 1. The TP group's all-reduces on the sm_120 P2P push with NCCL's summation order (runtime switch VLLM_MOET_P2P_AR=1,
-#    default off): the DeepSeek line's p2p_ar module (step 23 there; H = 5120 = Ripple's d_model, so the extension name
-#    and flags are the shipped ones) behind a generic hook in GroupCoordinator._all_reduce_out_place - 160 all-reduces per
-#    decode step on 80 dense layers + the drafter's 10, all on PyNCCL otherwise (vLLM's custom all-reduce refuses >2 PCIe
-#    GPUs). The extension is compiled here so the first serving call does not build it. Served with
-#    VLLM_MOET_P2P_AR_M_MAX=128 VLLM_MOET_P2P_AR_MAX_ROWS=128: the push wins up to ~128 rows (C8 x k11 = 96), NCCL is
-#    faster at 256 rows (C32 x k7) - measured on rtx, docs/ripple-sm120.md.
+#    default off; Wave-2 PDL+XOR contiguous-slice two-shot gated by VLLM_MOET_P2P_AR_TWOSHOT_W2, default 1): the
+#    DeepSeek line's p2p_ar module (step 23 there; H = 5120 = Ripple's d_model, so the extension name and flags are the
+#    shipped ones) behind a generic hook in GroupCoordinator._all_reduce_out_place - 160 all-reduces per decode step on
+#    80 dense layers + the drafter's 10, all on PyNCCL otherwise (vLLM's custom all-reduce refuses >2 PCIe GPUs). The
+#    extension is compiled here so the first serving call does not build it. Served with VLLM_MOET_P2P_AR_M_MAX=128
+#    VLLM_MOET_P2P_AR_MAX_ROWS=128: the push wins up to ~128 rows (C8 x k11 = 96), NCCL is faster at 256 rows
+#    (C32 x k7) - docs/ripple-sm120.md.
 ARG VLLM_MOET_RIPPLE_P2P_AR_PATCH=1
 RUN if [ "$VLLM_MOET_RIPPLE_P2P_AR_PATCH" = "1" ]; then python3 /opt/vllm-moet/ripple_sm120/patch_vllm_p2p_allreduce_tp_sm120.py \
-    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/p2p_ar'); import p2p_allreduce_sm120 as m; e = m._build(); assert hasattr(e, 'all_reduce_twoshot') and hasattr(e, 'push'); print('sm120 P2P all-reduce extension built')" \
+    && python3 /opt/vllm-moet/ripple_sm120/patch_vllm_p2p_allreduce_tp_sm120.py --check \
+    && python3 -c "import inspect, sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/p2p_ar'); import p2p_allreduce_sm120 as m; e = m._build(); assert hasattr(e, 'all_reduce_twoshot') and hasattr(e, 'push'); assert 'use_xor' in e.all_reduce_twoshot.__doc__ and 'pdl' in e.all_reduce_twoshot.__doc__ and 'pdl' in e.wait_reduce.__doc__; assert hasattr(m, 'twoshot_w2_enabled') and hasattr(m, 'twoshot_ctas') and hasattr(m, '_guard_not_vmm_compressed') and 'out' in inspect.signature(m._run).parameters; print('sm120 P2P all-reduce Wave-2 extension built and verified')" \
     && python3 -c "import vllm.distributed.parallel_state as p; assert hasattr(p, '_moet_p2p_try_all_reduce'); print('TP all-reduce hook patched')" \
     && ls /opt/vllm-moet/torch_extensions/p2p_allreduce_sm120/*.so; fi
 
@@ -70,7 +72,8 @@ RUN if [ "$VLLM_MOET_RIPPLE_DFLASH_DYNK_PATCH" = "1" ]; then python3 /opt/vllm-m
 #    (docs/ripple-sm120.md). The patcher also gives the p2p_ar module's _run an `out` argument.
 ARG VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH=1
 RUN if [ "$VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH" = "1" ]; then python3 /opt/vllm-moet/ripple_sm120/patch_vllm_decode_ubatch_tp_sm120.py \
-    && python3 -c "import vllm.distributed.parallel_state as p; assert hasattr(p, '_moet_dbo_all_reduce'); import vllm.v1.worker.gpu_worker as w; assert hasattr(w, '_moet_maybe_enable_decode_ubatching'); print('TP decode microbatching patched (runtime VLLM_MOET_DECODE_UBATCH=2)')"; fi
+    && python3 /opt/vllm-moet/ripple_sm120/patch_vllm_decode_ubatch_tp_sm120.py --check \
+    && python3 -c "import inspect, sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/p2p_ar'); import p2p_allreduce_sm120 as m; assert 'out' in inspect.signature(m._run).parameters and hasattr(m, 'twoshot_w2_enabled') and hasattr(m, '_guard_not_vmm_compressed'); import vllm.distributed.parallel_state as p; assert hasattr(p, '_moet_dbo_all_reduce'); import vllm.v1.worker.gpu_worker as w; assert hasattr(w, '_moet_maybe_enable_decode_ubatching'); print('TP decode microbatching patched and p2p_ar._run(out=) verified (runtime VLLM_MOET_DECODE_UBATCH=2)')"; fi
 
 # 4. Opt-in SM120 hardware GDDR7 VMM compression (CU_MEM_ALLOCATION_COMP_GENERIC=1) for MXFP8 UE8M0 attention
 #    weight scales in FlashInferCutlassMxfp8LinearKernel (runtime switch VLLM_MOET_VMM_COMPRESS=1, default 0).
@@ -81,7 +84,10 @@ RUN if [ "$VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH" = "1" ]; then \
     gcc -O2 -Wall -Wextra -shared -fPIC /opt/vllm-moet/dsv41_sm120/moe_l2/vmm_comp_alloc_sm120.c \
         -ldl -pthread -o /opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so \
     && python3 /opt/vllm-moet/ripple_sm120/patch_vllm_mxfp8_vmm_compress_sm120.py \
-    && python3 -c "import vllm.model_executor.kernels.linear.mxfp8.flashinfer as m; assert hasattr(m, '_moet_mxfp8_vmm_compress_scale'); print('MXFP8 UE8M0 VMM compression patched (runtime VLLM_MOET_VMM_COMPRESS=1)')"; fi
+    && python3 /opt/vllm-moet/ripple_sm120/patch_vllm_mxfp8_vmm_compress_sm120.py --check \
+    && python3 /opt/vllm-moet/dsv41_sm120/moe_l2/test_vmm_p2p_guard_cpu.py \
+    && python3 /opt/vllm-moet/ripple_sm120/test_mxfp8_vmm_compress_cpu.py \
+    && python3 -c "import vllm.model_executor.kernels.linear.mxfp8.flashinfer as m; assert hasattr(m, '_moet_mxfp8_vmm_compress_scale'); print('MXFP8 UE8M0 VMM compression patched and P0 anti-P2P guard verified (runtime VLLM_MOET_VMM_COMPRESS=1)')"; fi
 
 ARG VLLM_COMMIT
 ARG VLLM_MOET_RIPPLE_STEP0_WHEEL
@@ -96,6 +102,9 @@ LABEL org.opencontainers.image.title="vLLM-Moet Ripple-65B Preview SM120 (vLLM m
       com.vllm-moet.ripple.base="${BASE_IMAGE}" \
       com.vllm-moet.ripple.step0-wheel="${VLLM_MOET_RIPPLE_STEP0_WHEEL}" \
       com.vllm-moet.ripple.p2p-ar="${VLLM_MOET_RIPPLE_P2P_AR_PATCH}" \
+      com.vllm-moet.ripple.p2p-ar-twoshot-w2="${VLLM_MOET_RIPPLE_P2P_AR_PATCH}" \
+      com.vllm-moet.ripple.p2p-ar-run-out="${VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH}" \
       com.vllm-moet.ripple.dflash-dynk="${VLLM_MOET_RIPPLE_DFLASH_DYNK_PATCH}" \
       com.vllm-moet.ripple.decode-ubatch="${VLLM_MOET_RIPPLE_DECODE_UBATCH_PATCH}" \
-      com.vllm-moet.ripple.mxfp8-vmm-comp="${VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH}"
+      com.vllm-moet.ripple.mxfp8-vmm-comp="${VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH}" \
+      com.vllm-moet.ripple.vmm-p2p-guard="${VLLM_MOET_RIPPLE_MXFP8_VMM_COMP_PATCH}"

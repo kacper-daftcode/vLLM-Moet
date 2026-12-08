@@ -20,6 +20,7 @@ puts that vLLM on the official nightly image and adds the sm_120 steps. Patchers
 | 2 | the DFlash2 drafter drafts the schedule's k instead of always 15: 1 + k query rows per request through its 5 layers (its grouped convolutions read each row's offset in its request's block from the speculator instead of `row % 16`), k sample rows, (1 + k) × requests context rows, CUDA graphs per query width as the target's (`patch_vllm_dflash_dynamic_k_sm120.py`) | — (without a schedule k = 15 every step, as before) | **+6.5 % at 32 requests** (code 4738 → 5045 tok/s, 22.4 → 24.0 steps/s = the static-k7 level with k 15 kept at 1 request; prose 1950 → 2080), the same at 1–8 (the drafter's 96 vs 128 rows at 8 requests were ~0.4 ms of 22.7); outputs are the target's argmax either way: parity identical, GSM8K-200 194 vs 193, needle 6/6 |
 | 3 | two-microbatch decode for TP without DP: vLLM's DBO machinery (UBatchRunner, per-microbatch attention metadata, FULL graphs captured with a compute and a comm stream) unlocked for a dense TP model, the hand-off at the TP all-reduce — one half's all-reduces (the P2P push at ≤ 128 rows) on the comm stream under the other half's GEMMs (`patch_vllm_decode_ubatch_tp_sm120.py`) | `DECODE_UBATCH=2`, `DECODE_UBATCH_MIN_TOKENS` (128: 16+ requests at k 7) | **+4 % at 16 requests (40.9 → 42.5 steps/s), +5 % at 32 (26.2 → 27.6)**, nothing below: the all-reduce hides completely, but the decode GEMMs are weight-bandwidth-bound, so two halves of 128 rows cost what one batch of 256 does (per layer 4 × ~90 µs vs 2 × ~85 + 2 × 102 µs of all-reduce); outputs the target's argmax of a half-size batch (GSM8K-200 at 32 requests 194/200) |
 | 4 | sm_120 hardware GDDR7 VMM compression (`CU_MEM_ALLOCATION_COMP_GENERIC=1`, 54/54 grants/GPU, 160 MXFP8 UE8M0 scales/rank) + Wave-2 P2P AR PDL+XOR (`one-shot <= 8, two-shot <= 128`, `-r7`) | `VMM_COMPRESS=1`, `P2P_AR=1` (default on in `-r7`) | 4-boot ABBA E2E (`-r7` vs `-r6`, `attnMXFP8` + DFlash2, `DECODE_UBATCH=0`): **+0.46 % raw / +0.48 % norm at code C=1** (10/10 waves, p50 −0.42 %), **+0.36 % at prose C=1** (9/10), +0.12…+0.38 % at C=4–8, +0.15 % at C=32, 0.0 % prefill, 20/20 SHA-256 bit-exact (`max |Δlogprob| = 0`); steady-state M >= 16 runs two-shot |
+| — | Wave-2 SM120 two-shot P2P AR (PDL + XOR + contiguous per-slice `rbuf2` + low-CTA / 3-kernel fusion; native `_run(..., out=None)` for `DECODE_UBATCH=2`; P0 VMM `COMP_GENERIC=1` anti-P2P guard; `-r8`) | `P2P_AR_TWOSHOT_W2=1` (default on; `0` = legacy cyclic two-shot) | 4-boot ABBA E2E (`attnMXFP8` + DFlash2, `DECODE_UBATCH=0`): **+5.59 % raw / +5.64 % SM-norm** core C=1/4/8 (**60/60** waves), **+8.61 % code / +8.55 % prose at C=8**, +5.54–5.71 % C=4, +2.70–2.71 % C=1, neutral 20K/64K prefill, 20/20 SHA-256 bit-exact (`max |Δlogprob| = 0`) |
 
 **Baseline** (stock vLLM `03bd3c68`, k = 7, 512 output tokens, `glm_spec_matrix.py`): code 416 tok/s single stream
 at 63 steps/s (6.6 tokens per step), 2270 tok/s aggregate at 8 requests (283 per request, 43 steps/s); prose 169 / 915
@@ -40,10 +41,9 @@ stream at 71–75 steps/s, ~720 / ~550 aggregate at 8 requests, prefill 8.3K / 7
 ```bash
 hf download ricursiveAI/Ripple-65B-Preview-NVFP4 --local-dir /srv/models/Ripple-65B-Preview-NVFP4     # 57 GB
 hf download ricursiveAI/Ripple-65B-Preview-DFlash2 --local-dir /srv/models/Ripple-65B-Preview-DFlash2  # 8 GB
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-ripple -t vllm-moet-sm120:ripple-nightly-a2bcb565-r6 .   # ~3 min
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-ripple -t vllm-moet-sm120:ripple-nightly-a2bcb565-r7 .   # ~3 min
 MODEL_DIR=/srv/models/Ripple-65B-Preview-NVFP4 DRAFT_DIR=/srv/models/Ripple-65B-Preview-DFlash2 \
   GPUS=4,5,6,7 PORT=8002 SPEC_TOKENS=15 SPEC_SCHEDULE='[[1,2,15],[3,8,11],[9,32,7]]' DECODE_UBATCH=2 \
-  EXTRA_DOCKER_ARGS="-e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX=128 -e VLLM_MOET_P2P_AR_MAX_ROWS=128" \
   docker/sm120/run-ripple.sh
 ```
 

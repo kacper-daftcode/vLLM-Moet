@@ -7,6 +7,8 @@ with `CUDA_ERROR_ILLEGAL_ADDRESS (700)` on the first remote peer load).
 from __future__ import annotations
 
 import importlib.util
+import inspect
+import os
 from pathlib import Path
 import sys
 import types
@@ -79,6 +81,82 @@ class TestVmmP2PGuardCPU(unittest.TestCase):
                 p2p._guard_not_vmm_compressed(fake_tensor, "p2p_ar.test")
         with mock.patch.object(self.vmm, "is_vmm_compressed_ptr", return_value=False):
             p2p._guard_not_vmm_compressed(fake_tensor, "p2p_ar.test")
+
+    def test_p2p_ar_run_out_signature_guard_and_twoshot_w2_dispatch(self) -> None:
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            self.skipTest("torch not installed in this Python env")
+        p2p = _load("p2p_allreduce_sm120_test", _P2P_PATH)
+        sig = inspect.signature(p2p._run)
+        self.assertIn("out", sig.parameters)
+        self.assertIsNone(sig.parameters["out"].default)
+
+        calls: list[tuple] = []
+        fake_ext = types.SimpleNamespace(
+            all_reduce_twoshot=lambda *args: calls.append(("twoshot", args)),
+            push=lambda *args: calls.append(("push", args)),
+            wait_reduce=lambda *args: calls.append(("wait_reduce", args)),
+        )
+        fake_st = {
+            "ext": fake_ext,
+            "rank": 0,
+            "data": None,
+            "flags": None,
+            "peers_data": None,
+            "peers_flags": None,
+            "ctrl": None,
+            "data2": None,
+            "flags2": None,
+            "peers_data2": None,
+            "peers_flags2": None,
+            "ctrl2": None,
+            "timeout": None,
+        }
+        fake_x = types.SimpleNamespace(data_ptr=lambda: 0x1000)
+        fake_out = types.SimpleNamespace(data_ptr=lambda: 0x2000)
+
+        with mock.patch.object(self.vmm, "is_vmm_compressed_ptr", side_effect=lambda p: p == 0x1000):
+            with self.assertRaisesRegex(RuntimeError, r"p2p_ar\._run\(x\)"):
+                p2p._run(fake_st, fake_x, None, "twoshot", out=fake_out)
+        with mock.patch.object(self.vmm, "is_vmm_compressed_ptr", side_effect=lambda p: p == 0x2000):
+            with self.assertRaisesRegex(RuntimeError, r"p2p_ar\._run\(out\)"):
+                p2p._run(fake_st, fake_x, None, "twoshot", out=fake_out)
+
+        with mock.patch.object(self.vmm, "is_vmm_compressed_ptr", return_value=False):
+            with mock.patch.dict(
+                os.environ,
+                {"VLLM_MOET_P2P_AR_PDL": "1", "VLLM_MOET_P2P_XOR": "1"},
+                clear=False,
+            ):
+                os.environ.pop("VLLM_MOET_P2P_AR_TWOSHOT_W2", None)
+                self.assertTrue(p2p.twoshot_w2_enabled())
+                calls.clear()
+                ret = p2p._run(fake_st, fake_x, None, "twoshot", out=fake_out)
+                self.assertIs(ret, fake_out)
+                self.assertEqual(calls[-1][0], "twoshot")
+                self.assertEqual(calls[-1][1][-3:], (0, 1, True))
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "VLLM_MOET_P2P_AR_PDL": "1",
+                    "VLLM_MOET_P2P_XOR": "1",
+                    "VLLM_MOET_P2P_AR_TWOSHOT_W2": "0",
+                },
+                clear=False,
+            ):
+                self.assertFalse(p2p.twoshot_w2_enabled())
+                calls.clear()
+                p2p._run(fake_st, fake_x, None, "twoshot", out=fake_out)
+                self.assertEqual(calls[-1][1][-3:], (64, 0, False))
+
+    def test_p2p_ar_init_guards_all_ipc_buffers(self) -> None:
+        src = _P2P_PATH.read_text(encoding="utf-8")
+        for buf in ("data", "flags", "gdata", "gflags", "data2", "flags2"):
+            self.assertIn(f'_guard_not_vmm_compressed({buf}, "p2p_ar._init({buf})")', src)
+        self.assertIn('_guard_not_vmm_compressed(x, "p2p_ar.push_for_fused(x)")', src)
+        self.assertIn('_guard_not_vmm_compressed(output, "p2p_ar.topksum_push(output)")', src)
 
 
 if __name__ == "__main__":

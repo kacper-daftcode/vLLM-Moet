@@ -221,6 +221,8 @@ def _init() -> dict | None:
         # their own flags and counters
         gdata = ext.alloc_shared(NSLOTS * 4 * 64 * 4096 * 16)
         gflags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
+        _guard_not_vmm_compressed(gdata, "p2p_ar._init(gdata)")
+        _guard_not_vmm_compressed(gflags, "p2p_ar._init(gflags)")
         ghandles: list = [None] * ws
         dist.all_gather_object(ghandles, (ext.ipc_handle(gdata), ext.ipc_handle(gflags)), group=tp.cpu_group)
         gpeers_data = [ext.ipc_open(ghandles[r][0]) for r in peers]
@@ -229,6 +231,8 @@ def _init() -> dict | None:
         # two-shot buffers (own slots and flags: a one-shot all-reduce of another shape in the same step must not alias)
         data2 = ext.alloc_shared(NSLOTS * 4 * M_MAX * H * 2)
         flags2 = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
+        _guard_not_vmm_compressed(data2, "p2p_ar._init(data2)")
+        _guard_not_vmm_compressed(flags2, "p2p_ar._init(flags2)")
         h2: list = [None] * ws
         dist.all_gather_object(h2, (ext.ipc_handle(data2), ext.ipc_handle(flags2)), group=tp.cpu_group)
         peers_data2 = [ext.ipc_open(h2[r][0]) for r in peers]
@@ -261,6 +265,8 @@ def _init() -> dict | None:
 def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str, out: torch.Tensor | None = None) -> torch.Tensor:
     if out is None:
         out = torch.empty_like(x)
+    _guard_not_vmm_compressed(x, "p2p_ar._run(x)")
+    _guard_not_vmm_compressed(out, "p2p_ar._run(out)")
     ext = st["ext"]
     w2 = twoshot_w2_enabled()
     pdl = pdl_enabled()
@@ -350,6 +356,7 @@ def topksum_push(
         or (route_output.data_ptr() % 16) != 0
     ):
         return False
+    _guard_not_vmm_compressed(output, "p2p_ar.topksum_push(output)")
     st["ext"].topksum_push(
         route_output, route_ids, shared, output, num_topk,
         M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(), pdl_enabled(),
@@ -411,6 +418,7 @@ def push_for_fused(x: torch.Tensor) -> dict | None:
     if not (x.dim() == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_cuda
             and 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]):
         return None
+    _guard_not_vmm_compressed(x, "p2p_ar.push_for_fused(x)")
     x = x.contiguous()
     st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
     return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,

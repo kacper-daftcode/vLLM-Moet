@@ -21,7 +21,8 @@ collectives, GDDR7 VMM scale compression, and 2 MiB host PTEs for Engram.
 - **Measured record:** `887 p1 / 865 p50` BRRR (`830.3` greedy Best-of-20), `2,095 tok/s` @ C=8,
   `37.1K` fresh prefill (`65K×8` `36.4K`), 100% bit-exact (`-r33`..`-r39`).
 - **Deep dive:** [`docs/dsv41-sm120.md`](../docs/dsv41-sm120.md),
-  [`docs/benchmarks/brrr-dsv41-2026-12-06.md`](../docs/benchmarks/brrr-dsv41-2026-12-06.md).
+  [`docs/benchmarks/brrr-dsv41-2026-12-06.md`](../docs/benchmarks/brrr-dsv41-2026-12-06.md),
+  [`docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md`](../docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md).
 
 ## 1. Pre-Flight Check
 
@@ -115,3 +116,7 @@ Expected: `GPU KV cache size: ~6.30M tokens`, single-stream code decode > 700 to
 - `SERVED=1` refuses to start if a stale `/dev/shm/vllm_moet_ab.json` control file exists on the host.
 - If `KV_OFFLOAD_FS_DIR` is enabled, schedule [`docker/sm120/kvcache-ttl.sh`](../docker/sm120/kvcache-ttl.sh)
   from cron (vLLM does not prune disk-tier files).
+- `docker/sm120/run-dsv41.sh` enables `P2P_AR_TWOSHOT_W2=1` by default for `-r40` source builds
+  (+2.76 % batch / +2.67 % steady C=4/8/16, +3.02 % C=8, −1.15 % 20K prefill, 20/20 bit-exact;
+  inert on `-r39`; pass `P2P_AR_TWOSHOT_W2=0` for legacy cyclic two-shot). Local builds also bake
+  the fail-closed SM120 VMM `COMP_GENERIC=1` anti-P2P guard.
