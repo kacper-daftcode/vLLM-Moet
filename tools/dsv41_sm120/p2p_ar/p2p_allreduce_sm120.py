@@ -40,6 +40,24 @@ _state: dict | None = None
 _disabled_reason: str | None = None
 
 
+def _guard_not_vmm_compressed(tensor_or_ptr, context: str) -> None:
+    """Fail-closed guard against SM120 PCIe P2P over `CU_MEM_ALLOCATION_COMP_GENERIC = 1`.
+
+    On RTX PRO 6000 (sm_120), `cuMemSetAccess` with a remote PCIe peer on a `COMP_GENERIC=1`
+    VMM allocation silently returns `CUDA_SUCCESS (0)`, then the first peer P2P load faults
+    with `CUDA_ERROR_ILLEGAL_ADDRESS (700)` and poisons the CUDA context. Zero overhead when
+    `vmm_compress_sm120` is not loaded in the process.
+    """
+    import sys
+
+    vmm = sys.modules.get("vmm_compress_sm120")
+    if vmm is None:
+        return
+    guard = getattr(vmm, "assert_not_vmm_compressed_for_p2p", None)
+    if guard is not None:
+        guard(tensor_or_ptr, context=context)
+
+
 def enabled() -> bool:
     return os.environ.get("VLLM_MOET_P2P_AR", "0") == "1"
 
@@ -185,6 +203,8 @@ def _init() -> dict | None:
         dev = torch.cuda.current_device()
         data = ext.alloc_shared(NSLOTS * 4 * M_MAX * H * 2)
         flags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
+        _guard_not_vmm_compressed(data, "p2p_ar._init(data)")
+        _guard_not_vmm_compressed(flags, "p2p_ar._init(flags)")
         handles: list = [None] * ws
         dist.all_gather_object(handles, (ext.ipc_handle(data), ext.ipc_handle(flags)), group=tp.cpu_group)
         peers = [r for r in range(ws) if r != rank]
@@ -346,6 +366,7 @@ def all_reduce(x: torch.Tensor) -> torch.Tensor:
     how = mode(x) if st is not None else "nccl"
     if how == "nccl":
         return get_tp_group().all_reduce(x)
+    _guard_not_vmm_compressed(x, "p2p_ar.all_reduce(x)")
     x = x.contiguous()
     return _run(st, x, st["orders"][x.shape[0]], how)
 
@@ -396,6 +417,7 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     st = _init() if enabled() else None
     if st is None or not gather_applicable(x):
         return get_tp_group().all_gather(x, dim=-1)
+    _guard_not_vmm_compressed(x, "p2p_ar.all_gather(x)")
     x = x.contiguous()
     out = torch.empty((x.shape[0], 4 * x.shape[1]), dtype=x.dtype, device=x.device)
     ext = st["ext"]

@@ -138,6 +138,7 @@ class TestTcgen05Formats(unittest.TestCase):
             "mix_fp4_e0m3_e2m1": 0x08400400,
             "mxfp4_k64": 0x08C00480,
             "mxfp4_k96": 0x88C00480,
+            "w6a8_e2m3_e3m4": 0x08C00980,  # af=3 (E2M3), bf=2 (E3M4), sf=1 (UE8M0), M=128, N=256
         }
         for name, want_idesc in expected.items():
             sel = tf.resolve_tcgen05_format(name, m_tile=128, n_tile=256, compute_capability=(10, 3))
@@ -205,6 +206,18 @@ class TestTcgen05Formats(unittest.TestCase):
 
         self.assertEqual(tf.encode_e3m4_rn(31.0), 0x7E)
         self.assertEqual(tf.encode_e3m4_rn(-31.0), 0xFE)
+
+    def test_e2m3_6bit_roundtrip_all_64_codes(self) -> None:
+        for c in range(64):
+            v = tf.decode_e2m3(c)
+            self.assertFalse(math.isnan(v))
+            if c != 0x20:  # -0 canonicalizes to +0
+                self.assertEqual(tf.encode_e2m3_rn(v), c)
+        self.assertEqual(tf.decode_e2m3(0x1F), 7.5)
+        self.assertEqual(tf.decode_e2m3(0x3F), -7.5)
+        self.assertEqual(tf.encode_e2m3_rn(99.0), 0x1F)
+        self.assertEqual(tf.encode_e2m3_rn(-99.0), 0x3F)
+        self.assertEqual(tf.B300_TMA_16U6_TILE_128X128_TX_BYTES, 12288)
 
     def test_e0m3_and_e2m1_roundtrip_16_nibbles(self) -> None:
         for nib in range(16):

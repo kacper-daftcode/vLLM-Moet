@@ -24,9 +24,16 @@ namespace moet_b300 {
 // ---------------------------------------------------------------------------
 
 // UTCQMMA (`kind::mxf8f6f4.block_scale`) operand format codes (`idesc[9:7]`, `idesc[12:10]`)
+// Silicon-verified on B300 (`sm_103a`): af=3 is E2M3 (6-bit) and af=4 is E3M2 (6-bit)!
 constexpr int kTcgen05Fp8E4M3 = 0;
 constexpr int kTcgen05Fp8E5M2 = 1;
 constexpr int kTcgen05Fp8E3M4 = 2;  // MX-E3M4: 0x7F / 0xFF are hardware NaN -> max finite = 30.0!
+constexpr int kTcgen05Fp6E2M3 = 3;  // OCP E2M3 (6-bit, max finite = 7.5, 3 mantissa bits, no NaN)
+constexpr int kTcgen05Fp6E3M2 = 4;  // OCP E3M2 (6-bit, max finite = 28.0, 2 mantissa bits, no NaN)
+
+// TMA `CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B` unpacks 16x6-bit (12 B GMEM) -> 16 B SMEM (4 B gap untouched).
+// CRITICAL: `mbarrier.arrive.expect_tx` MUST pass global bytes (`12,288` for 128x128), NOT SMEM bytes (`16,384`)!
+constexpr uint32_t kTma16U6Tile128x128TxBytes = 12288u;
 
 // UTCOMMA (`kind::mxf4nvf4.block_scale.block16` / `kind::mxf4.block_scale.block32`) format codes
 constexpr int kTcgen05Fp4E0M3 = 0;  // NVINT4 sign-magnitude integer (block16 ONLY!)
@@ -39,6 +46,7 @@ constexpr int kTcgen05ScaleUE8M0 = 1;
 // Numerical hard-clamp ceilings
 constexpr float kE4M3MaxFinite = 448.0f;
 constexpr float kE3M4MaxFinite = 30.0f;  // 0x7E = +30.0, 0xFE = -30.0; 0x7F/0xFF = NaN!
+constexpr float kE2M3MaxFinite = 7.5f;   // 6-bit E2M3 (0x1F = +7.5, 0x3F = -7.5, no NaN)
 constexpr float kE2M1MaxFinite = 6.0f;
 constexpr float kE0M3MaxFinite = 7.0f;
 
@@ -54,6 +62,7 @@ enum class Tcgen05FormatId : int {
     kMixFp4E2M1xE0M3 = 8,    // MIX-FP4 (E2M1 W x E0M3 A, b16 UE4M3)
     kMxfp4B32K64 = 9,        // Official MXFP4 (E2M1 x E2M1, b32 UE8M0, k_size=0 K=64)
     kMxfp4B32K96 = 10,       // B300 MXFP4 k_size=1 (E2M1 x E2M1, b32 UE8M0, K=96)
+    kW6A8E2M3xE3M4 = 11,     // B300 W6A8 (af=3 E2M3 6-bit W via TMA 16U6 x bf=2 E3M4 8-bit A, b32 UE8M0)
 };
 
 // ---------------------------------------------------------------------------
@@ -142,6 +151,9 @@ __host__ __device__ __forceinline__ constexpr uint32_t make_tcgen05_idesc_for_fo
         case Tcgen05FormatId::kMxfp4B32K96:
             return make_tcgen05_block_scale_idesc(
                 kTcgen05Fp4E2M1, kTcgen05Fp4E2M1, kTcgen05ScaleUE8M0, m_tile, n_tile, 0, 0, 1, sparse);
+        case Tcgen05FormatId::kW6A8E2M3xE3M4:
+            return make_tcgen05_block_scale_idesc(
+                kTcgen05Fp6E2M3, kTcgen05Fp8E3M4, kTcgen05ScaleUE8M0, m_tile, n_tile, sfa_id, sfb_id, 0, sparse);
     }
     return 0u;
 }
@@ -252,6 +264,44 @@ __host__ __device__ __forceinline__ uint8_t encode_e3m4_rn(float x) {
     if (e > 7 || (e == 7 && m4 >= 15u)) return static_cast<uint8_t>(s | 0x7Eu);
     if (e <= 0) return static_cast<uint8_t>(s | 0x10u);
     return static_cast<uint8_t>(s | ((e << 4) | m4));
+}
+
+__host__ __device__ __forceinline__ float decode_e2m3(uint8_t c6) {
+    const int s = (c6 >> 5) & 1;
+    const int e = (c6 >> 3) & 3;
+    const int m = c6 & 7;
+    const float v = (e == 0) ? ldexpf(static_cast<float>(m), -3)
+                             : ldexpf(static_cast<float>(8 + m), e - 4);
+    return s ? -v : v;
+}
+
+__host__ __device__ __forceinline__ uint8_t encode_e2m3_rn(float x) {
+    if (!(x == x)) return 0u;
+    const uint8_t s = (x < 0.0f) ? 0x20u : 0x00u;
+    const float ax = fabsf(x);
+    if (ax >= kE2M3MaxFinite) return static_cast<uint8_t>(s | 0x1Fu);
+    if (ax == 0.0f) return 0u;
+    if (ax < 1.0f) {
+        const int q = static_cast<int>(rintf(ax * 8.0f));
+        if (q >= 8) return static_cast<uint8_t>(s | 0x08u);
+        return (q == 0) ? 0u : static_cast<uint8_t>(s | static_cast<uint8_t>(q));
+    }
+    uint32_t u = 0;
+    memcpy(&u, &ax, 4);
+    int ef = static_cast<int>((u >> 23) & 0xFFu) - 127;
+    const uint32_t mf = u & 0x7FFFFFu;
+    uint32_t m3 = mf >> 20;
+    const uint32_t rem = mf & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        if (++m3 == 8u) {
+            m3 = 0u;
+            ++ef;
+        }
+    }
+    const int e = ef + 1;
+    if (e > 3) return static_cast<uint8_t>(s | 0x1Fu);
+    if (e <= 0) return static_cast<uint8_t>(s | 0x08u);
+    return static_cast<uint8_t>(s | ((e << 3) | m3));
 }
 
 __host__ __device__ __forceinline__ float decode_e2m1(uint8_t nib) {

@@ -70,6 +70,27 @@ live on 148-SM B300 silicon (`compute-sanitizer --tool memcheck` `0 errors`, exa
 | `nvint4` / `nvint4_ue8m0` | `mxf4nvf4.block_scale.block16` (`0, 0, UE4M3/UE8M0, 0`) | `0/16` nibble diffs (`{-7..+7}`) | `8,846.2 TFLOPS` (`K=64`, 100%) | **block16 only** (`block32` `.E8` 2X traps `CUDA 715`) |
 | `mix_fp4_e0m3_e2m1` | `mxf4nvf4.block_scale.block16` (`0, 1, UE4M3, 0`) | `0/16` nibble diffs (`E0M3 × E2M1` in 1 MMA) | `8,816.8 TFLOPS` (`K=64`, 100%) | block16 only |
 | `mxfp4_k64` → `mxfp4_k96` | `mxf4.block_scale.block32` (`1, 1, UE8M0, 0→1`) | `64.0` → `96.0` exact dot product | `8,818.7` → **`8,918.4 TFLOPS`** (`+1.13%`, `-33%` issues) | requires `sfa_id = sfb_id = 0`, `mxf4.block32` only |
+| `w6a8_e2m3_e3m4` | `mxf8f6f4.block_scale` (`3, 2, UE8M0, 0`) + TMA `16U6_ALIGN16B` (`SWIZZLE_128B`) | **`8,192/8,192`** BF16 exact vs FP64 (`max_abs=0`); 800-step eager `4.3966` (`+0.69%` vs BF16) | **`8,456 Gelem/s`** TMA (`1.258×`); `1.03–1.04×` E2E (`74/75`) @ `-24.2%` weight VRAM | **`af=3` = `E2M3`**, `af=4` = `E3M2`; `expect_tx = 12,288` (GMEM bytes, NOT `16,384` SMEM!) |
+
+### Epilogue, Q-pipe ALU and Cluster-Fabric Laws (`sm103a_epilogue_and_fabric.cuh`)
+
+- **Undocumented 4-wide FP8/E3M4/FP6/E8 vector ALU (`QFMA4 0x27b`, `QMUL4 0x27c`, `QADD4 0x27d`, `sm_103a`-only):**
+  `QFMA4` sustains **`167.70 TFLOPS`** (`2.26× FFMA2`, `2.21× HFMA2`), `QMUL4` `104.57 TFLOPS`, `QADD4` `94.43 TFLOPS`
+  (with live `E3M4x4` and `E8x4` `UE8M0` scale multiply/FMA; `E2M1`/`E0M3` trap `CUDA 715`). Forms a **3rd concurrent
+  SMSP pipe**: `QMUL4 | FFMA2 = 89%`, `QADD4 | FFMA2 = 90%`, `QFMA4 | FFMA2 = 57%`, `Q* | MUFU.EX2 = 86–87%`, while
+  `Q* × HFMA2 = 0%` (strict serialization).
+- **Official PTX 9.1 TMEM absmax epilogue (`tcgen05.ld.red.sync.aligned.32x32b.{x32,x16}.max.abs.f32`, zero SASS patching):**
+  verified on full 148-SM TMA-store quantizing epilogues (`memcheck 0 errors`, `0` bit diffs):
+  **Block-32 FP8 E4M3 (`.x32.max.abs + TMA`) = `1.1368×` (`-12.03%`, `15/15`)**,
+  **Block-16 NVFP4 E2M1 (`.x16.max.abs + TMA`) = `1.1843×` (`-15.56%`, `15/15`)**.
+- **`Cluster=2 → Cluster=4` hardware fabric cliff:** intra-TPC **`Cluster=2`** peaks at **`12,197 GB/s`** effective TMA
+  multicast and **`35.5 GB/s/SM`** DSMEM ring; `Cluster=4/8/16` drops `-22%` to a flat **`9,532 GB/s` (`66.2 GB/s/SM`)**
+  GPC NoC wall (`16.4–18.9 GB/s/SM` DSMEM, `0` cross-die NV-HBI hops even at `Cluster=16`).
+- **Hardware TMA BF16 reduction (`UBLKRED.ADD.NOFTZ.BF16`):** **`5,465–5,703 GB/s`** vs `4,371–4,522 GB/s` `atomicAdd`
+  (**`+25–26%`** at `Split-K=4..32`, zero SM ALU cost; SM120 is `0.92–1.04×`).
+- **Fair `TMA 2D GATHER4` vs `LDG+STS` (swizzled SMEM) crossover:** below `512 B` (`128B`/`256B`), `LDG+STS` wins
+  `1.30–1.59×` (`4,098` vs `2,570` and `5,703` vs `4,369 GB/s`); at **`>= 512 B`** (DeepSeek MLA `512 B` & `1024 B`),
+  4-stage `L2_256B` `int4`-indexed `TMA GATHER4` reaches **`1.000×` parity (`5,699` / `5,962 GB/s`)** at `0%` consumer-warp cost.
 
 ## 4. L2 16-way half-L2 cliff, streaming-write RFO bypass and dynamic dual-die probing
 

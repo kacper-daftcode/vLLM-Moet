@@ -187,6 +187,36 @@ class CompressibleAllocation:
     def is_compressed(self) -> bool:
         return self.granted_compression == CU_MEM_ALLOCATION_COMP_GENERIC
 
+    def set_peer_access(self, peer_devices: tuple[int, ...] | list[int]) -> None:
+        """Fail-closed P2P guard for SM120 `COMP_GENERIC=1` allocations.
+
+        Silicon-verified on RTX PRO 6000 (sm_120): `cuMemSetAccess` with a remote PCIe
+        peer on a `CU_MEM_ALLOCATION_COMP_GENERIC = 1` handle silently returns
+        `CUDA_SUCCESS (0)`, and the first remote peer load triggers
+        `CUDA_ERROR_ILLEGAL_ADDRESS (700)`, poisoning the peer CUDA context.
+        """
+        peers = [int(d) for d in peer_devices if int(d) != int(self.device)]
+        if not peers:
+            return
+        if self.is_compressed or self.requested_compression == CU_MEM_ALLOCATION_COMP_GENERIC:
+            raise RuntimeError(
+                f"vmm_compress_sm120: REFUSING P2P peer mapping to devices {peers} on "
+                f"COMP_GENERIC=1 allocation (owner dev={self.device}, ptr={self.ptr:#x}). "
+                "PCIe P2P over COMP_GENERIC=1 passes cuMemSetAccess(rc=0) then hard-faults "
+                "CUDA_ERROR_ILLEGAL_ADDRESS (700) on first remote load; keep COMP_GENERIC=1 "
+                "buffers strictly local to a single GPU."
+            )
+        cu = _driver()
+        descs = (_CuMemAccessDesc * (1 + len(peers)))()
+        descs[0].location.type = CU_MEM_LOCATION_TYPE_DEVICE
+        descs[0].location.id = int(self.device)
+        descs[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        for idx, pd in enumerate(peers, start=1):
+            descs[idx].location.type = CU_MEM_LOCATION_TYPE_DEVICE
+            descs[idx].location.id = pd
+            descs[idx].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+        _chk(cu.cuMemSetAccess(self.ptr, self.allocated_bytes, descs, 1 + len(peers)), "cuMemSetAccess(peer)")
+
     def free(self) -> None:
         if self._freed or self.ptr == 0:
             return
@@ -216,10 +246,22 @@ def alloc_compressible(
     device: int = 0,
     compress: bool = True,
     require_grant: bool = False,
+    peer_devices: tuple[int, ...] | list[int] | None = None,
 ) -> CompressibleAllocation:
-    """Allocate device memory via CUDA VMM with explicit hardware compression control."""
+    """Allocate device memory via CUDA VMM with explicit hardware compression control.
+
+    Fail-closed P2P safety: requesting `peer_devices` containing any GPU other than `device`
+    together with `compress=True` raises `RuntimeError` BEFORE calling `cuMemSetAccess`,
+    preventing the SM120 PCIe P2P `CUDA_ERROR_ILLEGAL_ADDRESS (700)` silent context-poison trap.
+    """
     if size_bytes <= 0:
         raise ValueError(f"size_bytes must be positive, got {size_bytes}")
+    remote_peers = [int(d) for d in (peer_devices or ()) if int(d) != int(device)]
+    if compress and remote_peers:
+        raise RuntimeError(
+            f"vmm_compress_sm120: cannot allocate COMP_GENERIC=1 memory on device {device} "
+            f"with remote P2P peers {remote_peers} (SM120 PCIe P2P faults CUDA 700 on first peer read)"
+        )
     cu = _driver()
     _chk(cu.cuInit(0), "cuInit")
 
@@ -286,7 +328,39 @@ def alloc_compressible(
         raise RuntimeError(
             f"vmm_compress_sm120: requested CU_MEM_ALLOCATION_COMP_GENERIC=1 but driver granted {granted}"
         )
+    if remote_peers:
+        alloc.set_peer_access(remote_peers)
     return alloc
+
+
+def is_vmm_compressed_ptr(ptr: int) -> bool:
+    """Return True if `ptr` (or any interior slice) belongs to a `GRANTED_COMP == 1` VMM block."""
+    if not ptr:
+        return False
+    if _ALLOC_LIB is None and _ALLOC_SO_PATH is None:
+        return False
+    lib = _alloc_lib()
+    granted = ctypes.c_int(0)
+    alloc_bytes = ctypes.c_uint64(0)
+    in_use = ctypes.c_int(0)
+    found = lib.vmm_comp_query_ptr(
+        ctypes.c_uint64(int(ptr)),
+        ctypes.byref(granted),
+        ctypes.byref(alloc_bytes),
+        ctypes.byref(in_use),
+    )
+    return bool(found) and int(granted.value) == CU_MEM_ALLOCATION_COMP_GENERIC
+
+
+def assert_not_vmm_compressed_for_p2p(tensor_or_ptr, context: str = "P2P") -> None:
+    """Fail-closed guard preventing `COMP_GENERIC=1` VMM buffers from entering PCIe P2P/IPC paths."""
+    ptr = int(tensor_or_ptr.data_ptr()) if hasattr(tensor_or_ptr, "data_ptr") else int(tensor_or_ptr)
+    if is_vmm_compressed_ptr(ptr):
+        raise RuntimeError(
+            f"vmm_compress_sm120: REFUSING {context} on COMP_GENERIC=1 VMM pointer {ptr:#x}. "
+            "SM120 PCIe P2P over COMP_GENERIC=1 silently passes cuMemSetAccess(rc=0) then triggers "
+            "CUDA_ERROR_ILLEGAL_ADDRESS (700) on first remote peer read. Keep COMP_GENERIC=1 single-GPU only."
+        )
 
 
 # ── PyTorch CUDAPluggableAllocator / MemPool integration ──────────────────────────────────────

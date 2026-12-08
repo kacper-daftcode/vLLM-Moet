@@ -27,9 +27,12 @@ ENV_B300_TCGEN05_FORMAT = "VLLM_MOET_B300_TCGEN05_FORMAT"
 B300_COMPUTE_CAPABILITY: tuple[int, int] = (10, 3)
 
 # Operand format codes (`idesc[9:7]` and `idesc[12:10]`)
+# Silicon-verified on B300 (`sm_103a`): af=3 is E2M3 (6-bit) and af=4 is E3M2 (6-bit)!
 TCGEN05_FP8_E4M3 = 0
 TCGEN05_FP8_E5M2 = 1
 TCGEN05_FP8_E3M4 = 2  # Hardware NaN at 0x7F / 0xFF -> hard clamp +-30.0!
+TCGEN05_FP6_E2M3 = 3  # OCP E2M3 (6-bit, max=7.5, 3 mantissa bits, no NaN)
+TCGEN05_FP6_E3M2 = 4  # OCP E3M2 (6-bit, max=28.0, 2 mantissa bits, no NaN)
 
 TCGEN05_FP4_E0M3 = 0  # NVINT4 sign-magnitude integer (block16 ONLY!)
 TCGEN05_FP4_E2M1 = 1  # Official NVFP4 / MXFP4
@@ -41,8 +44,10 @@ TCGEN05_SF_UE8M0 = 1
 # Numerical max finite ceilings
 B300_E4M3_MAX_FINITE = 448.0
 B300_E3M4_MAX_FINITE = 30.0  # 0x7E = +30.0, 0xFE = -30.0; 0x7F / 0xFF = hardware NaN
+B300_E2M3_MAX_FINITE = 7.5   # 0x1F = +7.5, 0x3F = -7.5; no NaN
 B300_E2M1_MAX_FINITE = 6.0
 B300_E0M3_MAX_FINITE = 7.0
+B300_TMA_16U6_TILE_128X128_TX_BYTES = 12288  # GMEM packed bytes (NOT 16384 SMEM bytes!)
 
 _E2M1_LUT: tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -121,6 +126,24 @@ TCGEN05_FORMAT_SPECS: dict[str, Tcgen05FormatSpec] = {
         b_clamp_max=57344.0,
         is_experimental=True,
         notes="Mixed FP8 (E3M4 x E5M2 gradients, block32 UE8M0)",
+    ),
+    "w6a8_e2m3_e3m4": Tcgen05FormatSpec(
+        name="w6a8_e2m3_e3m4",
+        mma_kind="mxf8f6f4.block_scale",
+        a_format=TCGEN05_FP6_E2M3,
+        b_format=TCGEN05_FP8_E3M4,
+        sf_format=TCGEN05_SF_UE8M0,
+        block_size=32,
+        k_per_mma=32,
+        k_size_bit=0,
+        a_clamp_max=B300_E2M3_MAX_FINITE,
+        b_clamp_max=B300_E3M4_MAX_FINITE,
+        is_experimental=True,
+        notes=(
+            "B300 W6A8 (af=3 E2M3 6-bit W via TMA 16U6_ALIGN16B SWIZZLE_128B x bf=2 E3M4 8-bit A, "
+            "block32 UE8M0): -24.2% weight VRAM, beats MXFP8 on Qwen3.5 & 800-step eager pretraining; "
+            "expect_tx=12288 for 128x128 tile"
+        ),
     ),
     "nvfp4": Tcgen05FormatSpec(
         name="nvfp4",
@@ -491,6 +514,48 @@ def encode_e3m4_rn(x: float) -> int:
     if e <= 0:
         return s | 0x10
     return s | ((e << 4) | m4)
+
+
+def decode_e2m3(code6: int) -> float:
+    x = int(code6) & 0x3F
+    s = (x >> 5) & 1
+    e = (x >> 3) & 3
+    m = x & 7
+    v = math.ldexp(float(m), -3) if e == 0 else math.ldexp(float(8 + m), e - 4)
+    return -v if s else v
+
+
+def encode_e2m3_rn(x: float) -> int:
+    """Encode float -> 6-bit OCP E2M3 code (0x00..0x3F, max=+-7.5, no NaN, exact RNE)."""
+    if math.isnan(x):
+        return 0
+    s = 0x20 if x < 0.0 else 0x00
+    ax = abs(float(x))
+    if ax >= B300_E2M3_MAX_FINITE:
+        return s | 0x1F
+    if ax == 0.0:
+        return 0
+    if ax < 1.0:
+        q = _round_nearest_even_int(ax * 8.0)
+        if q >= 8:
+            return s | 0x08
+        return 0 if q == 0 else (s | q)
+    u = _f32_bits(ax)
+    ef = ((u >> 23) & 0xFF) - 127
+    mf = u & 0x7FFFFF
+    m3 = mf >> 20
+    rem = mf & 0xFFFFF
+    if rem > 0x80000 or (rem == 0x80000 and (m3 & 1)):
+        m3 += 1
+        if m3 == 8:
+            m3 = 0
+            ef += 1
+    e = ef + 1
+    if e > 3:
+        return s | 0x1F
+    if e <= 0:
+        return s | 0x08
+    return s | ((e << 3) | m3)
 
 
 def decode_e2m1(nibble: int) -> float:
