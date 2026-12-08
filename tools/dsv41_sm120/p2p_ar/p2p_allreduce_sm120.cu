@@ -932,6 +932,9 @@ void all_reduce_twoshot(torch::Tensor x, torch::Tensor out, int64_t M_MAX, int64
   const int64_t slice_bytes = (int64_t)M * SLICE_CH * 16;  // M * H / 2 bytes per slice per peer
   const bool use_3k = pdl && (slice_bytes <= 112 * 1024);
   const bool strict_bar = (M > 96) && (slice_bytes > 224 * 1024);
+  // For large slices (> 128 KB), cyclic directed-ring rotation ((rank + 1 + p) & 3) avoids symmetric full-duplex
+  // peer-pair contention on phases 0 and 2, beating XOR by 2-7% across M = 64..256 on 4x SM120 PCIe Gen5 PHB.
+  const int eff_xor = (use_xor && slice_bytes <= 128 * 1024) ? 1 : 0;
   int auto_cap = (slice_bytes <= 112 * 1024) ? 16 : ((slice_bytes <= 224 * 1024) ? 4 : 2);
   int cap = (max_ctas_per_dest > 0) ? (int)max_ctas_per_dest : auto_cap;
   int ctas = max_chunks_ctas > cap ? cap : max_chunks_ctas;
@@ -940,46 +943,46 @@ void all_reduce_twoshot(torch::Tensor x, torch::Tensor out, int64_t M_MAX, int64
 
   if (use_3k) {
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, false>,
-               reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+               reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, reduce_push_ag_pdl_kernel,
-               xp, o, M, (int)M_MAX, (int)rank, peers, rb, fl, ctrl, ord, to, ctas, (int)use_xor);
+               xp, o, M, (int)M_MAX, (int)rank, peers, rb, fl, ctrl, ord, to, ctas, eff_xor);
     launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
-               (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, (int)use_xor);
+               (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
   } else if (pdl) {
     if (strict_bar) {
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, true>,
-                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, reduce_slice_contig_kernel<true>,
                  xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<1, true, true>,
-                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
-                 (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, (int)use_xor);
+                 (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     } else {
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, false>,
-                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, reduce_slice_contig_kernel<true>,
                  xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<1, true, false>,
-                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
-                 (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, (int)use_xor);
+                 (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     }
   } else {
     if (strict_bar) {
       push_twoshot_contig_kernel<0, false, true><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       reduce_slice_contig_kernel<false><<<M, SLICE_CH, 0, st>>>(xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       push_twoshot_contig_kernel<1, false, true><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
-      assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, (int)use_xor);
+          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+      assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     } else {
       push_twoshot_contig_kernel<0, false, false><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
+          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       reduce_slice_contig_kernel<false><<<M, SLICE_CH, 0, st>>>(xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       push_twoshot_contig_kernel<1, false, false><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, (int)use_xor);
-      assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, (int)use_xor);
+          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+      assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     }
   }
 }

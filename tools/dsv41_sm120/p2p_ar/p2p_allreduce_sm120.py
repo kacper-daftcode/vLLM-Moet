@@ -32,7 +32,8 @@ if H % 128 != 0 or H <= 0:
 NSLOTS = 4
 # Rows the symmetric buffers hold (and the NCCL order tables cover); the kernels take it at runtime. 64 = the DeepSeek
 # decode shapes; a dense TP4 model at k = 7 and 32 requests all-reduces [256, H] per step (VLLM_MOET_P2P_AR_M_MAX=256,
-# with VLLM_MOET_P2P_AR_MAX_ROWS raised alongside). Buffers: NSLOTS * 4 * M_MAX * H * 2 bytes per kind (10.5 MB at 64).
+# with VLLM_MOET_P2P_AR_MAX_ROWS raised alongside). Two-shot buffer: NSLOTS * 4 * M_MAX * H * 2 bytes (10 MiB at 64,
+# 20 MiB at 128, 40 MiB at 256 for H = 5120); one-shot buffer is sized only to max(oneshot, fused, 16) rows.
 M_MAX = int(os.environ.get("VLLM_MOET_P2P_AR_M_MAX", "64"))
 if M_MAX <= 0:
     raise ValueError(f"VLLM_MOET_P2P_AR_M_MAX={M_MAX}: needs a positive row count")
@@ -132,6 +133,12 @@ def twoshot_ctas() -> int:
     return int(os.environ.get("VLLM_MOET_P2P_TWOSHOT_CTAS", "0"))
 
 
+def _oneshot_buffer_rows() -> int:
+    """Row capacity of the one-shot symmetric buffer `data` (<= M_MAX). Keeps VRAM overhead < 32 MiB/rank
+    even when `M_MAX = 256` for large-batch two-shot all-reduce."""
+    return min(M_MAX, max(oneshot_max_rows(), fused_max_rows(), 16))
+
+
 def _gather_cpr(m: int, row_chunks: int) -> int:
     if not ag_multi_cta_enabled():
         return 1
@@ -170,22 +177,32 @@ def nccl_order_tables(nccl_all_reduce, rank: int, device, sizes) -> dict[int, to
     (2^-8 + 2^-9 + 1 rounds up, 1 + 2^-9 and the tie 1 + 2^-8 round to 1), with s = 3 * 2^-10 where it is added third
     or last. Which of the first two comes first does not change the bits.
     """
+    sizes_list = list(sizes)
+    if not sizes_list:
+        return {}
     popc, low, high = (torch.tensor(t, dtype=torch.int32, device=device) for t in (_POPC, _LOW, _HIGH))
     hit = torch.tensor(1.0 + 2.0 ** -7, dtype=torch.bfloat16, device=device)
+    max_n = max(sizes_list) * H
+    x_buf = torch.empty((max_n,), dtype=torch.bfloat16, device=device)
+    last_buf = torch.empty((max_n,), dtype=torch.int32, device=device)
+    late_buf = torch.empty((max_n,), dtype=torch.int32, device=device)
     tables = {}
-    for m in sizes:
+    for m in sizes_list:
         n = m * H
-        last = torch.zeros(n, dtype=torch.int32, device=device)
-        late = torch.zeros(n, dtype=torch.int32, device=device)
+        last = last_buf[:n]
+        late = late_buf[:n]
+        last.zero_()
+        late.zero_()
+        x = x_buf[:n]
         for r in range(4):
             for s, mask in ((2.0 ** -9, last), (3 * 2.0 ** -10, late)):
-                x = torch.full((n,), 1.0 if rank == r else s, dtype=torch.bfloat16, device=device)
+                x.fill_(1.0 if rank == r else s)
                 mask |= (nccl_all_reduce(x) == hit).int() << r
         first = 15 ^ late
         ok = (popc[last] == 1) & (popc[late] == 2) & ((late & last) == last)
         code = low[first] | (high[first] << 2) | (low[late ^ last] << 4) | (low[last] << 6)
         code = code.view(-1, 8)
-        if bool(ok.all()) and bool((code == code[:, :1]).all()):
+        if bool((ok.all() & (code == code[:, :1]).all()).item()):
             tables[m] = code[:, 0].to(torch.uint8).contiguous()
     return tables
 
@@ -206,7 +223,8 @@ def _init() -> dict | None:
             return None
         ext = _build()
         dev = torch.cuda.current_device()
-        data = ext.alloc_shared(NSLOTS * 4 * M_MAX * H * 2)
+        m_max_oneshot = _oneshot_buffer_rows()
+        data = ext.alloc_shared(NSLOTS * 4 * m_max_oneshot * H * 2)
         flags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
         _guard_not_vmm_compressed(data, "p2p_ar._init(data)")
         _guard_not_vmm_compressed(flags, "p2p_ar._init(flags)")
@@ -238,10 +256,10 @@ def _init() -> dict | None:
         peers_data2 = [ext.ipc_open(h2[r][0]) for r in peers]
         peers_flags2 = [ext.ipc_open(h2[r][1]) for r in peers]
         ctrl2 = torch.zeros(8, dtype=torch.int32, device=dev)
-        _state = dict(ext=ext, rank=rank, data=data, flags=flags, peers_data=peers_data, peers_flags=peers_flags,
-                      ctrl=ctrl, timeout=timeout, handles=handles, gdata=gdata, gflags=gflags, gpeers_data=gpeers_data,
-                      gpeers_flags=gpeers_flags, gctrl=gctrl, data2=data2, flags2=flags2, peers_data2=peers_data2,
-                      peers_flags2=peers_flags2, ctrl2=ctrl2, orders={}, pre_pushed=None)
+        _state = dict(ext=ext, rank=rank, m_max_oneshot=m_max_oneshot, data=data, flags=flags, peers_data=peers_data,
+                      peers_flags=peers_flags, ctrl=ctrl, timeout=timeout, handles=handles, gdata=gdata, gflags=gflags,
+                      gpeers_data=gpeers_data, gpeers_flags=gpeers_flags, gctrl=gctrl, data2=data2, flags2=flags2,
+                      peers_data2=peers_data2, peers_flags2=peers_flags2, ctrl2=ctrl2, orders={}, pre_pushed=None)
         _state["orders"] = _measure_orders(tp, rank)
         kept = sorted(_state["orders"])
         span = ("none" if not kept else f"{kept[0]}-{kept[-1]}" if len(kept) == kept[-1] - kept[0] + 1 else str(kept))
@@ -250,9 +268,9 @@ def _init() -> dict | None:
         tw_xor = xor_enabled() if w2 else 0
         tw_ctas = twoshot_ctas() if w2 else 64
         logger.info("vllm-moet sm_120 P2P all-reduce: rank %d of %d, NCCL's summation order reproduced for %d of %d row "
-                    "counts (%s); one-shot push for M <= %d rows, two-shot (reduce-scatter + all-gather) up to %d rows "
+                    "counts (%s); one-shot push for M <= %d rows (buf=%d), two-shot (reduce-scatter + all-gather) up to %d rows "
                     "(twoshot_w2=%d, twoshot_pdl=%d, twoshot_xor=%d, twoshot_ctas=%d), NCCL otherwise (VLLM_MOET_P2P_AR=0 turns it off)",
-                    rank, ws, len(kept), M_MAX, span, oneshot_max_rows(), max_rows(),
+                    rank, ws, len(kept), M_MAX, span, min(oneshot_max_rows(), m_max_oneshot), m_max_oneshot, max_rows(),
                     int(w2), tw_pdl, tw_xor, tw_ctas)
         return _state
     except Exception as exc:  # noqa: BLE001
@@ -272,8 +290,9 @@ def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str, out: torch.Te
     pdl = pdl_enabled()
     ux = xor_enabled()
     if how == "oneshot":
-        ext.push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), ux, pdl)
-        ext.wait_reduce(x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"], order, out, None, None, None, 0.0,
+        m_max_os = st.get("m_max_oneshot", M_MAX)
+        ext.push(x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), ux, pdl)
+        ext.wait_reduce(x, st["rank"], m_max_os, st["data"], st["flags"], st["ctrl"], order, out, None, None, None, 0.0,
                         st["timeout"], w2 and pdl)
     else:
         if w2:
@@ -287,7 +306,7 @@ def _run(st: dict, x: torch.Tensor, order: torch.Tensor, how: str, out: torch.Te
 
 def _measure_orders(tp, rank: int) -> dict[int, torch.Tensor]:
     """NCCL's order for M = 1..M_MAX (nccl_order_tables) on the TP group's NCCL communicator - the one the decode graphs
-    capture - then, per M, the one-shot and two-shot results against NCCL's on random data. Kept: the M that every rank
+    capture - then, per M, the applicable P2P path(s) against NCCL's on random data. Kept: the M that every rank
     reproduced bit for bit (the same set on every rank, so all ranks take the same path)."""
     import torch.distributed as dist
 
@@ -298,12 +317,14 @@ def _measure_orders(tp, rank: int) -> dict[int, torch.Tensor]:
         return {}
     dev = torch.cuda.current_device()
     tables = nccl_order_tables(comm.all_reduce, rank, dev, range(1, M_MAX + 1))
+    m_max_os = _state.get("m_max_oneshot", M_MAX)
     good = []
     for m, order in tables.items():
         g = torch.Generator(device=torch.device("cuda", dev)).manual_seed(1009 * m + rank)
         x = torch.randn(m, H, generator=g, device=dev).to(torch.bfloat16)
         ref = comm.all_reduce(x).view(torch.int16)
-        if all(torch.equal(_run(_state, x, order, how).view(torch.int16), ref) for how in ("oneshot", "twoshot")):
+        hows = ("oneshot", "twoshot") if m <= m_max_os else ("twoshot",)
+        if all(torch.equal(_run(_state, x, order, how).view(torch.int16), ref) for how in hows):
             good.append(m)
     every: list = [None] * tp.world_size
     dist.all_gather_object(every, good, group=tp.cpu_group)
@@ -318,7 +339,7 @@ def mode(x: torch.Tensor) -> str:
     m = x.shape[0]
     if _state is None or m not in _state["orders"]:
         return "nccl"
-    if 0 < m <= min(oneshot_max_rows(), M_MAX):
+    if 0 < m <= min(oneshot_max_rows(), _state.get("m_max_oneshot", M_MAX)):
         return "oneshot"
     if 0 < m <= min(max_rows(), M_MAX):
         return "twoshot"
@@ -344,7 +365,8 @@ def topksum_push(
         return False
     if st["pre_pushed"] is not None:
         return False
-    max_m = min(max(oneshot_max_rows(), fused_max_rows()), M_MAX)
+    m_max_os = st.get("m_max_oneshot", M_MAX)
+    max_m = min(max(oneshot_max_rows(), fused_max_rows()), m_max_os)
     if (
         k != H
         or not (0 < m <= max_m)
@@ -359,7 +381,7 @@ def topksum_push(
     _guard_not_vmm_compressed(output, "p2p_ar.topksum_push(output)")
     st["ext"].topksum_push(
         route_output, route_ids, shared, output, num_topk,
-        M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(), pdl_enabled(),
+        m_max_os, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], ar_ctas(), xor_enabled(), pdl_enabled(),
     )
     st["pre_pushed"] = (output.data_ptr(), m)
     return True
@@ -379,8 +401,9 @@ def all_reduce(x: torch.Tensor) -> torch.Tensor:
             )
         st["pre_pushed"] = None
         out = torch.empty_like(x)
+        m_max_os = st.get("m_max_oneshot", M_MAX)
         st["ext"].wait_reduce(
-            x, st["rank"], M_MAX, st["data"], st["flags"], st["ctrl"],
+            x, st["rank"], m_max_os, st["data"], st["flags"], st["ctrl"],
             st["orders"][pp_m], out, None, None, None, 0.0, st["timeout"], twoshot_w2_enabled() and pdl_enabled(),
         )
         return out
@@ -403,6 +426,7 @@ def push_for_fused(x: torch.Tensor) -> dict | None:
     st = _init() if enabled() else None
     if st is None:
         return None
+    m_max_os = st.get("m_max_oneshot", M_MAX)
     if st["pre_pushed"] is not None:
         pp_ptr, pp_m = st["pre_pushed"]
         if pp_ptr != x.data_ptr() or pp_m != x.shape[0]:
@@ -410,18 +434,18 @@ def push_for_fused(x: torch.Tensor) -> dict | None:
             raise RuntimeError(
                 f"p2p_allreduce_sm120: unconsumed topksum_push ({pp_ptr:#x}, m={pp_m}) before push_for_fused({x.data_ptr():#x}, shape={tuple(x.shape)})"
             )
-        if 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]:
+        if 0 < x.shape[0] <= min(fused_max_rows(), m_max_os) and x.shape[0] in st["orders"]:
             st["pre_pushed"] = None
-            return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,
+            return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=m_max_os,
                         order=st["orders"][x.shape[0]], x=x)
         return None
     if not (x.dim() == 2 and x.shape[1] == H and x.dtype == torch.bfloat16 and x.is_cuda
-            and 0 < x.shape[0] <= min(fused_max_rows(), M_MAX) and x.shape[0] in st["orders"]):
+            and 0 < x.shape[0] <= min(fused_max_rows(), m_max_os) and x.shape[0] in st["orders"]):
         return None
     _guard_not_vmm_compressed(x, "p2p_ar.push_for_fused(x)")
     x = x.contiguous()
-    st["ext"].push(x, M_MAX, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
-    return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=M_MAX,
+    st["ext"].push(x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), xor_enabled(), pdl_enabled())
+    return dict(data=st["data"], flags=st["flags"], ctrl=st["ctrl"], rank=st["rank"], m_max=m_max_os,
                 order=st["orders"][x.shape[0]], x=x)
 
 
