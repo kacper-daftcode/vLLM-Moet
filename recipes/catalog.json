@@ -17,8 +17,8 @@
       "reference_doc": "docs/dsv41-sm120.md",
       "latest_benchmark": "docs/benchmarks/brrr-dsv41-2026-12-06.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39",
-        "local_tag": "vllm-moet-sm120:dsv41-nightly-df3bd094-r39",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41",
+        "local_tag": "vllm-moet-sm120:dsv41-nightly-df3bd094-r41",
         "dockerfile": "Dockerfile.sm120-dsv41-nightly",
         "launcher": "docker/sm120/run-dsv41.sh"
       },
@@ -44,10 +44,10 @@
         "decode_multi": "2,095 tok/s @ C=8 (BRRR)",
         "prefill": "37.1K @ 20K, 35.7K @ 128K, 36.4K @ 65K×8 (>2.0× vs BRRR)",
         "kv_context": "512K ctx · 6.30M GPU KV + 64 GiB RAM + disk tier",
-        "quality_gate": "bit-exact (-r33..-r39), GSM8K-200 194/200, needle PASS @ 400K",
+        "quality_gate": "bit-exact (-r33..-r41), GSM8K-200 194/200, needle PASS @ 400K",
         "short_summary": "**865 p50** (887 p1 / 830 greedy) C=1 · **2,095** C=8 · **37.1K** PF · **6.30M** KV (bit-exact)"
       },
-      "agent_prompt": "Deploy DeepSeek-V4.1-Flash native on my 4× RTX PRO 6000 using the vLLM-Moet recipe `recipes/deepseek-v41-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check first (4 free GPUs, PCIe P2P, BAR1/ReBAR, RAM, disk), pull `ghcr.io/kacper-daftcode/vllm-moet:dsv41-r39` (or build fallback), download `deepseek-ai/DeepSeek-V4.1-Flash-1017`, bring up the server with `SERVED=1`, and pass the post-deploy verification gate."
+      "agent_prompt": "Deploy DeepSeek-V4.1-Flash native on my 4× RTX PRO 6000 using the vLLM-Moet recipe `recipes/deepseek-v41-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check first (4 free GPUs, PCIe P2P, BAR1/ReBAR, RAM, disk), pull `ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41` (or build fallback), download `deepseek-ai/DeepSeek-V4.1-Flash-1017`, bring up the server with `SERVED=1`, and pass the post-deploy verification gate."
     },
     {
       "id": "deepseek-v41-hybrid-5090",
