@@ -42,10 +42,13 @@ struct Peers3 {
 __device__ __forceinline__ void st_release_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
-__device__ __forceinline__ unsigned ld_acquire_sys_u32(const unsigned* p) {
+__device__ __forceinline__ unsigned ld_relaxed_sys_u32(const unsigned* p) {
   unsigned v;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void fence_acquire_sys() {
+  asm volatile("fence.acquire.sys;" ::: "memory");
 }
 __device__ __forceinline__ unsigned ld_relaxed_gpu_u32(const unsigned* p) {
   unsigned v;
@@ -223,9 +226,10 @@ __global__ void wait_reduce_kernel(__nv_bfloat16* x_local, int rank, int M_MAX,
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
       if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
     }
+    fence_acquire_sys();
   }
   __syncthreads();
   __threadfence();
@@ -341,9 +345,10 @@ __global__ void wait_gather_kernel(const uint4* __restrict__ x_local, int rank, 
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
       if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
     }
+    fence_acquire_sys();
   }
   __syncthreads();
   __threadfence();
@@ -434,9 +439,10 @@ __global__ void reduce_slice_kernel(const __nv_bfloat16* __restrict__ x_local, i
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
       if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
     }
+    fence_acquire_sys();
   }
   __syncthreads();
   __threadfence();
@@ -459,9 +465,10 @@ __global__ void assemble_kernel(int rank, int M_MAX, const __nv_bfloat16* __rest
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
       if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
     }
+    fence_acquire_sys();
   }
   __syncthreads();
   __threadfence();
@@ -554,9 +561,10 @@ __global__ void reduce_slice_contig_kernel(__nv_bfloat16* x_local, int rank, int
   if (threadIdx.x < NSRC && threadIdx.x != rank) {
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
-    while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
       if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
     }
+    fence_acquire_sys();
   }
   __syncthreads();
   const int c = (rank * SLICE_CH + threadIdx.x) * 8;
@@ -602,9 +610,10 @@ __global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16*
     if (threadIdx.x < NSRC && threadIdx.x != rank) {
       const unsigned* f = flags + (slot_base + threadIdx.x) * FLAG_STRIDE;
       unsigned spins = 0;
-      while ((int)(ld_acquire_sys_u32(f) - seq_rs) < 0) {
+      while ((int)(ld_relaxed_sys_u32(f) - seq_rs) < 0) {
         if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
       }
+      fence_acquire_sys();
     }
     __syncthreads();
     const uint4* src_u4 = reinterpret_cast<const uint4*>(x_local);
@@ -689,9 +698,10 @@ __global__ void assemble_contig_kernel(int rank, int M_MAX, __nv_bfloat16* rbuf,
     if (threadIdx.x == 0) {
       const unsigned* f = flags + (size_t)(slot * NSRC + s) * FLAG_STRIDE;
       unsigned spins = 0;
-      while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+      while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
         if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << s); break; }
       }
+      fence_acquire_sys();
     }
     __syncthreads();
     const int c = (s * SLICE_CH + threadIdx.x) * 8;

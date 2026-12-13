@@ -81,10 +81,13 @@ constexpr int kARSlots = 4;
 constexpr int kARSrc = 4;
 constexpr int kARFlagStride = 32;
 
-__device__ __forceinline__ unsigned ar_ld_acquire_sys(const unsigned* p) {
+__device__ __forceinline__ unsigned ar_ld_relaxed_sys(const unsigned* p) {
   unsigned v;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void ar_fence_acquire_sys() {
+  asm volatile("fence.acquire.sys;" ::: "memory");
 }
 __device__ __forceinline__ unsigned ar_ld_volatile(const unsigned* p) {
   unsigned v;
@@ -234,7 +237,8 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
     ar_slot = static_cast<int>(ar_seq % kARSlots);
     if (ct < kARSrc && ct != ar_rank) {
       const unsigned* f = ar_flags + static_cast<int64_t>(ar_slot * kARSrc + ct) * kARFlagStride;
-      while (static_cast<int>(ar_ld_acquire_sys(f) - ar_seq) < 0) {}
+      while (static_cast<int>(ar_ld_relaxed_sys(f) - ar_seq) < 0) {}
+      ar_fence_acquire_sys();
     }
     __syncthreads();
     __threadfence();

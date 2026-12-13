@@ -6,6 +6,14 @@ the release tag that points at it.
 
 ## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
 
+### 2026-12-13 — `glm53-exl3-r2` (zero-spill `libexl3_x4c_fast.so`, UDP `FastDiv`, `CUDA_DEVICE_MAX_CONNECTIONS=32`)
+- Optimized `tools/glm53_sm120/exl3_x4c_fast.cu` across all 10 CUDA kernels to **`0` `LDL`/`STL` spills and `0 B` stack frame** (`0` `CCTL.IVALL`, `0` `MUFU.RCP` in task addressing) with 100 % bit-exactness verified on RTX PRO 6000 (`sm_120`):
+  - Replaced per-lane local-memory `int idxs[16]` + insertion sort in `x4c_out_det_gather_kernel` with a coalesced warp load and 16-lane register-only bitonic sort (`64 B → 0 B` stack, **`53.2 → 47.0 µs`, −11.5 %**, `torch.equal == True` on `T=512/2048/4096`).
+  - Eliminated `40 B` `LDL`/`STL` spills and replaced the $O(E^2)$ prefix loop in `wide_build_slots_mixed_kernel` with a two-level warp+block scan + `__launch_bounds__(256, 1)` + direct `__ldg` `ptab` streaming (**`7.25 → 4.85 µs`, −33.1 %**, bit-exact across `E ∈ {128, 256, 384}`, `T=1..256`, `ids32/wts16/par`).
+  - Added unsigned `FastDiv` magic-multiplier addressing and direct 32-bit float `__shfl_xor_sync` in `shuffle_had_f4x32` across all 7 hot EXL3 kernels (`wide_act_mixed_kernel` **`4.17 → 3.77 µs`, −9.8 %**; `x4c_act_fast_kernel` −1.9 %; `wide_out_mixed_kernel` −1.1 %).
+- Audited all 8 shipped `kernels/cubins-sm120/{exl3-ws8-v3,exl3-m8-l2ef}/*.cubin` binaries with static SASS checks (`0` critical `.reuse` / async proxy-fence / `CCTL.IVALL` / URF-quad hazards).
+- Baked `vllm-moet-sm120:glm53-exl3-r2` (`ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2`) with `CUDA_DEVICE_MAX_CONNECTIONS=32` and `com.vllm-moet.glm53.rd7="1"`.
+
 ### 2026-12-05 — `Exl3Arena` 128 MiB power-of-2 slab pool & 4× 750K context certification
 - Added `Exl3Arena` in `tools/glm53_sm120/exl3_ckpt.py` and wired `VLLM_TQ_EXL3_SLAB_MB` (default
   `128` MiB on CUDA, `0` = legacy per-K tensors) through `tools/glm53_sm120/exl3_tier.py` and
@@ -112,6 +120,13 @@ the release tag that points at it.
   TTFT; `lp_probe` top-1 0.969–0.990, 3/3 needle @ 228.7K ([record](docs/benchmarks/glm53-exl3-sm120-2026-12-03.md)).
 
 ## DeepSeek-V4.1-Flash on 4× RTX PRO 6000
+
+### 2026-12-13 — `-r42` (SM120/SM103a RD7 silicon-law synchronization, rescheduled 0-`CCTL.IVALL` `fc2` texts, `CUDA_DEVICE_MAX_CONNECTIONS=32`)
+- **Relaxed GPU & system spin-polls (`0` `CCTL.IVALL` inside wait loops):** converted all remaining `ld.acquire.sys` / `ld.acquire.gpu` spin-wait loops across `p2p_allreduce_sm120.cu` (`40 → 0` `CCTL.IVALL` loop hits), `p2p_reduce_scatter_sm120.cu`, `mhc_post_norm_sm120.cu`, `sharded_markov/markov_p2p_sm120.cu`, `b12x_moe_fused_sm120.cu`, `b12x_moe_drafter_splitk_sm120.cu`, and `b12x_moe_prefill_fast_sm120.cu` to `ld.relaxed.{sys,gpu}` inside loops with a single post-loop `fence.acquire.{sys,gpu}` only where required (`0` `CCTL.IVALL` when payloads use `__ldcg`).
+- **FIFO Ticket Lock & `sm_103a` cluster guard:** replaced `atomicCAS` + `nanosleep` spin-lock in `sp_pipeline/moet_device_comm_sm120.cu` with a 2-word FIFO Ticket Lock inside the existing 128-B line (`0` ABI change); added `sm_103a` B300 cluster ceilings (`cl=4 ≤ 132`, `cl=8 ≤ 120`) in `det_topk/det_topk_sm120.cu`.
+- **Rescheduled native `cubit` `fc2` texts (`0` `__raw__`, `0` `CCTL.IVALL` in `fc2_sum_item`):** updated `fc2_cr17_preset.text` (`41 088 B`), `fc2_mt_cr17_preset_t2.text`, and `fc2_mt_tx3_cr17_preset_t2.text` alongside `fc_texts.json` and `SHA256SUMS`, keeping all `fc1`/`fc1_mt`/`fz`/`woa_v3c` texts untouched.
+- **Static SASS & live SM120 silicon gates:** audited all 128 `kernels/cubins-sm120/*.cubin` binaries (`0` critical `.reuse` / async proxy-fence hazards) and all 8 spliced `fc_texts`/`gemv_texts` kernels; verified 100 % bit-exactness on RTX PRO 6000 (`b12x_moe_fused` 175/175 + 20/20 graph replays, `b12x_moe_prefill_fast` 4/4 `MT=0/1` + `TX=3`, `det_topk` 975/975 + 0/87 nondeterminism, `mhc_post_norm_mxfp8` 128/128, `wo_a_gemv` all shapes, 3-GPU PCIe P2P all-reduce 192/192 bit-exact with 0 timeouts).
+- Baked `vllm-moet-sm120:dsv41-nightly-df3bd094-r42` (`ghcr.io/kacper-daftcode/vllm-moet:dsv41-r42`) with `CUDA_DEVICE_MAX_CONNECTIONS=32` and `com.vllm-moet.r42-rd7="1"`.
 
 ### 2026-12-06 — `-r39` (`3952cd1`, served on reference host)
 - **Bit-exact fused `wo_a` MXFP8 GEMV + quant (`VLLM_MOET_WOA_FUSED_V3C=1`, `VLLM_MOET_WOA_FUSED_QUANT_MIN_T=1`):**

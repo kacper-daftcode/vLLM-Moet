@@ -18,10 +18,10 @@
 #            TQ_FAIR prefill/decode slice scheduler) installed cleanly.
 #
 # Build (repo root):
-#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm53 -t vllm-moet-sm120:glm53-exl3-r1 .
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm53 -t vllm-moet-sm120:glm53-exl3-r2 .
 # Serve (4x RTX PRO 6000, 750K context, unified HF repo, zero EXL3_BUNDLE_DIR):
 #   GPUS=0,1,2,3 GPU_UTIL=0.97 MAX_MODEL_LEN=768000 MODEL_DIR=/srv/models/GLM-5.3-EXL3-3.08bpw \
-#     IMAGE=vllm-moet-sm120:glm53-exl3-r1 docker/sm120/run-glm53-exl3.sh
+#     IMAGE=vllm-moet-sm120:glm53-exl3-r2 docker/sm120/run-glm53-exl3.sh
 
 ARG BASE_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm53-base-2026.09.19-rc2
 FROM ${BASE_IMAGE}
@@ -87,10 +87,12 @@ ENV VLLM_TQ_EXL3_TIER_DIR=/opt/exl3 \
     VLLM_MOE_W2_EXL3_REPO=/opt/fd \
     VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR=/opt/exl3/cubins \
     VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so \
+    CUDA_DEVICE_MAX_CONNECTIONS=32 \
     PYTHONPATH=/opt/exl3ext
 
 LABEL org.opencontainers.image.source="https://github.com/kacper-daftcode/vLLM-Moet" \
       org.opencontainers.image.title="vLLM-Moet GLM-5.3 EXL3 (3.08/3.24 bpw) SM120" \
-      org.opencontainers.image.description="Self-contained GLM-5.3 EXL3 sm_120 serving image (Exl3Arena, ws8-v3, m8_l2ef, det x4c_out, single-mmap offload, DCP=2 indexer split, TQ_FAIR)" \
+      org.opencontainers.image.description="Self-contained GLM-5.3 EXL3 sm_120 serving image (Exl3Arena, ws8-v3, m8_l2ef, det x4c_out, single-mmap offload, DCP=2 indexer split, TQ_FAIR, RD7)" \
       com.vllm-moet.glm53.baked="1" \
+      com.vllm-moet.glm53.rd7="1" \
       com.vllm-moet.glm53.fd-ref="${FD_REF}"

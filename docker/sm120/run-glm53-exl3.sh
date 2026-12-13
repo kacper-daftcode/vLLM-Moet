@@ -24,7 +24,7 @@
 #   EXL3_CKPT_DIR    EXL3 checkpoint directory (auto-resolved to $MODEL_DIR/exl3 when MODEL_DIR is unified)
 #   EXL3_BUNDLE_DIR  "" (default, baked image from Dockerfile.sm120-glm53: no host bundle mounts required), OR
 #                    legacy host bundle dir containing exl3/, exllamav3_ext/, fd/, patched/{modelopt.py,indexer.py}
-#   IMAGE            ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1 (baked) or glm53-stack:2026.09.19-rc2 (bundle)
+#   IMAGE            ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2 (baked) or glm53-stack:2026.09.19-rc2 (bundle)
 #
 # Key optional knobs:
 #   NAME (glm53-exl3-4c or -8c)   PORT (8000)   BIND (127.0.0.1)
@@ -106,7 +106,7 @@ case "$CARDS" in
 esac
 
 if [[ "$BAKED" == "1" ]]; then
-  DEFAULT_IMAGE="ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1"
+  DEFAULT_IMAGE="ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2"
 else
   DEFAULT_IMAGE="glm53-stack:2026.09.19-rc2"
 fi

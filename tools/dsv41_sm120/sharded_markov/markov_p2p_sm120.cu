@@ -46,20 +46,28 @@ __device__ __forceinline__ void st_rel_sys_u32(uint32_t* addr, uint32_t val) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(addr), "r"(val) : "memory");
 }
 
-__device__ __forceinline__ uint32_t ld_acq_sys_u32(const uint32_t* addr) {
+__device__ __forceinline__ uint32_t ld_rlx_sys_u32(const uint32_t* addr) {
   uint32_t val;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
   return val;
+}
+
+__device__ __forceinline__ void fence_acq_sys() {
+  asm volatile("fence.acquire.sys;" ::: "memory");
 }
 
 __device__ __forceinline__ void st_rel_gpu_u32(uint32_t* addr, uint32_t val) {
   asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(addr), "r"(val) : "memory");
 }
 
-__device__ __forceinline__ uint32_t ld_acq_gpu_u32(const uint32_t* addr) {
+__device__ __forceinline__ uint32_t ld_rlx_gpu_u32(const uint32_t* addr) {
   uint32_t val;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
   return val;
+}
+
+__device__ __forceinline__ void fence_acq_gpu() {
+  asm volatile("fence.acquire.gpu;" ::: "memory");
 }
 
 template <bool FP64>
@@ -415,13 +423,14 @@ __global__ void __launch_bounds__(256, 1) markov_persistent_kernel(
           int d = rank ^ (ph + 1);
           const uint32_t* fl = my_flags + slot * kWorld + d;
           uint64_t spins = 0;
-          while (ld_acq_sys_u32(fl) != seq) {
+          while (ld_rlx_sys_u32(fl) != seq) {
             if (++spins == 400000000ULL) {
               atomicAdd(timeout_cnt, 1u);
               break;
             }
           }
         }
+        fence_acq_sys();
         for (int r = 0; r < rows; ++r) {
           ExchPair ep0 = (0 == rank) ? s_local[r] : ldcg_exch(my_data + (slot * kWorld + 0) * kMaxRows + r);
           T bv = V::from_bits(ep0.key_bits);
@@ -452,7 +461,8 @@ __global__ void __launch_bounds__(256, 1) markov_persistent_kernel(
       }
     } else if (step < n_spec - 1) {
       if (tid == 0) {
-        while (ld_acq_gpu_u32(step_ready) < gen) {}
+        while (ld_rlx_gpu_u32(step_ready) < gen) {}
+        fence_acq_gpu();
       }
     }
     __syncthreads();
@@ -478,7 +488,7 @@ __global__ void markov_push_logits_all_cond_kernel(
   uint32_t* phase_cnt = push_done + lslot * 4;
   if (phase > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acq_gpu_u32(phase_cnt + phase - 1) < (uint32_t)ctas_per_dest) {}
+      while (ld_rlx_gpu_u32(phase_cnt + phase - 1) < (uint32_t)ctas_per_dest) {}
     }
     __syncthreads();
   }
@@ -531,13 +541,14 @@ __global__ void markov_wait_logits_flags_cond_kernel(
       if (r == rank) continue;
       const uint32_t* fl = my_flags + ((lslot * kMaxK + last_step) * kWorld + r);
       uint64_t spins = 0;
-      while (ld_acq_sys_u32(fl) != lseq) {
+      while (ld_rlx_sys_u32(fl) != lseq) {
         if (++spins == 400000000ULL) {
           atomicAdd(timeout_cnt, 1u);
           break;
         }
       }
     }
+    fence_acq_sys();
   }
 }
 
@@ -771,12 +782,13 @@ __global__ void __launch_bounds__(256) sharded_greedy_verify_kernel(
     int d = rank ^ (tid + 1);
     const uint32_t* fl = my_vflags + vslot * kWorld + d;
     uint64_t spins = 0;
-    while (ld_acq_sys_u32(fl) != vseq) {
+    while (ld_rlx_sys_u32(fl) != vseq) {
       if (++spins == 400000000ULL) {
         atomicAdd(timeout_cnt, 1u);
         break;
       }
     }
+    fence_acq_sys();
   }
   __syncthreads();
   __threadfence();
@@ -902,10 +914,11 @@ __global__ void markov_reduce_exchange_kernel(
     for (int ph = 0; ph < 3; ++ph) {
       const uint32_t* fl = my_flags + slot * kWorld + (rank ^ (ph + 1));
       uint64_t spins = 0;
-      while (ld_acq_sys_u32(fl) != seq) {
+      while (ld_rlx_sys_u32(fl) != seq) {
         if (++spins == 400000000ULL) { atomicAdd(timeout_cnt, 1u); break; }
       }
     }
+    fence_acq_sys();
     for (int r = 0; r < rows; ++r) {
       ExchPair ep0 = (0 == rank) ? s_local[r] : ldcg_exch(my_data + (slot * kWorld + 0) * kMaxRows + r);
       T bv = V::from_bits(ep0.key_bits); int64_t bt = ep0.tok;

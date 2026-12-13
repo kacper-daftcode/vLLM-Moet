@@ -2,8 +2,8 @@
 id: deepseek-v41-4xpro6000
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
 hardware: 4x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41
-local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r41
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:dsv41-r42
+local_tag: vllm-moet-sm120:dsv41-nightly-df3bd094-r42
 dockerfile: Dockerfile.sm120-dsv41-nightly
 launcher: docker/sm120/run-dsv41.sh
 hf_models:
@@ -11,17 +11,19 @@ hf_models:
 blog_url: https://thepiratelab.com/recipes/deepseek-v41-4xpro6000
 ---
 
-# Recipe: DeepSeek-V4.1-Flash (Native `-r41`) on 4× RTX PRO 6000
+# Recipe: DeepSeek-V4.1-Flash (Native `-r42`) on 4× RTX PRO 6000
 
 Full-precision official checkpoint (552B + 196B Engram table, MXFP8 dense, MXFP4 experts) served at
 TP4 with 512K context, DSpark `k=7`, NVFP4 KV cache (`6.30M` GPU tokens), `sparse_mla_prefill_v46`
-SASS, native `cubit_cr17_r2` SM120 `fc1`/`fc2`/`fz` & fused `wo_a` MXFP8 GEMV (`v3c`) schedules
-(0 `__raw__`, 0 Python SASS patches), Wave-2 `twoshot` P2P all-reduce (`P2P_AR_TWOSHOT_W2=1`),
-`ce_comm_v2` ring collectives, GDDR7 VMM scale compression, and 2 MiB host PTEs for Engram.
+SASS, native `cubit` SM120 `fc1`/`fc2`/`fz` & fused `wo_a` MXFP8 GEMV (`v3c`) schedules (0 `__raw__`,
+0 Python SASS patches, 0 `CCTL.IVALL` inside `fc2_sum_item`), Wave-2 `twoshot` P2P all-reduce
+(`P2P_AR_TWOSHOT_W2=1`) with relaxed GPU/sys spin-polls, FIFO Ticket Lock in `moet_device_comm`,
+`ce_comm_v2` ring collectives, GDDR7 VMM scale compression, 2 MiB host PTEs for Engram, and
+`CUDA_DEVICE_MAX_CONNECTIONS=32`.
 
 - **Measured record:** `887 p1 / 865 p50` BRRR (`830.3` greedy Best-of-20), `2,095 tok/s` @ C=8
   (+2.76 % batch / +2.67 % steady C=4/8/16 and +3.02 % C=8 on Wave-2 P2P AR), `37.1K` fresh prefill
-  (`65K×8` `36.4K`, −1.15 % 20K prefill), 100% bit-exact (`-r33`..`-r41`).
+  (`65K×8` `36.4K`, −1.15 % 20K prefill), 100% bit-exact (`-r33`..`-r42`).
 - **Deep dive:** [`docs/dsv41-sm120.md`](../docs/dsv41-sm120.md),
   [`docs/benchmarks/brrr-dsv41-2026-12-06.md`](../docs/benchmarks/brrr-dsv41-2026-12-06.md),
   [`docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md`](../docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md),
@@ -52,17 +54,17 @@ cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
 
 ## 2. Get the Image
 
-Primary (pre-built GHCR image — identical bits to the benchmarked `-r41` build):
+Primary (pre-built GHCR image — identical bits to the benchmarked `-r42` build):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:dsv41-r42
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source, ~11–15 min after base pull):
 
 ```bash
-export IMAGE=vllm-moet-sm120:dsv41-nightly-df3bd094-r41
+export IMAGE=vllm-moet-sm120:dsv41-nightly-df3bd094-r42
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-dsv41-nightly -t "$IMAGE" .
 ```
 
@@ -94,7 +96,7 @@ GPUS=0,1,2,3 SERVED=1 GPU_MEM_UTIL=0.94 \
 
 On hosts with BIOS 128 GiB ReBAR + `RmEnableLargePageSizeSysmemDefault=1`, add
 `EXTRA_DOCKER_ARGS="-e VLLM_MOET_HOST_2M_PTE=vmm -e VLLM_MOET_CE_COMM_V2_ARENA_MB=48"` to match the
-`-r41` reference host configuration.
+`-r42` reference host configuration.
 
 ## 5. Post-Deploy Verification Gate
 

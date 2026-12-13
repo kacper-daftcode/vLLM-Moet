@@ -238,7 +238,7 @@ class TestGlm53Launcher(unittest.TestCase):
         argv = shlex.split(r.stdout.splitlines()[1])
         self.assertIn("/srv/models/GLM-5.3-EXL3-3.08bpw/base:/model:ro", argv)
         self.assertIn("/srv/models/GLM-5.3-EXL3-3.08bpw/exl3:/exl3ckpt:ro", argv)
-        self.assertIn("ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1", argv)
+        self.assertIn("ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2", argv)
         self.assertIn("VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so", argv)
         self.assertIn("VLLM_TQ_EXL3_SLAB_MB=128", argv)
         # Zero external bundle bind mounts in baked mode

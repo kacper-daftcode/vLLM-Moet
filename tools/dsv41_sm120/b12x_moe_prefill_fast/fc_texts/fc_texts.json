@@ -12,8 +12,8 @@
       "bit": 1,
       "kernel": "fc2_kernel_ws<4, 1, 0, 0, TX>",
       "symbol": "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi1ELi0ELi0ELi{TX}EEEvNS_7Fc2ArgsE",
-      "text_bytes": 41216,
-      "compiler_sha256": "99d0b5cfcc72d8887eb1ce204bc5664d545f61f088c748a202cabdeb9185d4dc"
+      "text_bytes": 41088,
+      "compiler_sha256": "8302c2da7c1413a656215bc12acd25831267c48005116f703b3f2955f0563b92"
     },
     "fc1_mt": {
       "bit": 2,
@@ -27,17 +27,17 @@
       "kernel": "fc2_kernel_ws<4, 2, 1, 0, TX>",
       "symbol": "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi{TX}EEEvNS_7Fc2ArgsE",
       "text_bytes": 56320,
-      "compiler_sha256": "1c43814cae9d03108861b224da888d51a65e75162650ed49a8f2b2d08acf5287"
+      "compiler_sha256": "3c7ff0942318858d24384a1fc4c60b068d943582579337e304ce23f51cf0f65c"
     }
   },
   "tx3": {
     "kernel": "fc2_kernel_ws<4, 2, 1, 0, 3>",
     "symbol": "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi3EEEvNS_7Fc2ArgsE",
     "text_bytes": 56320,
-    "compiler_sha256": "da674b7a02b38e6a259f066f3d289df89aa2a3b22d3e22346b701c5c86b29830",
+    "compiler_sha256": "064545d6ce235cf2cecee69dc35c9ef0a773520c7203201d2777edb8b7a0e512",
     "name": "fc2_mt_tx3_cr17_preset_t2",
     "file": "fc2_mt_tx3_cr17_preset_t2.text",
-    "sha256": "03b902d58fa7e395dbfdb4707e92c0d8d11d05422cf7d55b49a01315352ac228"
+    "sha256": "a978c45ed4cb1569b949c4240996e148be1a775c115095b72f793bde3a14e2e4"
   },
   "fz": {
     "kernel": "fc1_kernel_wg<4, 1, 0, 0, 1, 0>",
@@ -61,9 +61,9 @@
       "kernel": "fc2",
       "name": "fc2_cr17_preset",
       "file": "fc2_cr17_preset.text",
-      "sha256": "93e87ff98b71e5662e757fbea5d2c93ae2f964cb9fa0b219df95d3ca243e4806",
-      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_TENSOR_YIELD=holds CUBIT_LOAD_TOP=1]",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
+      "sha256": "0f8b937e5b4b3411aba8914d9d9de31be52fb3f1db1c8cea4ef35d688daae8f4",
+      "built": "native cubit (e3f96c37) + sm120.json.gz, 0 Python SASS patches, 0 __raw__, 0 CCTL.IVALL in fc2_sum_item [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_TENSOR_YIELD=holds CUBIT_LOAD_TOP=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 (DEP=0/0/0/0, REUSE=0, spills=0, roundtrip-strict=0, 0 CCTL.IVALL)"
     },
     {
       "kernel": "fc1_mt",
@@ -77,9 +77,9 @@
       "kernel": "fc2_mt",
       "name": "fc2_mt_cr17_preset_t2",
       "file": "fc2_mt_cr17_preset_t2.text",
-      "sha256": "b6039fc33c443cdd0b004e39ce14fee79430385abf0426d21eeacd8b422d7196",
-      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_LOAD_TOP=1 CUBIT_SCHED_TIER2=1]",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
+      "sha256": "f00c351aeb17ac0a39fc131e969562c6c06d0ea430cbb09aa658bbd78f9f2be6",
+      "built": "native cubit (e3f96c37) + sm120.json.gz, 0 Python SASS patches, 0 __raw__, 0 CCTL.IVALL in fc2_sum_item [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_LOAD_TOP=1 CUBIT_SCHED_TIER2=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, roundtrip-strict=0, 0 CCTL.IVALL)"
     }
   ]
 }

@@ -2,8 +2,8 @@
 id: glm53-exl3-4xpro6000
 model: thepiratelab/GLM-5.3-EXL3-3.08bpw
 hardware: 4x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1
-local_tag: vllm-moet-sm120:glm53-exl3-r1
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2
+local_tag: vllm-moet-sm120:glm53-exl3-r2
 dockerfile: Dockerfile.sm120-glm53
 launcher: docker/sm120/run-glm53-exl3.sh
 hf_models:
@@ -43,14 +43,14 @@ Primary (pre-built self-contained GHCR image with `flying-dutchman`, `exllamav3_
 `ws8-v3` & `m8_l2ef` cubins, and vLLM patches baked in — zero `EXL3_BUNDLE_DIR` required):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source):
 
 ```bash
-export IMAGE=vllm-moet-sm120:glm53-exl3-r1
+export IMAGE=vllm-moet-sm120:glm53-exl3-r2
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm53 -t "$IMAGE" .
 ```
 

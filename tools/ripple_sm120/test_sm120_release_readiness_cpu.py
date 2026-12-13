@@ -142,6 +142,7 @@ class TestSm120ReleaseReadinessCpu(unittest.TestCase):
             "com.vllm-moet.r40-p2p-twoshot-w2",
             "com.vllm-moet.r41-cubit-cr17",
             "com.vllm-moet.r41-zero-raw-gemv",
+            "com.vllm-moet.r42-rd7",
             "com.vllm-moet.vmm-p2p-guard",
         ):
             self.assertIn(tok, df_d, f"Dockerfile.sm120-dsv41-nightly missing guard: {tok}")

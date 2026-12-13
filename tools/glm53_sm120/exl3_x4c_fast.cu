@@ -18,24 +18,45 @@ struct __align__(8) half4 {
     half2 y;
 };
 
+// Exact unsigned division by runtime d >= 1 for all 0 <= n < 2^31 (0 MUFU.RCP, UDP-friendly #027).
+struct FastDiv {
+    uint32_t d;
+    uint32_t mul;
+    uint32_t shift;
+};
+
+static inline FastDiv make_fast_div(uint32_t d) {
+    if (d <= 1u) return FastDiv{1u, 0u, 0u};
+    if ((d & (d - 1u)) == 0u) {
+        return FastDiv{d, 0u, (uint32_t)__builtin_ctz(d)};
+    }
+    const uint32_t l = 32u - (uint32_t)__builtin_clz(d - 1u);
+    const uint32_t shift = l - 1u;
+    const uint32_t mul = (uint32_t)(((1ull << (32u + shift)) + (uint64_t)(d - 1u)) / (uint64_t)d);
+    return FastDiv{d, mul, shift};
+}
+
+__device__ __forceinline__ uint32_t fast_div(uint32_t n, const FastDiv& fd) {
+    return (fd.mul == 0u) ? (n >> fd.shift) : (__umulhi(n, fd.mul) >> fd.shift);
+}
+
+__device__ __forceinline__ void fast_div_rem(uint32_t n, const FastDiv& fd, uint32_t& q, uint32_t& r) {
+    q = fast_div(n, fd);
+    r = n - q * fd.d;
+}
+
 __device__ __forceinline__ void shuffle_had_f4x32(float& h0, float& h1, float& h2, float& h3, const int lane_id) {
     #pragma unroll
     for (int i = 1; i < 32; i <<= 1) {
-        uint32_t i0 = __float_as_uint(h0), i1 = __float_as_uint(h1);
-        uint32_t i2 = __float_as_uint(h2), i3 = __float_as_uint(h3);
-        uint64_t h01 = (uint64_t)i0 | (((uint64_t)i1) << 32);
-        uint64_t h23 = (uint64_t)i2 | (((uint64_t)i3) << 32);
-        uint64_t ph01 = __shfl_xor_sync(0xffffffff, h01, i);
-        uint64_t ph23 = __shfl_xor_sync(0xffffffff, h23, i);
-        float ph0 = __uint_as_float((uint32_t)(ph01 & 0xffffffff));
-        float ph1 = __uint_as_float((uint32_t)(ph01 >> 32));
-        float ph2 = __uint_as_float((uint32_t)(ph23 & 0xffffffff));
-        float ph3 = __uint_as_float((uint32_t)(ph23 >> 32));
-        int32_t sfm = -static_cast<int32_t>(lane_id & i) >> 31;
-        i0 ^= sfm & 0x80000000; i1 ^= sfm & 0x80000000;
-        i2 ^= sfm & 0x80000000; i3 ^= sfm & 0x80000000;
-        h0 = __uint_as_float(i0) + ph0; h1 = __uint_as_float(i1) + ph1;
-        h2 = __uint_as_float(i2) + ph2; h3 = __uint_as_float(i3) + ph3;
+        float ph0 = __shfl_xor_sync(0xffffffffu, h0, i);
+        float ph1 = __shfl_xor_sync(0xffffffffu, h1, i);
+        float ph2 = __shfl_xor_sync(0xffffffffu, h2, i);
+        float ph3 = __shfl_xor_sync(0xffffffffu, h3, i);
+        uint32_t sfm = (lane_id & i) ? 0x80000000u : 0u;
+        h0 = __uint_as_float(__float_as_uint(h0) ^ sfm) + ph0;
+        h1 = __uint_as_float(__float_as_uint(h1) ^ sfm) + ph1;
+        h2 = __uint_as_float(__float_as_uint(h2) ^ sfm) + ph2;
+        h3 = __uint_as_float(__float_as_uint(h3) ^ sfm) + ph3;
     }
 }
 
@@ -100,32 +121,32 @@ void x4c_stage_in_kernel_impl(
     const int* __restrict__ row_map,
     const uintptr_t* __restrict__ suh_ptrs,
     half* __restrict__ a16x4,
-    const int n_slots, const int size_k
+    const int n_slots, const int size_k,
+    const FastDiv fd_chunks
 ) {
     __shared__ half sm[4 * 2 * 128];
-    const int chunks = size_k / 128;
-    const int slices = size_k / 16;
-    const int total = n_slots * 4 * 8 * chunks;
-    const int warps_grid = gridDim.x * blockDim.x / 32;
-    const int wid = threadIdx.x / 32;
+    const uint32_t chunks = (uint32_t)size_k >> 7;
+    const uint32_t slices = (uint32_t)size_k >> 4;
+    const uint32_t total = (uint32_t)n_slots * 32u * chunks;
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
+    const uint32_t wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    half* s0 = sm + wid * 256;
+    half* s0 = sm + wid * 256u;
     half* s1 = s0 + 128;
-    for (int task = blockIdx.x * (blockDim.x / 32) + wid; task < total; task += warps_grid) {
-        const int slot = task / (4 * 8 * chunks);
-        int rem = task % (4 * 8 * chunks);
-        const int slab = rem / (8 * chunks);
-        rem %= 8 * chunks;
-        const int r8 = rem / chunks;
-        const int c128 = rem % chunks;
-        const int off = c128 * 128;
-        const int e = slot >> 1;
-        const int tok_lo = row_map[e * 64 + slab * 16 + r8];
-        const int tok_hi = row_map[e * 64 + slab * 16 + r8 + 8];
+    for (uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + wid; task < total; task += warps_grid) {
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t r8 = q & 7u;
+        const uint32_t slab = (q >> 3) & 3u;
+        const uint32_t slot = q >> 5;
+        const uint32_t off = c128 << 7;
+        const uint32_t e = slot >> 1;
+        const int tok_lo = row_map[e * 64u + slab * 16u + r8];
+        const int tok_hi = row_map[e * 64u + slab * 16u + r8 + 8u];
         const half* suh = (const half*)suh_ptrs[slot];
         half4 sc = ((const half4*)(suh + off))[lane];
         if (tok_lo >= 0) {
-            half4 v = ((const half4*)(xs + (size_t)tok_lo * size_k + off))[lane];
+            half4 v = ((const half4*)(xs + (size_t)tok_lo * (size_t)size_k + off))[lane];
             v.x = __hmul2(v.x, sc.x);
             v.y = __hmul2(v.y, sc.y);
             ((half4*)s0)[lane] = had128_h4(v, lane, 0.088388347648f);
@@ -134,7 +155,7 @@ void x4c_stage_in_kernel_impl(
             ((uint32_t*)s0)[lane + 32] = 0u;
         }
         if (tok_hi >= 0) {
-            half4 v = ((const half4*)(xs + (size_t)tok_hi * size_k + off))[lane];
+            half4 v = ((const half4*)(xs + (size_t)tok_hi * (size_t)size_k + off))[lane];
             v.x = __hmul2(v.x, sc.x);
             v.y = __hmul2(v.y, sc.y);
             ((half4*)s1)[lane] = had128_h4(v, lane, 0.088388347648f);
@@ -145,9 +166,9 @@ void x4c_stage_in_kernel_impl(
         __syncwarp();
         half* dst = a16x4 + ((size_t)slot * 4 + slab) * slices * 256;
         if constexpr (USE_WB) {
-            x4c_store_pairs_wb(dst, c128, r8, s0, s1);
+            x4c_store_pairs_wb(dst, (int)c128, (int)r8, s0, s1);
         } else {
-            x4c_store_pairs_cs(dst, c128, r8, s0, s1);
+            x4c_store_pairs_cs(dst, (int)c128, (int)r8, s0, s1);
         }
     }
 }
@@ -180,38 +201,38 @@ void x4c_act_fast_kernel(
     half* __restrict__ di16x4,
     const uintptr_t* __restrict__ up_svh,
     const uintptr_t* __restrict__ dn_suh,
-    const int n, const int size_i, const float act_limit
+    const int n, const int size_i, const float act_limit,
+    const FastDiv fd_chunks
 ) {
     __shared__ half sm[4 * 2 * 128];
-    const int chunks = size_i / 128;
-    const int slices = size_i / 16;
-    const int total = n * 4 * 8 * chunks;
-    const int warps_grid = gridDim.x * blockDim.x / 32;
-    const int wid = threadIdx.x / 32;
+    const uint32_t chunks = (uint32_t)size_i >> 7;
+    const uint32_t slices = (uint32_t)size_i >> 4;
+    const uint32_t total = (uint32_t)n * 32u * chunks;
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
+    const uint32_t wid = threadIdx.x >> 5;
     const int t = threadIdx.x & 31;
-    half* s0 = sm + wid * 256;
+    half* s0 = sm + wid * 256u;
     half* s1 = s0 + 128;
-    for (int task = blockIdx.x * (blockDim.x / 32) + wid; task < total; task += warps_grid) {
-        const int e = task / (4 * 8 * chunks);
-        int rem = task % (4 * 8 * chunks);
-        const int slab = rem / (8 * chunks);
-        rem %= 8 * chunks;
-        const int r8 = rem / chunks;
-        const int c128 = rem % chunks;
-        const int off = c128 * 128;
-        const size_t rw = (size_t)size_i;
-        const half4 sc_g = ((const half4*)(((const half*)up_svh[2 * e]) + off))[t];
-        const half4 sc_u = ((const half4*)(((const half*)up_svh[2 * e + 1]) + off))[t];
+    const size_t rw = (size_t)size_i;
+    for (uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + wid; task < total; task += warps_grid) {
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t r8 = q & 7u;
+        const uint32_t slab = (q >> 3) & 3u;
+        const uint32_t e = q >> 5;
+        const uint32_t off = c128 << 7;
+        const half4 sc_g = ((const half4*)(((const half*)up_svh[2u * e]) + off))[t];
+        const half4 sc_u = ((const half4*)(((const half*)up_svh[2u * e + 1u]) + off))[t];
         const half4 sc_d = ((const half4*)(((const half*)dn_suh[e]) + off))[t];
         #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
-            const int m = slab * 16 + r8 + 8 * hh;
-            half4 vu = ((const half4*)(c_up + ((size_t)(2 * e + 1) * 64 + m) * rw + off))[t];
+            const uint32_t m = slab * 16u + r8 + 8u * (uint32_t)hh;
+            half4 vu = ((const half4*)(c_up + ((size_t)(2u * e + 1u) * 64 + m) * rw + off))[t];
             vu = had128_h4(vu, t, 0.088388347648f);
             vu.x = __hmul2(vu.x, sc_u.x);
             vu.y = __hmul2(vu.y, sc_u.y);
 
-            half4 vg = ((const half4*)(c_up + ((size_t)(2 * e) * 64 + m) * rw + off))[t];
+            half4 vg = ((const half4*)(c_up + ((size_t)(2u * e) * 64 + m) * rw + off))[t];
             vg = had128_h4(vg, t, 0.088388347648f);
             vg.x = __hmul2(vg.x, sc_g.x);
             vg.y = __hmul2(vg.y, sc_g.y);
@@ -236,7 +257,7 @@ void x4c_act_fast_kernel(
             ((half4*)(hh ? s1 : s0))[t] = vg;
         }
         __syncwarp();
-        x4c_store_pairs_wb(di16x4 + ((size_t)e * 4 + slab) * slices * 256, c128, r8, s0, s1);
+        x4c_store_pairs_wb(di16x4 + ((size_t)e * 4 + slab) * slices * 256, (int)c128, (int)r8, s0, s1);
     }
 }
 
@@ -268,37 +289,46 @@ void x4c_out_det_gather_kernel(
     const int* __restrict__ tok_cnt,
     const int* __restrict__ tok_src,
     const int T, const int size_h,
-    const bool overwrite_zeroed
+    const bool overwrite_zeroed,
+    const FastDiv fd_chunks
 ) {
-    const int chunks = size_h / 128;
-    const int wid = threadIdx.x >> 5;
+    const uint32_t chunks = (uint32_t)size_h >> 7;
+    const uint32_t wid = threadIdx.x >> 5;
     const int t = threadIdx.x & 31;
-    const int task = blockIdx.x * 8 + wid;
-    if (task >= T * chunks) return;
-    const int tok = task / chunks;
-    const int off = (task % chunks) * 128;
+    const uint32_t task = (uint32_t)blockIdx.x * 8u + wid;
+    if (task >= (uint32_t)T * chunks) return;
+    uint32_t tok, c128;
+    fast_div_rem(task, fd_chunks, tok, c128);
+    const uint32_t off = c128 << 7;
     const int cnt = tok_cnt[tok];
 
-    float4* op = (float4*)(out + (size_t)tok * size_h + off) + t;
+    float4* op = (float4*)(out + (size_t)tok * (size_t)size_h + off) + t;
     if (cnt == 0) {
         if (overwrite_zeroed) *op = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         return;
     }
 
-    int idxs[MAX_K];
+    // Coalesced warp load + 16-lane register-only bitonic sort (0 stack frame, 0 LDL/STL).
     const int n_use = cnt < MAX_K ? cnt : MAX_K;
-    for (int k = 0; k < n_use; ++k) idxs[k] = tok_src[tok * MAX_K + k];
-    for (int i = 1; i < n_use; ++i) {
-        int key = idxs[i], j = i - 1;
-        while (j >= 0 && idxs[j] > key) { idxs[j + 1] = idxs[j]; --j; }
-        idxs[j + 1] = key;
+    int my_idx = (t < n_use) ? tok_src[(size_t)tok * MAX_K + t] : 0x7fffffff;
+    #pragma unroll
+    for (int sz = 2; sz <= MAX_K; sz <<= 1) {
+        const bool dir = ((t & sz) == 0);
+        #pragma unroll
+        for (int stride = sz >> 1; stride > 0; stride >>= 1) {
+            const int other = __shfl_xor_sync(0xffffffffu, my_idx, stride);
+            const bool is_lo = ((t & stride) == 0);
+            const bool keep_min = (dir == is_lo);
+            my_idx = keep_min ? (my_idx < other ? my_idx : other)
+                              : (my_idx > other ? my_idx : other);
+        }
     }
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int k = 0; k < n_use; ++k) {
-        const int idx = idxs[k];
+        const int idx = __shfl_sync(0xffffffffu, my_idx, k);
         const int e = idx >> 6;
-        const half* in_p = c_down + (size_t)idx * size_h + off;
+        const half* in_p = c_down + (size_t)idx * (size_t)size_h + off;
         const half* svh = ((const half*)dn_svh[e]) + off;
         const float r_scale = 0.088388347648f * __half2float(row_w[idx]);
         half4 v = ((const half4*)in_p)[t];
@@ -329,25 +359,27 @@ void x4c_out_atomic_kernel(
     const int* __restrict__ row_map,
     const half* __restrict__ row_w,
     const uintptr_t* __restrict__ dn_svh,
-    const int n, const int size_h
+    const int n, const int size_h,
+    const FastDiv fd_chunks
 ) {
     extern __shared__ float temp_shared[];
-    const int chunks = size_h / 128;
-    const int total = n * 64 * chunks;
-    const int warps_grid = gridDim.x * blockDim.x / 32;
-    const int wid = threadIdx.x / 32;
+    const uint32_t chunks = (uint32_t)size_h >> 7;
+    const uint32_t total = (uint32_t)n * 64u * chunks;
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
+    const uint32_t wid = threadIdx.x >> 5;
     const int t = threadIdx.x & 31;
-    float* sh = temp_shared + wid * 128;
-    for (int task = blockIdx.x * (blockDim.x / 32) + wid; task < total; task += warps_grid) {
-        const int e = task / (64 * chunks);
-        const int rem = task % (64 * chunks);
-        const int row = rem / chunks;
-        const int off = (rem % chunks) * 128;
-        const int tok = row_map[e * 64 + row];
+    float* sh = temp_shared + wid * 128u;
+    for (uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + wid; task < total; task += warps_grid) {
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t row = q & 63u;
+        const uint32_t e = q >> 6;
+        const uint32_t off = c128 << 7;
+        const int tok = row_map[e * 64u + row];
         if (tok < 0) continue;
-        const half* in_p = c_down + ((size_t)e * 64 + row) * size_h + off;
+        const half* in_p = c_down + ((size_t)e * 64 + row) * (size_t)size_h + off;
         const half* svh = ((const half*)dn_svh[e]) + off;
-        const float r_scale = 0.088388347648f * __half2float(row_w[e * 64 + row]);
+        const float r_scale = 0.088388347648f * __half2float(row_w[e * 64u + row]);
         half4 v = ((const half4*)in_p)[t];
         float v0 = __half2float(__low2half(v.x)), v1 = __half2float(__high2half(v.x));
         float v2 = __half2float(__low2half(v.y)), v3 = __half2float(__high2half(v.y));
@@ -360,7 +392,7 @@ void x4c_out_atomic_kernel(
         sh[t * 4 + 2] = h2 * r_scale * __low2float(sc.y);
         sh[t * 4 + 3] = h3 * r_scale * __high2float(sc.y);
         __syncwarp();
-        float* op = out + (size_t)tok * size_h + off;
+        float* op = out + (size_t)tok * (size_t)size_h + off;
         atomicAdd(op + 0 + t, sh[0 + t]);
         atomicAdd(op + 32 + t, sh[32 + t]);
         atomicAdd(op + 64 + t, sh[64 + t]);
@@ -375,7 +407,8 @@ void x4c_out_atomic_kernel(
 // Launch 0: partition routing into two contiguous regions:
 //   Region A (bits_a, e.g. K=3): slots [0, n_cap_a)
 //   Region B (bits_b, e.g. K=4): slots [n_cap_a, n_cap_a + n_cap_b)
-__global__ __launch_bounds__(256)
+// Always launched as <<<1, 256>>> (single CTA): minBlocksPerMultiprocessor=1 eliminates all LDL/STL spills.
+__global__ __launch_bounds__(256, 1)
 void wide_build_slots_mixed_kernel(
     const void* __restrict__ ids_v,
     const void* __restrict__ wts_v,
@@ -389,9 +422,12 @@ void wide_build_slots_mixed_kernel(
     const int n_cap_a, const int n_cap_b,
     const int bits_b,
     const int ids32, const int wts16,
-    const int anchor_a, const int anchor_b
+    const int anchor_a, const int anchor_b,
+    const FastDiv fd_k
 ) {
     extern __shared__ uint32_t wide_sm[];
+    __shared__ int scan_a[8];
+    __shared__ int scan_b[8];
     const int W = (T + 31) >> 5;
     uint32_t* mask = wide_sm;
     int* nsl = (int*)(mask + (size_t)E * W);
@@ -401,6 +437,8 @@ void wide_build_slots_mixed_kernel(
 
     const int tid = threadIdx.x;
     const int nt = blockDim.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
     const int N = T * k;
     const size_t nc = (size_t)(n_cap_a + n_cap_b);
 
@@ -410,6 +448,19 @@ void wide_build_slots_mixed_kernel(
     auto w_of = [&](int i) -> float {
         return wts16 ? __half2float(((const half*)wts_v)[i]) : ((const float*)wts_v)[i];
     };
+    auto store_stab = [&](int s, int src_e) {
+        const size_t su = (size_t)s;
+        const size_t Eu = (size_t)E;
+        stab[2u * su]              = __ldg(ptab + 0u * Eu + src_e);
+        stab[2u * su + 1u]         = __ldg(ptab + 1u * Eu + src_e);
+        stab[2u * nc + 2u * su]    = __ldg(ptab + 2u * Eu + src_e);
+        stab[2u * nc + 2u * su + 1u] = __ldg(ptab + 3u * Eu + src_e);
+        stab[4u * nc + 2u * su]    = __ldg(ptab + 4u * Eu + src_e);
+        stab[4u * nc + 2u * su + 1u] = __ldg(ptab + 5u * Eu + src_e);
+        stab[6u * nc + su]         = __ldg(ptab + 6u * Eu + src_e);
+        stab[7u * nc + su]         = __ldg(ptab + 7u * Eu + src_e);
+        stab[8u * nc + su]         = __ldg(ptab + 8u * Eu + src_e);
+    };
 
     for (int e = tid; e < E; e += nt) eb_sm[e] = expert_bits[e];
     for (int i = tid; i < E * W; i += nt) mask[i] = 0u;
@@ -418,7 +469,7 @@ void wide_build_slots_mixed_kernel(
     for (int i = tid; i < N; i += nt) {
         const int64_t e = id_of(i);
         if (e < 0 || e >= E || w_of(i) == 0.0f) continue;
-        const int t = i / k;
+        const int t = (int)fast_div((uint32_t)i, fd_k);
         atomicOr(&mask[(int)e * W + (t >> 5)], 1u << (t & 31));
     }
     __syncthreads();
@@ -430,19 +481,53 @@ void wide_build_slots_mixed_kernel(
     }
     __syncthreads();
 
-    for (int e = tid; e < E; e += nt) {
-        int ba = 0, bb = 0;
-        for (int j = 0; j < e; ++j) {
-            if ((int)eb_sm[j] == bits_b) bb += nsl[j];
-            else ba += nsl[j];
+    // Two-level warp+block exclusive scan for base_a / base_b (O(E/256 + log 32) vs O(E^2)).
+    int run_a = 0, run_b = 0;
+    for (int base = 0; base < E; base += 256) {
+        const int e = base + tid;
+        int va = 0, vb = 0;
+        if (e < E) {
+            const int ns = nsl[e];
+            if ((int)eb_sm[e] == bits_b) vb = ns;
+            else va = ns;
         }
-        base_a[e] = ba;
-        base_b[e] = bb;
-        if (e == E - 1) {
-            const bool is_b = ((int)eb_sm[e] == bits_b);
-            base_a[E] = ba + (is_b ? 0 : nsl[e]);
-            base_b[E] = bb + (is_b ? nsl[e] : 0);
+        int sa = va, sb = vb;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int pa = __shfl_up_sync(0xffffffffu, sa, off);
+            const int pb = __shfl_up_sync(0xffffffffu, sb, off);
+            if (lane >= off) { sa += pa; sb += pb; }
         }
+        if (lane == 31) {
+            scan_a[wid] = sa;
+            scan_b[wid] = sb;
+        }
+        __syncthreads();
+        if (tid < 8) {
+            int wa = scan_a[tid], wb = scan_b[tid];
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int pa = __shfl_up_sync(0xffu, wa, off);
+                const int pb = __shfl_up_sync(0xffu, wb, off);
+                if (tid >= off) { wa += pa; wb += pb; }
+            }
+            scan_a[tid] = wa;
+            scan_b[tid] = wb;
+        }
+        __syncthreads();
+        const int warp_off_a = (wid > 0) ? scan_a[wid - 1] : 0;
+        const int warp_off_b = (wid > 0) ? scan_b[wid - 1] : 0;
+        if (e < E) {
+            base_a[e] = run_a + warp_off_a + (sa - va);
+            base_b[e] = run_b + warp_off_b + (sb - vb);
+        }
+        run_a += scan_a[7];
+        run_b += scan_b[7];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        base_a[E] = run_a;
+        base_b[E] = run_b;
     }
     __syncthreads();
 
@@ -455,28 +540,17 @@ void wide_build_slots_mixed_kernel(
         n_live_out[3] = n_live_a + n_live_b;
     }
 
-    // Live slots in their respective region
+    // Live slots in their respective region (stream ptab directly, 0 register spills)
     for (int e = tid; e < E; e += nt) {
         const int ns = nsl[e];
         if (ns == 0) continue;
         const bool is_b = ((int)eb_sm[e] == bits_b);
         const int s0 = is_b ? (n_cap_a + base_b[e]) : base_a[e];
         const int s_lim = is_b ? (n_cap_a + n_cap_b) : n_cap_a;
-        int64_t p[9];
-        #pragma unroll
-        for (int r = 0; r < 9; ++r) p[r] = ptab[(size_t)r * E + e];
         for (int j = 0; j < ns; ++j) {
             const int s = s0 + j;
             if (s >= s_lim) break;
-            stab[2 * (size_t)s] = p[0];
-            stab[2 * (size_t)s + 1] = p[1];
-            stab[2 * nc + 2 * (size_t)s] = p[2];
-            stab[2 * nc + 2 * (size_t)s + 1] = p[3];
-            stab[4 * nc + 2 * (size_t)s] = p[4];
-            stab[4 * nc + 2 * (size_t)s + 1] = p[5];
-            stab[6 * nc + s] = p[6];
-            stab[7 * nc + s] = p[7];
-            stab[8 * nc + s] = p[8];
+            store_stab(s, e);
         }
         int r = 0;
         for (int w = 0; w < W; ++w) {
@@ -505,49 +579,23 @@ void wide_build_slots_mixed_kernel(
     }
 
     // Empty slots in Region A: K=bits_a anchor pointers, rows -1
-    {
-        int64_t p[9];
+    for (int s = n_live_a + tid; s < n_cap_a; s += nt) {
         #pragma unroll
-        for (int r = 0; r < 9; ++r) p[r] = ptab[(size_t)r * E + anchor_a];
-        for (int s = n_live_a + tid; s < n_cap_a; s += nt) {
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                row_map[s * 8 + r] = -1;
-                row_w[s * 8 + r] = 0.0f;
-            }
-            stab[2 * (size_t)s] = p[0];
-            stab[2 * (size_t)s + 1] = p[1];
-            stab[2 * nc + 2 * (size_t)s] = p[2];
-            stab[2 * nc + 2 * (size_t)s + 1] = p[3];
-            stab[4 * nc + 2 * (size_t)s] = p[4];
-            stab[4 * nc + 2 * (size_t)s + 1] = p[5];
-            stab[6 * nc + s] = p[6];
-            stab[7 * nc + s] = p[7];
-            stab[8 * nc + s] = p[8];
+        for (int r = 0; r < 8; ++r) {
+            row_map[s * 8 + r] = -1;
+            row_w[s * 8 + r] = 0.0f;
         }
+        store_stab(s, anchor_a);
     }
 
     // Empty slots in Region B: K=bits_b anchor pointers, rows -1
-    {
-        int64_t p[9];
+    for (int s = n_cap_a + n_live_b + tid; s < n_cap_a + n_cap_b; s += nt) {
         #pragma unroll
-        for (int r = 0; r < 9; ++r) p[r] = ptab[(size_t)r * E + anchor_b];
-        for (int s = n_cap_a + n_live_b + tid; s < n_cap_a + n_cap_b; s += nt) {
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                row_map[s * 8 + r] = -1;
-                row_w[s * 8 + r] = 0.0f;
-            }
-            stab[2 * (size_t)s] = p[0];
-            stab[2 * (size_t)s + 1] = p[1];
-            stab[2 * nc + 2 * (size_t)s] = p[2];
-            stab[2 * nc + 2 * (size_t)s + 1] = p[3];
-            stab[4 * nc + 2 * (size_t)s] = p[4];
-            stab[4 * nc + 2 * (size_t)s + 1] = p[5];
-            stab[6 * nc + s] = p[6];
-            stab[7 * nc + s] = p[7];
-            stab[8 * nc + s] = p[8];
+        for (int r = 0; r < 8; ++r) {
+            row_map[s * 8 + r] = -1;
+            row_w[s * 8 + r] = 0.0f;
         }
+        store_stab(s, anchor_b);
     }
 }
 
@@ -559,33 +607,35 @@ void wide_stage_in_mixed_kernel(
     const uintptr_t* __restrict__ suh_ptrs,
     half* __restrict__ a_had,
     float* __restrict__ out_zero,
-    const int n_up_slots, const int size_k, const int n_tok
+    const int n_up_slots, const int size_k, const int n_tok,
+    const FastDiv fd_chunks
 ) {
-    const int chunks = size_k / 128;
-    const int total_in = n_up_slots * 8 * chunks;
-    const int total = total_in + (out_zero ? n_tok * chunks : 0);
-    const int warps_grid = gridDim.x * blockDim.x / 32;
+    const uint32_t chunks = (uint32_t)size_k >> 7;
+    const uint32_t total_in = (uint32_t)n_up_slots * 8u * chunks;
+    const uint32_t total = total_in + (out_zero ? (uint32_t)n_tok * chunks : 0u);
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
     const int lane = threadIdx.x & 31;
-    int task = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     for (; task < total; task += warps_grid) {
         if (task >= total_in) {
             float4* dst = (float4*)(out_zero + (size_t)(task - total_in) * 128);
             dst[lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             continue;
         }
-        const int slot = task / (8 * chunks);
-        const int e = slot >> 1;
-        if (row_map[e * 8] < 0) continue;
-        const int rem = task % (8 * chunks);
-        const int row = rem / chunks;
-        const int off = (rem % chunks) * 128;
-        const int tok = row_map[e * 8 + row];
-        half* dst = a_had + ((size_t)slot * 8 + row) * size_k + off;
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t row = q & 7u;
+        const uint32_t slot = q >> 3;
+        const uint32_t e = slot >> 1;
+        if (row_map[e * 8u] < 0) continue;
+        const uint32_t off = c128 << 7;
+        const int tok = row_map[e * 8u + row];
+        half* dst = a_had + ((size_t)slot * 8 + row) * (size_t)size_k + off;
         if (tok < 0) {
             ((uint64_t*)dst)[lane] = 0ull;
             continue;
         }
-        half4 v = ((const half4*)(xs + (size_t)tok * size_k + off))[lane];
+        half4 v = ((const half4*)(xs + (size_t)tok * (size_t)size_k + off))[lane];
         half4 sc = ((const half4*)(((const half*)suh_ptrs[slot]) + off))[lane];
         v.x = __hmul2(v.x, sc.x);
         v.y = __hmul2(v.y, sc.y);
@@ -601,29 +651,31 @@ void wide_act_mixed_kernel(
     const int* __restrict__ row_map,
     const uintptr_t* __restrict__ up_svh,
     const uintptr_t* __restrict__ dn_suh,
-    const int n, const int size_i, const float act_limit
+    const int n, const int size_i, const float act_limit,
+    const FastDiv fd_chunks
 ) {
-    const int chunks = size_i / 128;
-    const int total = n * 8 * chunks;
-    const int warps_grid = gridDim.x * blockDim.x / 32;
+    const uint32_t chunks = (uint32_t)size_i >> 7;
+    const uint32_t total = (uint32_t)n * 8u * chunks;
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
     const int t = threadIdx.x & 31;
-    int task = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+    const size_t rw = (size_t)size_i;
+    uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     for (; task < total; task += warps_grid) {
-        const int e = task / (8 * chunks);
-        if (row_map[e * 8] < 0) continue;
-        const int rem = task % (8 * chunks);
-        const int row = rem / chunks;
-        const int off = (rem % chunks) * 128;
-        const size_t rw = (size_t)size_i;
-        half4 vu = ((const half4*)(c_up + ((size_t)(2 * e + 1) * 8 + row) * rw + off))[t];
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t row = q & 7u;
+        const uint32_t e = q >> 3;
+        if (row_map[e * 8u] < 0) continue;
+        const uint32_t off = c128 << 7;
+        half4 vu = ((const half4*)(c_up + ((size_t)(2u * e + 1u) * 8 + row) * rw + off))[t];
         vu = had128_h4(vu, t, 0.088388347648f);
-        half4 sc_u = ((const half4*)(((const half*)up_svh[2 * e + 1]) + off))[t];
+        half4 sc_u = ((const half4*)(((const half*)up_svh[2u * e + 1u]) + off))[t];
         vu.x = __hmul2(vu.x, sc_u.x);
         vu.y = __hmul2(vu.y, sc_u.y);
 
-        half4 vg = ((const half4*)(c_up + ((size_t)(2 * e) * 8 + row) * rw + off))[t];
+        half4 vg = ((const half4*)(c_up + ((size_t)(2u * e) * 8 + row) * rw + off))[t];
         vg = had128_h4(vg, t, 0.088388347648f);
-        half4 sc_g = ((const half4*)(((const half*)up_svh[2 * e]) + off))[t];
+        half4 sc_g = ((const half4*)(((const half*)up_svh[2u * e]) + off))[t];
         vg.x = __hmul2(vg.x, sc_g.x);
         vg.y = __hmul2(vg.y, sc_g.y);
 
@@ -657,27 +709,29 @@ void wide_out_mixed_kernel(
     const int* __restrict__ row_map,
     const float* __restrict__ row_w,
     const uintptr_t* __restrict__ dn_svh,
-    const int n, const int size_h
+    const int n, const int size_h,
+    const FastDiv fd_chunks
 ) {
     extern __shared__ float temp_shared[];
-    const int chunks = size_h / 128;
-    const int total = n * 8 * chunks;
-    const int warps_grid = gridDim.x * blockDim.x / 32;
-    const int wid = threadIdx.x >> 5;
+    const uint32_t chunks = (uint32_t)size_h >> 7;
+    const uint32_t total = (uint32_t)n * 8u * chunks;
+    const uint32_t warps_grid = (uint32_t)(gridDim.x * (blockDim.x >> 5));
+    const uint32_t wid = threadIdx.x >> 5;
     const int t = threadIdx.x & 31;
-    float* sh = temp_shared + wid * 128;
-    int task = blockIdx.x * (blockDim.x / 32) + wid;
+    float* sh = temp_shared + wid * 128u;
+    uint32_t task = (uint32_t)blockIdx.x * (blockDim.x >> 5) + wid;
     for (; task < total; task += warps_grid) {
-        const int e = task / (8 * chunks);
-        if (row_map[e * 8] < 0) continue;
-        const int rem = task % (8 * chunks);
-        const int row = rem / chunks;
-        const int tok = row_map[e * 8 + row];
+        uint32_t q, c128;
+        fast_div_rem(task, fd_chunks, q, c128);
+        const uint32_t row = q & 7u;
+        const uint32_t e = q >> 3;
+        if (row_map[e * 8u] < 0) continue;
+        const int tok = row_map[e * 8u + row];
         if (tok < 0) continue;
-        const int off = (rem % chunks) * 128;
-        const half* in_p = c_down + ((size_t)e * 8 + row) * size_h + off;
+        const uint32_t off = c128 << 7;
+        const half* in_p = c_down + ((size_t)e * 8 + row) * (size_t)size_h + off;
         const half* svh = ((const half*)dn_svh[e]) + off;
-        const float r_scale = 0.088388347648f * row_w[e * 8 + row];
+        const float r_scale = 0.088388347648f * row_w[e * 8u + row];
         half4 v = ((const half4*)in_p)[t];
         float v0 = __half2float(__low2half(v.x)), v1 = __half2float(__high2half(v.x));
         float v2 = __half2float(__low2half(v.y)), v3 = __half2float(__high2half(v.y));
@@ -691,7 +745,7 @@ void wide_out_mixed_kernel(
         sh[t * 4 + 2] = h2 * __low2float(sc.y);
         sh[t * 4 + 3] = h3 * __high2float(sc.y);
         __syncwarp();
-        float* op = out + (size_t)tok * size_h + off;
+        float* op = out + (size_t)tok * (size_t)size_h + off;
         atomicAdd(op + 0 + t, sh[0 + t]);
         atomicAdd(op + 32 + t, sh[32 + t]);
         atomicAdd(op + 64 + t, sh[64 + t]);
@@ -896,6 +950,9 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
         cudaMemsetAsync(out, 0, (size_t)T * H * sizeof(float), stream);
     }
 
+    const FastDiv fd_h_chunks = make_fast_div((uint32_t)(H / 128));
+    const FastDiv fd_i_chunks = make_fast_div((uint32_t)(I / 128));
+
     for (int s0 = 0; s0 < n; s0 += c) {
         const int cnt = (n - s0) < c ? (n - s0) : c;
         const int c_a = (s0 < n_a) ? std::min(n_a - s0, cnt) : 0;
@@ -909,10 +966,10 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             const int64_t tasks = (int64_t)2 * cnt * 4 * 8 * (H / 128);
             if (vmm_compress_wb_enabled()) {
                 x4c_stage_in_kernel_impl<true><<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H);
+                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H, fd_h_chunks);
             } else {
                 x4c_stage_in_kernel_impl<false><<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H);
+                    x, rmap, up_suh0 + 2 * (size_t)s0, a_p, 2 * cnt, H, fd_h_chunks);
             }
         }
         if (c_a > 0) {
@@ -936,7 +993,7 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
         {
             const int64_t tasks = (int64_t)cnt * 4 * 8 * (I / 128);
             x4c_act_fast_kernel<<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-                cu_p, di_p, up_svh0 + 2 * (size_t)s0, dn_suh0 + (size_t)s0, cnt, I, act_limit);
+                cu_p, di_p, up_svh0 + 2 * (size_t)s0, dn_suh0 + (size_t)s0, cnt, I, act_limit, fd_i_chunks);
         }
         if (c_a > 0) {
             const uintptr_t* d_tr_a = d_tr;
@@ -963,11 +1020,11 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             const int64_t tasks = (int64_t)T * (H / 128);
             const bool overwrite = (y_is_zeroed != 0 && s0 == 0);
             x4c_out_det_gather_kernel<<<(int)((tasks + 7) / 8), 256, 0, stream>>>(
-                cd_p, out, rw, dn_svh0 + (size_t)s0, sc->tok_cnt, sc->tok_src, T, H, overwrite);
+                cd_p, out, rw, dn_svh0 + (size_t)s0, sc->tok_cnt, sc->tok_src, T, H, overwrite, fd_h_chunks);
         } else {
             const int64_t tasks = (int64_t)cnt * 64 * (H / 128);
             x4c_out_atomic_kernel<<<(int)((tasks + 3) / 4), 128, 4 * 128 * sizeof(float), stream>>>(
-                cd_p, out, rmap, rw, dn_svh0 + (size_t)s0, cnt, H);
+                cd_p, out, rmap, rw, dn_svh0 + (size_t)s0, cnt, H, fd_h_chunks);
         }
     }
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -6;
@@ -1051,6 +1108,10 @@ extern "C" int exl3_wide_layer_mixed_c(
     const uintptr_t* dn_suh = (const uintptr_t*)(stab + 7 * nc);
     const uintptr_t* dn_svh = (const uintptr_t*)(stab + 8 * nc);
 
+    const FastDiv fd_k = make_fast_div((uint32_t)k);
+    const FastDiv fd_h_chunks = make_fast_div((uint32_t)(H / 128));
+    const FastDiv fd_i_chunks = make_fast_div((uint32_t)(I / 128));
+
     // Launch 0: build partitioned slot tables
     {
         const int W = (T + 31) >> 5;
@@ -1060,7 +1121,8 @@ extern "C" int exl3_wide_layer_mixed_c(
             (const void*)ids_ptr, (const void*)wts_ptr,
             (const int64_t*)ptab_ptr, (const uint8_t*)ebits_ptr,
             rmap, rw, stab, nlive,
-            T, k, E, n_cap_a, n_cap_b, bits_b, ids32, wts16, anchor_a, anchor_b
+            T, k, E, n_cap_a, n_cap_b, bits_b, ids32, wts16, anchor_a, anchor_b,
+            fd_k
         );
     }
 
@@ -1069,7 +1131,8 @@ extern "C" int exl3_wide_layer_mixed_c(
         const int64_t tasks = (int64_t)2 * n_tot * 8 * (H / 128)
                             + (zero_output ? (int64_t)T * (H / 128) : 0);
         wide_stage_in_mixed_kernel<<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-            x, rmap, up_suh, a_had, zero_output ? out : nullptr, 2 * n_tot, H, T
+            x, rmap, up_suh, a_had, zero_output ? out : nullptr, 2 * n_tot, H, T,
+            fd_h_chunks
         );
     }
 
@@ -1115,7 +1178,8 @@ extern "C" int exl3_wide_layer_mixed_c(
     {
         const int64_t tasks = (int64_t)n_tot * 8 * (I / 128);
         wide_act_mixed_kernel<<<(int)((tasks + 3) / 4), 128, 0, stream>>>(
-            c_up, d_in, rmap, up_svh, dn_suh, n_tot, I, act_limit
+            c_up, d_in, rmap, up_svh, dn_suh, n_tot, I, act_limit,
+            fd_i_chunks
         );
     }
 
@@ -1163,7 +1227,8 @@ extern "C" int exl3_wide_layer_mixed_c(
     {
         const int64_t tasks = (int64_t)n_tot * 8 * (H / 128);
         wide_out_mixed_kernel<<<(int)((tasks + 3) / 4), 128, 4 * 128 * sizeof(float), stream>>>(
-            c_down, out, rmap, rw, dn_svh, n_tot, H
+            c_down, out, rmap, rw, dn_svh, n_tot, H,
+            fd_h_chunks
         );
     }
 

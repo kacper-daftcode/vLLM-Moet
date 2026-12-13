@@ -53,10 +53,13 @@ struct Peers3 {
 __device__ __forceinline__ void st_release_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
-__device__ __forceinline__ unsigned ld_acquire_sys_u32(const unsigned* p) {
+__device__ __forceinline__ unsigned ld_relaxed_sys_u32(const unsigned* p) {
   unsigned v;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void fence_acquire_sys() {
+  asm volatile("fence.acquire.sys;" ::: "memory");
 }
 __device__ __forceinline__ unsigned ld_relaxed_gpu_u32(const unsigned* p) {
   unsigned v;
@@ -160,9 +163,10 @@ __global__ void reduce_rows_kernel(const __nv_bfloat16* __restrict__ x, int M, i
     if (threadIdx.x < NSRC && threadIdx.x != rank) {
       const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
       unsigned spins = 0;
-      while ((int)(ld_acquire_sys_u32(f) - seq) < 0) {
+      while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
         if (++spins > (1u << 28)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
       }
+      fence_acquire_sys();
     }
     __syncthreads();
   }

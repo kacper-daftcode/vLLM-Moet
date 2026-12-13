@@ -8,7 +8,7 @@
 # switch and its served state: docs/dsv41-sm120.md; the measurements behind it:
 # docs/dsv41-sm120-internals.md; the patchers, kernels and tests by step: tools/dsv41_sm120/README.md.
 #
-#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-dsv41-nightly -t vllm-moet-sm120:dsv41-nightly-df3bd094-r41 .
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-dsv41-nightly -t vllm-moet-sm120:dsv41-nightly-df3bd094-r42 .
 #   MODEL_DIR=/srv/models/DeepSeek-V4.1-Flash-1017 SERVED=1 docker/sm120/run-dsv41.sh      # docker/sm120/run-dsv41.sh
 #
 # Steps 7 and 9 (the SWA bounded replay, the fused query-norm + quantization gate) and 24, 25, 29, 35 are vLLM's own
@@ -630,6 +630,24 @@ RUN if [ "$VLLM_MOET_R38_WAVE2_PATCH" = "1" ]; then \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sparse_mla_ldg'); import sparse_mla_ldg_sm120 as s; e = s._ext(); assert hasattr(e, 'sparse_mla_decode_ldg_swa'); print('sparse_mla_ldg SWA extension verified')" \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/det_topk'); import det_topk_sm120 as dt; e = dt._ext(); assert hasattr(e, 'det_topk_decode'); print('det_topk V2 extension verified')"; fi
 
+# 62. r42 RD7 (#024-#027) SM120 silicon-law propagation across P2P/MoE/comm extensions and prefill fc2 texts:
+#     - Relaxed GPU/sys spin-polls (0 CCTL.IVALL inside wait loops across p2p_ar, p2p_rs, mhc_post_norm,
+#       sharded_markov, b12x_moe_fused, b12x_moe_drafter_splitk, b12x_moe_prefill_fast)
+#     - 2-word FIFO Ticket Lock in moet_device_comm_sm120 (eliminates atomicCAS + nanosleep starvation)
+#     - Rescheduled native cubit 0-CCTL.IVALL fc2/fc2_mt/fc2_mt_tx3 texts (0 __raw__)
+#     - B300 sm_103a cluster launch guard (cl=4 <= 132, cl=8 <= 120) in det_topk_sm120
+#     - CUDA_DEVICE_MAX_CONNECTIONS=32 default for multi-stream event-wait hygiene
+ARG VLLM_MOET_R42_RD7=1
+ENV CUDA_DEVICE_MAX_CONNECTIONS=32
+RUN if [ "$VLLM_MOET_R42_RD7" = "1" ]; then \
+       python3 /opt/vllm-moet/dsv41_sm120/sm120_gemv/splice_gemv_texts.py --check \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
+         --tx3-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fc2_mt_tx3_cr17_preset_t2.text \
+         --fz-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fz_cr17_preset.text \
+         --check \
+    && python3 /opt/vllm-moet/dsv41_sm120/sp_pipeline/test_device_comm_unit.py \
+    && echo "r42 RD7 build gates verified"; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -693,6 +711,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.r40-p2p-twoshot-w2="${VLLM_MOET_P2P_AR_PATCH}" \
       com.vllm-moet.r41-cubit-cr17="1" \
       com.vllm-moet.r41-zero-raw-gemv="1" \
+      com.vllm-moet.r42-rd7="${VLLM_MOET_R42_RD7}" \
       com.vllm-moet.vmm-p2p-guard="${VLLM_MOET_VMM_COMPRESS_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \

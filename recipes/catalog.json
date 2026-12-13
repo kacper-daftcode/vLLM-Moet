@@ -17,8 +17,8 @@
       "reference_doc": "docs/dsv41-sm120.md",
       "latest_benchmark": "docs/benchmarks/brrr-dsv41-2026-12-06.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41",
-        "local_tag": "vllm-moet-sm120:dsv41-nightly-df3bd094-r41",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:dsv41-r42",
+        "local_tag": "vllm-moet-sm120:dsv41-nightly-df3bd094-r42",
         "dockerfile": "Dockerfile.sm120-dsv41-nightly",
         "launcher": "docker/sm120/run-dsv41.sh"
       },
@@ -44,10 +44,10 @@
         "decode_multi": "2,095 tok/s @ C=8 (BRRR)",
         "prefill": "37.1K @ 20K, 35.7K @ 128K, 36.4K @ 65K×8 (>2.0× vs BRRR)",
         "kv_context": "512K ctx · 6.30M GPU KV + 64 GiB RAM + disk tier",
-        "quality_gate": "bit-exact (-r33..-r41), GSM8K-200 194/200, needle PASS @ 400K",
+        "quality_gate": "bit-exact (-r33..-r42), GSM8K-200 194/200, needle PASS @ 400K",
         "short_summary": "**865 p50** (887 p1 / 830 greedy) C=1 · **2,095** C=8 · **37.1K** PF · **6.30M** KV (bit-exact)"
       },
-      "agent_prompt": "Deploy DeepSeek-V4.1-Flash native on my 4× RTX PRO 6000 using the vLLM-Moet recipe `recipes/deepseek-v41-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check first (4 free GPUs, PCIe P2P, BAR1/ReBAR, RAM, disk), pull `ghcr.io/kacper-daftcode/vllm-moet:dsv41-r41` (or build fallback), download `deepseek-ai/DeepSeek-V4.1-Flash-1017`, bring up the server with `SERVED=1`, and pass the post-deploy verification gate."
+      "agent_prompt": "Deploy DeepSeek-V4.1-Flash native on my 4× RTX PRO 6000 using the vLLM-Moet recipe `recipes/deepseek-v41-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check first (4 free GPUs, PCIe P2P, BAR1/ReBAR, RAM, disk), pull `ghcr.io/kacper-daftcode/vllm-moet:dsv41-r42` (or build fallback), download `deepseek-ai/DeepSeek-V4.1-Flash-1017`, bring up the server with `SERVED=1`, and pass the post-deploy verification gate."
     },
     {
       "id": "deepseek-v41-hybrid-5090",
@@ -111,8 +111,8 @@
       "reference_doc": "docs/glm53-sm120.md",
       "latest_benchmark": "docs/benchmarks/glm53-exl3-sm120-2026-12-05-4x750k.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1",
-        "local_tag": "vllm-moet-sm120:glm53-exl3-r1",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2",
+        "local_tag": "vllm-moet-sm120:glm53-exl3-r2",
         "dockerfile": "Dockerfile.sm120-glm53",
         "launcher": "docker/sm120/run-glm53-exl3.sh"
       },
@@ -141,7 +141,7 @@
         "quality_gate": "3/3 chat needle @ 500K & 750K, −7.54% lower KL vs 3.24 bpw, 0 Xids",
         "short_summary": "**118** C=1 · **646** C=32 · **2.7K** PF · **750K ctx** (`839K` GPU KV, `Exl3Arena`)"
       },
-      "agent_prompt": "Deploy GLM-5.3 EXL3 3.08 bpw (750K context) on my 4× RTX PRO 6000 using `recipes/glm53-exl3-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1`, download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 4-card 750K profile with `run-glm53-exl3.sh`, and pass the verification gate."
+      "agent_prompt": "Deploy GLM-5.3 EXL3 3.08 bpw (750K context) on my 4× RTX PRO 6000 using `recipes/glm53-exl3-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2`, download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 4-card 750K profile with `run-glm53-exl3.sh`, and pass the verification gate."
     },
     {
       "id": "glm53-exl3-8xpro6000",
@@ -155,8 +155,8 @@
       "reference_doc": "docs/glm53-sm120.md",
       "latest_benchmark": "docs/benchmarks/glm53-exl3-sm120-2026-12-04-3.08.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1",
-        "local_tag": "vllm-moet-sm120:glm53-exl3-r1",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2",
+        "local_tag": "vllm-moet-sm120:glm53-exl3-r2",
         "dockerfile": "Dockerfile.sm120-glm53",
         "launcher": "docker/sm120/run-glm53-exl3.sh"
       },
@@ -185,7 +185,7 @@
         "quality_gate": "3/3 needle @ 229K (41.7 s), −7.54% lower KL vs 3.24 bpw, 0 Xids",
         "short_summary": "**166** C=1 · **512** C=8 · **1,087–1,122** C=32 · **6.0K** PF · **1M ctx** (`2.91M+4.53M` KV)"
       },
-      "agent_prompt": "Deploy GLM-5.3 EXL3 3.08 bpw (1M context) on my 8× RTX PRO 6000 using `recipes/glm53-exl3-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r1`, download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 8-card TP4×PP2 1M profile with `run-glm53-exl3.sh`, and pass the verification gate."
+      "agent_prompt": "Deploy GLM-5.3 EXL3 3.08 bpw (1M context) on my 8× RTX PRO 6000 using `recipes/glm53-exl3-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Run the pre-flight check, pull `ghcr.io/kacper-daftcode/vllm-moet:glm53-exl3-r2`, download `thepiratelab/GLM-5.3-EXL3-3.08bpw`, launch the 8-card TP4×PP2 1M profile with `run-glm53-exl3.sh`, and pass the verification gate."
     },
     {
       "id": "kimi-k31-hybrid-8xpro6000",

@@ -786,6 +786,18 @@ ClusterInfo cluster_info(int device) {
         (void)cudaGetLastError();
         info.max_clusters = 0;
     }
+    // B300 (sm_103a, 148 SMs) cluster launch guard (#026): avoid the 2.00x stranded-GPC cliff
+    // at 136..148 CTAs (cl=4 capped at 33 clusters = 132 CTAs; cl=8 capped at 15 clusters = 120 CTAs).
+    int cc_maj = 0, cc_min = 0;
+    cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, device);
+    if (cc_maj == 10 && cc_min == 3) {
+        if constexpr (C == 4) {
+            if (info.max_clusters > 33) info.max_clusters = 33;
+        } else if constexpr (C == 8) {
+            if (info.max_clusters > 15) info.max_clusters = 15;
+        }
+    }
     if (device < 64) cached[device] = info;
     return info;
 }
