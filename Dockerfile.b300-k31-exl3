@@ -1,0 +1,36 @@
+# vLLM-Moet: Kimi-K3.1-Pro EXL3 (6-bpw dense + 100% GPU-resident Plan M3d MoE) on 8x NVIDIA B300 (sm_103a)
+#
+# Layered cleanly on top of `vllm-moet-b300:k31-266e88c0-r5.2.3`:
+#   - Fast build (~60s): compiles ONLY our 3 SM103a CUDA libraries (`k31_exl3_linear_sm103.so`,
+#     `libk31_exl3_moe_sm103.so`, `libk31_exl3_x4c_bridge_sm103.so`) + installs 12 CUBIT_VERIFY=1 +
+#     sm_103a stallfix v3 + roundtrip-strict SM103a SASS cubins (8 dense K=6 + 4 MoE x4c) +
+#     wires 100% opt-in EXL3 hooks into vLLM.
+#   - Preserves B300 NVSwitch FlashInfer `mnnvl` AllReduce, native DCP=8, RecoverSSM,
+#     FULL CUDA Graphs, and `VLLM_MOET_DRAFT_GQA_SPECIALIZED=1` (Inferact/Kimi-K3.1-Pro-DSpark GQA SW2048).
+#   - ZERO CPU hybrid offload, ZERO EWMA, ZERO PCIe split, ZERO PCIe Hypercube!
+#
+# Build:
+#   DOCKER_BUILDKIT=0 docker build -f Dockerfile.b300-k31-exl3 -t vllm-moet-b300:k31-exl3-sm103-r1 .
+ARG BASE_IMAGE=vllm-moet-b300:k31-266e88c0-r5.2.3
+FROM ${BASE_IMAGE}
+
+ENV TORCH_CUDA_ARCH_LIST="10.3a" \
+    K31_SM103_EXT_DIR="/opt/vllm-moet/k31_exl3_sm103/ext"
+
+COPY tools/k31_sm103 /opt/vllm-moet/src/tools/k31_sm103
+
+RUN CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/src/tools/k31_sm103/patch_vllm_k31_exl3_sm103.py \
+      --install-dir /opt/vllm-moet/k31_exl3_sm103 \
+      --max-jobs 8 \
+ && CUDA_VISIBLE_DEVICES="" \
+    python3 -B /opt/vllm-moet/src/tools/k31_sm103/patch_vllm_k31_exl3_sm103.py \
+      --install-dir /opt/vllm-moet/k31_exl3_sm103 \
+      --check \
+ && find /usr/local/lib/python3.12/dist-packages/vllm -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+LABEL org.opencontainers.image.title="vLLM-Moet B300 Kimi-K3.1 EXL3 (sm_103a)" \
+      org.opencontainers.image.description="vllm-moet-b300:k31-266e88c0-r5.2.3 + SM103a 6-bpw dense EXL3 (1-launch fused1 + dual + SM103a direct-SASS K=6) + 100% GPU-resident SM103a Plan M3d EXL3 MoE (fused 4-launch decode + SM103a x4c prefill, zero CPU hybrid)" \
+      com.vllm-moet.k31.exl3.arch="sm_103a" \
+      com.vllm-moet.k31.exl3.dense="1" \
+      com.vllm-moet.k31.exl3.moe_all_resident="1"
