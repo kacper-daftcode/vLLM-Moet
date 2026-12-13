@@ -69,6 +69,18 @@ B300_GPC_DOMAINS: dict[int, tuple[int, tuple[int, ...]]] = {
 #   + G3 (20) + G4 (20) + G0 (12) = 148 SMs
 B300_MAX_CLUSTER_GPC_ORDER: tuple[int, ...] = (5, 6, 7, 1, 2, 3, 4, 0)
 B300_ZERO_LEAK_MAGIC_SPLITS: tuple[tuple[int, int], ...] = ((40, 108), (96, 52))
+VALID_WORKLOAD_KINDS: frozenset[str] = frozenset({"compute", "memory_decode"})
+
+# RD7 #026 B300 cluster Wave-1 ceilings (clusters cannot span GPCs; harvested GPCs strand remainders)
+B300_CLUSTER4_MAX_WAVE1_CTAS = 132   # 33 clusters (16 stranded SMs; 136..148 -> 2.00x Wave-2 cliff)
+B300_CLUSTER8_MAX_WAVE1_CTAS = 120   # 15 clusters (28 stranded SMs; 128..148 -> 2.00x Wave-2 cliff)
+B300_CLUSTER16_MAX_WAVE1_CTAS = 112  #  7 clusters across 7 GPCs with >=16 SMs (36 stranded SMs)
+
+# RD7 #026 SM120 (188-SM RTX PRO 6000 Blackwell) MPS TPC-quantization & Pareto constants
+SM120_SM_COUNT = 188
+SM120_FORBIDDEN_MPS_PCTS: frozenset[int] = frozenset({25, 74})
+SM120_PARETO_MPS_PAIR: tuple[int, int] = (26, 75)  # 26% -> 48 SMs, 75% -> 140 SMs
+CUDA_DEVICE_MAX_CONNECTIONS_RECOMMENDED = 32
 
 # ---------------------------------------------------------------------------
 # L2 cache-policy descriptors, 16-way L2 persistence & TMA L2_PROMOTION constants
@@ -123,6 +135,31 @@ class GreenCtxSplitPlan:
     is_zero_leak: bool
     estimated_sibling_leak_pct: float
     recommendation: str
+    workload_kind: str = "compute"
+
+
+@dataclass(frozen=True)
+class B300ClusterGridVerdict:
+    """Validated B300 thread-block cluster Wave-1 ceiling verdict (RD7 #026)."""
+
+    grid_ctas: int
+    cluster_size: int
+    max_wave1_ctas: int
+    stranded_sms: int
+    waves: int
+    fits_single_wave: bool
+    guidance: str
+
+
+@dataclass(frozen=True)
+class Sm120MpsVerdict:
+    """Validated 188-SM SM120 MPS active-thread-percentage verdict & Pareto frontier (RD7 #026)."""
+
+    mps_pct: int
+    total_sms: int
+    allocated_sms: int
+    pareto_frontier: str
+    guidance: str
 
 
 @dataclass(frozen=True)
@@ -198,13 +235,24 @@ def validate_b300_greenctx_split(
     *,
     flags: int = CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE,
     total_sms: int = B300_SM_COUNT,
+    workload_kind: str = "compute",
 ) -> GreenCtxSplitPlan:
     """Evaluate GPC fracturing and `15/16` TC clock-stretcher leakage for a 2-way B300 split.
 
-    Under `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE` (`0x2`), 148-SM B300 packs
-    whole GPCs greedily in order `(5, 6, 7, 1, 2, 3, 4, 0)` with `smCoscheduledAlignment = 8`.
-    Only `40+108` and `96+52` align cleanly on whole-GPC boundaries (`0/8` fractured GPCs).
+    RD7 #026 matched-40-CTA compute vs. memory-decode dichotomy:
+      - `workload_kind="compute"` (default): use `MAX_POTENTIAL_CLUSTER_SIZE` (`0x2`) with
+        `40+108` (`G5+G6`) or `96+52` (`G1+G2+G5+G6+G7`) for `0/8` fractured GPCs (avoids
+        `+6.28%..+6.66%` `16/15` straggler tax).
+      - `workload_kind="memory_decode"`: on 40-SM memory-bound Decode (`512 MiB` GEMV), 5-GPC
+        `DEFAULT` (`0x0`) fan-out outperforms 2-GPC `MAX_POTENTIAL_CLUSTER_SIZE` (`0x2`) by
+        `+1.9%..+6.7%` (`5,513 vs 5,167 GB/s` sub-TDP, `4,805 vs 4,525` P-L2, `3,840 vs 3,767`
+        P-HBM) because L2/NoC fan-out overwhelms the `15/16` SM clock stretch.
     """
+    kind = workload_kind.strip().lower()
+    if kind not in VALID_WORKLOAD_KINDS:
+        raise ValueError(
+            f"workload_kind must be one of {sorted(VALID_WORKLOAD_KINDS)}, got {workload_kind!r}"
+        )
     if total_sms != B300_SM_COUNT:
         raise ValueError(
             f"B300 zero-leak magic splits (40+108, 96+52) are verified for {B300_SM_COUNT}-SM "
@@ -222,8 +270,27 @@ def validate_b300_greenctx_split(
     actual_remaining = total_sms - actual_primary
 
     if (flags & CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE) == 0:
-        # Default flags=0 stripes across GPCs rather than packing whole GPCs -> fractures GPCs!
+        # Default flags=0 stripes across GPCs rather than packing whole GPCs -> fractures GPCs.
         all_gpcs = tuple(sorted(B300_GPC_DOMAINS))
+        if kind == "memory_decode":
+            return GreenCtxSplitPlan(
+                enabled=True,
+                primary_sms=actual_primary,
+                remaining_sms=actual_remaining,
+                flags=flags,
+                primary_gpcs=all_gpcs,
+                remaining_gpcs=all_gpcs,
+                fractured_gpcs=all_gpcs,
+                is_zero_leak=False,
+                estimated_sibling_leak_pct=0.0,
+                recommendation=(
+                    f"RD7 #026 memory_decode split {actual_primary}+{actual_remaining} with "
+                    "DEFAULT (0x0): 5-GPC L2/NoC fan-out wins +1.9%..+6.7% BW on memory-bound "
+                    "40-SM Decode (5,513 vs 5,167 GB/s sub-TDP, 4,805 vs 4,525 P-L2, "
+                    "3,840 vs 3,767 P-HBM), outweighing the 15/16 SM clock stretch."
+                ),
+                workload_kind=kind,
+            )
         return GreenCtxSplitPlan(
             enabled=True,
             primary_sms=actual_primary,
@@ -236,9 +303,11 @@ def validate_b300_greenctx_split(
             estimated_sibling_leak_pct=6.47,
             recommendation=(
                 "flags=0 fractures physical GPCs and leaks B300's 15/16 (-6.25%) TC clock-stretcher "
-                "(up to +6.47% sibling wall-clock damage); pass "
-                "CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE (0x2) with 40+108 or 96+52."
+                "(up to +6.47% compute sibling wall-clock damage); pass "
+                "CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE (0x2) with 40+108 or 96+52 "
+                "(or workload_kind='memory_decode' for 40-SM memory-bound Decode +1.9%..+6.7% fan-out)."
             ),
+            workload_kind=kind,
         )
 
     # Silicon-verified 148-SM B300 SXM6 AC MAX_POTENTIAL_CLUSTER_SIZE (driver 580.126.09) sweep
@@ -293,10 +362,17 @@ def validate_b300_greenctx_split(
 
     zero_leak = len(fractured_t) == 0
     if zero_leak:
-        rec = (
-            f"Zero-leak B300 split {actual_primary}+{actual_remaining} with "
-            f"MAX_POTENTIAL_CLUSTER_SIZE (0x2): 0/8 fractured GPCs (+0.00% TC stretcher leakage)."
-        )
+        if kind == "memory_decode":
+            rec = (
+                f"Zero-leak B300 split {actual_primary}+{actual_remaining} with "
+                "MAX_POTENTIAL_CLUSTER_SIZE (0x2): 0/8 fractured GPCs, ideal for compute-bound "
+                "slices; for memory-bound 40-SM Decode, DEFAULT (0x0) 5-GPC fan-out gains +1.9%..+6.7% BW."
+            )
+        else:
+            rec = (
+                f"Zero-leak B300 split {actual_primary}+{actual_remaining} with "
+                f"MAX_POTENTIAL_CLUSTER_SIZE (0x2): 0/8 fractured GPCs (+0.00% TC stretcher leakage)."
+            )
         leak_pct = 0.0
     else:
         nearest = min(B300_ZERO_LEAK_MAGIC_SPLITS, key=lambda pair: abs(pair[0] - actual_primary))
@@ -318,6 +394,7 @@ def validate_b300_greenctx_split(
         is_zero_leak=zero_leak,
         estimated_sibling_leak_pct=leak_pct,
         recommendation=rec,
+        workload_kind=kind,
     )
 
 
@@ -327,13 +404,20 @@ def select_b300_zero_leak_split(
     total_sms: int = B300_SM_COUNT,
     compute_capability: tuple[int, int] = (10, 3),
     env: Mapping[str, str] | None = None,
+    workload_kind: str = "compute",
 ) -> GreenCtxSplitPlan:
-    """Opt-in selector returning one of B300's verified zero-leak magic splits (`40+108` or `96+52`).
+    """Opt-in selector returning a verified B300 split (`40+108` or `96+52`), workload-aware (#026).
 
-    When `target_primary_sms is None`, inspects `VLLM_MOET_B300_GREENCTX_SPLIT` (`40+108`,
-    `96+52`, `40`, `96`, or empty = disabled/inert). Fails closed (`enabled=False`) on
-    non-`sm_103a` GPUs or non-148-SM SKUs.
+    When `workload_kind="compute"` (default), uses `MAX_POTENTIAL_CLUSTER_SIZE` (`0x2`) for `0/8`
+    fractured GPCs. When `workload_kind="memory_decode"`, selects `DEFAULT` (`0x0`) 5-GPC fan-out
+    (`+1.9%..+6.7%` higher Decode BW at 40 SMs). Fails closed (`enabled=False`) on non-`sm_103a`
+    GPUs or non-148-SM SKUs.
     """
+    kind = workload_kind.strip().lower()
+    if kind not in VALID_WORKLOAD_KINDS:
+        raise ValueError(
+            f"workload_kind must be one of {sorted(VALID_WORKLOAD_KINDS)}, got {workload_kind!r}"
+        )
     env_map = os.environ if env is None else env
     if target_primary_sms is None:
         raw = str(env_map.get(ENV_B300_GREENCTX_SPLIT, "")).strip()
@@ -349,6 +433,7 @@ def select_b300_zero_leak_split(
                 is_zero_leak=True,
                 estimated_sibling_leak_pct=0.0,
                 recommendation="Green Context GPC split disabled (default OFF).",
+                workload_kind=kind,
             )
         if "+" in raw:
             lhs = raw.split("+", 1)[0].strip()
@@ -371,13 +456,156 @@ def select_b300_zero_leak_split(
                 f"Fail-closed: 40+108 / 96+52 magic splits apply only to 148-SM sm_103a B300 "
                 f"(got cc={compute_capability}, total_sms={total_sms})."
             ),
+            workload_kind=kind,
         )
 
     best = min(B300_ZERO_LEAK_MAGIC_SPLITS, key=lambda pair: abs(pair[0] - int(target_primary_sms)))
+    split_flags = (
+        CU_DEV_SM_RESOURCE_SPLIT_DEFAULT
+        if kind == "memory_decode"
+        else CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE
+    )
     return validate_b300_greenctx_split(
         best[0],
-        flags=CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE,
+        flags=split_flags,
         total_sms=total_sms,
+        workload_kind=kind,
+    )
+
+
+def validate_b300_cluster_grid(
+    grid_ctas: int,
+    cluster_size: int,
+    *,
+    total_sms: int = B300_SM_COUNT,
+    allow_multiwave: bool = False,
+) -> B300ClusterGridVerdict:
+    """Validate B300 thread-block cluster grids against GPC-stranding Wave-2 cliffs (RD7 #026).
+
+    Because Blackwell clusters cannot span GPC boundaries, 148-SM B300 caps Wave 1 at:
+      - `cluster_size = 4`: **`132` CTAs** (`33` clusters; `16` stranded SMs, `136..148` -> `2.00x` cliff).
+      - `cluster_size = 8`: **`120` CTAs** (`15` clusters; `28` stranded SMs, `128..148` -> `2.00x` cliff).
+      - `cluster_size = 16`: **`112` CTAs** (`7` clusters; `36` stranded SMs).
+    """
+    if total_sms != B300_SM_COUNT:
+        raise ValueError(
+            f"B300 cluster ceilings are verified for {B300_SM_COUNT}-SM B300 SXM6 AC; got {total_sms}"
+        )
+    if cluster_size not in (1, 2, 4, 8, 16):
+        raise ValueError(f"cluster_size must be one of (1, 2, 4, 8, 16), got {cluster_size}")
+    if grid_ctas <= 0:
+        raise ValueError(f"grid_ctas must be positive, got {grid_ctas}")
+    if (grid_ctas % cluster_size) != 0:
+        raise ValueError(
+            f"grid_ctas={grid_ctas} must be an integer multiple of cluster_size={cluster_size}"
+        )
+
+    max_wave1_map = {
+        1: B300_SM_COUNT,
+        2: B300_SM_COUNT,
+        4: B300_CLUSTER4_MAX_WAVE1_CTAS,
+        8: B300_CLUSTER8_MAX_WAVE1_CTAS,
+        16: B300_CLUSTER16_MAX_WAVE1_CTAS,
+    }
+    max_w1 = max_wave1_map[cluster_size]
+    stranded = total_sms - max_w1
+    waves = int(math.ceil(grid_ctas / float(max_w1)))
+    fits = grid_ctas <= max_w1
+
+    if not fits and not allow_multiwave:
+        raise ValueError(
+            f"B300 cluster_size={cluster_size} grid_ctas={grid_ctas} exceeds Wave-1 ceiling "
+            f"{max_w1} CTAs ({stranded} stranded SMs across harvested GPCs), triggering a "
+            f"{waves}.00x Wave-{waves} cliff; cap persistent grids at <= {max_w1} CTAs."
+        )
+
+    if fits:
+        guide = (
+            f"B300 cluster_size={cluster_size} grid_ctas={grid_ctas} fits cleanly in Wave 1 "
+            f"(<= {max_w1} CTAs; {stranded} SMs stranded by GPC boundaries)."
+        )
+    else:
+        guide = (
+            f"Multi-wave B300 cluster_size={cluster_size} grid_ctas={grid_ctas} spans {waves} waves "
+            f"(Wave-1 ceiling = {max_w1} CTAs, {stranded} stranded SMs); avoid persistent grids "
+            f"in ({max_w1 + cluster_size}..{total_sms}] which pay a 2.00x Wave-2 cliff."
+        )
+    return B300ClusterGridVerdict(
+        grid_ctas=int(grid_ctas),
+        cluster_size=int(cluster_size),
+        max_wave1_ctas=max_w1,
+        stranded_sms=stranded,
+        waves=waves,
+        fits_single_wave=fits,
+        guidance=guide,
+    )
+
+
+def recommend_sm120_mps_pct(target_sms: int, *, total_sms: int = SM120_SM_COUNT) -> int:
+    """Return smallest `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` achieving `>= target_sms` after TPC floor."""
+    if total_sms <= 0 or (total_sms % 2) != 0:
+        raise ValueError(f"total_sms must be a positive even SM count, got {total_sms}")
+    if target_sms <= 0 or target_sms > total_sms:
+        raise ValueError(f"target_sms must be in [1, {total_sms}], got {target_sms}")
+    pct = max(1, min(100, int(math.ceil((target_sms * 100) / float(total_sms)))))
+    while pct < 100 and (((pct * total_sms) // 100) & ~1) < target_sms:
+        pct += 1
+    return pct
+
+
+def validate_sm120_mps_pct(
+    mps_pct: int,
+    *,
+    target_sms: int | None = None,
+    total_sms: int = SM120_SM_COUNT,
+) -> Sm120MpsVerdict:
+    """Fail-closed validator for SM120 `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` quantization traps (#026).
+
+    On 188-SM SM120 (RTX PRO 6000 Blackwell), CUDA MPS floors `pct * 188 / 100` to 2-SM TPCs:
+      - `25%` -> **`46` SMs** (NOT `48`! Triggers a `+40.6%` Wave-2 cliff on 48-CTA decode grids; use `26%`).
+      - `74%` -> **`138` SMs** (NOT `140`! Triggers a `-17.4%` 5th-wave tail on 560-CTA prefill; use `75%`).
+      - Honest zero-tail Pareto frontier (`MPS 26%+75%` vs `GreenCtx 48+140`):
+        P-GDDR `+30.1%` Decode (`785.9 vs 604.1 GB/s`) at `-12.0%` Prefill (`187.0 vs 212.6 TF/s`);
+        P-L2 `+17.2%` Decode (`1,908.0 vs 1,628.1 GB/s`) at `-17.6%` Prefill (`201.2 vs 244.2 TF/s`).
+    """
+    if not isinstance(mps_pct, int) or isinstance(mps_pct, bool) or not (1 <= mps_pct <= 100):
+        raise ValueError(f"mps_pct must be an integer in [1, 100], got {mps_pct!r}")
+    if total_sms <= 0 or (total_sms % 2) != 0:
+        raise ValueError(f"total_sms must be a positive even SM count, got {total_sms}")
+
+    allocated = ((mps_pct * total_sms) // 100) & ~1
+    if total_sms == SM120_SM_COUNT and mps_pct == 25:
+        raise ValueError(
+            "SM120 MPS 25% floors to 46 SMs (not 48), triggering a +40.6% Wave-2 cliff on "
+            "48-CTA decode grids; use 26% (48 SMs) on the 26%+75% Pareto frontier."
+        )
+    if total_sms == SM120_SM_COUNT and mps_pct == 74:
+        raise ValueError(
+            "SM120 MPS 74% floors to 138 SMs (not 140), triggering a -17.4% 5th-wave tail on "
+            "560-CTA prefill grids; use 75% (140 SMs) on the 26%+75% Pareto frontier."
+        )
+    if target_sms is not None and allocated < target_sms:
+        rec_pct = recommend_sm120_mps_pct(target_sms, total_sms=total_sms)
+        raise ValueError(
+            f"MPS {mps_pct}% on {total_sms}-SM GPU floors to {allocated} SMs (< requested "
+            f"target_sms={target_sms}); raise to >= {rec_pct}% to avoid wave-quantization cliffs."
+        )
+
+    pareto = (
+        "SM120 MPS 26%+75% (48+140 SMs) vs GreenCtx 48+140 Pareto frontier: "
+        "P-GDDR +30.1% Decode (785.9 vs 604.1 GB/s) at -12.0% Prefill (187.0 vs 212.6 TF/s); "
+        "P-L2 +17.2% Decode (1,908.0 vs 1,628.1 GB/s) at -17.6% Prefill (201.2 vs 244.2 TF/s)."
+    )
+    guide = (
+        f"Valid SM120 MPS allocation: {mps_pct}% -> {allocated}/{total_sms} SMs (2-SM TPC aligned). "
+        + pareto
+    )
+    return Sm120MpsVerdict(
+        mps_pct=mps_pct,
+        total_sms=total_sms,
+        allocated_sms=allocated,
+        pareto_frontier=pareto,
+        guidance=guide,
     )
 
 
@@ -629,6 +857,9 @@ def validate_tma_swizzle_direction(swizzle_mode: str, direction: str) -> str:
 
 __all__ = [
     "B300_BASE_CLOCK_MHZ",
+    "B300_CLUSTER16_MAX_WAVE1_CTAS",
+    "B300_CLUSTER4_MAX_WAVE1_CTAS",
+    "B300_CLUSTER8_MAX_WAVE1_CTAS",
     "B300_GPC_DOMAINS",
     "B300_L2_HALF_CLIFF_BYTES",
     "B300_L2_HOT_TMA_BDP_BYTES_PER_SM",
@@ -645,6 +876,8 @@ __all__ = [
     "B300_TMA_CE_PARITY_MIN_BYTES_PER_SM",
     "B300_UTMAPF_QUEUE_BYTES",
     "B300_ZERO_LEAK_MAGIC_SPLITS",
+    "B300ClusterGridVerdict",
+    "CUDA_DEVICE_MAX_CONNECTIONS_RECOMMENDED",
     "CU_DEV_SM_RESOURCE_SPLIT_DEFAULT",
     "CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING",
     "CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE",
@@ -661,16 +894,24 @@ __all__ = [
     "GreenCtxSplitPlan",
     "L2GatherPolicy",
     "L2PersistQuantization",
+    "SM120_FORBIDDEN_MPS_PCTS",
+    "SM120_PARETO_MPS_PAIR",
+    "SM120_SM_COUNT",
     "SM120_UTMAPF_QUEUE_BYTES",
+    "Sm120MpsVerdict",
     "TMA_SWIZZLE_VALID_DIRECTIONS",
     "TmaL2PromotionAdvice",
+    "VALID_WORKLOAD_KINDS",
     "b300_smid_to_die",
     "b300_smid_to_gpc",
     "classify_ce_l2_impact",
     "quantize_b300_l2_persist_ways",
     "recommend_ldg_l2_hint",
+    "recommend_sm120_mps_pct",
     "recommend_tma_l2_promotion",
     "select_b300_zero_leak_split",
+    "validate_b300_cluster_grid",
     "validate_b300_greenctx_split",
+    "validate_sm120_mps_pct",
     "validate_tma_swizzle_direction",
 ]

@@ -142,10 +142,13 @@ __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commi
 __device__ __forceinline__ void red_release_gpu_add(int32_t* p, int v) {
   asm volatile("red.release.gpu.global.add.s32 [%0], %1;\n" ::"l"(p), "r"(v) : "memory");
 }
-__device__ __forceinline__ int ld_acquire_gpu_s32(const int32_t* p) {
+__device__ __forceinline__ int ld_relaxed_gpu_s32(const int32_t* p) {
   int v;
-  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];\n" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void fence_acquire_gpu() {
+  asm volatile("fence.acquire.gpu;\n" ::: "memory");
 }
 __device__ __forceinline__ unsigned long long globaltimer_ns() {
   unsigned long long t;
@@ -1294,10 +1297,11 @@ template <bool SKIP_NEG = false>
 __device__ __forceinline__ void fc2_sum_item(const Fc2Args& a, int token0, int ntok, int n, int lane, int tid, int item) {
   if (lane == 0) {
     const int need = __ldg(a.sum_need);
-    int seen = ld_acquire_gpu_s32(a.tile_done + n);
+    // Subsequent route reads use __ldcg (LDG.E.CG): poll relaxed with 0 CCTL.IVALL (#025).
+    int seen = ld_relaxed_gpu_s32(a.tile_done + n);
     if (seen < need) {
       const unsigned long long t0 = globaltimer_ns();
-      while ((seen = ld_acquire_gpu_s32(a.tile_done + n)) < need) {
+      while ((seen = ld_relaxed_gpu_s32(a.tile_done + n)) < need) {
         if (globaltimer_ns() - t0 > a.watchdog_ns) fail_record(a.err, a.err_lock, a.watchdog_ns, 100 + n, item, need, seen);
         __nanosleep(64);
       }
@@ -3281,15 +3285,17 @@ __device__ __forceinline__ unsigned long long ps_wait_fc1_done(const Args& a, in
   unsigned long long waited = 0;
   if (lane == 0) {
     const int need = ps_fc1_need<SM, Args>(a, e);
-    int seen = ld_acquire_gpu_s32(a.fc1_done + e);
+    int seen = ld_relaxed_gpu_s32(a.fc1_done + e);
     if (seen < need) {
       const unsigned long long t0 = globaltimer_ns();
-      while ((seen = ld_acquire_gpu_s32(a.fc1_done + e)) < need) {
+      while ((seen = ld_relaxed_gpu_s32(a.fc1_done + e)) < need) {
         if (globaltimer_ns() - t0 > a.watchdog_ns) ps_fail(a, what, item, need, seen);
         __nanosleep(32);
       }
       waited = globaltimer_ns() - t0;
     }
+    // Subsequent A/scale reads use cp.async.ca (L1-cached): single post-loop acquire fence (#025).
+    fence_acquire_gpu();
   }
   __syncwarp();
   return waited;

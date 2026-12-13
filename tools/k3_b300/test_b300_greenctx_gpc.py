@@ -170,6 +170,96 @@ class TestB300GreenCtxAndL2Policy(unittest.TestCase):
         with self.assertRaises(ValueError):
             bg.validate_tma_swizzle_direction("SWIZZLE_128B_ATOM_64B", "load")
 
+    def test_workload_kind_compute_vs_memory_decode_dichotomy(self) -> None:
+        # Compute-bound 40+108 uses MAX_POTENTIAL_CLUSTER_SIZE (0x2); flags=0 penalizes +6.47%
+        comp_opt = bg.select_b300_zero_leak_split(40, workload_kind="compute")
+        self.assertEqual(comp_opt.flags, bg.CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE)
+        self.assertEqual(comp_opt.workload_kind, "compute")
+        self.assertTrue(comp_opt.is_zero_leak)
+
+        comp_def = bg.validate_b300_greenctx_split(
+            40, flags=bg.CU_DEV_SM_RESOURCE_SPLIT_DEFAULT, workload_kind="compute"
+        )
+        self.assertAlmostEqual(comp_def.estimated_sibling_leak_pct, 6.47)
+
+        # Memory-bound 40-SM Decode selects 5-GPC DEFAULT (0x0) for +1.9%..+6.7% fan-out BW
+        mem_opt = bg.select_b300_zero_leak_split(40, workload_kind="memory_decode")
+        self.assertEqual(mem_opt.flags, bg.CU_DEV_SM_RESOURCE_SPLIT_DEFAULT)
+        self.assertEqual(mem_opt.workload_kind, "memory_decode")
+        self.assertEqual(mem_opt.estimated_sibling_leak_pct, 0.0)
+        self.assertIn("+1.9%..+6.7%", mem_opt.recommendation)
+
+        mem_maxcl = bg.validate_b300_greenctx_split(
+            40,
+            flags=bg.CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE,
+            workload_kind="memory_decode",
+        )
+        self.assertIn("DEFAULT (0x0)", mem_maxcl.recommendation)
+
+        with self.assertRaises(ValueError):
+            bg.validate_b300_greenctx_split(40, workload_kind="invalid")
+
+    def test_validate_b300_cluster_grid_wave1_ceilings(self) -> None:
+        # cl=4 fits cleanly at <= 132 CTAs (33 clusters, 16 stranded)
+        v132 = bg.validate_b300_cluster_grid(132, 4)
+        self.assertTrue(v132.fits_single_wave)
+        self.assertEqual(v132.max_wave1_ctas, 132)
+        self.assertEqual(v132.stranded_sms, 16)
+        self.assertEqual(v132.waves, 1)
+
+        # cl=4 at 136..148 triggers 2.00x Wave-2 cliff -> rejected fail-closed!
+        for bad_n in (136, 140, 144, 148):
+            with self.assertRaises(ValueError) as ctx:
+                bg.validate_b300_cluster_grid(bad_n, 4)
+            self.assertIn("132", str(ctx.exception))
+
+        # cl=8 fits at <= 120 CTAs (15 clusters, 28 stranded); rejects 128..144
+        v120 = bg.validate_b300_cluster_grid(120, 8)
+        self.assertTrue(v120.fits_single_wave)
+        self.assertEqual(v120.stranded_sms, 28)
+        with self.assertRaises(ValueError):
+            bg.validate_b300_cluster_grid(128, 8)
+
+        # allow_multiwave=True returns verdict with waves=2
+        mw = bg.validate_b300_cluster_grid(136, 4, allow_multiwave=True)
+        self.assertFalse(mw.fits_single_wave)
+        self.assertEqual(mw.waves, 2)
+
+        # Non-multiple grid or illegal cluster size rejected
+        with self.assertRaises(ValueError):
+            bg.validate_b300_cluster_grid(130, 4)
+        with self.assertRaises(ValueError):
+            bg.validate_b300_cluster_grid(64, 3)
+
+    def test_validate_sm120_mps_pct_rejects_25_and_74_and_documents_pareto(self) -> None:
+        # Rejects 25% (-> 46 SMs, +40.6% Wave-2 cliff) and 74% (-> 138 SMs, -17.4% Wave-5 cliff)
+        with self.assertRaises(ValueError) as ctx25:
+            bg.validate_sm120_mps_pct(25)
+        self.assertIn("46 SMs", str(ctx25.exception))
+        self.assertIn("26%", str(ctx25.exception))
+
+        with self.assertRaises(ValueError) as ctx74:
+            bg.validate_sm120_mps_pct(74)
+        self.assertIn("138 SMs", str(ctx74.exception))
+        self.assertIn("75%", str(ctx74.exception))
+
+        # Accepts 26% (48 SMs) and 75% (140 SMs) on the Pareto frontier
+        v26 = bg.validate_sm120_mps_pct(26, target_sms=48)
+        self.assertEqual(v26.allocated_sms, 48)
+        self.assertIn("+30.1%", v26.pareto_frontier)
+        self.assertIn("-12.0%", v26.pareto_frontier)
+
+        v75 = bg.validate_sm120_mps_pct(75, target_sms=140)
+        self.assertEqual(v75.allocated_sms, 140)
+
+        # Ceiling + TPC floor helper
+        self.assertEqual(bg.recommend_sm120_mps_pct(48), 26)
+        self.assertEqual(bg.recommend_sm120_mps_pct(140), 75)
+
+        # Rejects under-allocation vs target_sms
+        with self.assertRaises(ValueError):
+            bg.validate_sm120_mps_pct(20, target_sms=48)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -316,31 +316,46 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
 | subsystem | measured B300 (`sm_103a`) vs SM120 (`sm_120a`) silicon law | kernel-design rule |
 |---|---|---|
 | **I$ hierarchy** | B300: `5 KB` L0 / **`32 KB/TPC` halved L1** (`2.46×` W=1 @ `48 KB`, `6.0 B/cy` L1.5) vs SM120 `4 KB / 64 KB`; both share `128 KB/GPC` L1.5 | Keep low-occupancy (`W<=8`) warp-spec roles and branchy (`W<=16`) loops `<= 32 KB` on B300 (`<=1.4%` impact on straight-line Flash loops). |
-| **UDP / URF / `LDCU` / `BSSY`** | B300 halves UDP ALU (`0.50/cy`, `UMOV=1.00/cy`, free 1:1 `FFMA2` shadow); both chips share a single `64b`-pair URF port (`UR[2k]:UR[2k+1]`); `R2UR` ignores `W0/B0` (`8c/10c` fixed stall); SM-shared `4 KB` `LDCU` (`10c`) vs `2 KB` `LDC` (`28c`); all **`16` HW `BSSY` (`B0..B15`)** live (`ptxas` spills at 13th via `6× BMOV`) | Align 2-reg uniform pairs to `UR[2k]:UR[2k+1]`; use explicit `S08`/`S10` after `R2UR`; keep hot `__constant__` tables `<= 4 KB` (`LDCU`) and uniform; keep vector accumulators with `brx.idx` (`78.8c` `BRXU`). |
+| **UDP / URF / `LDCU` / `BSSY`** | B300 halves UDP ALU (`0.50/cy`, `UMOV=1.00/cy`, free 1:1 `FFMA2` shadow); both chips share a single **`128-bit` aligned quad URF port (`UR[4k:4k+3]`, `UR >> 2`, `cyc = max(II_ALU, \|{UR_i >> 2}\|)`)**; `R2UR` ignores `W0/B0` (`8c/10c` fixed); `4 KB` `LDCU` (`10c`); `16` HW `BSSY` (`B0..B15`) | Co-locate simultaneously-read URs in one `128-bit` quad `UR[4k:4k+3]`; use explicit `S08`/`S10` after `R2UR`; keep hot `__constant__` tables `<= 4 KB` (`LDCU`) and uniform; keep vector accumulators with `brx.idx` (`78.8c` `BRXU`). |
 | **`L2::64B` sparse power & `L2::256B` cliff** | B300 `L2::NONE` silently fetches `128 B`; explicit **`L2::64B`** (`LDG.E.LTC64B`) saves **`-112.6..-153.6 W` GPU / `-59.1..-79.0 W` HBM3e** (`+2.0%` BW on 4 GiB BF16 EmbeddingBag); `L2::256B` collapses sparse BW `-33..-37%` (`2.64×` `mJ/GB`, `0%` seq gain) | Emit `L2::64B` on B300 `<= 64 B` sparse gathers (`L2::NONE` = `32 B` on SM120); never use `L2::256B` on sparse gathers. |
 | **L1D/L2 replacement & `LDG.E.NA` rescue** | Scan-resistant 1-bit SLRU L1D + 16-way pure LRU L2; hardwired `1/16`-way `.EL` floor even at `P=0` (`64 MiB` jumps to `9/16 = 71.16 MiB` on B300); bare `LDG.E.NA.128` omits `.ENL2` and demotes L2 to `1/16`-way `.EF` (`49–60%` retention) | Attach `createpolicy.fractional.L2::evict_normal` (`desc[0x16f00000_00000000]`) or `L2::evict_last` (`0x14f`) to `L1::no_allocate.v4` on reused KV gathers, or upgrade to `.v8` (`LDG.E.NA.ENL2.256`). |
 | **Deep TMA (`OOB`, `UTMAPF`, atomics, swizzle)** | `100%` OOB bypasses DRAM at `28.3 TB/s` (`0x7ff7` NaN-fill); inverted X-OOB `L2_PROMOTION` (**B300 `L2_64B +30%`**, **SM120 `L2_NONE 2.18×`**); B300 `UTMAPF` warms home-die L2 only (`192 KiB` queue); B300 L2 atomics wipe `COMP_GENERIC=1` (SM120 `AND 0` creates `3.40–3.76×` compression); FP32 `UTMAREDG` is `NOFTZ` (`MIN` traps `rc=715`); `0.500×` `1 row/tick` cliff `< 64 B` | Set `L2_64B` (B300) / `L2_NONE` (SM120) on partial X-OOB TMA; keep inner box `>= 64 B`; enforce mirror swizzles (`ATOM_32B_FLIP_8B` Load/Prefetch only, `ATOM_64B` Store/Reduce/Prefetch only — traps `CUDA 715` otherwise). |
 | **B300 `7/8` `STS.128`, quad coalescer, `192 KB` TMA BDP & `yield=0`** | B300 caps `STS.128`/`STSM.x4` at **`7/8` (`112.0 B/cy/SM`)** even ELF-patched; `4`-lane quad (`<=2` uniq) coalescer hits `255.4 B/cy`; `192 KB/SM` (`12×16 KB`) L2-hot TMA hits **`31.66 TB/s`**; SM120 `hi[45]` `yield=1→0` on `FFMA` lifts `FFMA\|\|SHFL` `η: 1.00→1.86/1.92` (`-45.9..-47.8%`); B300 `max.s32` uses `CREDUX` (`17.98c`) vs `REDUX.SUM` (`44.10c`) | Split B300 `STS.128`/`STSM.x4` epilogues into **`2× STS.64` / `2× STSM.x2`** (`+13.93%..+15.67%`, `0%` SM120 delta); keep L2-hot TMA `>= 192 KB/SM`; apply `yield=0` only to SM120 `FFMA\|\|SHFL` (never B300 `FFMA2`). |
 
-## 8. Toolkit & scheduler guardrails
+## 8. RD7 (`#024–#027`) RF/RFC coherency, async proxy fences, scheduling & TDP-wall energy laws
+
+| topic | verified B300 (`sm_103a`) vs SM120 (`sm_120a`) silicon law | kernel & serving rule |
+|---|---|---|
+| **Zero-write-snoop RFC & `MOV` flip (`#024`)** | 6-entry `(3×2)` RFC has **zero write-snooping across ALL pipes** (including self-overwrite `Rd, Rd.reuse`): returns stale values at `S >= 6` (`hi[45]=1`) unless read-evicted on `(p, R%2)` or flushed via `hi[45]=0` (`Y`). Standalone `MOV` flips pipes: B300 INT32 (`MOV→FFMA=5c`, `MOV→IADD3=4c`) vs SM120 FP32 (`4c`/`5c`). | Audit `.reuse` schedules against cross-insn and self-overwrites; enforce `S05` on B300 `MOV→FFMA`; avoid naive `h0→h1` (`Y=0→1`) on `LDS.128`-backed `FFMA2` loops (`-3.7%` regression; prefer `FFMA2_R_R_UR_R`). |
+| **128b URF quads & `IMAD.WIDE` (`#024`)** | Single **`128-bit` aligned quad URF port `UR[4k:4k+3]` (`UR >> 2`)**: `cyc = max(II_ALU, \|{UR_i >> 2}\|)` (no banking, no `.reuse`, upgrading `#020` `64b`-pair prose). `IMAD.WIDE.U32` same-parity `EE`/`OO` (`src0%2 == src1%2`) pays `+25%` (`5c` vs `4c`) with zero `src0/1 == src2_pair` deduplication. | Pack co-read `UR`s inside one `UR[4k:4k+3]` quad; pair opposite-parity (`EO`/`OE`) `IMAD.WIDE` multipliers or warm `.reuse` with `hi[45]=1`. |
+| **Async proxy fences, `STTM` & atomics (`#025`)** | `MEMBAR.{ALL,SC}.CTA` fails live (`3.8–26.1%` `UTMASTG`, `7.3–8.6%` `UTCHMMA`); only `FENCE.VIEW.ASYNC.S` drains MIO→async. Stripping `tcgen05.fence::before_thread_sync` (`NOP`) lets `ptxas 13.3` hoist `SYNCS.ARRIVE` above `STTM`. `fence.proxy.alias` emits `MEMBAR.SC.SYS+CCTL.IVALL` (`1,643c`/`800c`, `3.8×` L1D wipe). | Emit `fence.proxy.async.shared::cta` + `tcgen05.fence::{before,after}_thread_sync` with `::: "memory"`; ban `fence.proxy.alias`; poll with `ld.relaxed.gpu` (`0 CCTL.IVALL` for `__ldcg` payloads, `1.40×` / `3.57×` w/ `REDG`); use FIFO Ticket Locks (`1.00×` fairness, never `atomicCAS + nanosleep`). |
+| **Workqueues, clusters, GreenCtx & TMEM CILP (`#026`)** | `CUDA_DEVICE_MAX_CONNECTIONS` sizes the shared HW workqueue pool (`K>=C` event waits HoL-stall `prio=-5`). B300 cluster Wave-1 ceilings: **`cl=4 <= 132`** (`16` stranded, `2.00×` @ `136`), **`cl=8 <= 120`**. B300 40-SM Decode: `0x2` for compute vs 5-GPC `DEFAULT (0x0)` (`+1.9–6.7%`) for memory Decode. `512`-col TMEM CILP takes **`524.7 µs`** (`-11.5%` quantum theft). | Export **`CUDA_DEVICE_MAX_CONNECTIONS=32`** for multi-stream serving; cap B300 clusters to `cl=4 <= 132` / `cl=8 <= 120`; cap co-scheduled `occ>1` victims to `1 CTA/SM` (`4.88×→1.00×`); **ban multi-process TMEM CILP time-slicing**; on SM120 reject `MPS 25%/74%` (`46/138` SM cliffs) and pick along `MPS 26%+75%` vs `GreenCtx 48+140`. |
+| **TDP-wall `UDP` offload, shadow `FFMA` & NV-HBI (`#027`)** | Under TDP: **`UDP` (`UIMAD`/`UIADD3`)** offload gains **`+3.96%`** B300 (`0% Δcyc`) / **`+4.82–8.00%`** SM120 (`+11–21%` cyc); shadow `FFMA` in `tcgen05` steals **`-9.03%`** (`-162.4 TF`). Cross-die B300 `STG` pays **`+39.78 pJ/B` dyn (`+99 W`, `1.72×` BW drop)**, while clean RO `<= 32 MiB/die` replicates free into peer-L2 (`+0.48 pJ/B`). | Move uniform loop/address math to `UDP`; keep shadow compute off `FFMA` (B300) and `MUFU.TANH` (SM120 `-21.7%`); keep dirty `STG` writes **die-local** while streaming clean RO weights `<= 32 MiB/die` via peer-L2 shadow cache; prefer `MUFU.TANH`, `CREDUX.MAX.F32` (`2.58×`, `-55% pJ`), `2×STS.64` (`+8.5%`), `HFMA2.BF16`. |
+
+## 9. Toolkit & scheduler guardrails
 
 - **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict] [--rlvr-deterministic]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y` stalls) and audits all 21 detectors (`LDTM_16X256B_CLIFF`,
+  words for exact `S`/`Y` stalls) and audits all 29 detectors (`LDTM_16X256B_CLIFF`,
   `STTM_16X256B_CLIFF`, `FFMA2_IMAD_HFMA2_HAZARD`, `FFMA2_NO_REUSE_RF_WALL`,
   `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`, `SCALAR_FP32_OR_SHFL_MAX`,
   `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`, `RLVR_K96_DIVERGENCE`,
   `ACOLLECTOR_COMMIT_FLUSH`, `TWO_CTA_LDS128_CONTENTION`, `SETMAXNREG_SPILL_MERGE_TRAP`,
   `LDL_STL_L1_SPILL_CLIFF`, `PDL_LDG_CONSTANT_ABOVE_ACQBULK`,
   `BAR_DEFER_BLOCKING_TIMER_SLIP_PAST`, `B300_STS128_THROTTLE`, `LDG_LTC256B_OVERFETCH`,
-  `LDG_BARE_NA128_L2_EF_TRAP`, `B300_L1_ICACHE_32KB_CLIFF`, and
-  `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`).
-- **Opt-in GreenCtx GPC & `L2::64B`/TMA policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
+  `LDG_BARE_NA128_L2_EF_TRAP`, `B300_L1_ICACHE_32KB_CLIFF`,
+  `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`, `RFC_ZERO_WRITE_SNOOP_HAZARD`,
+  `STS_TO_ASYNC_MISSING_FENCE_VIEW`, `STTM_HOISTED_SYNCS_ARRIVE`,
+  `FENCE_PROXY_ALIAS_SYS_LANDMINE`, `UNNECESSARY_CCTL_IVALL_REDUCTION`,
+  `IMAD_WIDE_SAME_PARITY_SRC`, `URF_128B_QUAD_CONFLICT`, and `MOV_PIPE_FLIP_B300`).
+- **Opt-in GreenCtx GPC, cluster/MPS & `L2::64B`/TMA policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
   Default OFF (`VLLM_MOET_B300_GREENCTX_SPLIT` unset). Exposes the 148-SM 8-GPC clock-domain map,
-  `validate_b300_greenctx_split` / `select_b300_zero_leak_split` (`40+108` and `96+52` under
-  `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`), `classify_ce_l2_impact`,
-  `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`, `recommend_tma_l2_promotion`, and
-  `validate_tma_swizzle_direction` (unit-tested in `tools/k3_b300/test_b300_greenctx_gpc.py`).
+  workload-aware `validate_b300_greenctx_split` / `select_b300_zero_leak_split` (`compute` `0x2`
+  `40+108`/`96+52` vs `memory_decode` 5-GPC `DEFAULT 0x0`), `validate_b300_cluster_grid`
+  (`cl=4 <= 132`, `cl=8 <= 120`), `validate_sm120_mps_pct` (`25%/74%` rejection, `26%+75%` Pareto),
+  `classify_ce_l2_impact`, `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`,
+  `recommend_tma_l2_promotion`, and `validate_tma_swizzle_direction` (unit-tested in
+  `tools/k3_b300/test_b300_greenctx_gpc.py`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
   Mode B preserves `Q11_FFMA2_ANTIPAIR_MIN_STALL = 2` on any `d=1` `FFMA2/FMUL2/FADD2 ×
   {IMAD, HFMA2, HMUL2, HADD2}` pair, and Mode A provides `check_sm103a_ffma2_antipair_budget()` and

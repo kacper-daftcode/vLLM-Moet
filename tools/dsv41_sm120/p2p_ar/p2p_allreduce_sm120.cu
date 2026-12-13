@@ -47,10 +47,13 @@ __device__ __forceinline__ unsigned ld_acquire_sys_u32(const unsigned* p) {
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ unsigned ld_acquire_gpu_u32(const unsigned* p) {
+__device__ __forceinline__ unsigned ld_relaxed_gpu_u32(const unsigned* p) {
   unsigned v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void fence_acquire_gpu() {
+  asm volatile("fence.acquire.gpu;" ::: "memory");
 }
 __device__ __forceinline__ unsigned ld_volatile_u32(const unsigned* p) {
   unsigned v;
@@ -93,7 +96,7 @@ __global__ void push_phased_kernel(__nv_bfloat16* x, int M, int M_MAX, int rank,
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
     }
     __syncthreads();
   }
@@ -138,7 +141,7 @@ __global__ void topksum_push_xor_kernel(
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
     }
     __syncthreads();
   }
@@ -304,7 +307,7 @@ __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, in
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
     }
     __syncthreads();
   }
@@ -395,7 +398,7 @@ __global__ void push_twoshot_kernel(const uint4* __restrict__ src_rows, int M, i
   unsigned* phase = ctrl + 1;
   if (p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
     }
     __syncthreads();
   }
@@ -495,7 +498,7 @@ __global__ void push_twoshot_contig_kernel(uint4* src_rows, int M, int M_MAX, in
   const unsigned wait_target = STRICT_BAR ? (unsigned)(ctas_per_dest + 1) : (unsigned)ctas_per_dest;
   if (p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < wait_target) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < wait_target) {}
     }
     __syncthreads();
   }
@@ -633,7 +636,9 @@ __global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16*
     }
   } else {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      // Subsequent out_u4 reads are L1-cached (written by p == 0): emit one post-loop acquire fence.
+      fence_acquire_gpu();
     }
     __syncthreads();
     if (p == NPEER - 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");

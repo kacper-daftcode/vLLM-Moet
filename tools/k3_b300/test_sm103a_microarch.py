@@ -16,7 +16,7 @@ from sm103a_microarch import tcgen05_formats as tf  # noqa: E402
 
 
 class TestSassAuditSm103a(unittest.TestCase):
-    """Validates all 21 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
+    """Validates all 29 B300 silicon laws (RD1-RD7) on both cubit-frozen and cuobjdump SASS."""
 
     def test_clean_b300_kernel_zero_findings(self) -> None:
         clean_frozen = "\n".join([
@@ -739,6 +739,305 @@ class TestSassAuditSm103a(unittest.TestCase):
         kr_t = sa.audit_sass_text(neg_tanh).kernels[0]
         self.assertEqual(kr_t.mufu_ex2_rcp_pairs, 0)
         self.assertEqual(len(kr_t.findings), 0)
+
+    def test_defer_blocking_recognizes_fence_op(self) -> None:
+        self.assertIn("FENCE", sa.DEFER_BLOCKING_FORCE_OPS)
+        fenced = "\n".join([
+            ".entry bar_defer_fence_view_ok",
+            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:-:S01] CS2R R2, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr = sa.audit_sass_text(fenced).kernels[0]
+        self.assertEqual(kr.bar_defer_timer_slip_past, 0)
+        self.assertEqual(len(kr.findings), 0)
+
+    def test_rfc_zero_write_snoop_hazard_all_pipes_and_cures(self) -> None:
+        # Positive 1: cross-instruction overwrite (MOV at S06, hi[45]=1) -> silent stale read
+        pos_mov = "\n".join([
+            ".entry rfc_cross_mov_stale",
+            "    [B------:R-:W-:-:S02] FFMA R22, R16.reuse, R18, R20 ;",
+            "    [B------:R-:W-:-:S06] MOV R16, 10.0 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_m = sa.audit_sass_text(pos_mov).kernels[0]
+        f_m = [f for f in kr_m.findings if f.law_id == "RFC_ZERO_WRITE_SNOOP_HAZARD"]
+        self.assertEqual(len(f_m), 1)
+        self.assertEqual(f_m[0].severity, "error")
+        self.assertEqual(kr_m.rfc_zero_write_snoop_hazards, 1)
+
+        # Positive 2: self-overwrite FFMA R16, R16.reuse, R21, R23 at S08 -> poisons subsequent read
+        pos_self = "\n".join([
+            ".entry rfc_self_overwrite_stale",
+            "    [B------:R-:W-:-:S08] FFMA R16, R16.reuse, R21, R23 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_s = sa.audit_sass_text(pos_self).kernels[0]
+        self.assertEqual(kr_s.rfc_zero_write_snoop_hazards, 1)
+
+        # Positive 3: commutative FADD R16, R21(O), R18(E) fails to evict (p0, Bank0) -> STALE!
+        pos_comm = "\n".join([
+            ".entry rfc_commutative_stale",
+            "    [B------:R-:W-:-:S02] FFMA R22, R16.reuse, R18, R20 ;",
+            "    [B------:R-:W-:-:S06] FADD R16, R21, R18 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_cs = sa.audit_sass_text(pos_comm).kernels[0]
+        self.assertEqual(kr_cs.rfc_zero_write_snoop_hazards, 1)
+
+        # Negative 1: commutative FADD R16, R18(E), R21(O) read-evicts (p0, Bank0) -> FRESH!
+        neg_comm = "\n".join([
+            ".entry rfc_commutative_evict_ok",
+            "    [B------:R-:W-:-:S02] FFMA R22, R16.reuse, R18, R20 ;",
+            "    [B------:R-:W-:-:S06] FADD R16, R18, R21 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_cf = sa.audit_sass_text(neg_comm).kernels[0]
+        self.assertEqual(kr_cf.rfc_zero_write_snoop_hazards, 0)
+        self.assertEqual(len(kr_cf.findings), 0)
+
+        # Negative 2: hi[45]=0 (Y) flushes all 6 RFC entries unconditionally -> FRESH!
+        neg_y = "\n".join([
+            ".entry rfc_yield_flush_ok",
+            "    [B------:R-:W-:-:S02] FFMA R22, R16.reuse, R18, R20 ;",
+            "    [B------:R-:W-:Y:S06] MOV R16, 10.0 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_y = sa.audit_sass_text(neg_y).kernels[0]
+        self.assertEqual(kr_y.rfc_zero_write_snoop_hazards, 0)
+        self.assertEqual(len(kr_y.findings), 0)
+
+    def test_sts_to_async_missing_fence_view_positive_and_negative(self) -> None:
+        # Positive: STS -> MEMBAR.SC.CTA -> UTMASTG / UTCHMMA (MEMBAR.CTA fails live silicon!)
+        pos = "\n".join([
+            ".entry sts_membar_only_pos",
+            "    [B------:R0:W-:-:S02] STS.64 [R4], R6 ;",
+            "    [B------:R-:W-:-:S04] MEMBAR.SC.CTA ;",
+            "    [B------:R-:W0:-:S02] UTMASTG.2D [UR4], [R4] ;",
+            "    [B------:R0:W-:-:S02] STS.64 [R8], R10 ;",
+            "    [B------:R-:W-:-:S04] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W1:-:S02] UTCHMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_p = sa.audit_sass_text(pos).kernels[0]
+        f_p = [f for f in kr_p.findings if f.law_id == "STS_TO_ASYNC_MISSING_FENCE_VIEW"]
+        self.assertEqual(len(f_p), 2)
+        self.assertEqual(f_p[0].severity, "error")
+        self.assertIn("FENCE.VIEW.ASYNC.S", f_p[0].message)
+        self.assertEqual(kr_p.sts_to_async_missing_fence_view, 2)
+
+        # Negative: STS -> FENCE.VIEW.ASYNC.S -> UTMASTG & UTCHMMA -> clean
+        neg = "\n".join([
+            ".entry sts_fence_view_ok",
+            "    [B------:R0:W-:-:S02] STS.64 [R4], R6 ;",
+            "    [B------:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W0:-:S02] UTMASTG.2D [UR4], [R4] ;",
+            "    [B------:R0:W-:-:S02] STS.64 [R8], R10 ;",
+            "    [B------:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W1:-:S02] UTCHMMA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_n = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_n.sts_to_async_missing_fence_view, 0)
+        self.assertEqual(len(kr_n.findings), 0)
+
+    def test_sttm_hoisted_syncs_arrive_positive_and_negative(self) -> None:
+        # Positive: ptxas 13.3 hoists SYNCS.ARRIVE above trailing STTM.32x32b.x4
+        pos = "\n".join([
+            ".entry sttm_hoisted_pos",
+            "    [B------:R-:W0:-:S02] STTM.32x32b.x4 tmem[UR4], R4 ;",
+            "    [B------:R-:W-:-:S02] SYNCS.ARRIVE.TRANS64.A1T0 [UR6], R2 ;",
+            "    [B------:R-:W1:-:S02] STTM.32x32b.x4 tmem[UR8], R8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_p = sa.audit_sass_text(pos).kernels[0]
+        f_p = [f for f in kr_p.findings if f.law_id == "STTM_HOISTED_SYNCS_ARRIVE"]
+        self.assertEqual(len(f_p), 1)
+        self.assertEqual(f_p[0].severity, "error")
+        self.assertIn("tcgen05.fence::before_thread_sync", f_p[0].message)
+        self.assertEqual(kr_p.sttm_hoisted_syncs_arrive, 1)
+
+        # Negative: all STTM complete before NOP (tcgen05.fence::before) -> SYNCS.ARRIVE -> clean
+        neg = "\n".join([
+            ".entry sttm_ordered_ok",
+            "    [B------:R-:W0:-:S02] STTM.32x32b.x4 tmem[UR4], R4 ;",
+            "    [B------:R-:W1:-:S02] STTM.32x32b.x4 tmem[UR8], R8 ;",
+            "    [B------:R-:W-:-:S01] NOP ;",
+            "    [B------:R-:W-:-:S02] SYNCS.ARRIVE.TRANS64.A1T0 [UR6], R2 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_n = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_n.sttm_hoisted_syncs_arrive, 0)
+        self.assertEqual(len(kr_n.findings), 0)
+
+    def test_fence_proxy_alias_and_unnecessary_cctl_ivall_reduction(self) -> None:
+        # Positive 1: fence.proxy.alias (MEMBAR.SC.SYS + CCTL.IVALL, no ERRBAR)
+        pos_alias = "\n".join([
+            ".entry alias_landmine_pos",
+            "    [B------:R-:W-:-:S04] MEMBAR.SC.SYS ;",
+            "    [B------:R-:W-:-:S04] CCTL.IVALL ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_a = sa.audit_sass_text(pos_alias).kernels[0]
+        f_a = [f for f in kr_a.findings if f.law_id == "FENCE_PROXY_ALIAS_SYS_LANDMINE"]
+        self.assertEqual(len(f_a), 1)
+        self.assertEqual(f_a[0].severity, "warn")
+        self.assertEqual(kr_a.fence_proxy_alias_ops, 1)
+
+        # Negative 1: explicit fence.sc.sys emits ERRBAR + CGAERRBAR -> not flagged as proxy.alias
+        neg_sc = "\n".join([
+            ".entry explicit_fence_sc_sys_ok",
+            "    [B------:R-:W-:-:S04] MEMBAR.SC.SYS ;",
+            "    [B------:R-:W-:-:S02] ERRBAR ;",
+            "    [B------:R-:W-:-:S02] CGAERRBAR ;",
+            "    [B------:R-:W-:-:S04] CCTL.IVALL ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_sc = sa.audit_sass_text(neg_sc).kernels[0]
+        self.assertEqual(kr_sc.fence_proxy_alias_ops, 0)
+        self.assertEqual(len(kr_sc.findings), 0)
+
+        # Positive 2: CCTL.IVALL inside spin loop + ATOMG with dead RZ dst
+        pos_iv = "\n".join([
+            ".entry spin_ivall_and_atomg_rz_pos",
+            "L_spin: [B------:R-:W0:-:S04] LDG.E.STRONG.GPU R4, [R2.64] ;",
+            "    [B------:R-:W-:-:S02] CCTL.IVALL ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_spin ;",
+            "    [B------:R-:W-:-:S02] ATOMG.E.ADD.F32.FTZ.RN PT, RZ, [R2.64], R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_iv = sa.audit_sass_text(pos_iv).kernels[0]
+        f_iv = [f for f in kr_iv.findings if f.law_id == "UNNECESSARY_CCTL_IVALL_REDUCTION"]
+        self.assertEqual(len(f_iv), 2)
+        self.assertEqual(kr_iv.cctl_ivall_in_loop, 1)
+        self.assertEqual(kr_iv.atomg_dead_dst_ops, 1)
+
+        # Negative 2: relaxed spin + REDG + post-loop single CCTL.IVALL -> clean
+        neg_iv = "\n".join([
+            ".entry relaxed_spin_redg_ok",
+            "L_spin: [B------:R-:W0:-:S04] LDG.E.STRONG.GPU R4, [R2.64] ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_spin ;",
+            "    [B------:R-:W-:-:S02] CCTL.IVALL ;",
+            "    [B------:R-:W-:-:S02] REDG.E.ADD.F32.FTZ.RN [R2.64], R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ok = sa.audit_sass_text(neg_iv).kernels[0]
+        self.assertEqual(kr_ok.cctl_ivall_in_loop, 0)
+        self.assertEqual(kr_ok.atomg_dead_dst_ops, 0)
+        self.assertEqual(len(kr_ok.findings), 0)
+
+    def test_imad_wide_same_parity_urf_quad_mov_flip_and_lds128_ffma2_caveat(self) -> None:
+        # Law 27: IMAD.WIDE OO same-parity + src0==src2_hi non-dedup vs EO/.reuse clean
+        pos_iw = "\n".join([
+            ".entry imad_wide_conflicts_pos",
+            "    [B------:R-:W-:-:S04] IMAD.WIDE.U32 R38, P0, R13, R29, R38 ;",
+            "    [B------:R-:W-:-:S04] IMAD.WIDE.U32 R76, P1, R89, 0x3d1, R88 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_iw = sa.audit_sass_text(pos_iw).kernels[0]
+        f_iw = [f for f in kr_iw.findings if f.law_id == "IMAD_WIDE_SAME_PARITY_SRC"]
+        self.assertEqual(len(f_iw), 1)
+        self.assertEqual(kr_iw.imad_wide_same_parity_ops, 2)
+
+        neg_iw = "\n".join([
+            ".entry imad_wide_eo_clean",
+            "    [B------:R-:W-:-:S04] IMAD.WIDE.U32 R38, P0, R13, R28, R38 ;",
+            "    [B------:R-:W-:-:S04] IMAD.WIDE.U32 R40, P0, R13.reuse, R29, R40 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_iw_ok = sa.audit_sass_text(neg_iw).kernels[0]
+        self.assertEqual(kr_iw_ok.imad_wide_same_parity_ops, 0)
+        self.assertEqual(len(kr_iw_ok.findings), 0)
+
+        # Law 28: URF 128b quad conflict (Q1+Q2+Q3 = 3 quads vs single quad Q1={UR4..7})
+        pos_uq = "\n".join([
+            ".entry urf_quad_conflict_pos",
+            "    [B------:R-:W-:-:S02] UIADD3 UR16, UR4, UR9, UR14 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_uq = sa.audit_sass_text(pos_uq).kernels[0]
+        f_uq = [f for f in kr_uq.findings if f.law_id == "URF_128B_QUAD_CONFLICT"]
+        self.assertEqual(len(f_uq), 1)
+        self.assertIn("UR[4k:4k+3]", f_uq[0].message)
+        self.assertEqual(kr_uq.urf_128b_quad_conflicts, 1)
+
+        neg_uq = "\n".join([
+            ".entry urf_single_quad_ok",
+            "    [B------:R-:W-:-:S02] UIADD3 UR16, UR4, UR6, UR7 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_uq_ok = sa.audit_sass_text(neg_uq).kernels[0]
+        self.assertEqual(kr_uq_ok.urf_128b_quad_conflicts, 0)
+        self.assertEqual(len(kr_uq_ok.findings), 0)
+
+        # Law 29: B300 MOV -> FFMA = 5c (S04 fails; S05 and MOV -> IADD3 S04 pass)
+        pos_mv = "\n".join([
+            ".entry mov_pipe_flip_b300_pos",
+            "    [B------:R-:W-:-:S04] MOV R16, 10.0 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_mv = sa.audit_sass_text(pos_mv).kernels[0]
+        f_mv = [f for f in kr_mv.findings if f.law_id == "MOV_PIPE_FLIP_B300"]
+        self.assertEqual(len(f_mv), 1)
+        self.assertEqual(f_mv[0].severity, "error")
+        self.assertEqual(kr_mv.mov_pipe_flip_hazards, 1)
+
+        neg_mv = "\n".join([
+            ".entry mov_pipe_flip_b300_ok",
+            "    [B------:R-:W-:-:S05] MOV R16, 10.0 ;",
+            "    [B------:R-:W-:-:S02] FFMA R26, R16, R18, R20 ;",
+            "    [B------:R-:W-:-:S04] MOV R17, 0x4 ;",
+            "    [B------:R-:W-:-:S02] IADD3 R27, R17, R19, RZ ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_mv_ok = sa.audit_sass_text(neg_mv).kernels[0]
+        self.assertEqual(kr_mv_ok.mov_pipe_flip_hazards, 0)
+        self.assertEqual(len(kr_mv_ok.findings), 0)
+
+        # Law 4 caveat: LDS.128-backed FFMA2 loop explicitly warns about -3.7% h0->h1 regression
+        lds_ffma2 = "\n".join([
+            ".entry ffma2_lds128_caveat",
+            "L_0: [B------:R-:W0:-:S02] LDS.128 R16, [R20] ;",
+            "    [B0-----:R-:W-:-:S02] FFMA2 R4, R4, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R8, R8, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R10, R10, R2, R6 ;",
+            "    [B------:R-:W-:-:S02] FFMA2 R12, R12, R2, R6 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_lf = sa.audit_sass_text(lds_ffma2).kernels[0]
+        f_lf = [f for f in kr_lf.findings if f.law_id == "FFMA2_NO_REUSE_RF_WALL"]
+        self.assertEqual(len(f_lf), 1)
+        self.assertIn("-3.7%", f_lf[0].message)
+        self.assertIn("LDS.128", f_lf[0].message)
 
 
 class TestTcgen05Formats(unittest.TestCase):

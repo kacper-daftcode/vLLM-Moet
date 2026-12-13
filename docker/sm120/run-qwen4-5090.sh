@@ -43,6 +43,7 @@ set -euo pipefail
 [[ "$GPUS" != *,* ]] || { echo "run-qwen4-5090.sh targets a single GPU (TP=1), got GPUS=$GPUS" >&2; exit 1; }
 
 DRY="${DRY:-0}"
+CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
 EXL3_CKPT_DIR="${EXL3_CKPT_DIR:-}"
 if [[ -z "$EXL3_CKPT_DIR" ]]; then
   if [[ "$DRY" == "1" || ( -d "$MODEL_DIR/base" && -d "$MODEL_DIR/exl3" ) ]]; then
@@ -183,6 +184,7 @@ fi
 DOCKER_ARGS+=(
   -v "$CACHE_DIR":/root/.cache/vllm
   -v "$FLASHINFER_CACHE_DIR":/root/.cache/flashinfer
+  -e CUDA_DEVICE_MAX_CONNECTIONS="$CUDA_DEVICE_MAX_CONNECTIONS"
   -e VLLM_MOET_EXL3_CKPT=/exl3-ckpt
   -e VLLM_MOET_EXL3_REPO=/opt/exllamav3
   -e VLLM_USE_RUST_FRONTEND="$RUST_FRONTEND"

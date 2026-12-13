@@ -167,9 +167,9 @@ __device__ __forceinline__ void cp_async16_ef(uint32_t dst, const void* src, uin
 }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch_dependents() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
-__device__ __forceinline__ int ld_acquire(const int* p) {
+__device__ __forceinline__ int ld_relaxed(const int* p) {
   int v;
-  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 __device__ __forceinline__ void st_release(int* p, int v) {
@@ -847,7 +847,8 @@ __device__ __forceinline__ void select_item(const Args& a, int row) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   if (tid == 0) {
     unsigned ns = 128;
-    while (ld_acquire(a.ctrl + kCtrlScoresDone) < kMaxRouteTiles) {
+    // topk_row reads wk_w/wk_k via ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+    while (ld_relaxed(a.ctrl + kCtrlScoresDone) < kMaxRouteTiles) {
       __nanosleep(ns);
       ns = min(ns * 2, a.spin_ns_max);
     }
@@ -926,7 +927,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_mega_kernel(Args a) {
     if (a.route_on && tid == 0) {
       unsigned ns = 256;
       const unsigned cap = max(a.spin_ns_max, 1024u);  // every CTA of the grid polls this word during the routing
-      while (ld_acquire(a.ctrl + kCtrlRoutingDone) < a.M) {
+      // build_tables/fc2_load_a read ids/token_weights via ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+      while (ld_relaxed(a.ctrl + kCtrlRoutingDone) < a.M) {
         __nanosleep(ns);
         ns = min(ns * 2, cap);
       }
@@ -962,7 +964,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_mega_kernel(Args a) {
     if (tid == 0) {
       if (pend_static) {
         unsigned ns = 256;
-        while (!no_wait && ld_acquire(ready + pend_u) == 0) {
+        // fc2_load_a reads intermediate/token_weights via __ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+        while (!no_wait && ld_relaxed(ready + pend_u) == 0) {
           __nanosleep(ns);
           ns = min(ns * 2, a.spin_ns_max);
         }
@@ -1056,7 +1059,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_mega_kernel(Args a) {
         if (tid == 0) {
           int v = k;  // no_wait: the slot order
           unsigned ns = 256;
-          while (!no_wait && (v = ld_acquire(ready_list + k)) < 0) {
+          // fc2_load_a reads intermediate/token_weights via __ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+          while (!no_wait && (v = ld_relaxed(ready_list + k)) < 0) {
             __nanosleep(ns);
             ns = min(ns * 2, a.spin_ns_max);
           }

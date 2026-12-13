@@ -101,3 +101,7 @@ Expected: `GPU KV cache: ~15.07M tokens`, single-stream code decode `~252 tok/s`
 - Opt-in `-r4` `sm_103a` hardware-lever knobs in `docker/b300/run-k3.sh` (`B300_VMM_COMPRESS=1`,
   `B300_L2_PERSIST_MB` capped at `<= 48` MiB below the `63.25` MiB half-L2 cliff, `B300_HOST_2M_PTE`,
   `B300_Q11_CUBIT_SCHED=1`) default OFF and require a local `Dockerfile.b300-k31` build.
+- Multi-stream serving (`>= 8` CUDA streams with `cudaStreamWaitEvent`, e.g. TP8 + DCP8 + KV offload
+  + comm/compute side streams) should keep `CUDA_DEVICE_MAX_CONNECTIONS=32` (exported by default in
+  `docker/b300/run-k3.sh` and `docker/sm120/run-*.sh`) so low-priority event waits do not HoL-block
+  high-priority (`prio=-5`) collective streams on the default 8-slot shared hardware workqueue pool.

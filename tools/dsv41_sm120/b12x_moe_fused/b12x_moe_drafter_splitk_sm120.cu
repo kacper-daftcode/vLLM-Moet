@@ -102,9 +102,9 @@ __device__ __forceinline__ uint64_t policy_evict_first() {
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
   return pol;
 }
-__device__ __forceinline__ int ld_acquire(const int* p) {
+__device__ __forceinline__ int ld_relaxed(const int* p) {
   int v;
-  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 __device__ __forceinline__ void st_release(int* p, int v) {
@@ -667,7 +667,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_drafter_splitk_kernel(Args a)
       if (tid == 0) {
         int v;
         unsigned ns = 64;
-        while ((v = ld_acquire(ready_list + k)) < 0) {
+        // fc2_load_a reads intermediate via __ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+        while ((v = ld_relaxed(ready_list + k)) < 0) {
           __nanosleep(ns);
           ns = min(ns * 2, a.spin_ns_max);
         }

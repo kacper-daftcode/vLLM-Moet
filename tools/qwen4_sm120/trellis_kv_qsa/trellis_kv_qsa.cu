@@ -814,7 +814,8 @@ __device__ __forceinline__ int32_t ht_dedup_insert(
         if (prev == phys_blk) {
             int32_t u;
             do {
-                u = atomicAdd(&ht_vals[idx], 0);
+                asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                             : "=r"(u) : "l"(&ht_vals[idx]) : "memory");
                 if (u == -1) {
 #if __CUDA_ARCH__ >= 700
                     __nanosleep(32);

@@ -61,6 +61,32 @@ against the silicon-verified B300 microarchitecture laws:
       L1 I$ (`2.46x` W=1 miss penalty at `48 KB`; `+7-46%` warp-spec, `+14-64%` branchy `W<=16`).
   21. `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`: flags 2-MUFU `MUFU.EX2 + MUFU.RCP` elementwise
       sigmoid/SiLU/GELU chains where single-op `MUFU.TANH` (`tanh.approx.f32`) wins `1.33-1.73x`.
+  22. `RFC_ZERO_WRITE_SNOOP_HAZARD`: P0 (#024) 6-entry `(3 ports x 2 banks)` RFC abstract
+      interpreter detecting silent stale-register reads at `S >= 6` (`hi[45]=1`) when a
+      `.reuse`-cached GPR is overwritten on ANY pipe (including self-overwrite `Rd, Rd.reuse`)
+      without intervening read-eviction on `(port, R%2)` or `hi[45]=0` (`Y`) flush.
+  23. `STS_TO_ASYNC_MISSING_FENCE_VIEW`: P0 (#025) flags generic SMEM stores (`STS`/`STSM`)
+      followed by async-proxy SMEM consumers (`UTMASTG`/`UTMAREDG`/`UTCHMMA`/`UTCQMMA`/`UTCOMMA`)
+      without `FENCE.VIEW.ASYNC.S` (`MEMBAR.{ALL,SC}.CTA` and `BAR` do NOT drain MIO->async:
+      `3.8-26.1%` live corruption on `UTMASTG`, `7.3-8.6%` on `UTCHMMA`).
+  24. `STTM_HOISTED_SYNCS_ARRIVE`: P0 (#025) flags `ptxas 13.3` scheduling `SYNCS.ARRIVE` /
+      `BAR.ARV` above trailing `STTM` stores when `tcgen05.fence::before_thread_sync` (`NOP`) is
+      omitted under `mbarrier.arrive.relaxed`.
+  25. `FENCE_PROXY_ALIAS_SYS_LANDMINE`: P1 (#025) flags `MEMBAR.SC.SYS` + `CCTL.IVALL` without
+      `ERRBAR` (`fence.proxy.alias` landmine: `1,643c` B300 / `800c` SM120 + `3.75-3.81x` 64 KB
+      L1D wipe).
+  26. `UNNECESSARY_CCTL_IVALL_REDUCTION`: P1 (#025) flags `CCTL.IVALL` inside natural loops
+      (e.g., `ld.acquire.gpu` spin-poll loops wiping L1D) and `ATOMG` with dead destination `RZ`
+      where fire-and-forget `REDG` + `ld.relaxed.gpu + LDG.E.CG` wins up to `3.57x`.
+  27. `IMAD_WIDE_SAME_PARITY_SRC`: P1 (#024) flags `IMAD.WIDE` with uncached same-parity
+      `src0, src1` (`EE`/`OO`, `+25%`: `5c` vs `4c`) or `src0/1 in {src2, src2+1}` non-dedup RF
+      bank collisions.
+  28. `URF_128B_QUAD_CONFLICT`: P1 (#024) flags multi-quad uniform ALU reads (`|{UR_i >> 2}| >= 2`)
+      against Blackwell's single 128-bit-aligned quad URF read port `UR[4k:4k+3]` (`cyc = max(II_ALU,
+      |{UR_i >> 2}|)`).
+  29. `MOV_PIPE_FLIP_B300`: P0/P1 (#024) flags `MOV -> FFMA/FADD/FMUL/FFMA2` RAW gaps `< 5c` on
+      B300 (`sm_103a` executes `MOV` on the INT32 pipe: `MOV -> FFMA = 5c`, `MOV -> IADD3 = 4c`,
+      mirror of SM120 `4c / 5c`).
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
@@ -87,7 +113,7 @@ TMA_LOAD_OPS: frozenset[str] = frozenset({"UTMALDG", "UBLKCP"})
 DEFER_BLOCKING_FORCE_OPS: frozenset[str] = frozenset(
     {
         # mio_pipe (memory/fence/TMEM/TMA/TMU/barrier)
-        "MEMBAR", "LDS", "STS", "LDG", "STG", "LD", "ST", "LDL", "STL",
+        "MEMBAR", "FENCE", "LDS", "STS", "LDG", "STG", "LD", "ST", "LDL", "STL",
         "LDSM", "STSM", "ATOM", "ATOMS", "ATOMG", "RED", "REDG", "LDGSTS",
         "UTMALDG", "UTMASTG", "UTMAREDG", "UTMAPF", "UBLKCP", "UBLKRED",
         "LDTM", "STTM", "TEX", "TLD", "TLD4", "CCTL", "SYNCS", "ERRBAR",
@@ -99,12 +125,29 @@ DEFER_BLOCKING_FORCE_OPS: frozenset[str] = frozenset(
     }
 )
 WARP_REDUCE_OPS: frozenset[str] = frozenset({"SHFL", "CREDUX", "REDUX", "BAR", "WARPSYNC"})
+ASYNC_PROXY_SMEM_CONSUMERS: frozenset[str] = frozenset({"UTMASTG", "UTMAREDG"}) | TCGEN05_MMA_OPS
+UNIFORM_MULTI_SRC_ALU_OPS: frozenset[str] = frozenset(
+    {"UIADD3", "UIMAD", "ULOP3", "USHF", "USEL", "UFLO", "UPRMT", "ULEA"}
+)
+FP32_CONSUMER_OPS: frozenset[str] = SCALAR_FP32_OPS | PACKED_FP32_OPS
+NO_GPR_DST_OPS: frozenset[str] = frozenset(
+    {
+        "STS", "STG", "STL", "ST", "STSM", "STTM", "UTMASTG", "UTMAREDG", "UTMALDG",
+        "UBLKCP", "UBLKRED", "UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCBAR",
+        "UTCCOMMIT", "UTCCP", "BRA", "BRX", "BRXU", "CALL", "RET", "EXIT", "BAR",
+        "SYNCS", "MEMBAR", "FENCE", "CCTL", "NOP", "ERRBAR", "CGAERRBAR", "DEPBAR",
+        "ACQBULK", "PREEXIT", "BSYNC", "BSSY", "WARPSYNC", "NANOSLEEP", "YIELD",
+        "RED", "REDG", "USETMAXREG", "SETMAXNREG", "PLOP3", "HSETP2",
+    }
+)
 B300_L1_ICACHE_BYTES: int = 32 * 1024
 B300_L15_ICACHE_BYTES: int = 128 * 1024
 _DESC_UR_RE = re.compile(r"\bdesc\[(UR\d+)\]", re.IGNORECASE)
 _POLICY_HI_IMM_RE = re.compile(r"^0x(?:1[0246][0f]0{5}|1[0246]0)$", re.IGNORECASE)
 
 _VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
+_PRED_TOK_RE = re.compile(r"^!?U?(?:P\d+|PT)$", re.IGNORECASE)
+_UR_REG_SRC_RE = re.compile(r"^[~|-]*(UR\d+)(?:\.[A-Za-z0-9_]+)*\|?$", re.IGNORECASE)
 
 # Frozen cubit SASS: optional label + [B......:R-:W-:-:S05] + optional predicate + opcode + rest ;
 _FROZEN_INSN_RE = re.compile(
@@ -202,6 +245,15 @@ class KernelAuditResult:
     ldg_ltc256b_ops: int = 0
     ldg_bare_na128_ops: int = 0
     mufu_ex2_rcp_pairs: int = 0
+    rfc_zero_write_snoop_hazards: int = 0
+    sts_to_async_missing_fence_view: int = 0
+    sttm_hoisted_syncs_arrive: int = 0
+    fence_proxy_alias_ops: int = 0
+    cctl_ivall_in_loop: int = 0
+    atomg_dead_dst_ops: int = 0
+    imad_wide_same_parity_ops: int = 0
+    urf_128b_quad_conflicts: int = 0
+    mov_pipe_flip_hazards: int = 0
 
     @property
     def error_count(self) -> int:
@@ -565,6 +617,116 @@ def _is_sts128_or_stsm4(op_upper: str) -> bool:
     return False
 
 
+def _parse_gpr_dst_and_srcs(
+    op_upper: str, rest: str
+) -> tuple[set[str], list[tuple[int, str, bool]]]:
+    """Parse `(dst_gprs, [(slot, reg, has_reuse), ...])` for scalar GPR RFC & RAW tracking."""
+    op_parts = op_upper.split(".")
+    base = op_parts[0]
+    mods = set(op_parts[1:])
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if not ops:
+        return set(), []
+
+    if base in NO_GPR_DST_OPS or base.endswith("SETP") or (base.startswith("U") and base != "UR2R"):
+        # No scalar GPR destination (stores, barriers, branches, uniform ALU).
+        return set(), []
+
+    i_start = 0
+    while i_start < len(ops) and _PRED_TOK_RE.match(ops[i_start]):
+        i_start += 1
+    if i_start >= len(ops):
+        return set(), []
+
+    dst_regs: set[str] = set()
+    dm = _VEC_REG_SRC_RE.match(ops[i_start])
+    if dm:
+        r_name = dm.group(1)
+        if r_name != "RZ":
+            r_num = int(r_name[1:])
+            if bool(mods & {"128", "U128", "B128"}) or (base == "LDTM" and "X4" in mods):
+                width = 4
+            elif base in PACKED_FP32_OPS or "WIDE" in mods or bool(mods & {"64", "U64", "B64"}):
+                width = 2
+            else:
+                width = 1
+            for k in range(width):
+                dst_regs.add(f"R{r_num + k}")
+
+    src_start = i_start + 1
+    if src_start < len(ops) and _PRED_TOK_RE.match(ops[src_start]):
+        src_start += 1
+
+    srcs: list[tuple[int, str, bool]] = []
+    for slot_idx, tok in enumerate(ops[src_start:]):
+        if slot_idx >= 3:
+            break
+        sm = _VEC_REG_SRC_RE.match(tok)
+        if sm and sm.group(1) != "RZ":
+            srcs.append((slot_idx, sm.group(1), ".reuse" in tok.lower()))
+    return dst_regs, srcs
+
+
+def _analyze_imad_wide_conflict(op_upper: str, rest: str, *, y_flag: bool, has_ctrl: bool) -> str | None:
+    """Detect RD7 #024 IMAD.WIDE same-parity (EE/OO) or src0/1==src2 non-dedup RF bank conflicts."""
+    op_parts = op_upper.split(".")
+    if op_parts[0] != "IMAD" or "WIDE" not in op_parts[1:]:
+        return None
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if len(ops) < 3:
+        return None
+    src_start = 1
+    if src_start < len(ops) and _PRED_TOK_RE.match(ops[src_start]):
+        src_start += 1
+    src_ops = ops[src_start:]
+    if len(src_ops) < 2:
+        return None
+
+    def _parse_src(tok: str) -> tuple[str | None, bool]:
+        m = _VEC_REG_SRC_RE.match(tok)
+        if not m or m.group(1) == "RZ":
+            return None, False
+        eff_reuse = (".reuse" in tok.lower()) and not (has_ctrl and y_flag)
+        return m.group(1), eff_reuse
+
+    r0, ru0 = _parse_src(src_ops[0])
+    r1, ru1 = _parse_src(src_ops[1])
+    r2, _ = _parse_src(src_ops[2]) if len(src_ops) >= 3 else (None, False)
+
+    if r0 is not None and r1 is not None and r0 != r1:
+        if (int(r0[1:]) % 2) == (int(r1[1:]) % 2) and not (ru0 or ru1):
+            parity = "EE" if (int(r0[1:]) % 2 == 0) else "OO"
+            return f"same-parity {parity} ({r0}, {r1})"
+    if r2 is not None:
+        r2_n = int(r2[1:])
+        r2_pair = {f"R{r2_n}", f"R{r2_n + 1}"}
+        if (r0 in r2_pair and not ru0) or (r1 in r2_pair and not ru1):
+            hit = r0 if (r0 in r2_pair and not ru0) else r1
+            return f"src==src2_pair ({hit} vs {r2}:R{r2_n + 1})"
+    return None
+
+
+def _analyze_urf_quad_sources(op_upper: str, rest: str) -> set[int]:
+    """Return distinct 128-bit-aligned URF quad indices `{UR_i >> 2}` read by a uniform ALU op."""
+    base = op_upper.split(".")[0]
+    if base not in UNIFORM_MULTI_SRC_ALU_OPS:
+        return set()
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if len(ops) < 3:
+        return set()
+    src_start = 1
+    if src_start < len(ops) and _PRED_TOK_RE.match(ops[src_start]):
+        src_start += 1
+    quads: set[int] = set()
+    for tok in ops[src_start:]:
+        m = _UR_REG_SRC_RE.match(tok)
+        if m:
+            ur = m.group(1).upper()
+            if ur != "URZ":
+                quads.add(int(ur[2:]) >> 2)
+    return quads
+
+
 def _format_loc(insn: dict[str, Any]) -> str:
     if insn["pc"] is not None:
         return f"0x{insn['pc']:04x} (line {insn['lineno']})"
@@ -687,6 +849,31 @@ def audit_parsed_entry(
     first_mufu_ex2_rcp_idx: int | None = None
     text_bytes = (int(insns[-1]["pc"]) + 16) if (insns and insns[-1]["pc"] is not None) else (n * 16)
 
+    # RD7 trackers (Laws 22-29: #024 RF/RFC/URF/MOV/IMAD.WIDE & #025 async fences/STTM/CCTL.IVALL)
+    rfc_state: dict[tuple[int, int], dict[str, Any]] = {}
+    rfc_zero_write_snoop_hazards = 0
+    sts_unviewed_idx: int | None = None
+    sts_saw_membar_only = False
+    sts_to_async_missing_fence_view = 0
+    saw_sttm_in_bb = False
+    hoist_arrive_idx: int | None = None
+    sttm_hoisted_syncs_arrive = 0
+    membar_sc_sys_idx: int | None = None
+    saw_errbar_since_sc_sys = False
+    fence_proxy_alias_ops = 0
+    cctl_ivall_in_loop = 0
+    first_cctl_ivall_loop_idx: int | None = None
+    atomg_dead_dst_ops = 0
+    first_atomg_dead_dst_idx: int | None = None
+    imad_wide_same_parity_ops = 0
+    first_imad_wide_conflict_idx: int | None = None
+    first_imad_wide_conflict_desc = ""
+    urf_128b_quad_conflicts = 0
+    first_urf_quad_idx: int | None = None
+    max_urf_quads_seen = 0
+    mov_def_gaps: dict[str, tuple[int, int]] = {}
+    mov_pipe_flip_hazards = 0
+
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
 
@@ -707,6 +894,14 @@ def audit_parsed_entry(
             defer_bar_idx = None
             prev_sts128_idx = None
             last_ex2_idx = None
+            rfc_state.clear()
+            sts_unviewed_idx = None
+            sts_saw_membar_only = False
+            saw_sttm_in_bb = False
+            hoist_arrive_idx = None
+            membar_sc_sys_idx = None
+            saw_errbar_since_sc_sys = False
+            mov_def_gaps.clear()
             # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
             if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
                 a_keep_active = False
@@ -1112,6 +1307,240 @@ def audit_parsed_entry(
             if any(o.startswith("FMNMX") for o in next_ops):
                 shfl_bfly_fmnmx += 1
 
+        # Law 22 & 29 (#024): 6-entry zero-write-snoop RFC abstract interpreter & B300 MOV->FFMA 5c flip
+        dst_gprs, src_gprs = _parse_gpr_dst_and_srcs(op_upper, rest)
+        if base in FP32_CONSUMER_OPS and insn["has_ctrl"]:
+            for _slot, sreg, _has_ru in src_gprs:
+                if sreg in mov_def_gaps:
+                    mov_idx, gap_cyc = mov_def_gaps[sreg]
+                    if gap_cyc < 5:
+                        mov_pipe_flip_hazards += 1
+                        findings.append(
+                            AuditFinding(
+                                law_id="MOV_PIPE_FLIP_B300",
+                                severity="error",
+                                entry=entry_name,
+                                insn_index=i,
+                                location=_format_loc(insn),
+                                opcode=f"{insns[mov_idx]['op']} -> {op}",
+                                message=(
+                                    f"B300 MOV -> {base} RAW gap on {sreg} is {gap_cyc}c (< 5c floor); "
+                                    "B300 (sm_103a) executes MOV on the INT32/ALU pipe (MOV->FFMA = 5c, "
+                                    "MOV->IADD3 = 4c — exact mirror of SM120 4c/5c)."
+                                ),
+                            )
+                        )
+        # Step 1 (RFC): check source reads against current 6-entry (3 ports x 2 banks) RFC
+        for slot, sreg, has_ru in src_gprs:
+            bank = int(sreg[1:]) % 2
+            key = (slot, bank)
+            if key in rfc_state:
+                ent = rfc_state[key]
+                if ent["reg"] == sreg:
+                    if ent["dirty"] and (not insn["has_ctrl"] or ent["cycles_since_ow"] >= 6):
+                        rfc_zero_write_snoop_hazards += 1
+                        ow_insn = insns[ent["ow_idx"]]
+                        findings.append(
+                            AuditFinding(
+                                law_id="RFC_ZERO_WRITE_SNOOP_HAZARD",
+                                severity="error",
+                                entry=entry_name,
+                                insn_index=i,
+                                location=_format_loc(insn),
+                                opcode=f"{ow_insn['op']} -> {op}",
+                                message=(
+                                    f"Zero-write-snoop RFC hazard on {sreg} (port p{slot}, bank {bank}): "
+                                    f"cached via .reuse at {_format_loc(insns[ent['cached_at']])}, "
+                                    f"overwritten by {ow_insn['op']} at {_format_loc(ow_insn)} without "
+                                    f"read-eviction or hi[45]=0 (Y) flush (gap {ent['cycles_since_ow']}c >= 6c); "
+                                    "Blackwell RFC has zero write-snooping across ALL pipes and returns "
+                                    "silent stale data."
+                                ),
+                            )
+                        )
+                    if not has_ru:
+                        del rfc_state[key]
+                else:
+                    # Different register on same (port, bank) read-evicts the RFC slot cleanly.
+                    del rfc_state[key]
+        # Step 2 (RFC): populate .reuse slots when hi[45]==1 (not Y)
+        if not (insn["has_ctrl"] and insn["y"]):
+            for slot, sreg, has_ru in src_gprs:
+                if has_ru:
+                    bank = int(sreg[1:]) % 2
+                    rfc_state[(slot, bank)] = {
+                        "reg": sreg,
+                        "cached_at": i,
+                        "dirty": False,
+                        "ow_idx": -1,
+                        "cycles_since_ow": 0,
+                    }
+        # Step 3 (RFC): mark any cached register overwritten by this instruction as dirty (0 write-snoop)
+        if dst_gprs:
+            for ent in rfc_state.values():
+                if ent["reg"] in dst_gprs:
+                    ent["dirty"] = True
+                    ent["ow_idx"] = i
+                    ent["cycles_since_ow"] = 0
+        # Step 4 (RFC): hi[45]==0 (Y) unconditionally flushes all 6 RFC entries even at W=1
+        if insn["has_ctrl"] and insn["y"]:
+            rfc_state.clear()
+        # Step 5 (RFC): advance elapsed stall cycles since overwrite on all dirty entries
+        step_stall = int(insn["stall"]) if insn["has_ctrl"] else 1
+        for ent in rfc_state.values():
+            if ent["dirty"]:
+                ent["cycles_since_ow"] += step_stall
+
+        # Update MOV RAW gap tracker for Law 29
+        for r in dst_gprs:
+            mov_def_gaps.pop(r, None)
+        if base == "MOV" and insn["has_ctrl"]:
+            for r in dst_gprs:
+                mov_def_gaps[r] = (i, 0)
+        if insn["has_ctrl"] and mov_def_gaps:
+            expired: list[str] = []
+            for r, (midx, gcyc) in list(mov_def_gaps.items()):
+                ng = gcyc + int(insn["stall"])
+                if ng >= 5:
+                    expired.append(r)
+                else:
+                    mov_def_gaps[r] = (midx, ng)
+            for r in expired:
+                mov_def_gaps.pop(r, None)
+
+        # Law 23 (#025): STS/STSM -> async proxy (UTMASTG/UTMAREDG/tcgen05.mma) missing FENCE.VIEW.ASYNC.S
+        if base in ("STS", "STSM"):
+            sts_unviewed_idx = i
+            sts_saw_membar_only = False
+        elif op_upper.startswith("FENCE.VIEW.ASYNC.S"):
+            sts_unviewed_idx = None
+            sts_saw_membar_only = False
+        elif base in ("MEMBAR", "BAR") and sts_unviewed_idx is not None:
+            sts_saw_membar_only = True
+        elif base in ASYNC_PROXY_SMEM_CONSUMERS and sts_unviewed_idx is not None:
+            sts_to_async_missing_fence_view += 1
+            sts_insn = insns[sts_unviewed_idx]
+            mb_note = (
+                " (intervening MEMBAR/BAR does NOT drain generic SMEM MIO -> async proxy!)"
+                if sts_saw_membar_only
+                else ""
+            )
+            findings.append(
+                AuditFinding(
+                    law_id="STS_TO_ASYNC_MISSING_FENCE_VIEW",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=f"{sts_insn['op']} -> {op}",
+                    message=(
+                        f"Generic SMEM store {sts_insn['op']} at {_format_loc(sts_insn)} feeds async "
+                        f"consumer {op} without FENCE.VIEW.ASYNC.S{mb_note}; MEMBAR.{{ALL,SC}}.CTA "
+                        "corrupts 3.8-26.1% on UTMASTG and 7.3-8.6% on UTCHMMA — emit "
+                        "fence.proxy.async.shared::cta (FENCE.VIEW.ASYNC.S) with ::: \"memory\"."
+                    ),
+                )
+            )
+            sts_unviewed_idx = None
+            sts_saw_membar_only = False
+
+        # Law 24 (#025): ptxas 13.3 hoisting SYNCS.ARRIVE / BAR.ARV above trailing STTM stores
+        if base == "STTM":
+            if hoist_arrive_idx is not None and (i - hoist_arrive_idx) <= 8:
+                sttm_hoisted_syncs_arrive += 1
+                arr_insn = insns[hoist_arrive_idx]
+                findings.append(
+                    AuditFinding(
+                        law_id="STTM_HOISTED_SYNCS_ARRIVE",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=hoist_arrive_idx,
+                        location=_format_loc(arr_insn),
+                        opcode=f"{arr_insn['op']} -> {op}",
+                        message=(
+                            f"{arr_insn['op']} at {_format_loc(arr_insn)} is scheduled ABOVE trailing "
+                            f"{op} at {_format_loc(insn)}; ptxas 13.3 hoists barrier arrival above "
+                            "STTM when tcgen05.fence::before_thread_sync (NOP barrier) is omitted."
+                        ),
+                    )
+                )
+                hoist_arrive_idx = None
+            saw_sttm_in_bb = True
+        elif op_upper.startswith(("SYNCS.ARRIVE", "BAR.ARV")):
+            if saw_sttm_in_bb:
+                hoist_arrive_idx = i
+        elif (
+            op_upper.startswith(("SYNCS.PHASECHK", "SYNCS.WAIT", "BAR.SYNC"))
+            or base in ("LDTM",)
+            or base in TCGEN05_MMA_OPS
+        ):
+            hoist_arrive_idx = None
+
+        # Law 25 (#025): fence.proxy.alias landmine (MEMBAR.SC.SYS + CCTL.IVALL without ERRBAR)
+        if op_upper.startswith("MEMBAR.SC.SYS"):
+            membar_sc_sys_idx = i
+            saw_errbar_since_sc_sys = False
+        elif base in ("ERRBAR", "CGAERRBAR"):
+            if membar_sc_sys_idx is not None:
+                saw_errbar_since_sc_sys = True
+        elif op_upper.startswith("CCTL.IVALL"):
+            if (
+                membar_sc_sys_idx is not None
+                and not saw_errbar_since_sc_sys
+                and (i - membar_sc_sys_idx) <= 4
+            ):
+                fence_proxy_alias_ops += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="FENCE_PROXY_ALIAS_SYS_LANDMINE",
+                        severity="warn",
+                        entry=entry_name,
+                        insn_index=membar_sc_sys_idx,
+                        location=_format_loc(insns[membar_sc_sys_idx]),
+                        opcode=f"{insns[membar_sc_sys_idx]['op']} + {op}",
+                        message=(
+                            "MEMBAR.SC.SYS + CCTL.IVALL (without ERRBAR) matches the fence.proxy.alias "
+                            "landmine (1,643c B300 / 800c SM120 + full 64 KB L1D wipe, 3.75-3.81x refill); "
+                            "replace with explicit fence.proxy.async.shared::cta or scoped MEMBAR."
+                        ),
+                    )
+                )
+            membar_sc_sys_idx = None
+            saw_errbar_since_sc_sys = False
+
+        # Law 26 (#025): CCTL.IVALL inside loops (ld.acquire.gpu spin-poll) & ATOMG dead-dst RZ
+        if op_upper.startswith("CCTL.IVALL") and il:
+            cctl_ivall_in_loop += 1
+            if first_cctl_ivall_loop_idx is None:
+                first_cctl_ivall_loop_idx = i
+        elif base == "ATOMG":
+            atom_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            # ATOMG.E.ADD.* [PT,] RZ, ... -> dead destination register (should be fire-and-forget REDG)
+            first_dst_idx = 1 if (atom_ops and _PRED_TOK_RE.match(atom_ops[0])) else 0
+            if first_dst_idx < len(atom_ops) and atom_ops[first_dst_idx].upper() == "RZ":
+                atomg_dead_dst_ops += 1
+                if first_atomg_dead_dst_idx is None:
+                    first_atomg_dead_dst_idx = i
+
+        # Law 27 (#024): IMAD.WIDE same-parity (EE/OO) or src0/1==src2 non-dedup RF bank conflicts
+        imad_wide_desc = _analyze_imad_wide_conflict(
+            op_upper, rest, y_flag=bool(insn["y"]), has_ctrl=bool(insn["has_ctrl"])
+        )
+        if imad_wide_desc is not None:
+            imad_wide_same_parity_ops += 1
+            if first_imad_wide_conflict_idx is None:
+                first_imad_wide_conflict_idx = i
+                first_imad_wide_conflict_desc = imad_wide_desc
+
+        # Law 28 (#024): 128-bit aligned quad URF read-port conflict (|{UR_i >> 2}| >= 2)
+        urf_quads = _analyze_urf_quad_sources(op_upper, rest)
+        if len(urf_quads) >= 2:
+            urf_128b_quad_conflicts += 1
+            if len(urf_quads) > max_urf_quads_seen:
+                max_urf_quads_seen = len(urf_quads)
+            if first_urf_quad_idx is None:
+                first_urf_quad_idx = i
+
     if shfl_bfly_fmnmx > 0 and credux_max_f32 == 0:
         findings.append(
             AuditFinding(
@@ -1155,6 +1584,16 @@ def audit_parsed_entry(
         and first_ffma2_no_reuse_idx is not None
     ):
         first_insn = insns[first_ffma2_no_reuse_idx]
+        ffma2_span = innermost_loop[first_ffma2_no_reuse_idx]
+        has_lds128_in_loop = bool(ffma2_span is not None and loop_lds128_indices.get(ffma2_span))
+        lds_caveat = (
+            " CAUTION (#024): loop contains LDS.128 — naive h0->h1 (Y=0->Y=1) patching on "
+            "LDS.128-backed FFMA2 loops regresses -3.7% by starving multi-warp LDS pacing; "
+            "prefer FFMA2_R_R_UR_R instead of forcing Y=1."
+            if has_lds128_in_loop
+            else " Note (#024): avoid naive h0->h1 (Y=0->Y=1) patching on LDS.128-backed FFMA2 "
+            "loops (-3.7% regression); prefer FFMA2_R_R_UR_R."
+        )
         findings.append(
             AuditFinding(
                 law_id="FFMA2_NO_REUSE_RF_WALL",
@@ -1169,6 +1608,7 @@ def audit_parsed_entry(
                     "(3.00 cy/FFMA2 RF read-port wall: 6.00/12.00 cy at 2w/4w, zero mod-8 bank conflict; "
                     ".reuse + yield=1 hits 2.125 cy/FFMA2 [+41.2%; yield=0 nullifies .reuse]; "
                     "FFMA2_R_R_UR_R hits the 2.00 cy/FFMA2 floor [4.00/8.02 cy, +50.5% vs r=0, +6.4% over .reuse])."
+                    + lds_caveat
                 ),
             )
         )
@@ -1442,6 +1882,82 @@ def audit_parsed_entry(
             )
         )
 
+    # Law 26 (#025): CCTL.IVALL inside loops (ld.acquire.gpu spin-poll) & ATOMG dead-dst RZ
+    if cctl_ivall_in_loop > 0 and first_cctl_ivall_loop_idx is not None:
+        iv_insn = insns[first_cctl_ivall_loop_idx]
+        findings.append(
+            AuditFinding(
+                law_id="UNNECESSARY_CCTL_IVALL_REDUCTION",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_cctl_ivall_loop_idx,
+                location=_format_loc(iv_insn),
+                opcode=iv_insn["op"],
+                message=(
+                    f"Detected {cctl_ivall_in_loop} CCTL.IVALL op(s) inside a loop (from ld.acquire.gpu "
+                    "polling); wipes the full 64 KB L1D on every spin (3.75-3.81x refill penalty). "
+                    "Poll with ld.relaxed.gpu and emit a single post-loop fence.acquire.gpu only if "
+                    "payloads are L1-cached (0 CCTL.IVALL with __ldcg: 1.40x isolated / 3.57x with REDG)."
+                ),
+            )
+        )
+    if atomg_dead_dst_ops > 0 and first_atomg_dead_dst_idx is not None:
+        at_insn = insns[first_atomg_dead_dst_idx]
+        findings.append(
+            AuditFinding(
+                law_id="UNNECESSARY_CCTL_IVALL_REDUCTION",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_atomg_dead_dst_idx,
+                location=_format_loc(at_insn),
+                opcode=at_insn["op"],
+                message=(
+                    f"Detected {atomg_dead_dst_ops} ATOMG op(s) with dead destination RZ; replace "
+                    "with fire-and-forget REDG (49.6 Gops/s, 2.54x over serial / 3.57x with 0-IVALL)."
+                ),
+            )
+        )
+
+    # Law 27 (#024): IMAD.WIDE same-parity (EE/OO) or src0/1==src2 non-dedup RF bank conflicts
+    if imad_wide_same_parity_ops > 0 and first_imad_wide_conflict_idx is not None:
+        iw_insn = insns[first_imad_wide_conflict_idx]
+        findings.append(
+            AuditFinding(
+                law_id="IMAD_WIDE_SAME_PARITY_SRC",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_imad_wide_conflict_idx,
+                location=_format_loc(iw_insn),
+                opcode=iw_insn["op"],
+                message=(
+                    f"Detected {imad_wide_same_parity_ops} uncached IMAD.WIDE RF bank conflict(s) "
+                    f"(first: {first_imad_wide_conflict_desc}); same-parity EE/OO src0/src1 incurs "
+                    "+25% (5c vs 4c) and Blackwell does zero src0/1==src2_pair deduplication — pair "
+                    "opposite-parity (EO/OE) sources or warm .reuse with hi[45]=1."
+                ),
+            )
+        )
+
+    # Law 28 (#024): 128-bit aligned quad URF read-port conflict (|{UR_i >> 2}| >= 2)
+    if urf_128b_quad_conflicts > 0 and first_urf_quad_idx is not None:
+        uq_insn = insns[first_urf_quad_idx]
+        findings.append(
+            AuditFinding(
+                law_id="URF_128B_QUAD_CONFLICT",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_urf_quad_idx,
+                location=_format_loc(uq_insn),
+                opcode=uq_insn["op"],
+                message=(
+                    f"Detected {urf_128b_quad_conflicts} uniform ALU op(s) spanning >=2 distinct "
+                    f"128-bit URF quads UR[4k:4k+3] (max {max_urf_quads_seen} quads); Blackwell's "
+                    "single 128b-quad URF read port runs at cyc = max(II_ALU, |{UR_i >> 2}|) "
+                    "(no banking / no .reuse; co-locate simultaneously-read URs inside one UR[4k:4k+3] quad)."
+                ),
+            )
+        )
+
     # Compute MUFU.EX2 burst hardware cycles per EX2 op
     hw_cyc_per_ex2 = 0.0
     if ex2_indices:
@@ -1515,6 +2031,15 @@ def audit_parsed_entry(
         ldg_ltc256b_ops=ldg_ltc256b_ops,
         ldg_bare_na128_ops=ldg_bare_na128_ops,
         mufu_ex2_rcp_pairs=mufu_ex2_rcp_pairs,
+        rfc_zero_write_snoop_hazards=rfc_zero_write_snoop_hazards,
+        sts_to_async_missing_fence_view=sts_to_async_missing_fence_view,
+        sttm_hoisted_syncs_arrive=sttm_hoisted_syncs_arrive,
+        fence_proxy_alias_ops=fence_proxy_alias_ops,
+        cctl_ivall_in_loop=cctl_ivall_in_loop,
+        atomg_dead_dst_ops=atomg_dead_dst_ops,
+        imad_wide_same_parity_ops=imad_wide_same_parity_ops,
+        urf_128b_quad_conflicts=urf_128b_quad_conflicts,
+        mov_pipe_flip_hazards=mov_pipe_flip_hazards,
     )
 
 

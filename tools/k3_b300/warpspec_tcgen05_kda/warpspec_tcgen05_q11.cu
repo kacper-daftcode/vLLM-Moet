@@ -360,18 +360,18 @@ __global__ void __launch_bounds__(kReadThreads) ws_q11_state_read_kernel(
     asm volatile(                                                             \
         "{.reg .pred p; setp.eq.u32 p, 1, %4;\n\t"                            \
         "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;}"            \
-        ::"r"(daddr), "l"(adesc), "l"(bdesc), "r"(kIdesc), "r"(int(EN)))
+        ::"r"(daddr), "l"(adesc), "l"(bdesc), "r"(kIdesc), "r"(int(EN)) : "memory")
 
 #define WS_Q11_UTC_COMMIT()                                                   \
     asm volatile(                                                             \
         "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" \
-        ::"r"(mbar))
+        ::"r"(mbar) : "memory")
 
 #define WS_Q11_UTC_WAIT(PH)                                                   \
     asm volatile(                                                             \
         "{.reg .pred p; LAB%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n\t" \
         "@!p bra LAB%=;}"                                                     \
-        ::"r"(mbar), "r"(PH))
+        ::"r"(mbar), "r"(PH) : "memory")
 
 __device__ __forceinline__ void ld_tmem32(float* r, unsigned address) {
     asm volatile(
@@ -386,8 +386,9 @@ __device__ __forceinline__ void ld_tmem32(float* r, unsigned address) {
           "=f"(r[20]), "=f"(r[21]), "=f"(r[22]), "=f"(r[23]),
           "=f"(r[24]), "=f"(r[25]), "=f"(r[26]), "=f"(r[27]),
           "=f"(r[28]), "=f"(r[29]), "=f"(r[30]), "=f"(r[31])
-        : "r"(address));
-    asm volatile("tcgen05.wait::ld.sync.aligned;");
+        : "r"(address)
+        : "memory");
+    asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 
 #endif  // __CUDA_ARCH__ >= 1000
@@ -428,14 +429,17 @@ __global__ void __launch_bounds__((AW + BW) * 32, 1) ws_q11_gemm_kernel(
     if (warp == 0) {
         asm volatile(
             "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
-            ::"r"(sp32(allocation)), "r"(kTmemCols));
-        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+            ::"r"(sp32(allocation)), "r"(kTmemCols) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
     }
     if (tid < 2 * AW) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(sp32(&mbarriers[tid])));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
+                     :: "r"(sp32(&mbarriers[tid])) : "memory");
     }
-    asm volatile("fence.proxy.async.shared::cta;");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     const unsigned taddr = allocation[0];
 
     WsQ11TimingRecord* block_timings =
@@ -507,7 +511,7 @@ __global__ void __launch_bounds__((AW + BW) * 32, 1) ws_q11_gemm_kernel(
                     *reinterpret_cast<uint4*>(sB + b_half) = load_policy<POLICY>(b_src + i);
                 }
 
-                asm volatile("fence.proxy.async.shared::cta;");
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
 
                 if (lane == 0) {
@@ -575,9 +579,13 @@ __global__ void __launch_bounds__((AW + BW) * 32, 1) ws_q11_gemm_kernel(
         if (warp < 4) {
             for (int task = 0; task < num_waves; ++task) {
                 run_gemm_wave(task);
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 asm volatile("bar.sync 1, 128;" ::: "memory");
+                asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
                 readback_tmem_wave(task);
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
                 asm volatile("bar.sync 1, 128;" ::: "memory");
+                asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
             }
         } else if constexpr (FUSED) {
             run_q11_consumer<AW, BW, POLICY, KIND>(work, block_timings);
@@ -593,19 +601,25 @@ __global__ void __launch_bounds__((AW + BW) * 32, 1) ws_q11_gemm_kernel(
                     run_q11_consumer<AW, BW, POLICY, KIND>(work, block_timings);
                 }
             }
+            asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
             asm volatile("bar.sync 1, %0;" :: "n"(kThreads) : "memory");
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
             if (warp < 4) {
                 readback_tmem_wave(task);
             }
+            asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
             asm volatile("bar.sync 1, %0;" :: "n"(kThreads) : "memory");
+            asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         }
     }
 
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     if (warp == 0) {
         asm volatile(
             "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
-            ::"r"(taddr), "r"(kTmemCols));
+            ::"r"(taddr), "r"(kTmemCols) : "memory");
     }
 #endif
 }

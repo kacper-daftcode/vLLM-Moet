@@ -313,12 +313,18 @@ __device__ void pusher(const Args& a, uint4* ring) {
       if (lane == 0) {
         if (k == 0) {
           if (a.link_token) {
-            const uint64_t t0 = gtimer();
-            while (atomicCAS(token, 0u, 1u) != 0u) {
-              nanosleep_(500);
-              const uint64_t dt = gtimer() - t0;
-              if (dt > a.wd_ns) fail(a, E_TOKEN, 0, 1, dt);
+            // 2-word FIFO Ticket Lock inside the 128-B L.token line (token[0]=next_ticket,
+            // token[1]=now_serving): replaces atomicCAS + nanosleep backoff (#025).
+            const uint32_t my_ticket = atomicAdd(&token[0], 1u);
+            uint32_t serving = ld_relaxed_gpu(&token[1]);
+            if (serving != my_ticket) {
+              const uint64_t t0 = gtimer();
+              while ((serving = ld_relaxed_gpu(&token[1])) != my_ticket) {
+                const uint64_t dt = gtimer() - t0;
+                if (dt > a.wd_ns) fail(a, E_TOKEN, my_ticket, serving, dt);
+              }
             }
+            asm volatile("fence.acquire.gpu;" ::: "memory");
           }
           st_release_gpu(go, use);
         } else {
@@ -377,7 +383,7 @@ __device__ void pusher(const Args& a, uint4* ring) {
       if (lane == 0) {
         atomicAdd(team, 1u);
         wait_ge_gpu(a, team, a.arrive_target, E_TEAM);
-        if (k == 0 && a.link_token) { __threadfence(); atomicExch(token, 0u); }
+        if (k == 0 && a.link_token) { st_release_gpu(&token[1], ld_relaxed_gpu(&token[1]) + 1u); }
       }
     }
     __syncthreads();

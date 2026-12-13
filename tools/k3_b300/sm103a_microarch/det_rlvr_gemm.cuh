@@ -84,13 +84,16 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
 
     if (warp == 0) {
         asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;"
-                     :: "r"(det_rlvr_smem_u32(&tmem_base)));
-        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+                     :: "r"(det_rlvr_smem_u32(&tmem_base)) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
     }
     if (tid == 0) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(det_rlvr_smem_u32(&mbar)));
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;"
+                     :: "r"(det_rlvr_smem_u32(&mbar)) : "memory");
     }
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 
     const uint32_t daddr = tmem_base;        // Accumulator columns 0..63
     const uint32_t sfa = tmem_base + 128u;   // SFA columns 128..131
@@ -101,7 +104,8 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
     const int n0 = static_cast<int>(blockIdx.x) * 64;
     if (m0 >= M || n0 >= N) {
         if (warp == 0) {
-            asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tmem_base));
+            asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;"
+                         :: "r"(tmem_base) : "memory");
         }
         return;
     }
@@ -133,10 +137,14 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
             );
             const uint32_t sb0 = static_cast<uint32_t>(SFB[static_cast<size_t>(n0 + lane) * K_sf + st]);
             const uint32_t sb1 = static_cast<uint32_t>(SFB[static_cast<size_t>(n0 + 32 + lane) * K_sf + st]);
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfa + ro + warp), "r"(sa_v));
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfb + ro + 0u), "r"(sb0));
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfb + ro + 1u), "r"(sb1));
-            asm volatile("tcgen05.wait::st.sync.aligned;");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfa + ro + warp), "r"(sa_v) : "memory");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfb + ro + 0u), "r"(sb0) : "memory");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfb + ro + 1u), "r"(sb1) : "memory");
+            asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+            asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         } else if constexpr (FMT == DetRlvrFormat::kNvfp4) {
             const uint8_t* pa = SFA + static_cast<size_t>(m0 + warp * 32 + lane) * K_sf + st * 4;
             const uint32_t sa_v = static_cast<uint32_t>(pa[0])
@@ -153,13 +161,18 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
                                | (static_cast<uint32_t>(pb1[1]) << 8)
                                | (static_cast<uint32_t>(pb1[2]) << 16)
                                | (static_cast<uint32_t>(pb1[3]) << 24);
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfa + ro + warp), "r"(sa_v));
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfb + ro + 0u), "r"(sb0));
-            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};" :: "r"(sfb + ro + 1u), "r"(sb1));
-            asm volatile("tcgen05.wait::st.sync.aligned;");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfa + ro + warp), "r"(sa_v) : "memory");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfb + ro + 0u), "r"(sb0) : "memory");
+            asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0], {%1};"
+                         :: "r"(sfb + ro + 1u), "r"(sb1) : "memory");
+            asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+            asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 
         if (tid == 0) {
             const uint64_t ad = (static_cast<uint64_t>(det_rlvr_smem_u32(sA[buf]) >> 4) & 0x3FFFull)
@@ -173,33 +186,35 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
                 asm volatile(
                     "{.reg .pred p; setp.ne.u32 p, %4, 0; "
                     "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, p;}"
-                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(en));
+                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(en) : "memory");
             } else if constexpr (FMT == DetRlvrFormat::kMxfp8) {
                 // MXFP8 E4M3 x E4M3, UE8M0, M=128, N=64, k_size=0
                 constexpr uint32_t kIdesc = (8u << 17) | (1u << 23) | (8u << 24);
                 asm volatile(
                     "{.reg .pred p; setp.ne.u32 p, %6, 0; "
                     "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%4], [%5], p;}"
-                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(sfa), "r"(sfb), "r"(en));
+                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(sfa), "r"(sfb), "r"(en) : "memory");
             } else {
                 // NVFP4 E2M1 x E2M1, block16 UE4M3, M=128, N=64, k_size=0 (strictly K=64)
                 constexpr uint32_t kIdesc = (1u << 7) | (1u << 10) | (8u << 17) | (8u << 24);
                 asm volatile(
                     "{.reg .pred p; setp.ne.u32 p, %6, 0; "
                     "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 [%0], %1, %2, %3, [%4], [%5], p;}"
-                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(sfa), "r"(sfb), "r"(en));
+                    :: "r"(daddr), "l"(ad), "l"(bd), "r"(kIdesc), "r"(sfa), "r"(sfb), "r"(en) : "memory");
             }
             asm volatile(
                 "tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
-                :: "r"(det_rlvr_smem_u32(&mbar)));
+                :: "r"(det_rlvr_smem_u32(&mbar)) : "memory");
             asm volatile(
                 "{.reg .pred p; L_DET%=: "
                 "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 10000000; "
                 "@!p bra L_DET%=;}"
-                :: "r"(det_rlvr_smem_u32(&mbar)), "r"(phase));
+                :: "r"(det_rlvr_smem_u32(&mbar)), "r"(phase) : "memory");
             phase ^= 1u;
         }
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         __syncthreads();
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     }
 
     const int row = m0 + warp * 32 + lane;
@@ -214,8 +229,9 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
               "=r"(r[8]),  "=r"(r[9]),  "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]), "=r"(r[15]),
               "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]), "=r"(r[22]), "=r"(r[23]),
               "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]), "=r"(r[29]), "=r"(r[30]), "=r"(r[31])
-            : "r"(daddr + ro + static_cast<uint32_t>(col)));
-        asm volatile("tcgen05.wait::ld.sync.aligned;");
+            : "r"(daddr + ro + static_cast<uint32_t>(col))
+            : "memory");
+        asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
         float4* o4 = reinterpret_cast<float4*>(out_row + col);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -227,9 +243,12 @@ __global__ void det_rlvr_gemm_sm103a_kernel(
             );
         }
     }
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
     if (warp == 0) {
-        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(tmem_base));
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;"
+                     :: "r"(tmem_base) : "memory");
     }
 #else
     (void)A; (void)B; (void)SFA; (void)SFB; (void)C; (void)M; (void)N; (void)K;

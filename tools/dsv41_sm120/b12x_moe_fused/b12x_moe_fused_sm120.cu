@@ -141,9 +141,9 @@ __device__ __forceinline__ uint64_t policy_evict_first() {
 __device__ __forceinline__ void cp_async16_ef(uint32_t dst, const void* src, uint64_t pol) {
   asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "l"(pol));
 }
-__device__ __forceinline__ int ld_acquire(const int* p) {
+__device__ __forceinline__ int ld_relaxed(const int* p) {
   int v;
-  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 __device__ __forceinline__ void st_release(int* p, int v) {
@@ -643,7 +643,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_fused_kernel(Args a) {
     if (tid == 0) {
       if (pend_static) {
         unsigned ns = 256;
-        while (!no_wait && ld_acquire(ready + pend_u) == 0) {
+        // fc2_load_a reads intermediate via __ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+        while (!no_wait && ld_relaxed(ready + pend_u) == 0) {
           __nanosleep(ns);
           ns = min(ns * 2, a.spin_ns_max);
         }
@@ -724,7 +725,8 @@ __global__ void __launch_bounds__(kThreads, 2) moe_fused_kernel(Args a) {
         if (tid == 0) {
           int v = k;  // no_wait: the slot order
           unsigned ns = 256;
-          while (!no_wait && (v = ld_acquire(ready_list + k)) < 0) {
+          // fc2_load_a reads intermediate via __ldcg: relaxed poll with 0 CCTL.IVALL (#025).
+          while (!no_wait && (v = ld_relaxed(ready_list + k)) < 0) {
             __nanosleep(ns);
             ns = min(ns * 2, a.spin_ns_max);
           }

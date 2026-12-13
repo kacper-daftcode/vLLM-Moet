@@ -58,9 +58,9 @@ __device__ __forceinline__ unsigned ld_acquire_sys_u32(const unsigned* p) {
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
-__device__ __forceinline__ unsigned ld_acquire_gpu_u32(const unsigned* p) {
+__device__ __forceinline__ unsigned ld_relaxed_gpu_u32(const unsigned* p) {
   unsigned v;
-  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
   return v;
 }
 __device__ __forceinline__ unsigned ld_volatile_u32(const unsigned* p) {
@@ -107,7 +107,7 @@ __global__ void push_rs_kernel(const uint4* __restrict__ x, int M, int rank, Pee
   unsigned* phase = ctrl + 1;
   if (only_phase < 0 && serialize && p > 0) {
     if (threadIdx.x == 0) {
-      while (ld_acquire_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
+      while (ld_relaxed_gpu_u32(phase + p - 1) < (unsigned)ctas_per_dest) {}
     }
     __syncthreads();
   }
