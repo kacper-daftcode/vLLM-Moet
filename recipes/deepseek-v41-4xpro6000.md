@@ -22,7 +22,8 @@ collectives, GDDR7 VMM scale compression, and 2 MiB host PTEs for Engram.
   `37.1K` fresh prefill (`65K×8` `36.4K`), 100% bit-exact (`-r33`..`-r39`).
 - **Deep dive:** [`docs/dsv41-sm120.md`](../docs/dsv41-sm120.md),
   [`docs/benchmarks/brrr-dsv41-2026-12-06.md`](../docs/benchmarks/brrr-dsv41-2026-12-06.md),
-  [`docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md`](../docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md).
+  [`docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md`](../docs/benchmarks/dsv41-sm120-twoshot-w2-2026-12-08.md),
+  [`docs/benchmarks/dsv41-sm120-p2p-m256-2026-12-08.md`](../docs/benchmarks/dsv41-sm120-p2p-m256-2026-12-08.md).
 
 ## 1. Pre-Flight Check
 
@@ -118,5 +119,8 @@ Expected: `GPU KV cache size: ~6.30M tokens`, single-stream code decode > 700 to
   from cron (vLLM does not prune disk-tier files).
 - `docker/sm120/run-dsv41.sh` enables `P2P_AR_TWOSHOT_W2=1` by default for `-r40` source builds
   (+2.76 % batch / +2.67 % steady C=4/8/16, +3.02 % C=8, −1.15 % 20K prefill, 20/20 bit-exact;
-  inert on `-r39`; pass `P2P_AR_TWOSHOT_W2=0` for legacy cyclic two-shot). Local builds also bake
-  the fail-closed SM120 VMM `COMP_GENERIC=1` anti-P2P guard.
+  inert on `-r39`; pass `P2P_AR_TWOSHOT_W2=0` for legacy cyclic two-shot). For high-concurrency
+  C=16..32 on `-r40` source builds, opt in with `MAX_NUM_SEQS=32 MAX_CUDAGRAPH_CAPTURE_SIZE=256
+  P2P_AR_M_MAX=256` (+2.00 % steady / +1.46 % batch C=32 = `2,997 tok/s`, +1.12 % C=24, `5.12M`
+  GPU KV, 20/20 bit-exact). Local builds also bake the fail-closed SM120 VMM `COMP_GENERIC=1`
+  anti-P2P guard; `dsv41-r39` remains the live GHCR tag until `dsv41-r40` is pushed.

@@ -100,11 +100,15 @@ curl -sf http://127.0.0.1:8031/v1/chat/completions -H "Content-Type: application
 }' | python3 -c "import sys,json; r=json.load(sys.stdin); print(r['usage'], r['choices'][0]['message']['content'][:120])"
 ```
 
-Expected: `GPU KV cache: ~1,448,690 tokens` (`2.76× @ 524K`), `C=1` code `~58–61 tok/s`, `0` cpu_tier
-or CUDA errors.
+Expected: `GPU KV cache: ~1,448,690 tokens` (`2.76× @ 524K` with `LANGUAGE_ONLY=1`) or `~986,489 tokens`
+(`1.88× @ 524K` with MoonViT3d vision enabled by default, `LANGUAGE_ONLY=0`), `C=1` code `~58–61 tok/s`,
+`0` cpu_tier or CUDA errors.
 
 ## 6. Known Gotchas
 
+- `run-k31-hybrid-r13.sh` enables MoonViT3d vision by default (`LANGUAGE_ONLY=0`, `0.83 GiB` ViT,
+  `~986K` GPU KV, optional `LIMIT_MM_PER_PROMPT='{"image": 16}'`); pass `LANGUAGE_ONLY=1` to reclaim
+  the full `1.45M`-token text-only GPU KV pool.
 - **Keep PCIe Relaxed Ordering `RO=0` on AMD Genoa xGMI** — `RO=1` yields `0.00%` bandwidth gain and
   causes 256 B cross-socket BAR1 TLP reordering.
 - Set `EXL3_SKIP_DRAFT=1` and `DRAFT_ATTENTION_BACKEND=""` when serving the GQA SW2048

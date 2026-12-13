@@ -5,7 +5,9 @@ first. Existing file paths are kept stable so external links never break.
 
 ## DeepSeek-V4.1-Flash Native (4× RTX PRO 6000, `sm_120`)
 
-- **Latest (2026-12-06):** [`brrr-dsv41-2026-12-06.md`](brrr-dsv41-2026-12-06.md) — `-r39` + ReBAR 128 GiB Fraser Best-of-20 (`830.3 tok/s`) & BRRR (`887 p1 / 865 p50`, `36.4K` PP, `2,095` C=8)
+- **Latest (2026-12-08, `-r40` candidate):** [`dsv41-sm120-p2p-m256-2026-12-08.md`](dsv41-sm120-p2p-m256-2026-12-08.md) — opt-in `M_MAX=256` Wave-2 `twoshot` TP4 AR 4-boot ABBA (`+2.00%` steady / `+1.46%` batch C=32 = `2,997 tok/s`, `+1.12%` C=24, `5.12M` GPU KV, `20/20` bit-exact)
+- [`dsv41-sm120-twoshot-w2-2026-12-08.md`](dsv41-sm120-twoshot-w2-2026-12-08.md) — `-r40` candidate Wave-2 `twoshot` TP4 AR 4-boot ABBA (`+2.76%` batch / `+2.67%` steady C=4/8/16, `+3.02%` C=8, `−1.15%` 20K PF, `20/20` bit-exact)
+- **Served GHCR (`-r39`, 2026-12-06):** [`brrr-dsv41-2026-12-06.md`](brrr-dsv41-2026-12-06.md) — `-r39` + ReBAR 128 GiB Fraser Best-of-20 (`830.3 tok/s`) & BRRR (`887 p1 / 865 p50`, `36.4K` PP, `2,095` C=8)
 - [`dsv41-sm120-r39-2026-12-06.md`](dsv41-sm120-r39-2026-12-06.md) — `-r39` bit-exact L4B `WOA_FUSED_V3C` 4-boot ABBA + reference host verification
 - [`dsv41-sm120-r38-2026-12-06.md`](dsv41-sm120-r38-2026-12-06.md) — `-r38` Custom SASS Wave-2 Mega-Stack (`sparse_mla_prefill_v46`, `fc1_m16_n32`, L3 zero-MOV)
 - [`dsv41-sm120-r37-2026-12-04.md`](dsv41-sm120-r37-2026-12-04.md) — `-r37` Mega-Stack (`v45`, `skip_neg=auto`, 2 MiB Engram PTEs, GDDR7 VMM compression)

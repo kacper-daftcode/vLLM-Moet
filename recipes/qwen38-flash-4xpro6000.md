@@ -16,8 +16,10 @@ blog_url: https://thepiratelab.com/recipes/qwen38-flash-4xpro6000
 Serves the official `Qwen/Qwen3.8-Flash-Next-FP8` checkpoint (TP4, MTP `k=3`, 256K context, vision)
 with **bit-exact** SM120 decode acceleration: GPU-resident TP-sharded PLE n-gram table (eliminating
 the 1.2 ms/step CPU-offload `cuStreamWaitValue32` stall), pinned non-blocking PLE short-conv copies,
-vLLM's CuTe-DSL skinny GEMM unlocked & tuned for `sm_120`, and a custom SM120 FP8 `[32,32]`
-block-scaled MoE GEMV with fused `silu*up` + UE8M0 quantization in the down pass.
+vLLM's CuTe-DSL skinny GEMM unlocked & tuned for `sm_120`, a custom SM120 FP8 `[32,32]`
+block-scaled MoE GEMV with fused `silu*up` + UE8M0 quantization in the down pass (upgraded in `-r2`
+with V2 `LDG.E.NA.128` + `L2::evict_first` kernels, `w13` −17.8% @ M=4), and bit-exact TP4 PCIe P2P
+push all-reduce (`H=2560`, PDL + XOR, −15%..−31% vs NCCL, `+3.7%..+16.9%` live E2E A/B vs `-r1`).
 
 - **Measured record (4× PRO 6000):** **`98.5 steps/s` (`10.15 ms/step`), `346 tok/s` code / `243 tok/s`
   prose C=1** vs `65 steps/s` (`228 / 137 tok/s`) on stock nightly; `12.9–13.2K` cold prefill,
@@ -87,4 +89,4 @@ Expected: `97–99 steps/s` (~243 prose / ~346 code tok/s), `2.28M` KV tokens.
   profile over-reports a 35 GiB compile transient and otherwise shrinks KV to ~5 GiB.
 - Drop `KV_CACHE_MEMORY` to `30064771072` (`28 GiB`) if heavy image/video traffic nears VRAM limits.
 - Every optimization has a runtime kill switch (`VLLM_MOET_SM120_LL_GEMM=0`,
-  `VLLM_MOET_SM120_MOE_GEMV=0`, `VLLM_PLE_CPU_OFFLOAD=1`).
+  `VLLM_MOET_SM120_MOE_GEMV=0`, `VLLM_MOET_SM120_MOE_GEMV_V2=0`, `P2P_AR=0`, `VLLM_PLE_CPU_OFFLOAD=1`).

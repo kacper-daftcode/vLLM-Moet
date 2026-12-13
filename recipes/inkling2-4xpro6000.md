@@ -89,4 +89,5 @@ Expected: `~3.3 GiB/card` paged KV beside `86.9 GiB` weights+draft, ~490 tok/s C
 
 - `GPUS` has no default and `GPUS=all` is refused by design (to avoid OOMing busy cards).
 - Keeping `P2P_AR=0` (default) is intentional — PyNCCL beats the PCIe push kernel on Inkling-2's
-  small 9 KB hidden rows.
+  small 9 KB hidden rows. (`inkling2-r13` remains the live GHCR tag; local `-r14` source builds
+  also wire opt-in `P2P_AR=1` PDL+XOR flags.)

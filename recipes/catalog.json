@@ -235,7 +235,7 @@
         "decode_c1": "60.6 code / 61.4 math / 69.3 verbatim tok/s (DSpark GQA k<=7)",
         "decode_multi": "67.6 @ C=2 · 89.8 dec_agg (80.1 wall) @ C=8 CB",
         "prefill": "EXL3 x4c + AVX-512 hybrid prefill (524K ctx)",
-        "kv_context": "1.45M GPU KV (2.76× @ 524K) + Dual-NUMA v2 compact RAM/NVMe offload",
+        "kv_context": "1.45M GPU KV (LANGUAGE_ONLY=1, 2.76× @ 524K; 986K w/ MoonViT3d vision) + Dual-NUMA v2 RAM/NVMe offload",
         "quality_gate": "OOC 6/6 exact (615/615 dijkstra, 397/397 agent_json), 0 bit-diff",
         "short_summary": "**60.6** code / **69.3** verb C=1 · **89.8** C=8 · **1.45M** GPU KV (Hypercube + EXL3)"
       },
@@ -433,6 +433,7 @@
       "latest_benchmark": "docs/benchmarks/k31-b300-2026-11-04.md",
       "docker": {
         "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a",
+        "ghcr_published": false,
         "local_tag": "vllm-moet-b300:k31-266e88c0-r3a",
         "dockerfile": "Dockerfile.b300-k31",
         "launcher": "docker/b300/run-k3.sh"
@@ -467,7 +468,7 @@
         "quality_gate": "GSM8K-200 196/200 (stock 197), identical prefix hits & multiturn accept",
         "short_summary": "**252** C=1 (+77% vs stock) · **1,964** C=32 · **15.1M** GPU KV (`sm_103a` 148-SM unlock)"
       },
-      "agent_prompt": "Deploy Kimi-K3.1-Pro with DSpark on my 8× B300 HGX using `recipes/kimi-k31-8xb300.md` from https://github.com/kacper-daftcode/vLLM-Moet. Verify 8× B300 + NVLink/Fabric Manager, pull `ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a`, download `moonshotai/Kimi-K3.1-Pro` and `Inferact/Kimi-K3.1-Pro-DSpark-preview`, launch `docker/b300/run-k3.sh` with `DECODE_BACKEND=latency_specialized`, and run the verification gate."
+      "agent_prompt": "Deploy Kimi-K3.1-Pro with DSpark on my 8× B300 HGX using `recipes/kimi-k31-8xb300.md` from https://github.com/kacper-daftcode/vLLM-Moet. Verify 8× B300 + NVLink/Fabric Manager, build `Dockerfile.b300-k31` locally (~2–5 min after base pull; GHCR tag `ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a` is pending upload), download `moonshotai/Kimi-K3.1-Pro` and `Inferact/Kimi-K3.1-Pro-DSpark-preview`, launch `docker/b300/run-k3.sh` with `DECODE_BACKEND=latency_specialized`, and run the verification gate."
     }
   ],
   "archived": [

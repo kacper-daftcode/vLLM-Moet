@@ -24,6 +24,7 @@ stall-tightening helpers live in [`tools/k3_b300/`](../tools/k3_b300/README.md).
   `1,964 tok/s` @ C=32 (`61.5/stream`), `2,715 tok/s` @ C=64, `15.07M` GPU KV tokens, GSM8K-200
   `196/200`.
 - **Deep dive:** [`tools/k3_b300/README.md`](../tools/k3_b300/README.md),
+  [`docs/sm103a-microarch.md`](../docs/sm103a-microarch.md),
   [`docs/benchmarks/k31-b300-2026-11-04.md`](../docs/benchmarks/k31-b300-2026-11-04.md).
 
 ## 1. Pre-Flight Check
@@ -40,18 +41,20 @@ free -g && df -h /data
 
 ## 2. Get the Image
 
-Primary (pre-built GHCR image):
-
-```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a
-docker pull "$IMAGE"
-```
-
-Fallback (build locally, ~2 min after base pull):
+Build locally from `Dockerfile.b300-k31` (~2–5 min after pulling `vllm/vllm-openai:kimi-k31`;
+pre-built GHCR image `ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a` / `-r4` is pending upload
+from the B300 host):
 
 ```bash
 export IMAGE=vllm-moet-b300:k31-266e88c0-r3a
 DOCKER_BUILDKIT=0 docker build -f Dockerfile.b300-k31 -t "$IMAGE" .
+```
+
+Once published to GHCR:
+
+```bash
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a
+docker pull "$IMAGE"
 ```
 
 ## 3. Download the Model & DSpark Drafter
@@ -95,3 +98,6 @@ Expected: `GPU KV cache: ~15.07M tokens`, single-stream code decode `~252 tok/s`
 - Every decode-step patch switch (`VLLM_MOET_DRAFT_SWIGLU`, `VLLM_MOET_DRAFT_CONTEXT_KV`,
   `VLLM_MOET_MARKOV_SHARD`, `VLLM_MOET_FUSED_PREP`, `VLLM_MOET_K3_REJOIN_TOOL_RESULTS`) defaults on
   and can be isolated with `EXTRA_DOCKER_ARGS="-e VAR=0"`.
+- Opt-in `-r4` `sm_103a` hardware-lever knobs in `docker/b300/run-k3.sh` (`B300_VMM_COMPRESS=1`,
+  `B300_L2_PERSIST_MB` capped at `<= 48` MiB below the `63.25` MiB half-L2 cliff, `B300_HOST_2M_PTE`,
+  `B300_Q11_CUBIT_SCHED=1`) default OFF and require a local `Dockerfile.b300-k31` build.

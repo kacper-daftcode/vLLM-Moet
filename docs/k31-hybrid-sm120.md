@@ -36,5 +36,6 @@ PCIe ACS disabled, `RO=0` mandatory on Genoa xGMI):
 | C=1 `verbatim_400` | `54.4 tok/s` | `67.22 tok/s` | **`69.25 tok/s`** (`MAL=7.69`, 100% acc) | **`+27.3%`** |
 | Continuous Batching `C=2` | `47.7 tok/s` | `59.18 tok/s` | **`67.55 tok/s`** dec agg | **`+41.7%`** |
 | Continuous Batching `C=8` | — | `90.83` (`81.24` wall) | **`89.82` dec agg (`80.10` wall)** | `8/8` coherent |
-| GPU KV cache pool (`524K` ctx) | `529,925` tok | `529,925` tok (`1.01×`) | **`1,448,690` tok (`2.76× @ 524K`)** | **`+2.73×`** |
+| GPU KV cache pool (`524K` ctx, `LANGUAGE_ONLY=1`) | `529,925` tok | `529,925` tok (`1.01×`) | **`1,448,690` tok (`2.76× @ 524K`)** | **`+2.73×`** |
+| MoonViT3d vision (`LANGUAGE_ONLY=0`, default) | — | — | **`986,489` GPU KV (`1.88× @ 524K`)**; 1241×1754 OCR `2.57 s`, multi-image PASS | `0.83 GiB` ViT |
 | OOC parity (`dijkstra`, `agent_json`) | — | exact `397/397` | **6/6 PASS (`615/615` & `397/397`, up to `2.03×` vs `r10`)** | 0 bit-diff |

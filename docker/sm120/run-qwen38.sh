@@ -3,7 +3,9 @@
 # (docs/qwen38-sm120.md, tools/qwen38_sm120/README.md). Image: Dockerfile.sm120-qwen38.
 #
 # Required:  MODEL_DIR   directory with the Qwen3.8-Flash-Next-FP8 checkpoint
-# Optional:  IMAGE (vllm-moet-sm120:qwen38-20073)  NAME (qwen38)  GPUS (0,1,2,3)  TP (4)  PORT (8000)
+# Optional:  IMAGE (vllm-moet-sm120:qwen38-20073-r2)  NAME (qwen38)  GPUS (0,1,2,3)  TP (4)  PORT (8000)
+#            MOE_GEMV_V2 (1)         V2 SM120 LDG.E.NA.128 L2::evict_first FP8 MoE GEMV
+#            P2P_AR (1)              bit-exact TP4 PCIe P2P push AR (H=2560, PDL+XOR, <=64 rows)
 #            BIND (127.0.0.1: only local; "" = all interfaces)
 #            CACHE_DIR   host dir mounted at /root/.cache (vLLM torch.compile cache, FlashInfer JIT;
 #                        the first start compiles ~10 min, later starts ~4 min). Keep one cache dir
