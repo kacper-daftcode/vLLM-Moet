@@ -16,7 +16,7 @@ from sm103a_microarch import tcgen05_formats as tf  # noqa: E402
 
 
 class TestSassAuditSm103a(unittest.TestCase):
-    """Validates all 14 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
+    """Validates all 21 B300 silicon laws on both cubit-frozen and cuobjdump SASS."""
 
     def test_clean_b300_kernel_zero_findings(self) -> None:
         clean_frozen = "\n".join([
@@ -535,6 +535,210 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertEqual(kr_ok.ldl_total, 0)
         self.assertEqual(kr_ok.stl_total, 0)
         self.assertEqual(len(kr_ok.findings), 0)
+
+    def test_pdl_ldg_constant_above_acqbulk_positive_and_negative(self) -> None:
+        # Positive: LDG.E.U16.CONSTANT hoisted above ACQBULK -> error
+        pos = "\n".join([
+            ".entry pdl_hoisted_const_pos",
+            "    [B------:R-:W0:-:S02] LDG.E.U16.CONSTANT R0, desc[UR8][R6.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.128.CONSTANT R4, desc[UR8][R6.64+0x200] ;",
+            "    [B------:R-:W-:-:S04] ACQBULK ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        f_pdl = [f for f in kr_pos.findings if f.law_id == "PDL_LDG_CONSTANT_ABOVE_ACQBULK"]
+        self.assertEqual(len(f_pdl), 1)
+        self.assertEqual(f_pdl[0].severity, "error")
+        self.assertEqual(kr_pos.pdl_ldg_const_before_acqbulk, 2)
+
+        # Negative: coherent LDG.E after ACQBULK -> 0 findings
+        neg = "\n".join([
+            ".entry pdl_coherent_after_acqbulk_ok",
+            "    [B------:R-:W-:-:S04] ACQBULK ;",
+            "    [B------:R-:W0:-:S02] LDG.E.128 R4, desc[UR8][R6.64] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_neg = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_neg.pdl_ldg_const_before_acqbulk, 0)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_bar_defer_blocking_timer_slip_past_positive_and_negative(self) -> None:
+        # Positive 1: BAR.SYNC.DEFER_BLOCKING -> immediate CS2UR / coupled FFMA -> CS2R
+        pos = "\n".join([
+            ".entry bar_defer_slip_pos",
+            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x1, 0x40 ;",
+            "    [B------:R-:W-:-:S02] FFMA R4, R4, R2, R3 ;",
+            "    [B------:R-:W-:-:S01] CS2UR UR6, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S01] CS2R R2, SR_GLOBALTIMERLO ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        f_bar = [f for f in kr_pos.findings if f.law_id == "BAR_DEFER_BLOCKING_TIMER_SLIP_PAST"]
+        self.assertEqual(len(f_bar), 2)
+        self.assertEqual(f_bar[0].severity, "error")
+        self.assertEqual(kr_pos.bar_defer_timer_slip_past, 2)
+
+        # Negative: MEMBAR.CTA (mio_pipe) between BAR.SYNC.DEFER_BLOCKING and CS2R -> clean!
+        neg = "\n".join([
+            ".entry bar_defer_fenced_ok",
+            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S02] MEMBAR.CTA ;",
+            "    [B------:R-:W-:-:S01] CS2R R2, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_neg = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_neg.bar_defer_timer_slip_past, 0)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_b300_sts128_throttle_positive_and_negative(self) -> None:
+        # Positive: back-to-back STS.128 and STSM.16.M88.4
+        pos_sts = "\n".join([
+            ".entry sts128_b2b_pos",
+            "    [B------:R0:W-:-:S04] STS.128 [R10], R4 ;",
+            "    [B------:R0:W-:-:S04] STS.128 [R10+0x10], R8 ;",
+            "    [B------:R0:W-:-:S04] STSM.16.M88.4 [R12], R12 ;",
+            "    [B------:R0:W-:-:S04] STSM.16.M88.4.MT88 [R12+0x10], R16 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos_sts).kernels[0]
+        f_sts = [f for f in kr_pos.findings if f.law_id == "B300_STS128_THROTTLE"]
+        self.assertEqual(len(f_sts), 1)
+        self.assertEqual(f_sts[0].severity, "warn")
+        self.assertEqual(kr_pos.b2b_sts128_pairs, 3)
+        self.assertIn("112.0 B/cy/SM", f_sts[0].message)
+
+        # Negative: 2x STS.64 and 2x STSM.16.M88.2 cure -> 0 findings
+        neg_cure = "\n".join([
+            ".entry sts64_cure_ok",
+            "    [B------:R0:W-:-:S02] STS.64 [R10], R4 ;",
+            "    [B------:R0:W-:-:S02] STS.64 [R10+0x8], R6 ;",
+            "    [B------:R0:W-:-:S02] STSM.16.M88.2 [R12], R8 ;",
+            "    [B------:R0:W-:-:S02] STSM.16.M88.2 [R12+0x8], R10 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_neg = sa.audit_sass_text(neg_cure).kernels[0]
+        self.assertEqual(kr_neg.b2b_sts128_pairs, 0)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_ldg_ltc256b_and_bare_na128_trap_positive_and_negative(self) -> None:
+        # Positive 1: LDG.E.LTC256B + bare LDG.E.NA.128 (both no-desc and default stream desc)
+        pos = "\n".join([
+            ".entry ldg_l2_traps_pos",
+            "    [B------:R-:W-:-:S02] LDCU.64 UR8, c[0x0][0x358] ;",
+            "    [B------:R-:W0:-:S02] LDG.E.LTC256B.128 R4, desc[UR8][R2.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.NA.128 R8, desc[UR8][R2.64+0x10] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.NA.128 R12, [R2.64+0x20] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        laws = {f.law_id for f in kr_pos.findings}
+        self.assertIn("LDG_LTC256B_OVERFETCH", laws)
+        self.assertIn("LDG_BARE_NA128_L2_EF_TRAP", laws)
+        self.assertEqual(kr_pos.ldg_ltc256b_ops, 1)
+        self.assertEqual(kr_pos.ldg_bare_na128_ops, 2)
+
+        # Negative: explicit LTC64B + rescued LDG.E.NA.128 via desc[0x16f00000] + LDG.E.NA.ENL2.256
+        neg = "\n".join([
+            ".entry ldg_l2_rescued_ok",
+            "    [B------:R-:W-:-:S01] UMOV UR4, 0xf0 ;",
+            "    [B------:R-:W-:-:S01] USHF.R.U32 UR4, UR4, 0x4, URZ ;",
+            "    [B------:R-:W-:-:S01] UMOV UR5, 0x160 ;",
+            "    [B------:R-:W-:-:S01] ULOP3.LUT UR5, UR5, 0xf, UR4, 0xf8, !UPT ;",
+            "    [B------:R-:W-:-:S01] USHF.L.U32 UR5, UR5, 0x14, URZ ;",
+            "    [B------:R-:W-:-:S01] UMOV UR4, URZ ;",
+            "    [B------:R-:W0:-:S02] LDG.E.LTC64B.128 R4, desc[UR4][R2.64] ;",
+            "    [B------:R-:W1:-:S02] LDG.E.NA.128.CONSTANT R8, desc[UR4][R2.64+0x10] ;",
+            "    [B------:R-:W2:-:S02] LDG.E.NA.ENL2.256 R12, R16, [R2.64+0x20] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_neg = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_neg.ldg_ltc256b_ops, 0)
+        self.assertEqual(kr_neg.ldg_bare_na128_ops, 0)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_b300_32kb_l1_icache_cliff_positive_and_negative(self) -> None:
+        # Positive: cuobjdump function ending at PC 0x9000 (36,880 B > 32,768 B)
+        hi = (2 << 41) | (1 << 45)
+        pos_cuobj = "\n".join([
+            "        Function : _Z13big_b300_kernv",
+            f"        /*0000*/ NOP ; /* 0x0000000000007918 */",
+            f"                       /* 0x{hi:016x} */",
+            f"        /*9000*/ EXIT ; /* 0x000000000000794d */",
+            f"                        /* 0x{hi:016x} */",
+        ])
+        kr_pos = sa.audit_sass_text(pos_cuobj).kernels[0]
+        self.assertEqual(kr_pos.text_bytes, 0x9000 + 16)
+        f_ic = [f for f in kr_pos.findings if f.law_id == "B300_L1_ICACHE_32KB_CLIFF"]
+        self.assertEqual(len(f_ic), 1)
+        self.assertEqual(f_ic[0].severity, "warn")
+        self.assertIn("32 KB/TPC", f_ic[0].message)
+
+        # Negative: <= 32 KB (0x7ff0 + 16 == 32768 B) -> clean
+        neg_cuobj = "\n".join([
+            "        Function : _Z13fit_b300_kernv",
+            f"        /*0000*/ NOP ; /* 0x0000000000007918 */",
+            f"                       /* 0x{hi:016x} */",
+            f"        /*7ff0*/ EXIT ; /* 0x000000000000794d */",
+            f"                        /* 0x{hi:016x} */",
+        ])
+        kr_neg = sa.audit_sass_text(neg_cuobj).kernels[0]
+        self.assertEqual(kr_neg.text_bytes, 32768)
+        self.assertEqual(len(kr_neg.findings), 0)
+
+    def test_mufu_ex2_rcp_silu_antipattern_positive_and_softmax_negative(self) -> None:
+        # Positive: elementwise SiLU EX2 + FADD + RCP -> warns to use single-op MUFU.TANH
+        pos = "\n".join([
+            ".entry silu_ex2_rcp_pos",
+            "    [B------:R-:W0:-:S02] FMUL R4, R2, -1.442695 ;",
+            "    [B------:R-:W1:-:S04] MUFU.EX2 R4, R4 ;",
+            "    [B-1----:R-:W-:-:S02] FADD R4, R4, 1.0 ;",
+            "    [B------:R-:W2:-:S04] MUFU.RCP R4, R4 ;",
+            "    [B--2---:R-:W-:-:S02] FMUL R4, R2, R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_pos = sa.audit_sass_text(pos).kernels[0]
+        f_er = [f for f in kr_pos.findings if f.law_id == "MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN"]
+        self.assertEqual(len(f_er), 1)
+        self.assertEqual(f_er[0].severity, "warn")
+        self.assertEqual(kr_pos.mufu_ex2_rcp_pairs, 1)
+        self.assertIn("MUFU.TANH", f_er[0].message)
+
+        # Negative 1: softmax (warp reduction SHFL/CREDUX between EX2 and RCP) -> NOT flagged!
+        neg_softmax = "\n".join([
+            ".entry softmax_ex2_then_reduce_rcp_ok",
+            "    [B------:R-:W0:-:S04] MUFU.EX2 R4, R4 ;",
+            "    [B0-----:R-:W-:-:S02] SHFL.BFLY PT, R5, R4, 0x1, 0x1f ;",
+            "    [B------:R-:W-:-:S02] FADD R4, R4, R5 ;",
+            "    [B------:R-:W1:-:S04] MUFU.RCP R4, R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_sm = sa.audit_sass_text(neg_softmax).kernels[0]
+        self.assertEqual(kr_sm.mufu_ex2_rcp_pairs, 0)
+        self.assertFalse(any(f.law_id == "MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN" for f in kr_sm.findings))
+
+        # Negative 2: single-op MUFU.TANH SiLU -> 0 findings
+        neg_tanh = "\n".join([
+            ".entry silu_mufu_tanh_ok",
+            "    [B------:R-:W-:-:S02] FMUL R4, R2, 0.5 ;",
+            "    [B------:R-:W0:-:S04] MUFU.TANH R5, R4 ;",
+            "    [B0-----:R-:W-:-:S02] FFMA R4, R4, R5, R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_t = sa.audit_sass_text(neg_tanh).kernels[0]
+        self.assertEqual(kr_t.mufu_ex2_rcp_pairs, 0)
+        self.assertEqual(len(kr_t.findings), 0)
 
 
 class TestTcgen05Formats(unittest.TestCase):

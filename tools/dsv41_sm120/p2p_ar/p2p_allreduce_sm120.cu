@@ -80,7 +80,7 @@ __device__ __forceinline__ int peer_index(int rank, int dest) { return dest - (d
 
 // ctrl: [0] seq counter (completed all-reduces), [1..3] phase counters, [4] consumer done counter
 template <bool PDL>
-__global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, int M_MAX, int rank, Peers3 peers,
+__global__ void push_phased_kernel(__nv_bfloat16* x, int M, int M_MAX, int rank, Peers3 peers,
                                    unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
   const int p = blockIdx.x / ctas_per_dest;
   const int b = blockIdx.x - p * ctas_per_dest;
@@ -101,7 +101,7 @@ __global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, i
     if (p == NPEER - 1) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   }
   const int chunks = M * (H / 8);
-  const uint4* src = reinterpret_cast<const uint4*>(x);
+  uint4* src = reinterpret_cast<uint4*>(x);
   uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8);
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) dst[i] = src[i];
   __threadfence();  // gpu scope: this thread's P2P stores are ordered before the phase counter
@@ -121,9 +121,9 @@ __global__ void push_phased_kernel(const __nv_bfloat16* __restrict__ x, int M, i
 // Fused MoE topk-sum + shared-expert add + phased P2P push (bit-exact with _moet_topksum_add_kernel + push_phased_kernel).
 template <bool PDL>
 __global__ void topksum_push_xor_kernel(
-    const __nv_bfloat16* __restrict__ route_output,
-    const int32_t* __restrict__ route_ids,
-    const __nv_bfloat16* __restrict__ shared,
+    __nv_bfloat16* route_output,
+    int32_t* route_ids,
+    __nv_bfloat16* shared,
     __nv_bfloat16* __restrict__ out,
     int M, int M_MAX, int num_topk, int shared_stride8,
     int rank, Peers3 peers, unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
@@ -149,14 +149,14 @@ __global__ void topksum_push_xor_kernel(
   const int chunks = M * H8;
   uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * H8;
   if (p == 0) {
-    const uint4* r_u4 = reinterpret_cast<const uint4*>(route_output);
-    const uint4* s_u4 = reinterpret_cast<const uint4*>(shared);
+    uint4* r_u4 = reinterpret_cast<uint4*>(route_output);
+    uint4* s_u4 = reinterpret_cast<uint4*>(shared);
     uint4* o_u4 = reinterpret_cast<uint4*>(out);
     for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
       const int m = i / H8;
       const int c8 = i - m * H8;
       float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-      const int32_t* ids_m = route_ids + (size_t)m * num_topk;
+      int32_t* ids_m = route_ids + (size_t)m * num_topk;
       for (int r = 0; r < num_topk; ++r) {
         if (ids_m[r] >= 0) {
           const uint4 rv = r_u4[((size_t)m * num_topk + r) * H8 + c8];
@@ -207,10 +207,10 @@ __global__ void topksum_push_xor_kernel(
 // grid: M CTAs (one row each), block: H/16 = 320 threads, 16 elements per thread.
 // Sums x_local (own contribution, read from the producer's output) and the 3 peers' slots in NCCL's order.
 template <bool NORM, bool PDL = false>
-__global__ void wait_reduce_kernel(const __nv_bfloat16* __restrict__ x_local, int rank, int M_MAX,
-                                   const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
+__global__ void wait_reduce_kernel(__nv_bfloat16* x_local, int rank, int M_MAX,
+                                   __nv_bfloat16* rbuf, unsigned* flags,
                                    unsigned* __restrict__ ctrl, const uint8_t* __restrict__ order,
-                                   const __nv_bfloat16* __restrict__ residual,
+                                   __nv_bfloat16* residual,
                                    const __nv_bfloat16* __restrict__ weight, float eps, __nv_bfloat16* __restrict__ out,
                                    __nv_bfloat16* __restrict__ residual_out, unsigned* __restrict__ timeout_flag) {
   __shared__ float red[32];
@@ -479,7 +479,7 @@ __global__ void assemble_kernel(int rank, int M_MAX, const __nv_bfloat16* __rest
 
 // Wave-2 contiguous-slice two-shot kernels (opt-in via pdl || use_xor)
 template <int MODE, bool PDL, bool STRICT_BAR>
-__global__ void push_twoshot_contig_kernel(const uint4* __restrict__ src_rows, int M, int M_MAX, int rank, Peers3 peers,
+__global__ void push_twoshot_contig_kernel(uint4* src_rows, int M, int M_MAX, int rank, Peers3 peers,
                                            unsigned* __restrict__ ctrl, int ctas_per_dest, int use_xor) {
   const int p = blockIdx.x / ctas_per_dest;
   const int b = blockIdx.x - p * ctas_per_dest;
@@ -540,9 +540,9 @@ __global__ void push_twoshot_contig_kernel(const uint4* __restrict__ src_rows, i
 }
 
 template <bool PDL>
-__global__ void reduce_slice_contig_kernel(const __nv_bfloat16* __restrict__ x_local, int rank, int M_MAX,
-                                           const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
-                                           const unsigned* __restrict__ ctrl, const uint8_t* __restrict__ order,
+__global__ void reduce_slice_contig_kernel(__nv_bfloat16* x_local, int rank, int M_MAX,
+                                           __nv_bfloat16* rbuf, unsigned* flags,
+                                           unsigned* ctrl, const uint8_t* __restrict__ order,
                                            __nv_bfloat16* __restrict__ out, unsigned* __restrict__ timeout_flag) {
   const unsigned n = ld_volatile_u32(ctrl);
   const unsigned seq = 2u * n + 1u;
@@ -574,9 +574,9 @@ __global__ void reduce_slice_contig_kernel(const __nv_bfloat16* __restrict__ x_l
 
 // Fused RS-reduce + AG-push kernel for small/medium slices (<= 112 KB): saves one kernel launch + L2 roundtrip.
 // Safe in-place (out == x): push<0> reads x[:, slice d] (d != rank); p=0 reads/writes slice rank only.
-__global__ void reduce_push_ag_pdl_kernel(const __nv_bfloat16* __restrict__ x_local, __nv_bfloat16* __restrict__ out,
+__global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16* __restrict__ out,
                                           int M, int M_MAX, int rank, Peers3 peers,
-                                          const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
+                                          __nv_bfloat16* rbuf, unsigned* flags,
                                           unsigned* __restrict__ ctrl, const uint8_t* __restrict__ order,
                                           unsigned* __restrict__ timeout_flag, int ctas_per_dest, int use_xor) {
   const int p = blockIdx.x / ctas_per_dest;
@@ -668,8 +668,8 @@ __global__ void reduce_push_ag_pdl_kernel(const __nv_bfloat16* __restrict__ x_lo
 }
 
 template <bool PDL>
-__global__ void assemble_contig_kernel(int rank, int M_MAX, const __nv_bfloat16* __restrict__ rbuf,
-                                       const unsigned* __restrict__ flags, unsigned* __restrict__ ctrl,
+__global__ void assemble_contig_kernel(int rank, int M_MAX, __nv_bfloat16* rbuf,
+                                       unsigned* flags, unsigned* __restrict__ ctrl,
                                        __nv_bfloat16* __restrict__ out, unsigned* __restrict__ timeout_flag,
                                        int use_xor) {
   const unsigned n = ld_volatile_u32(ctrl);
@@ -763,10 +763,10 @@ void push(torch::Tensor x, int64_t M_MAX, int64_t rank, std::vector<int64_t> pee
   auto stream = c10::cuda::getCurrentCUDAStream();
   if (pdl) {
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), stream.stream(), push_phased_kernel<true>,
-               reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, (int)M_MAX, (int)rank, peers,
+               reinterpret_cast<__nv_bfloat16*>(x.data_ptr()), M, (int)M_MAX, (int)rank, peers,
                reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
   } else {
-    push_phased_kernel<false><<<ctas * NPEER, block, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), M, M_MAX,
+    push_phased_kernel<false><<<ctas * NPEER, block, 0, stream>>>(reinterpret_cast<__nv_bfloat16*>(x.data_ptr()), M, M_MAX,
                                                                   (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas,
                                                                   (int)use_xor);
   }
@@ -797,17 +797,17 @@ void topksum_push(torch::Tensor route_output, torch::Tensor route_ids, torch::Te
   auto stream = c10::cuda::getCurrentCUDAStream();
   if (pdl) {
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), stream.stream(), topksum_push_xor_kernel<true>,
-               reinterpret_cast<const __nv_bfloat16*>(route_output.data_ptr()),
+               reinterpret_cast<__nv_bfloat16*>(route_output.data_ptr()),
                route_ids.data_ptr<int32_t>(),
-               reinterpret_cast<const __nv_bfloat16*>(shared.data_ptr()),
+               reinterpret_cast<__nv_bfloat16*>(shared.data_ptr()),
                reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
                M, (int)M_MAX, (int)num_topk, (int)(shared.stride(0) / 8),
                (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
   } else {
     topksum_push_xor_kernel<false><<<ctas * NPEER, block, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(route_output.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(route_output.data_ptr()),
         route_ids.data_ptr<int32_t>(),
-        reinterpret_cast<const __nv_bfloat16*>(shared.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(shared.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         M, (int)M_MAX, (int)num_topk, (int)(shared.stride(0) / 8),
         (int)rank, peers, reinterpret_cast<unsigned*>(ctrl.data_ptr()), ctas, (int)use_xor);
@@ -829,14 +829,14 @@ void wait_reduce(torch::Tensor x_local, int64_t rank, int64_t M_MAX, torch::Tens
   const int M = x_local.size(0);
   const uint8_t* ord = order_ptr(order, M);
   auto stream = c10::cuda::getCurrentCUDAStream();
-  auto xp = reinterpret_cast<const __nv_bfloat16*>(x_local.data_ptr());
-  auto rb = reinterpret_cast<const __nv_bfloat16*>(rbuf.data_ptr());
-  auto fl = reinterpret_cast<const unsigned*>(flags.data_ptr());
+  auto xp = reinterpret_cast<__nv_bfloat16*>(x_local.data_ptr());
+  auto rb = reinterpret_cast<__nv_bfloat16*>(rbuf.data_ptr());
+  auto fl = reinterpret_cast<unsigned*>(flags.data_ptr());
   auto ct = reinterpret_cast<unsigned*>(ctrl.data_ptr());
   auto op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   auto to = reinterpret_cast<unsigned*>(timeout_flag.data_ptr());
   if (residual.has_value()) {
-    auto rp = reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr());
+    auto rp = reinterpret_cast<__nv_bfloat16*>(residual->data_ptr());
     auto wp = reinterpret_cast<const __nv_bfloat16*>(weight->data_ptr());
     auto ro = reinterpret_cast<__nv_bfloat16*>(residual_out->data_ptr());
     if (pdl) {
@@ -911,9 +911,9 @@ void all_reduce_twoshot(torch::Tensor x, torch::Tensor out, int64_t M_MAX, int64
   const int max_chunks_ctas = (M * SLICE_CH + block - 1) / block;
   auto stream = c10::cuda::getCurrentCUDAStream();
   unsigned* ctrl = reinterpret_cast<unsigned*>(ctrl2.data_ptr());
-  const unsigned* fl = reinterpret_cast<const unsigned*>(flags2.data_ptr());
-  const __nv_bfloat16* rb = reinterpret_cast<const __nv_bfloat16*>(rbuf2.data_ptr());
-  const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  unsigned* fl = reinterpret_cast<unsigned*>(flags2.data_ptr());
+  __nv_bfloat16* rb = reinterpret_cast<__nv_bfloat16*>(rbuf2.data_ptr());
+  __nv_bfloat16* xp = reinterpret_cast<__nv_bfloat16*>(x.data_ptr());
   __nv_bfloat16* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   unsigned* to = reinterpret_cast<unsigned*>(timeout_flag.data_ptr());
 
@@ -943,7 +943,7 @@ void all_reduce_twoshot(torch::Tensor x, torch::Tensor out, int64_t M_MAX, int64
 
   if (use_3k) {
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, false>,
-               reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+               reinterpret_cast<uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
     launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, reduce_push_ag_pdl_kernel,
                xp, o, M, (int)M_MAX, (int)rank, peers, rb, fl, ctrl, ord, to, ctas, eff_xor);
     launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
@@ -951,37 +951,37 @@ void all_reduce_twoshot(torch::Tensor x, torch::Tensor out, int64_t M_MAX, int64
   } else if (pdl) {
     if (strict_bar) {
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, true>,
-                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+                 reinterpret_cast<uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, reduce_slice_contig_kernel<true>,
                  xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<1, true, true>,
-                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+                 reinterpret_cast<uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
                  (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     } else {
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<0, true, false>,
-                 reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+                 reinterpret_cast<uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, reduce_slice_contig_kernel<true>,
                  xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       launch_pdl(dim3((unsigned)(ctas * NPEER)), dim3(block), st, push_twoshot_contig_kernel<1, true, false>,
-                 reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+                 reinterpret_cast<uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       launch_pdl(dim3((unsigned)M), dim3(SLICE_CH), st, assemble_contig_kernel<true>,
                  (int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     }
   } else {
     if (strict_bar) {
       push_twoshot_contig_kernel<0, false, true><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+          reinterpret_cast<uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       reduce_slice_contig_kernel<false><<<M, SLICE_CH, 0, st>>>(xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       push_twoshot_contig_kernel<1, false, true><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+          reinterpret_cast<uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     } else {
       push_twoshot_contig_kernel<0, false, false><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+          reinterpret_cast<uint4*>(xp), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       reduce_slice_contig_kernel<false><<<M, SLICE_CH, 0, st>>>(xp, (int)rank, (int)M_MAX, rb, fl, ctrl, ord, o, to);
       push_twoshot_contig_kernel<1, false, false><<<ctas * NPEER, block, 0, st>>>(
-          reinterpret_cast<const uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
+          reinterpret_cast<uint4*>(o), M, (int)M_MAX, (int)rank, peers, ctrl, ctas, eff_xor);
       assemble_contig_kernel<false><<<M, SLICE_CH, 0, st>>>((int)rank, (int)M_MAX, rb, fl, ctrl, o, to, eff_xor);
     }
   }

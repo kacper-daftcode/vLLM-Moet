@@ -256,16 +256,91 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
   regression), and partitions bursts below `turbo_window_ms` for wall-clock (`-5.8–7.7%` vs
   contiguous, `-24.6–28.9%` vs concurrent) or energy (`~28 ms`, `-11.1%` energy/tok).
 
-## 6. Toolkit & scheduler guardrails
+## 6. GPC clock domains, Copy Engine L2 physics, scheduling & sleep silicon
+
+- **NVML-invisible `15/16` (`-6.25%`) per-GPC Tensor-Core clock-stretcher (`b300_greenctx_gpc.py`):**
+  Every `tcgen05` MMA (`UTCHMMA`, `UTCQMMA`, `UTCOMMA`, `UTCOMMA.sp`) and legacy FP `HMMA` (even on
+  all-zero operands) drops all 12–20 SMs inside its physical GPC from `2032.5 MHz` to exact
+  **`1905.0 MHz`** (`15/16`), while NVML still reports `2032 MHz` (`IMMA` and `DMMA` bypass).
+  148-SM B300 partitions cleanly into 8 GPCs (Die 0: GPC 1 [18], GPC 2 [18], GPC 6 [20], GPC 7 [20]
+  = 76 SMs; Die 1: GPC 0 [12], GPC 3 [20], GPC 4 [20], GPC 5 [20] = 72 SMs). Under
+  `cuDevSmResourceSplitByCount` with `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE` (`0x2`),
+  only **`40+108`** (`G5+G6`) and **`96+52`** (`G5+G6+G7+G1+G2`) achieve **`0/8` fractured GPCs**
+  (`+0.00%` sibling leakage); `flags=0` and all other 8-aligned splits fracture GPCs and leak
+  `+3.24%..+6.63%` wall-clock damage into co-resident non-TC Green Contexts.
+- **Copy Engine L2 fate, `TMA || CE` parity and `0.0 µs` VMM TLB shootdown:**
+  - `CE H2D/D2H` preserve **`100%`** of hot L2 (`6.55 TB/s`, `0%` eviction), whereas on-device
+    `CE D2D` and `CE Memset` (`cuMemsetD32Async`) evict **`100%`** of hot L2 and inflate cold-DRAM
+    pointer latency by **`1.97×`** on B300 HBM3e (`418.7 → 825.4 ns`) and **`7.07×`** on SM120
+    GDDR7 (`296.0 → 2,093.6 ns`). Use a streaming L2-bypass SM store kernel instead of
+    `cuMemsetD32Async` when scrubbing slabs beside hot weights.
+  - `TMA || CE D2D` achieves **`50:50`** Little's-Law parity (`3,548 || 3,549 GB/s` B300; `918 ||
+    918 GB/s` SM120) once in-flight TMA reaches **`>= 96 KB/SM`**.
+  - CUDA VMM `cuMemMap` is `0.5 µs` userspace bookkeeping while `cuMemUnmap`/`cuMemSetAccess` scale
+    `O(N_handles)` (`75.4×` B300 / `102.0×` SM120 for `128×2 MiB` vs `1×256 MiB`), yet Blackwell's
+    MMU executes fine-grained invalidation with **`0.0 µs` live-kernel stall** even on interleaved
+    `2 MiB` neighbors inside the same `1 GiB` PDE. Guard `atomicAdd_system` on `nativeAtomic=1`
+    (otherwise silent data loss).
+- **Centralized Die-A CLC arbiter, `NANOSLEEP.SYNCS` watchdog, `BAR.SYNC.DEFER_BLOCKING` & PDL hoisting:**
+  - B300 hosts a single centralized CLC arbiter (`UGETNEXTWORKID`: bit 72 = `0` `SELFCAST`, `1`
+    `BROADCAST`) on Die A (`+184–191 cyc` NV-HBI tax on 72 Die-B SMs; `+7.5%/SM` at `1 µs` tiles,
+    `<= 0.2%` at `>= 20 µs` tiles) providing **`24.6 µs`** full-chip preemption (`~1,000×` faster
+    than atomic persistent grids).
+  - B300 `NANOSLEEP.SYNCS` uses a hardwired **`7,837`-cycle** SM-clock watchdog (`0.00%` cycle
+    drift across clock swings, ignoring hint `0..10M`), vs SM120's `1.049 ms` `%globaltimer` cap;
+    hardware warp-sleeping boosts power-capped throughput by `+1.17%..+1.44%` (B300) /
+    `+7.33%..+14.86%` (SM120).
+  - **`BAR.SYNC.DEFER_BLOCKING` (`0x31d`) slip-past:** coupled-pipe instructions (`CS2R`, `CS2UR`,
+    `IADD3`, even `64×` chained `FFMA`) execute before barrier release (`−50,048 ns` timer skew);
+    blocking occurs only at `mio_pipe` (`MEMBAR.CTA`, `LDS`/`STS`) or `cbu_pipe` (`BRA`, `NANOSLEEP`).
+  - **PDL `const __restrict__` `LDG.E.CONSTANT` hoisting trap:** never pass a predecessor-written
+    dynamic buffer as `const T* __restrict__` (or load via `__ldg` / `ld.global.nc`) in a PDL
+    kernel — `ptxas` emits `LDG.E.*.CONSTANT` and hoists loads above `ACQBULK`
+    (`griddepcontrol.wait`), causing silent stale-data corruption (`max_err = 0.595–0.986` cold L2).
+- **Stripped FP64/INT8 engines, `12.05 cyc` `tcgen05.shift`, `4 cyc` `FHADD` & single-op `MUFU.TANH`:**
+  - Shipping cuBLAS 13.6 INT8-backed Fixed-Point Ozaki FP64 drops to **`2.26–2.52 TF`** on B300 vs
+    **`14.60–16.34 TF`** on SM120 (`5.80×–7.24×`), because `UTCIMMA` (`hi[8]=1`) is fused off
+    (`rc=715`) and `IMMA.16832.S8` runs at `1/4` rate (`65.14 cyc/SMSP`); stripping `ptxas`'s `52×`
+    `UIADD3` sled jumps 1-warp `DMMA.8x8x4` `3.03×` (`445.8 → 147.3 cyc`, SM floor `146.05 cyc`).
+  - Clean `elect.sync` `tcgen05.shift` (`UTCSHIFT.DOWN`) runs in **`12.05 cyc`** (`3.71×`, `102 TB/s`);
+    `FHADD.BF16` has `4 cyc` latency (`1.20–1.25×` B300 SMEM reduce); `MUFU` is `18/18` bit-exact
+    between B300 and SM120.
+  - B300 halves L1→TMU read bus (`128 → 64 B/cy/SM`, `0.50×` `TLD`/`TEX.Point`/`TLD4`, `1.00×`
+    `TEX.Linear`); `tcgen05 || TEX` nests at `99.98%` (`η = 1.9998`) on 1 SM but drops `-107 MHz`
+    (`-7.5%` BF16 PF/s) at `1100 W`. For SiLU/GELU, single-instruction **`MUFU.TANH`**
+    (`tanh.approx.f32`, `15.99 op/cy` on both dies) beats 2-MUFU `EX2+RCP` by **`1.33×–1.73×`**
+    and beats hybrid TEX-LUTs everywhere.
+
+## 7. Frontend I$/UDP/URF/BSSY, `L2::64B` power, `LDG.E.NA` rescue, deep TMA & `7/8` `STS.128`
+
+| subsystem | measured B300 (`sm_103a`) vs SM120 (`sm_120a`) silicon law | kernel-design rule |
+|---|---|---|
+| **I$ hierarchy** | B300: `5 KB` L0 / **`32 KB/TPC` halved L1** (`2.46×` W=1 @ `48 KB`, `6.0 B/cy` L1.5) vs SM120 `4 KB / 64 KB`; both share `128 KB/GPC` L1.5 | Keep low-occupancy (`W<=8`) warp-spec roles and branchy (`W<=16`) loops `<= 32 KB` on B300 (`<=1.4%` impact on straight-line Flash loops). |
+| **UDP / URF / `LDCU` / `BSSY`** | B300 halves UDP ALU (`0.50/cy`, `UMOV=1.00/cy`, free 1:1 `FFMA2` shadow); both chips share a single `64b`-pair URF port (`UR[2k]:UR[2k+1]`); `R2UR` ignores `W0/B0` (`8c/10c` fixed stall); SM-shared `4 KB` `LDCU` (`10c`) vs `2 KB` `LDC` (`28c`); all **`16` HW `BSSY` (`B0..B15`)** live (`ptxas` spills at 13th via `6× BMOV`) | Align 2-reg uniform pairs to `UR[2k]:UR[2k+1]`; use explicit `S08`/`S10` after `R2UR`; keep hot `__constant__` tables `<= 4 KB` (`LDCU`) and uniform; keep vector accumulators with `brx.idx` (`78.8c` `BRXU`). |
+| **`L2::64B` sparse power & `L2::256B` cliff** | B300 `L2::NONE` silently fetches `128 B`; explicit **`L2::64B`** (`LDG.E.LTC64B`) saves **`-112.6..-153.6 W` GPU / `-59.1..-79.0 W` HBM3e** (`+2.0%` BW on 4 GiB BF16 EmbeddingBag); `L2::256B` collapses sparse BW `-33..-37%` (`2.64×` `mJ/GB`, `0%` seq gain) | Emit `L2::64B` on B300 `<= 64 B` sparse gathers (`L2::NONE` = `32 B` on SM120); never use `L2::256B` on sparse gathers. |
+| **L1D/L2 replacement & `LDG.E.NA` rescue** | Scan-resistant 1-bit SLRU L1D + 16-way pure LRU L2; hardwired `1/16`-way `.EL` floor even at `P=0` (`64 MiB` jumps to `9/16 = 71.16 MiB` on B300); bare `LDG.E.NA.128` omits `.ENL2` and demotes L2 to `1/16`-way `.EF` (`49–60%` retention) | Attach `createpolicy.fractional.L2::evict_normal` (`desc[0x16f00000_00000000]`) or `L2::evict_last` (`0x14f`) to `L1::no_allocate.v4` on reused KV gathers, or upgrade to `.v8` (`LDG.E.NA.ENL2.256`). |
+| **Deep TMA (`OOB`, `UTMAPF`, atomics, swizzle)** | `100%` OOB bypasses DRAM at `28.3 TB/s` (`0x7ff7` NaN-fill); inverted X-OOB `L2_PROMOTION` (**B300 `L2_64B +30%`**, **SM120 `L2_NONE 2.18×`**); B300 `UTMAPF` warms home-die L2 only (`192 KiB` queue); B300 L2 atomics wipe `COMP_GENERIC=1` (SM120 `AND 0` creates `3.40–3.76×` compression); FP32 `UTMAREDG` is `NOFTZ` (`MIN` traps `rc=715`); `0.500×` `1 row/tick` cliff `< 64 B` | Set `L2_64B` (B300) / `L2_NONE` (SM120) on partial X-OOB TMA; keep inner box `>= 64 B`; enforce mirror swizzles (`ATOM_32B_FLIP_8B` Load/Prefetch only, `ATOM_64B` Store/Reduce/Prefetch only — traps `CUDA 715` otherwise). |
+| **B300 `7/8` `STS.128`, quad coalescer, `192 KB` TMA BDP & `yield=0`** | B300 caps `STS.128`/`STSM.x4` at **`7/8` (`112.0 B/cy/SM`)** even ELF-patched; `4`-lane quad (`<=2` uniq) coalescer hits `255.4 B/cy`; `192 KB/SM` (`12×16 KB`) L2-hot TMA hits **`31.66 TB/s`**; SM120 `hi[45]` `yield=1→0` on `FFMA` lifts `FFMA\|\|SHFL` `η: 1.00→1.86/1.92` (`-45.9..-47.8%`); B300 `max.s32` uses `CREDUX` (`17.98c`) vs `REDUX.SUM` (`44.10c`) | Split B300 `STS.128`/`STSM.x4` epilogues into **`2× STS.64` / `2× STSM.x2`** (`+13.93%..+15.67%`, `0%` SM120 delta); keep L2-hot TMA `>= 192 KB/SM`; apply `yield=0` only to SM120 `FFMA\|\|SHFL` (never B300 `FFMA2`). |
+
+## 8. Toolkit & scheduler guardrails
 
 - **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict] [--rlvr-deterministic]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y` stalls) and audits all 14 detectors (`LDTM_16X256B_CLIFF`,
+  words for exact `S`/`Y` stalls) and audits all 21 detectors (`LDTM_16X256B_CLIFF`,
   `STTM_16X256B_CLIFF`, `FFMA2_IMAD_HFMA2_HAZARD`, `FFMA2_NO_REUSE_RF_WALL`,
   `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`, `SCALAR_FP32_OR_SHFL_MAX`,
   `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`, `RLVR_K96_DIVERGENCE`,
   `ACOLLECTOR_COMMIT_FLUSH`, `TWO_CTA_LDS128_CONTENTION`, `SETMAXNREG_SPILL_MERGE_TRAP`,
-  `LDL_STL_L1_SPILL_CLIFF`).
+  `LDL_STL_L1_SPILL_CLIFF`, `PDL_LDG_CONSTANT_ABOVE_ACQBULK`,
+  `BAR_DEFER_BLOCKING_TIMER_SLIP_PAST`, `B300_STS128_THROTTLE`, `LDG_LTC256B_OVERFETCH`,
+  `LDG_BARE_NA128_L2_EF_TRAP`, `B300_L1_ICACHE_32KB_CLIFF`, and
+  `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`).
+- **Opt-in GreenCtx GPC & `L2::64B`/TMA policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
+  Default OFF (`VLLM_MOET_B300_GREENCTX_SPLIT` unset). Exposes the 148-SM 8-GPC clock-domain map,
+  `validate_b300_greenctx_split` / `select_b300_zero_leak_split` (`40+108` and `96+52` under
+  `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`), `classify_ce_l2_impact`,
+  `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`, `recommend_tma_l2_promotion`, and
+  `validate_tma_swizzle_direction` (unit-tested in `tools/k3_b300/test_b300_greenctx_gpc.py`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
   Mode B preserves `Q11_FFMA2_ANTIPAIR_MIN_STALL = 2` on any `d=1` `FFMA2/FMUL2/FADD2 ×
   {IMAD, HFMA2, HMUL2, HADD2}` pair, and Mode A provides `check_sm103a_ffma2_antipair_budget()` and

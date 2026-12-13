@@ -61,9 +61,9 @@ __device__ __forceinline__ unsigned key_of(float f) {
 }
 
 template <int E, bool HAS_PAD, bool HAS_VL, typename IdT, bool PDL, typename TokT>
-__global__ void __launch_bounds__(256) dsv4_topk_kernel(const float* __restrict__ logits,
+__global__ void __launch_bounds__(256) dsv4_topk_kernel(float* logits,
                                                         const float* __restrict__ bias,
-                                                        const bool* __restrict__ is_padding, float* __restrict__ out_w,
+                                                        bool* is_padding, float* __restrict__ out_w,
                                                         IdT* __restrict__ out_ids, float scale,
                                                         const TokT* __restrict__ input_ids,
                                                         const float* __restrict__ bias_vl, int64_t image_lo,
@@ -150,7 +150,7 @@ __global__ void __launch_bounds__(256) dsv4_topk_kernel(const float* __restrict_
 }
 
 template <int E, bool HP, bool HV, typename IdT, bool PDL, typename TokT>
-void launch_one(int blocks, int threads, cudaStream_t st, const float* lg, const float* bias, const bool* pad,
+void launch_one(int blocks, int threads, cudaStream_t st, float* lg, const float* bias, bool* pad,
                 float* ow, IdT* oi, float scale, const TokT* ids, const float* bvl, int64_t lo, int T) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(blocks);
@@ -167,8 +167,8 @@ void launch_one(int blocks, int threads, cudaStream_t st, const float* lg, const
 }
 
 template <int E, typename IdT, typename TokT>
-void dispatch(bool hp, bool hv, bool pdl, int blocks, int threads, cudaStream_t st, const float* lg, const float* bias,
-              const bool* pad, float* ow, IdT* oi, float scale, const TokT* ids, const float* bvl, int64_t lo,
+void dispatch(bool hp, bool hv, bool pdl, int blocks, int threads, cudaStream_t st, float* lg, const float* bias,
+              bool* pad, float* ow, IdT* oi, float scale, const TokT* ids, const float* bvl, int64_t lo,
               int T) {
 #define L(HP, HV, P) launch_one<E, HP, HV, IdT, P, TokT>(blocks, threads, st, lg, bias, pad, ow, oi, scale, ids, bvl, lo, T)
   if (pdl) {
@@ -194,7 +194,7 @@ void dsv4_topk_out(torch::Tensor logits, torch::Tensor bias, c10::optional<torch
   const int warps = T < 8 ? T : 8;
   const int threads = 32 * warps, blocks = (T + warps - 1) / warps;
   auto st = at::cuda::getCurrentCUDAStream();
-  const bool* pad = hp ? is_padding->data_ptr<bool>() : nullptr;
+  bool* pad = hp ? is_padding->data_ptr<bool>() : nullptr;
   const float* bvl = hv ? bias_vl->data_ptr<float>() : nullptr;
   auto lg = logits.data_ptr<float>();
   auto bs = bias.data_ptr<float>();

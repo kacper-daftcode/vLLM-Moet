@@ -72,8 +72,8 @@ __device__ __forceinline__ uint8_t to_e4m3(float q) {
 
 template <typename T, bool kHwCvt, bool kPDL>
 __global__ void __launch_bounds__(kThreads) moe_quant_scatter_kernel(
-    const T* __restrict__ x, const int64_t x_stride,   // [M, K], row stride in elements
-    const int32_t* __restrict__ topk_ids,              // [M, TOPK] contiguous
+    T* x, const int64_t x_stride,   // [M, K], row stride in elements (dynamic PDL input)
+    int32_t* topk_ids,              // [M, TOPK] contiguous (dynamic PDL input)
     const int M, const int TOPK, const int K, const int E, const int align, const int M_sum,
     const int tma_mn,
     uint8_t* __restrict__ out_q,        // [M_sum, K] e4m3 bytes
@@ -256,7 +256,7 @@ void launch(const at::Tensor& x, const at::Tensor& topk_ids, at::Tensor& out_q, 
   const dim3 grid(M * TOPK), block(kThreads);
   if (!pdl) {
     moe_quant_scatter_kernel<T, kHwCvt, false><<<grid, block, 0, stream>>>(
-        reinterpret_cast<const T*>(x.data_ptr()), x.stride(0), topk_ids.data_ptr<int32_t>(), M, TOPK, K, E,
+        reinterpret_cast<T*>(x.data_ptr()), x.stride(0), topk_ids.data_ptr<int32_t>(), M, TOPK, K, E,
         align, M_sum, tma_mn, reinterpret_cast<uint8_t*>(out_q.data_ptr()), out_s.data_ptr<int32_t>(),
         m_indices.data_ptr<int32_t>(), inv_perm.data_ptr<int32_t>(), eps, fp8_min, fp8_max);
     return;
@@ -273,7 +273,7 @@ void launch(const at::Tensor& x, const at::Tensor& topk_ids, at::Tensor& out_q, 
   config.attrs = attr;
   config.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(
-      &config, moe_quant_scatter_kernel<T, kHwCvt, true>, reinterpret_cast<const T*>(x.data_ptr()),
+      &config, moe_quant_scatter_kernel<T, kHwCvt, true>, reinterpret_cast<T*>(x.data_ptr()),
       static_cast<int64_t>(x.stride(0)), topk_ids.data_ptr<int32_t>(), M, TOPK, K, E, align, M_sum, tma_mn,
       reinterpret_cast<uint8_t*>(out_q.data_ptr()), out_s.data_ptr<int32_t>(), m_indices.data_ptr<int32_t>(),
       inv_perm.data_ptr<int32_t>(), eps, fp8_min, fp8_max));

@@ -368,9 +368,9 @@ constexpr int kMmaCols = 8;
 enum : int { SF_F8_128x4 = 0, SF_ROWMAJOR = 1, SF_MN_PACKED = 2 };
 
 struct GemvArgs {
-  const uint8_t* A;
-  const uint8_t* A_sf;
-  const uint8_t* B;
+  uint8_t* A;          // dynamic predecessor-written activation (no const __restrict__ in PDL kernels)
+  uint8_t* A_sf;
+  const uint8_t* B;    // static read-only weights
   const uint8_t* B_sf;
   __nv_bfloat16* C;
   int M, N, K, num_k_tiles;
@@ -399,7 +399,7 @@ __device__ __forceinline__ size_t sf_byte_offset(int row, int kb, int num_k_tile
 // LD: 0 = plain load, 1 = weight scale of a PDL variant, 2 = activation scale of a PDL variant
 // (predicated by `pred`, 0 when off).
 template <int LAYOUT, int LD = 0>
-__device__ __forceinline__ uint32_t load_sf(const uint8_t* __restrict__ sf, int row, int kb,
+__device__ __forceinline__ uint32_t load_sf(const uint8_t* sf, int row, int kb,
                                             int num_k_tiles, int t_al, int ld, bool pred = true) {
   const size_t off = sf_byte_offset<LAYOUT>(row, kb, num_k_tiles, t_al, ld);
   if constexpr (LD == 1) {
@@ -435,8 +435,8 @@ __global__ void __launch_bounds__(kThreads) mxfp8_mma_gemv_kernel(const GemvArgs
   const int g = lane >> 2;    // groupID: A row (and row + 8), B column
   const int tig = lane & 3;   // thread in group
   const int grp = blockIdx.y;
-  const uint8_t* __restrict__ A = p.A + grp * p.a_gstride;
-  const uint8_t* __restrict__ A_sf = p.A_sf + grp * p.a_sf_gstride;
+  uint8_t* A = p.A + grp * p.a_gstride;
+  uint8_t* A_sf = p.A_sf + grp * p.a_sf_gstride;
   const uint8_t* __restrict__ B = p.B + grp * p.b_gstride;
   const uint8_t* __restrict__ B_sf = p.B_sf + grp * p.b_sf_gstride;
   __nv_bfloat16* __restrict__ C = p.C + grp * p.c_gstride;
@@ -447,7 +447,7 @@ __global__ void __launch_bounds__(kThreads) mxfp8_mma_gemv_kernel(const GemvArgs
   const int n = n0 + g;
   const bool col_ok = n < N;
   const uint8_t* brow = B + (size_t)n * K + tig * 8;
-  const uint8_t* acol = A + tig * 8;
+  uint8_t* acol = A + tig * 8;
   // Scales needed at the accumulate step: rows g / g+8 (A) and columns tig*2 / tig*2+1
   // (B) of this block. Loaded inline with the weights (1 byte each, L2-resident) rather
   // than staged: a block-wide staging pass of 24 x KB scattered bytes was a serial
@@ -1218,13 +1218,13 @@ __global__ void __launch_bounds__(kThreads) mxfp8_mma_gemv_v3_kernel(const GemvA
   const uint8_t* b_row1 = p.B + (size_t)(n0 + (r1_ok ? lr1 : 0)) * K + lo;
   // A chunks of this lane per unit: the same (row, offset) pattern over kV3MaxM rows.
   const bool a0_ok = lr0 < M, a1_ok = lr1 < M;
-  const uint8_t* a_row0 = p.A + (size_t)(a0_ok ? lr0 : 0) * K + lo;
-  const uint8_t* a_row1 = p.A + (size_t)(a1_ok ? lr1 : 0) * K + lo;
+  uint8_t* a_row0 = p.A + (size_t)(a0_ok ? lr0 : 0) * K + lo;
+  uint8_t* a_row1 = p.A + (size_t)(a1_ok ? lr1 : 0) * K + lo;
   // Scale words: lanes 0..8R-1 load weight words (row lane&7, unit lane>>3), lanes
   // 16..16+8R-1 load A words (row (lane-16)&7, unit (lane-16)>>3). R <= 2 keeps both
   // inside one warp instruction each; for R = 4 the two sets alias, so two loads.
   const uint32_t* b_sf32 = reinterpret_cast<const uint32_t*>(p.B_sf);
-  const uint32_t* a_sf32 = reinterpret_cast<const uint32_t*>(p.A_sf);
+  uint32_t* a_sf32 = reinterpret_cast<uint32_t*>(p.A_sf);
   const int sl_row = lane & 7, sl_j = (lane >> 3) % R;
   const bool sl_b = lane < 8 * R && n0 + sl_row < N;
   const bool sl_a = lane < 8 * R && sl_row < M;
@@ -1524,9 +1524,9 @@ torch::Tensor mxfp8_gemv(torch::Tensor a, torch::Tensor a_sf, torch::Tensor b,
 
   auto c = torch::empty({M, N}, a.options().dtype(torch::kBFloat16));
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(a.get_device()).stream();
-  const uint8_t* A = reinterpret_cast<const uint8_t*>(a.data_ptr());
+  uint8_t* A = reinterpret_cast<uint8_t*>(a.data_ptr());
   const uint8_t* B = reinterpret_cast<const uint8_t*>(b.data_ptr());
-  const uint8_t* Asf = reinterpret_cast<const uint8_t*>(a_sf.data_ptr());
+  uint8_t* Asf = reinterpret_cast<uint8_t*>(a_sf.data_ptr());
   const uint8_t* Bsf = reinterpret_cast<const uint8_t*>(b_sf.data_ptr());
   __nv_bfloat16* Cp = reinterpret_cast<__nv_bfloat16*>(c.data_ptr());
   const int impl = gemv_impl_version();
@@ -1587,8 +1587,8 @@ torch::Tensor mxfp8_gemv_grouped(torch::Tensor a, torch::Tensor a_sf, torch::Ten
   auto z = torch::empty({T, G, Ng}, a.options().dtype(torch::kBFloat16));
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream(a.get_device()).stream();
   GemvArgs p{};
-  p.A = reinterpret_cast<const uint8_t*>(a.data_ptr());
-  p.A_sf = reinterpret_cast<const uint8_t*>(a_sf.data_ptr());
+  p.A = reinterpret_cast<uint8_t*>(a.data_ptr());
+  p.A_sf = reinterpret_cast<uint8_t*>(a_sf.data_ptr());
   p.B = reinterpret_cast<const uint8_t*>(w.data_ptr());
   p.B_sf = reinterpret_cast<const uint8_t*>(w_sf.data_ptr());
   p.C = reinterpret_cast<__nv_bfloat16*>(z.data_ptr());
@@ -1651,9 +1651,9 @@ __device__ __forceinline__ uint32_t woa_load_a_sf(const uint8_t* __restrict__ sf
 }
 
 struct WoaFusedArgs {
-  const uint8_t* A;
-  const uint8_t* A_sf;
-  const uint8_t* B;
+  uint8_t* A;          // dynamic predecessor-written activation (no const __restrict__ in PDL kernels)
+  uint8_t* A_sf;
+  const uint8_t* B;    // static read-only weights
   const uint8_t* B_sf;
   uint8_t* out_q;
   uint8_t* out_sf;
@@ -1683,8 +1683,8 @@ woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
   const int bx = blockIdx.x;
   const int grp = blockIdx.y;
 
-  const uint8_t* __restrict__ A = p.A + grp * p.a_gstride;
-  const uint8_t* __restrict__ A_sf = p.A_sf + grp * p.a_sf_gstride;
+  uint8_t* A = p.A + grp * p.a_gstride;
+  uint8_t* A_sf = p.A_sf + grp * p.a_sf_gstride;
   const uint8_t* __restrict__ B = p.B + grp * p.b_gstride;
   const uint8_t* __restrict__ B_sf = p.B_sf + grp * p.b_sf_gstride;
   const int M = p.M, K = p.K;
@@ -1693,7 +1693,7 @@ woa_gemv_quant_par_kernel(const WoaFusedArgs p) {
   const int n0 = n_base + ct * 8;
 
   const uint8_t* brow = B + (size_t)(n0 + g) * K + tig * 8;
-  const uint8_t* acol = A + tig * 8;
+  uint8_t* acol = A + tig * 8;
   const int c0 = n0 + tig * 2, c1 = c0 + 1;
 
   float acc[MT][4];
@@ -1863,8 +1863,8 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
   const int bx = blockIdx.x;
   const int grp = blockIdx.y;
 
-  const uint8_t* __restrict__ A = p.A + grp * p.a_gstride;
-  const uint8_t* __restrict__ A_sf = p.A_sf + grp * p.a_sf_gstride;
+  uint8_t* A = p.A + grp * p.a_gstride;
+  uint8_t* A_sf = p.A_sf + grp * p.a_sf_gstride;
   const uint8_t* __restrict__ B = p.B + grp * p.b_gstride;
   const uint8_t* __restrict__ B_sf = p.B_sf + grp * p.b_sf_gstride;
   const int M = p.M, K = p.K;
@@ -1877,9 +1877,9 @@ woa_gemv_quant_v3c_kernel(const WoaFusedArgs p) {
   const int lr0 = lane >> 3, lr1 = lr0 + 4, c_chunk = lane & 7, lo = c_chunk << 4;
   const uint8_t* b_row0 = B + (size_t)(n0 + lr0) * K + lo;
   const uint8_t* b_row1 = B + (size_t)(n0 + lr1) * K + lo;
-  const uint8_t* acol = A + tig * 8 + kw4 * 32;
+  uint8_t* acol = A + tig * 8 + kw4 * 32;
   const uint32_t* b_sf32 = reinterpret_cast<const uint32_t*>(B_sf);
-  const uint32_t* a_sf32 = reinterpret_cast<const uint32_t*>(A_sf);
+  uint32_t* a_sf32 = reinterpret_cast<uint32_t*>(A_sf);
   const int b_sf_u32_ld = p.b_sf_ld >> 2;
   const int c0 = n0 + tig * 2, c1 = c0 + 1;
   const uint64_t pol = evict_first_policy();
@@ -2260,8 +2260,8 @@ std::vector<torch::Tensor> mxfp8_gemv_grouped_quant(
   }
 
   WoaFusedArgs p{};
-  p.A = reinterpret_cast<const uint8_t*>(a.data_ptr());
-  p.A_sf = reinterpret_cast<const uint8_t*>(a_sf.data_ptr());
+  p.A = reinterpret_cast<uint8_t*>(a.data_ptr());
+  p.A_sf = reinterpret_cast<uint8_t*>(a_sf.data_ptr());
   p.B = reinterpret_cast<const uint8_t*>(w.data_ptr());
   p.B_sf = reinterpret_cast<const uint8_t*>(w_sf.data_ptr());
   p.out_q = reinterpret_cast<uint8_t*>(out_q.data_ptr());

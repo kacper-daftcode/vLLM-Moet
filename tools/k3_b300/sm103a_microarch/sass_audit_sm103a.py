@@ -46,6 +46,21 @@ against the silicon-verified B300 microarchitecture laws:
   14. `LDL_STL_L1_SPILL_CLIFF`: flags heavy `LDL`/`STL` local-memory spill loops risking B300's
       `5.04x` L1->L2 spill cliff (`47.8 -> 241.1 cy/sector`) past ~56 spilled regs/thread under
       `>= 192 KB` SMEM (`3.25x` on SM120).
+  15. `PDL_LDG_CONSTANT_ABOVE_ACQBULK`: flags `LDG.*.CONSTANT` issued before `ACQBULK`
+      (`griddepcontrol.wait`) in PDL kernels (`const __restrict__` / `__ldg` / `ld.global.nc` on
+      dynamic predecessor buffers causes silent stale-data corruption up to `max_err=0.986`).
+  16. `BAR_DEFER_BLOCKING_TIMER_SLIP_PAST`: flags `BAR.SYNC.DEFER_BLOCKING` followed by
+      `CS2R`/`CS2UR` without an intervening `mio_pipe`/`cbu_pipe` op (`-50 us` timer slip-past).
+  17. `B300_STS128_THROTTLE`: flags back-to-back `STS.128` / `STSM.*.4` SMEM stores hitting
+      B300's hardwired `7/8` (`112.0 B/cy/SM`) throttle (`2x STS.64`/`STSM.x2` yields `+13.9-15.7%`).
+  18. `LDG_LTC256B_OVERFETCH`: flags `LDG.*.LTC256B` (`-33..-37%` sparse BW collapse, `2.64x`
+      HBM3e `mJ/GB`, `0%` seq gain; use `L2::64B` on sparse `<=64 B` gathers for `-113..-154 W`).
+  19. `LDG_BARE_NA128_L2_EF_TRAP`: flags bare `LDG.E.NA.{64,128}` without `.ENL2` or an explicit
+      `createpolicy` `desc[UR]` (`0x16f`/`0x14f`), which silently demotes L2 to `1/16`-way `.EF`.
+  20. `B300_L1_ICACHE_32KB_CLIFF`: flags kernels whose `.text` exceeds B300's halved `32 KB/TPC`
+      L1 I$ (`2.46x` W=1 miss penalty at `48 KB`; `+7-46%` warp-spec, `+14-64%` branchy `W<=16`).
+  21. `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`: flags 2-MUFU `MUFU.EX2 + MUFU.RCP` elementwise
+      sigmoid/SiLU/GELU chains where single-op `MUFU.TANH` (`tanh.approx.f32`) wins `1.33-1.73x`.
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
@@ -69,6 +84,25 @@ PACKED_FP32_OPS: frozenset[str] = frozenset({"FFMA2", "FMUL2", "FADD2"})
 FFMA2_HAZARD_OPS: frozenset[str] = frozenset({"IMAD", "HFMA2", "HMUL2", "HADD2"})
 TCGEN05_MMA_OPS: frozenset[str] = frozenset({"UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA"})
 TMA_LOAD_OPS: frozenset[str] = frozenset({"UTMALDG", "UBLKCP"})
+DEFER_BLOCKING_FORCE_OPS: frozenset[str] = frozenset(
+    {
+        # mio_pipe (memory/fence/TMEM/TMA/TMU/barrier)
+        "MEMBAR", "LDS", "STS", "LDG", "STG", "LD", "ST", "LDL", "STL",
+        "LDSM", "STSM", "ATOM", "ATOMS", "ATOMG", "RED", "REDG", "LDGSTS",
+        "UTMALDG", "UTMASTG", "UTMAREDG", "UTMAPF", "UBLKCP", "UBLKRED",
+        "LDTM", "STTM", "TEX", "TLD", "TLD4", "CCTL", "SYNCS", "ERRBAR",
+        "DEPBAR", "ACQBULK", "PREEXIT", "UTCBAR", "UTCCOMMIT", "UTCCP",
+        # cbu_pipe (control/collective/sleep)
+        "BSYNC", "BSSY", "BRA", "BRX", "BRXU", "CALL", "RET", "EXIT",
+        "NANOSLEEP", "WARPSYNC", "ELECT", "YIELD", "VOTE", "SHFL",
+        "CREDUX", "REDUX", "MATCH",
+    }
+)
+WARP_REDUCE_OPS: frozenset[str] = frozenset({"SHFL", "CREDUX", "REDUX", "BAR", "WARPSYNC"})
+B300_L1_ICACHE_BYTES: int = 32 * 1024
+B300_L15_ICACHE_BYTES: int = 128 * 1024
+_DESC_UR_RE = re.compile(r"\bdesc\[(UR\d+)\]", re.IGNORECASE)
+_POLICY_HI_IMM_RE = re.compile(r"^0x(?:1[0246][0f]0{5}|1[0246]0)$", re.IGNORECASE)
 
 _VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
 
@@ -161,6 +195,13 @@ class KernelAuditResult:
     ldl_total: int = 0
     stl_total: int = 0
     ldl_stl_loop: int = 0
+    text_bytes: int = 0
+    pdl_ldg_const_before_acqbulk: int = 0
+    bar_defer_timer_slip_past: int = 0
+    b2b_sts128_pairs: int = 0
+    ldg_ltc256b_ops: int = 0
+    ldg_bare_na128_ops: int = 0
+    mufu_ex2_rcp_pairs: int = 0
 
     @property
     def error_count(self) -> int:
@@ -513,6 +554,17 @@ def _analyze_packed_fp32_vec_sources(rest: str) -> tuple[int, bool]:
     return len(vec_regs), has_reuse
 
 
+def _is_sts128_or_stsm4(op_upper: str) -> bool:
+    parts = op_upper.split(".")
+    base = parts[0]
+    mods = set(parts[1:])
+    if base == "STS" and bool(mods & {"128", "U128", "B128"}):
+        return True
+    if base == "STSM" and bool(mods & {"4", "X4"}):
+        return True
+    return False
+
+
 def _format_loc(insn: dict[str, Any]) -> str:
     if insn["pc"] is not None:
         return f"0x{insn['pc']:04x} (line {insn['lineno']})"
@@ -530,6 +582,7 @@ def audit_parsed_entry(
     setmaxnreg_spill_threshold: int = 16,
     ldl_stl_loop_threshold: int = 16,
     acollector_missing_mma_threshold: int = 4,
+    l1_icache_budget_bytes: int = B300_L1_ICACHE_BYTES,
 ) -> KernelAuditResult:
     """Audit a single parsed kernel entry against the B300 (`sm_103a`) silicon laws."""
     insns: list[dict[str, Any]] = entry["insns"]
@@ -605,10 +658,34 @@ def audit_parsed_entry(
 
     # Track uniform register constants for UTCOMMA bit-31 (`k_size=1` / `K=96`) detection.
     ureg_consts: dict[str, int] = {}
+    # Track explicit L2 policy descriptors (`desc[URk]` from `createpolicy` 0x16f/0x14f/0x12f)
+    # vs default stream descriptors (`LDCU.64 URk, c[0x0][...]`).
+    explicit_policy_desc_bases: set[str] = set()
+    default_stream_desc_bases: set[str] = set()
+    policy_hi_candidates: set[str] = set()
     # Track active `.A_KEEP` collector state within a basic block / inner loop.
     a_keep_active = False
     commit_after_keep_idx: int | None = None
     prev_bb = -1
+
+    # RD5-RD6 trackers (Laws 15-21)
+    acqbulk_indices = [idx for idx, ins in enumerate(insns) if ins["op"].upper() == "ACQBULK"]
+    first_acqbulk_idx: int | None = acqbulk_indices[0] if acqbulk_indices else None
+    pdl_ldg_const_before_acqbulk = 0
+    first_pdl_ldg_const_idx: int | None = None
+    defer_bar_idx: int | None = None
+    bar_defer_timer_slip_past = 0
+    prev_sts128_idx: int | None = None
+    b2b_sts128_pairs = 0
+    first_b2b_sts128_idx: int | None = None
+    ldg_ltc256b_ops = 0
+    first_ldg_ltc256b_idx: int | None = None
+    ldg_bare_na128_ops = 0
+    first_ldg_bare_na128_idx: int | None = None
+    last_ex2_idx: int | None = None
+    mufu_ex2_rcp_pairs = 0
+    first_mufu_ex2_rcp_idx: int | None = None
+    text_bytes = (int(insns[-1]["pc"]) + 16) if (insns and insns[-1]["pc"] is not None) else (n * 16)
 
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
@@ -627,24 +704,131 @@ def audit_parsed_entry(
 
         if bb_id[i] != prev_bb:
             prev_bb = bb_id[i]
+            defer_bar_idx = None
+            prev_sts128_idx = None
+            last_ex2_idx = None
             # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
             if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
                 a_keep_active = False
                 commit_after_keep_idx = None
 
-        # Track UMOV URx, 0x... immediate constants (used for tcgen05 idesc registers).
+        # Track UMOV/LDCU/USHF/ULOP3 uniform register constants & L2 cache-hint descriptors.
         if base == "UMOV":
-            um_m = re.match(r"^(UR\d+)\s*,\s*0x([0-9a-fA-F]+)", rest.strip())
+            um_m = re.match(r"^(UR\d+)\s*,\s*(0x[0-9a-fA-F]+)", rest.strip(), re.IGNORECASE)
             if um_m:
-                ureg_consts[um_m.group(1)] = int(um_m.group(2), 16)
+                ur_dst = um_m.group(1).upper()
+                imm_hex = um_m.group(2)
+                ureg_consts[ur_dst] = int(imm_hex, 16)
+                ur_num = int(ur_dst[2:])
+                if _POLICY_HI_IMM_RE.match(imm_hex) and (ur_num % 2 == 1):
+                    policy_hi_candidates.add(ur_dst)
+                    base_ur = f"UR{ur_num - 1}"
+                    if len(imm_hex) >= 10:  # e.g. 0x16f00000 directly in high UR
+                        explicit_policy_desc_bases.add(base_ur)
+                        default_stream_desc_bases.discard(base_ur)
             else:
-                dst_m = re.match(r"^(UR\d+)\b", rest.strip())
+                dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
                 if dst_m:
-                    ureg_consts.pop(dst_m.group(1), None)
-        elif base.startswith("U") and base not in ("UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCBAR", "UTCCOMMIT"):
-            dst_m = re.match(r"^(UR\d+)\b", rest.strip())
+                    ureg_consts.pop(dst_m.group(1).upper(), None)
+        elif base == "LDCU":
+            dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
             if dst_m:
-                ureg_consts.pop(dst_m.group(1), None)
+                ur_dst = dst_m.group(1).upper()
+                ureg_consts.pop(ur_dst, None)
+                if "64" in op_parts[1:] and "C[0X0]" in rest_upper:
+                    default_stream_desc_bases.add(ur_dst)
+                    explicit_policy_desc_bases.discard(ur_dst)
+        elif base in ("USHF", "ULOP3"):
+            dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
+            if dst_m:
+                ur_dst = dst_m.group(1).upper()
+                ureg_consts.pop(ur_dst, None)
+                ur_num = int(ur_dst[2:])
+                if (ur_num % 2 == 1) and (
+                    (base == "USHF" and "0X14" in rest_upper) or ur_dst in policy_hi_candidates
+                ):
+                    base_ur = f"UR{ur_num - 1}"
+                    explicit_policy_desc_bases.add(base_ur)
+                    default_stream_desc_bases.discard(base_ur)
+        elif base.startswith("U") and base not in ("UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA", "UTCBAR", "UTCCOMMIT"):
+            dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
+            if dst_m:
+                ureg_consts.pop(dst_m.group(1).upper(), None)
+
+        # Law 15: PDL LDG.*.CONSTANT issued before ACQBULK (griddepcontrol.wait)
+        if (
+            first_acqbulk_idx is not None
+            and i < first_acqbulk_idx
+            and base == "LDG"
+            and "CONSTANT" in op_parts[1:]
+        ):
+            pdl_ldg_const_before_acqbulk += 1
+            if first_pdl_ldg_const_idx is None:
+                first_pdl_ldg_const_idx = i
+
+        # Law 16: BAR.SYNC.DEFER_BLOCKING + CS2R/CS2UR slip-past before any mio_pipe/cbu_pipe op
+        if op_upper.startswith("BAR.SYNC.DEFER_BLOCKING"):
+            defer_bar_idx = i
+        elif defer_bar_idx is not None:
+            if base in ("CS2R", "CS2UR"):
+                bar_defer_timer_slip_past += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="BAR_DEFER_BLOCKING_TIMER_SLIP_PAST",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=f"{insns[defer_bar_idx]['op']} -> {op}",
+                        message=(
+                            "CS2R/CS2UR issued after BAR.SYNC.DEFER_BLOCKING without an intervening "
+                            "mio_pipe or cbu_pipe op silently executes before the barrier releases "
+                            "(corrupting clock64/%globaltimer by the full barrier skew); insert "
+                            "__threadfence_block() (MEMBAR.CTA) or a memory/branch op before timing."
+                        ),
+                    )
+                )
+                defer_bar_idx = None
+            elif base in DEFER_BLOCKING_FORCE_OPS or base == "BAR":
+                defer_bar_idx = None
+
+        # Law 17: Back-to-back STS.128 / STSM.*.4 B300 hardwired 7/8 (112.0 B/cy/SM) store throttle
+        if _is_sts128_or_stsm4(op_upper):
+            if prev_sts128_idx is not None and (i - prev_sts128_idx) <= 2:
+                b2b_sts128_pairs += 1
+                if first_b2b_sts128_idx is None:
+                    first_b2b_sts128_idx = prev_sts128_idx
+            prev_sts128_idx = i
+
+        # Law 18 & 19: LDG.*.LTC256B over-fetch & bare LDG.E.NA.{64,128} 1-way .EF demotion trap
+        if base == "LDG":
+            ldg_mods = set(op_parts[1:])
+            if "LTC256B" in ldg_mods:
+                ldg_ltc256b_ops += 1
+                if first_ldg_ltc256b_idx is None:
+                    first_ldg_ltc256b_idx = i
+            if (
+                "NA" in ldg_mods
+                and bool(ldg_mods & {"128", "U128", "B128", "64", "U64", "B64"})
+                and not bool(ldg_mods & {"ENL2", "EFL2", "ELL2"})
+            ):
+                dm = _DESC_UR_RE.search(rest)
+                if dm is None or dm.group(1).upper() in default_stream_desc_bases:
+                    ldg_bare_na128_ops += 1
+                    if first_ldg_bare_na128_idx is None:
+                        first_ldg_bare_na128_idx = i
+
+        # Law 21: 2-MUFU EX2 + RCP elementwise SiLU/GELU anti-pattern (excluding warp-reduced softmax)
+        if base in WARP_REDUCE_OPS:
+            last_ex2_idx = None
+        elif op_upper.startswith("MUFU.EX2"):
+            last_ex2_idx = i
+        elif op_upper.startswith("MUFU.RCP"):
+            if last_ex2_idx is not None and (i - last_ex2_idx) <= 8:
+                mufu_ex2_rcp_pairs += 1
+                if first_mufu_ex2_rcp_idx is None:
+                    first_mufu_ex2_rcp_idx = last_ex2_idx
+                last_ex2_idx = None
 
         # Law 13 & 14 counters: USETMAXREG and LDL/STL local-memory spills.
         if base == "USETMAXREG":
@@ -1133,6 +1317,131 @@ def audit_parsed_entry(
             )
         )
 
+    # Law 15: PDL LDG.*.CONSTANT hoisted above ACQBULK
+    if pdl_ldg_const_before_acqbulk > 0 and first_pdl_ldg_const_idx is not None:
+        c_insn = insns[first_pdl_ldg_const_idx]
+        findings.append(
+            AuditFinding(
+                law_id="PDL_LDG_CONSTANT_ABOVE_ACQBULK",
+                severity="error",
+                entry=entry_name,
+                insn_index=first_pdl_ldg_const_idx,
+                location=_format_loc(c_insn),
+                opcode=c_insn["op"],
+                message=(
+                    f"Detected {pdl_ldg_const_before_acqbulk} LDG.*.CONSTANT load(s) before ACQBULK "
+                    "(griddepcontrol.wait); safe ONLY for immutable static weights — if reading any "
+                    "predecessor-written dynamic buffer, const __restrict__ / __ldg / ld.global.nc "
+                    "hoisting above ACQBULK causes silent stale-data corruption (max_err up to 0.986)."
+                ),
+            )
+        )
+
+    # Law 17: Back-to-back STS.128 / STSM.*.4 B300 7/8 store throttle
+    if b2b_sts128_pairs > 0 and first_b2b_sts128_idx is not None:
+        s_insn = insns[first_b2b_sts128_idx]
+        findings.append(
+            AuditFinding(
+                law_id="B300_STS128_THROTTLE",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_b2b_sts128_idx,
+                location=_format_loc(s_insn),
+                opcode=s_insn["op"],
+                message=(
+                    f"Detected {b2b_sts128_pairs} back-to-back STS.128/STSM.*.4 pair(s) hitting "
+                    "B300's hardwired 7/8 (112.0 B/cy/SM) SMEM store throttle; split into 2x STS.64 "
+                    "or 2x STSM.x2 to restore full 128.0 B/cy/SM (+13.93%..+15.67% on 64 KB epilogues, "
+                    "0% SM120 regression)."
+                ),
+            )
+        )
+
+    # Law 18: LDG.*.LTC256B over-fetch anti-pattern
+    if ldg_ltc256b_ops > 0 and first_ldg_ltc256b_idx is not None:
+        l256_insn = insns[first_ldg_ltc256b_idx]
+        findings.append(
+            AuditFinding(
+                law_id="LDG_LTC256B_OVERFETCH",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_ldg_ltc256b_idx,
+                location=_format_loc(l256_insn),
+                opcode=l256_insn["op"],
+                message=(
+                    f"Detected {ldg_ltc256b_ops} LDG.*.LTC256B load(s); L2::256B saturates HBM3e "
+                    "with -33%..-37% BW collapse (2.64x mJ/GB) on sparse gathers and 0.0% sequential "
+                    "gain on B300 — use explicit L2::64B (LDG.E.LTC64B) on <=64 B sparse gathers "
+                    "(-112.6..-153.6 W GPU / -59.1..-79.0 W HBM3e) or L2::128B on dense streams."
+                ),
+            )
+        )
+
+    # Law 19: Bare LDG.E.NA.{64,128} without .ENL2 or explicit createpolicy desc[UR]
+    if ldg_bare_na128_ops > 0 and first_ldg_bare_na128_idx is not None:
+        na_insn = insns[first_ldg_bare_na128_idx]
+        findings.append(
+            AuditFinding(
+                law_id="LDG_BARE_NA128_L2_EF_TRAP",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_ldg_bare_na128_idx,
+                location=_format_loc(na_insn),
+                opcode=na_insn["op"],
+                message=(
+                    f"Detected {ldg_bare_na128_ops} bare LDG.E.NA.{{64,128}} load(s) without .ENL2 "
+                    "or an explicit createpolicy desc[UR]; ptxas omits .ENL2 on .v4, silently "
+                    "demoting L2 fills to a 1/16-way .EF partition (49-60% retention). Attach "
+                    "createpolicy.fractional.L2::evict_normal (desc[0x16f00000_00000000]) or "
+                    "L2::evict_last (desc[0x14f00000_00000000]), or upgrade to .v8 (.ENL2.256)."
+                ),
+            )
+        )
+
+    # Law 20: B300 halved 32 KB/TPC L1 I$ cliff (and 128 KB/GPC shared L1.5 I$ cliff)
+    if text_bytes > l1_icache_budget_bytes:
+        kb = text_bytes / 1024.0
+        l15_note = (
+            " (also exceeds both chips' shared 128 KB/GPC L1.5 I$!)"
+            if text_bytes > B300_L15_ICACHE_BYTES
+            else ""
+        )
+        findings.append(
+            AuditFinding(
+                law_id="B300_L1_ICACHE_32KB_CLIFF",
+                severity="warn",
+                entry=entry_name,
+                insn_index=0,
+                location=entry_name,
+                opcode=".text",
+                message=(
+                    f"Kernel .text is {text_bytes} B ({kb:.1f} KB), exceeding B300's halved "
+                    f"{l1_icache_budget_bytes // 1024} KB/TPC L1 I${l15_note}; triggers 2.46x W=1 "
+                    "miss penalty at 48 KB (+7%..+46% on low-occupancy warp-spec roles and "
+                    "+14%..+64% on branchy W<=16 kernels; straight-line Flash-like loops <=1.4%)."
+                ),
+            )
+        )
+
+    # Law 21: 2-MUFU EX2 + RCP elementwise SiLU/GELU anti-pattern
+    if mufu_ex2_rcp_pairs > 0 and first_mufu_ex2_rcp_idx is not None:
+        er_insn = insns[first_mufu_ex2_rcp_idx]
+        findings.append(
+            AuditFinding(
+                law_id="MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN",
+                severity="warn",
+                entry=entry_name,
+                insn_index=first_mufu_ex2_rcp_idx,
+                location=_format_loc(er_insn),
+                opcode="MUFU.EX2+MUFU.RCP",
+                message=(
+                    f"Detected {mufu_ex2_rcp_pairs} elementwise MUFU.EX2 + MUFU.RCP pair(s) "
+                    "(2 MUFU ops/element); for SiLU/GELU/sigmoid replace with single-instruction "
+                    "MUFU.TANH (tanh.approx.f32: 1.33x-1.73x faster, 15.99 op/cy on both dies)."
+                ),
+            )
+        )
+
     # Compute MUFU.EX2 burst hardware cycles per EX2 op
     hw_cyc_per_ex2 = 0.0
     if ex2_indices:
@@ -1199,6 +1508,13 @@ def audit_parsed_entry(
         ldl_total=ldl_total,
         stl_total=stl_total,
         ldl_stl_loop=ldl_stl_loop,
+        text_bytes=text_bytes,
+        pdl_ldg_const_before_acqbulk=pdl_ldg_const_before_acqbulk,
+        bar_defer_timer_slip_past=bar_defer_timer_slip_past,
+        b2b_sts128_pairs=b2b_sts128_pairs,
+        ldg_ltc256b_ops=ldg_ltc256b_ops,
+        ldg_bare_na128_ops=ldg_bare_na128_ops,
+        mufu_ex2_rcp_pairs=mufu_ex2_rcp_pairs,
     )
 
 
@@ -1214,6 +1530,7 @@ def audit_sass_text(
     setmaxnreg_spill_threshold: int = 16,
     ldl_stl_loop_threshold: int = 16,
     acollector_missing_mma_threshold: int = 4,
+    l1_icache_budget_bytes: int = B300_L1_ICACHE_BYTES,
 ) -> SassAuditReport:
     """Audit raw `cubit` or `cuobjdump -sass` text against the B300 silicon laws."""
     entries = parse_sass_entries(text)
@@ -1228,6 +1545,7 @@ def audit_sass_text(
             setmaxnreg_spill_threshold=setmaxnreg_spill_threshold,
             ldl_stl_loop_threshold=ldl_stl_loop_threshold,
             acollector_missing_mma_threshold=acollector_missing_mma_threshold,
+            l1_icache_budget_bytes=l1_icache_budget_bytes,
         )
         for e in entries
     )

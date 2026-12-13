@@ -117,7 +117,7 @@ __device__ __forceinline__ float partial_value(float v) {
 
 // One slice of rows g (and g + 8) x columns n0..n0+7: lane (g, t) holds k {4t..4t+3} of every 16-wide step.
 template <int STEPS, bool HI>
-__device__ __forceinline__ void slice_chain(float (&c)[4], const __nv_bfloat16* __restrict__ x, int ldx,
+__device__ __forceinline__ void slice_chain(float (&c)[4], __nv_bfloat16* x, int ldx,
                                             const __nv_bfloat16* __restrict__ w, int M, int K, int n0, int kb,
                                             int nsteps, int g, int t) {
   const bool v0 = g < M, v1 = g + 8 < M;
@@ -153,7 +153,7 @@ __device__ __forceinline__ void slice_weights(uint2 (&b)[STEPS], const __nv_bflo
 }
 
 template <int STEPS, bool HI>
-__device__ __forceinline__ void slice_mma(float (&c)[4], const uint2 (&b)[STEPS], const __nv_bfloat16* __restrict__ x,
+__device__ __forceinline__ void slice_mma(float (&c)[4], const uint2 (&b)[STEPS], __nv_bfloat16* x,
                                           int ldx, int M, int kb, int nsteps, int g, int t) {
   const bool v0 = g < M, v1 = g + 8 < M;
   const __nv_bfloat16* x0 = x + (size_t)g * ldx + kb + t * 4;
@@ -180,7 +180,7 @@ __device__ __forceinline__ void slice_mma(float (&c)[4], const uint2 (&b)[STEPS]
 // ---------------------------------------------------------------------------------------------------------------
 template <int STEPS, bool HI, bool OUT_F32, bool PBF16, int MAXT, bool PDL>
 __global__ void __launch_bounds__(MAXT, 1)
-split_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
+split_kernel(__nv_bfloat16* x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
              int M, int N, int K, int step) {
   __shared__ float part[32 * 128];  // [S][16][8]
   const int S = blockDim.x >> 5;
@@ -218,7 +218,7 @@ split_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* 
 // ---------------------------------------------------------------------------------------------------------------
 template <int STEPS, bool HI, bool OUT_F32, bool PBF16, bool PDL>
 __global__ void __launch_bounds__(128, 1)
-spread_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
+spread_kernel(__nv_bfloat16* x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
               float* __restrict__ ws, int* __restrict__ cnt, int M, int N, int K, int step, int S) {
   __shared__ int last;
   const int W = blockDim.x >> 5;
@@ -443,7 +443,7 @@ __device__ __forceinline__ void topk_rows2(const float* __restrict__ wk_w, const
 
 template <int STEPS, int E, bool PDL>
 __global__ void __launch_bounds__(128, 1)
-spread_topk_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
+spread_topk_kernel(__nv_bfloat16* x, int ldx, const __nv_bfloat16* __restrict__ w,
                    float* __restrict__ out, float* __restrict__ ws, int* __restrict__ cnt, int M, int N, int K, int step,
                    int S, TopkArgs ta) {
   __shared__ int last;
@@ -525,7 +525,7 @@ spread_topk_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bflo
 // ---------------------------------------------------------------------------------------------------------------
 template <int G, int KG, bool HI, bool OUT_F32, bool PDL>
 __global__ void __launch_bounds__(32, 1)
-chain_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
+chain_kernel(__nv_bfloat16* x, int ldx, const __nv_bfloat16* __restrict__ w, void* __restrict__ out,
              int M, int N) {
   constexpr int K = G * KG;
   constexpr int PITCH = K + 16;  // row stride = 8 banks (mod 32): the 8-byte fragment reads are conflict-free
@@ -593,7 +593,7 @@ chain_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* 
 // ---------------------------------------------------------------------------------------------------------------
 template <int K, int KC, int NST, bool HI, bool OUT_F32, bool PDL>
 __global__ void __launch_bounds__(32, 1)
-chain_ring_kernel(const __nv_bfloat16* __restrict__ x, int ldx, const __nv_bfloat16* __restrict__ w,
+chain_ring_kernel(__nv_bfloat16* x, int ldx, const __nv_bfloat16* __restrict__ w,
                   void* __restrict__ out, int M, int N) {
   constexpr int XR = HI ? 16 : 8;  // activation rows kept per chunk
   constexpr int ROWS = 8 + XR;     // weight rows, then activation rows
@@ -735,7 +735,7 @@ template <int STEPS, bool HI, bool OF, bool PB, bool PDL>
 void launch_split(const at::Tensor& x, const at::Tensor& w, at::Tensor& out, int step, int S, cudaStream_t st) {
   const int M = x.size(0), K = x.size(1), N = w.size(0);
   auto kern = S <= 16 ? split_kernel<STEPS, HI, OF, PB, 512, PDL> : split_kernel<STEPS, HI, OF, PB, 1024, PDL>;
-  launch<PDL>(kern, dim3(N / 8), dim3(S * 32), 0, st, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+  launch<PDL>(kern, dim3(N / 8), dim3(S * 32), 0, st, reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
               (int)x.stride(0), reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), out.data_ptr(), M, N, K, step);
 }
 
@@ -744,7 +744,7 @@ void launch_spread(const at::Tensor& x, const at::Tensor& w, at::Tensor& out, at
                    int S, int W, cudaStream_t st) {
   const int M = x.size(0), K = x.size(1), N = w.size(0);
   launch<PDL>(spread_kernel<STEPS, HI, OF, PB, PDL>, dim3((S + W - 1) / W, N / 8), dim3(W * 32), 0, st,
-              reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), (int)x.stride(0),
+              reinterpret_cast<__nv_bfloat16*>(x.data_ptr()), (int)x.stride(0),
               reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), out.data_ptr(), ws.data_ptr<float>(),
               cnt.data_ptr<int>(), M, N, K, step, S);
 }
@@ -755,7 +755,7 @@ void launch_chain(const at::Tensor& x, const at::Tensor& w, at::Tensor& out, cud
   const size_t smem = (size_t)8 * (G * KG + 16) * 2;
   auto kern = chain_kernel<G, KG, HI, OF, PDL>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-  launch<PDL>(kern, dim3(N / 8), dim3(32), smem, st, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+  launch<PDL>(kern, dim3(N / 8), dim3(32), smem, st, reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
               (int)x.stride(0), reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), out.data_ptr(), M, N);
 }
 
@@ -766,7 +766,7 @@ void launch_chain_ring(const at::Tensor& x, const at::Tensor& w, at::Tensor& out
   const size_t smem = (size_t)NST * (8 + (HI ? 16 : 8)) * (KC + 16) * 2;
   auto kern = chain_ring_kernel<K, KC, NST, HI, OF, PDL>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-  launch<PDL>(kern, dim3(N / 8), dim3(32), smem, st, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+  launch<PDL>(kern, dim3(N / 8), dim3(32), smem, st, reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
               (int)x.stride(0), reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), out.data_ptr(), M, N);
 }
 
@@ -875,7 +875,7 @@ void launch_spread_topk(const at::Tensor& x, const at::Tensor& w, at::Tensor& ou
                         int step, int S, int W, const TopkArgs& ta, cudaStream_t st) {
   const int M = x.size(0), K = x.size(1), N = w.size(0);
   launch<PDL>(spread_topk_kernel<STEPS, 384, PDL>, dim3((S + W - 1) / W, N / 8), dim3(W * 32), 0, st,
-              reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), (int)x.stride(0),
+              reinterpret_cast<__nv_bfloat16*>(x.data_ptr()), (int)x.stride(0),
               reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()), out.data_ptr<float>(), ws.data_ptr<float>(),
               cnt.data_ptr<int>(), M, N, K, step, S, ta);
 }

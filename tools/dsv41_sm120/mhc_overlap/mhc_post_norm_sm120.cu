@@ -122,17 +122,18 @@ __device__ __forceinline__ float post_mix_value(const float pm, const float xf, 
 
 // The 24 per-token coefficients as six 16-byte loads instead of 24 scalar ones (the same values in the same registers;
 // the host checks the 16-byte alignment): 18 fewer LDG per warp and less LSU queue pressure in the prologue (ncu at the
-// served shape: 30 LDG per warp, lg_throttle 7.5 % of the stall samples).
-__device__ __forceinline__ void load_coefficients(const float* __restrict__ pm_p, const float* __restrict__ pre_p,
-                                                  const float* __restrict__ cm_p, float (&pm)[kHC], float (&pre)[kHC],
+// served shape: 30 LDG per warp, lg_throttle 7.5 % of the stall samples). Uses plain coherent vector loads (not __ldg /
+// const __restrict__) so ptxas never emits LDG.E.CONSTANT that could hoist above griddepcontrol.wait (ACQBULK).
+__device__ __forceinline__ void load_coefficients(float* pm_p, float* pre_p, float* cm_p,
+                                                  float (&pm)[kHC], float (&pre)[kHC],
                                                   float (&cm)[kHC * kHC]) {
-  const float4 a = __ldg(reinterpret_cast<const float4*>(pm_p));
-  const float4 b = __ldg(reinterpret_cast<const float4*>(pre_p));
+  const float4 a = *reinterpret_cast<float4*>(pm_p);
+  const float4 b = *reinterpret_cast<float4*>(pre_p);
   pm[0] = a.x; pm[1] = a.y; pm[2] = a.z; pm[3] = a.w;
   pre[0] = b.x; pre[1] = b.y; pre[2] = b.z; pre[3] = b.w;
 #pragma unroll
   for (int q = 0; q < kHC; ++q) {
-    const float4 c = __ldg(reinterpret_cast<const float4*>(cm_p) + q);
+    const float4 c = *(reinterpret_cast<float4*>(cm_p) + q);
     cm[4 * q + 0] = c.x; cm[4 * q + 1] = c.y; cm[4 * q + 2] = c.z; cm[4 * q + 3] = c.w;
   }
 }
@@ -174,21 +175,21 @@ constexpr int kBlockThreads = kTLBlock / kVec;  // 128
 
 template <int kMode, bool kPDL, bool kAR, bool kQuant>
 __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
-    const __nv_bfloat16* __restrict__ x,            // [T, H] (kAR: this rank's partial)
-    const __nv_bfloat16* __restrict__ residual_in,  // [T, kHC, H]
-    const float* __restrict__ post_layer_mix,       // [T, kHC]
-    const float* __restrict__ comb_res_mix,         // [T, kHC, kHC]
-    const float* __restrict__ pre_mix_in,           // [T, kHC]
-    const __nv_bfloat16* __restrict__ norm_w,       // [H]
+    __nv_bfloat16* x,                               // [T, H] (kAR: this rank's partial; dynamic PDL input)
+    __nv_bfloat16* residual_in,                     // [T, kHC, H] (dynamic PDL input)
+    float* post_layer_mix,                          // [T, kHC] (dynamic PDL input)
+    float* comb_res_mix,                            // [T, kHC, kHC] (dynamic PDL input)
+    float* pre_mix_in,                              // [T, kHC] (dynamic PDL input)
+    const __nv_bfloat16* __restrict__ norm_w,       // [H] (static read-only weight)
     __nv_bfloat16* __restrict__ residual_out,       // [T, kHC, H]
     __nv_bfloat16* __restrict__ layer_input,        // [T, H]
     __nv_bfloat16* __restrict__ aux,                // [T, H] or nullptr
     const int H, const float norm_eps,
-    const __nv_bfloat16* __restrict__ ar_buf,       // kAR: [kARSlots][kARSrc][ar_mmax][H]
-    const unsigned* __restrict__ ar_flags,          // kAR: [kARSlots][kARSrc][kARFlagStride]
+    __nv_bfloat16* ar_buf,                          // kAR: [kARSlots][kARSrc][ar_mmax][H] (dynamic)
+    unsigned* ar_flags,                             // kAR: [kARSlots][kARSrc][kARFlagStride] (dynamic)
     unsigned* __restrict__ ar_ctrl,                 // kAR: [0] seq, [4] CTA counter
     const int ar_rank, const int ar_mmax,
-    const uint8_t* __restrict__ ar_order,           // kAR: [T * H / 8] NCCL's summation order
+    const uint8_t* __restrict__ ar_order,           // kAR: [T * H / 8] NCCL's summation order (static lookup)
     __nv_bfloat16* __restrict__ ar_x_out,           // kAR: [T, H] the reduced x (the side stream's projection reads it)
     __nv_bfloat16* __restrict__ scratch,            // [T, H] bf16 workspace: every block's collapsed values
     uint8_t* __restrict__ q_data,                   // kQuant: [T, H] e4m3 of layer_input
@@ -205,7 +206,7 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
   const unsigned full = 0xffffffffu;
 
   // All loads in flight first.
-  const __nv_bfloat16* rrow = residual_in + static_cast<int64_t>(i) * kHC * H;
+  __nv_bfloat16* rrow = residual_in + static_cast<int64_t>(i) * kHC * H;
   uint4 rv[kHC], wv, xv;
   float pm[kHC], pre[kHC], cm[kHC * kHC];
   if constexpr (kPDL) {
@@ -213,17 +214,17 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
     wv = *reinterpret_cast<const uint4*>(norm_w + h0);
     asm volatile("griddepcontrol.wait;" ::: "memory");
     // a PDL-launched successor may start its own prologue now; its wait covers this grid's completion
-    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #pragma unroll
-    for (int c = 0; c < kHC; ++c) rv[c] = *reinterpret_cast<const uint4*>(rrow + c * H + h0);
+    for (int c = 0; c < kHC; ++c) rv[c] = *reinterpret_cast<uint4*>(rrow + c * H + h0);
     load_coefficients(post_layer_mix + i * kHC, pre_mix_in + i * kHC, comb_res_mix + i * kHC * kHC, pm, pre, cm);
-    if constexpr (!kAR) xv = *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(i) * H + h0);
+    if constexpr (!kAR) xv = *reinterpret_cast<uint4*>(x + static_cast<int64_t>(i) * H + h0);
   } else {
 #pragma unroll
-    for (int c = 0; c < kHC; ++c) rv[c] = *reinterpret_cast<const uint4*>(rrow + c * H + h0);
+    for (int c = 0; c < kHC; ++c) rv[c] = *reinterpret_cast<uint4*>(rrow + c * H + h0);
     wv = *reinterpret_cast<const uint4*>(norm_w + h0);
     load_coefficients(post_layer_mix + i * kHC, pre_mix_in + i * kHC, comb_res_mix + i * kHC * kHC, pm, pre, cm);
-    if constexpr (!kAR) xv = *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(i) * H + h0);
+    if constexpr (!kAR) xv = *reinterpret_cast<uint4*>(x + static_cast<int64_t>(i) * H + h0);
   }
   unsigned ar_seq = 0u;
   int ar_slot = 0;
@@ -717,14 +718,14 @@ void mhc_post_norm(const at::Tensor& x, const at::Tensor& residual_in, const at:
   config.numAttrs = pdl ? 2 : 1;
   auto launch = [&](auto kernel) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(
-        &config, kernel, reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(residual_in.data_ptr()), post_layer_mix.data_ptr<float>(),
+        &config, kernel, reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(residual_in.data_ptr()), post_layer_mix.data_ptr<float>(),
         comb_res_mix.data_ptr<float>(), pre_mix_in.data_ptr<float>(), reinterpret_cast<const __nv_bfloat16*>(norm_w.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(residual_out.data_ptr()), reinterpret_cast<__nv_bfloat16*>(layer_input.data_ptr()),
         aux.has_value() ? reinterpret_cast<__nv_bfloat16*>(aux->data_ptr()) : nullptr, static_cast<int>(H),
         static_cast<float>(norm_eps),
-        ar ? reinterpret_cast<const __nv_bfloat16*>(ar_buf->data_ptr()) : nullptr,
-        ar ? reinterpret_cast<const unsigned*>(ar_flags->data_ptr()) : nullptr,
+        ar ? reinterpret_cast<__nv_bfloat16*>(ar_buf->data_ptr()) : nullptr,
+        ar ? reinterpret_cast<unsigned*>(ar_flags->data_ptr()) : nullptr,
         ar ? reinterpret_cast<unsigned*>(ar_ctrl->data_ptr()) : nullptr, static_cast<int>(ar_rank), static_cast<int>(ar_mmax),
         ar ? ar_order->data_ptr<uint8_t>() : nullptr,
         ar ? reinterpret_cast<__nv_bfloat16*>(ar_x_out->data_ptr()) : nullptr,

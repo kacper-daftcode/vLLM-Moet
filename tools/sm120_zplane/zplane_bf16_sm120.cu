@@ -1002,9 +1002,11 @@ __device__ __forceinline__ void mma_16816(float (&c)[4],
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+// Dynamic predecessor-written activation load (coherent, non-.nc): never emits LDG.E.64.CONSTANT
+// so ptxas cannot hoist activation reads above griddepcontrol.wait (ACQBULK) in PDL kernels.
 __device__ __forceinline__ uint2 ldg64_x(const __nv_bfloat16* p) {
     uint2 v;
-    asm volatile("ld.global.nc.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    asm volatile("ld.global.v2.u32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
 }
 
@@ -1132,7 +1134,7 @@ void splitk_hmma_m16k32_kernel(
     const uint4* __restrict__ W_lo8,
     const uint2* __restrict__ W_mid4,
     const uint2* __restrict__ W_hi4,
-    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* X,
     void* __restrict__ Y_void,
     float* __restrict__ ws,
     unsigned int* __restrict__ counters,
@@ -1293,7 +1295,7 @@ template <bool HI_M, bool OUT_BF16, int W_CTA, int N_SUB>
 cudaError_t launch_m16k32(
     dim3 grid, bool pdl, cudaStream_t stream,
     const uint4* lo8, const uint2* mid4, const uint2* hi4,
-    const __nv_bfloat16* X, void* Y, float* ws, unsigned int* cnt,
+    __nv_bfloat16* X, void* Y, float* ws, unsigned int* cnt,
     int M, int N, int K, int ldx, uint32_t bias_sh, uint32_t mode, uint32_t base32)
 {
     if (!pdl) {
@@ -1415,7 +1417,7 @@ void exact_m8k64_burst_kernel(
     const uint4* __restrict__ W_lo8,
     const uint2* __restrict__ W_mid4,
     const uint2* __restrict__ W_hi4,
-    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* X,
     void* __restrict__ Y_void,
     float* __restrict__ ws,
     unsigned int* __restrict__ counters,
@@ -1526,7 +1528,7 @@ template <int STEPS64, bool HI_M, bool OUT_BF16, int W_CTA>
 cudaError_t launch_m8k64_burst(
     dim3 grid, bool pdl, cudaStream_t stream,
     const uint4* lo8, const uint2* mid4, const uint2* hi4,
-    const __nv_bfloat16* X, void* Y, float* ws, unsigned int* cnt,
+    __nv_bfloat16* X, void* Y, float* ws, unsigned int* cnt,
     int M, int N, int K, int ldx, int S,
     uint32_t bias_sh, uint32_t mode, uint32_t base32)
 {
@@ -1549,7 +1551,7 @@ template <bool HI_M, bool OUT_BF16, bool PDL>
 __global__ __launch_bounds__(128, 2)
 void exact_m8k64_chain_kernel(
     const uint4* __restrict__ W_lo8, const uint2* __restrict__ W_mid4, const uint2* __restrict__ W_hi4,
-    const __nv_bfloat16* __restrict__ X, void* __restrict__ Y_void,
+    __nv_bfloat16* X, void* __restrict__ Y_void,
     int M, int N, int K, int ldx, uint32_t bias_sh, uint32_t mode, uint32_t base32)
 {
     const int nt8 = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1997,7 +1999,7 @@ int zplane_gemm_m16k32(uint64_t lo8_ptr, uint64_t mid4_ptr, uint64_t hi4_ptr,
     const auto* lo8 = reinterpret_cast<const uint4*>(lo8_ptr);
     const auto* mid4 = reinterpret_cast<const uint2*>(mid4_ptr);
     const auto* hi4 = reinterpret_cast<const uint2*>(hi4_ptr);
-    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x_ptr);
+    auto* xp = reinterpret_cast<__nv_bfloat16*>(x_ptr);
     void* yp = reinterpret_cast<void*>(y_ptr);
     auto* wsp = reinterpret_cast<float*>(ws_ptr);
     auto* cntp = reinterpret_cast<unsigned int*>(cnt_ptr);
@@ -2059,7 +2061,7 @@ int zplane_gemm_m8k64_exact(uint64_t lo8_ptr, uint64_t mid4_ptr, uint64_t hi4_pt
     const auto* lo8 = reinterpret_cast<const uint4*>(lo8_ptr);
     const auto* mid4 = reinterpret_cast<const uint2*>(mid4_ptr);
     const auto* hi4 = reinterpret_cast<const uint2*>(hi4_ptr);
-    const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x_ptr);
+    auto* xp = reinterpret_cast<__nv_bfloat16*>(x_ptr);
     void* yp = reinterpret_cast<void*>(y_ptr);
     auto* wsp = reinterpret_cast<float*>(ws_ptr);
     auto* cntp = reinterpret_cast<unsigned int*>(cnt_ptr);

@@ -41,12 +41,25 @@ namespace flashinfer::sparse_mla_sm120 {
 // instead of 128 (3 rounds per thread instead of 5). Every task is an element-wise function of its 16 packed bytes and 2
 // scale bytes writing its own 32 fp8 bytes + 1 scale byte, so the bytes in the slot do not depend on who computes them.
 // Both producer groups therefore acquire a KV slot before writing it and publish it when done (384-thread handoffs).
-__device__ __forceinline__ uint4 ld_v4_no_allocate(const void* p) {
+// Bare ld.global.nc.L1::no_allocate.v4.u32 lowers to LDG.E.NA.128 without .ENL2, silently demoting
+// L2 fills to a 1/16-way evict-first partition on Blackwell. Attach an explicit L2::evict_normal
+// policy descriptor (desc[0x16f00000_00000000]) so KV gather rows bypass L1 while retaining full L2.
+__device__ __forceinline__ uint64_t l2_evict_normal_policy() {
+  uint64_t pol;
+  asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+}
+
+__device__ __forceinline__ uint4 ld_v4_no_allocate(const void* p, uint64_t pol) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+  asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
                : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
+               : "l"(p), "l"(pol));
   return v;
+}
+
+__device__ __forceinline__ uint4 ld_v4_no_allocate(const void* p) {
+  return ld_v4_no_allocate(p, l2_evict_normal_policy());
 }
 
 template <bool EXTRA_NA = false>
@@ -136,18 +149,19 @@ struct LdgMixedCacheDecodeSchedule : kernels::dsv41_fp8::Dsv41MixedCacheDecodeRe
       const uint8_t* scp = nullptr;
       const int srow = tid >> 1;
       if (warp < 2) scp = shfl_ptr(scales_l, srow & 31);
+      const uint64_t na_pol = EXTRA_NA ? l2_evict_normal_policy() : 0ull;
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         d[k] = make_uint4(0u, 0u, 0u, 0u);
         if (dp[k] != nullptr) {
           const void* p = dp[k] + (lane & 15) * 16;
-          d[k] = EXTRA_NA ? ld_v4_no_allocate(p) : *reinterpret_cast<const uint4*>(p);
+          d[k] = EXTRA_NA ? ld_v4_no_allocate(p, na_pol) : *reinterpret_cast<const uint4*>(p);
         }
       }
       uint4 sc = make_uint4(0u, 0u, 0u, 0u);
       if (scp != nullptr) {
         const void* p = scp + (tid & 1) * 16;
-        sc = EXTRA_NA ? ld_v4_no_allocate(p) : *reinterpret_cast<const uint4*>(p);
+        sc = EXTRA_NA ? ld_v4_no_allocate(p, na_pol) : *reinterpret_cast<const uint4*>(p);
       }
 #pragma unroll
       for (int k = 0; k < 4; ++k)
@@ -575,17 +589,18 @@ __device__ __forceinline__ void gather_swa_fp8_64_issue(
 #pragma unroll
   for (int k = 0; k < 8; ++k) dp[k] = shfl_ptr_swa(data_l, sub_warp * 8 + k);
 
+  const uint64_t na_pol = SWA_NA ? l2_evict_normal_policy() : 0ull;
 #pragma unroll
   for (int k = 0; k < 8; ++k) {
     d[k] = make_uint4(0u, 0u, 0u, 0u);
     if (dp[k] != nullptr) {
       const void* p = dp[k] + lane * 16;
-      d[k] = SWA_NA ? ld_v4_no_allocate(p) : ld_v4_nc(p);
+      d[k] = SWA_NA ? ld_v4_no_allocate(p, na_pol) : ld_v4_nc(p);
     }
   }
   sc = make_uint4(0u, 0u, 0u, 0u);
   if (sub_warp == 0 && scales_l != nullptr) {
-    sc = SWA_NA ? ld_v4_no_allocate(scales_l) : ld_v4_nc(scales_l);
+    sc = SWA_NA ? ld_v4_no_allocate(scales_l, na_pol) : ld_v4_nc(scales_l);
   }
 }
 
