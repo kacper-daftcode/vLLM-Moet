@@ -134,8 +134,14 @@ class TestSm120ReleaseReadinessCpu(unittest.TestCase):
             "twoshot_w2_enabled",
             "_guard_not_vmm_compressed",
             "inspect.signature(m._run).parameters",
+            "splice_gemv_texts.py",
+            "fc2_mt_tx3_cr17_preset_t2.text",
+            "--fz-text",
+            "fz_cr17_preset.text",
             "test_vmm_p2p_guard_cpu.py",
             "com.vllm-moet.r40-p2p-twoshot-w2",
+            "com.vllm-moet.r41-cubit-cr17",
+            "com.vllm-moet.r41-zero-raw-gemv",
             "com.vllm-moet.vmm-p2p-guard",
         ):
             self.assertIn(tok, df_d, f"Dockerfile.sm120-dsv41-nightly missing guard: {tok}")

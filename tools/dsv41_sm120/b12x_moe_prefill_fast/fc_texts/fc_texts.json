@@ -30,40 +30,56 @@
       "compiler_sha256": "1c43814cae9d03108861b224da888d51a65e75162650ed49a8f2b2d08acf5287"
     }
   },
+  "tx3": {
+    "kernel": "fc2_kernel_ws<4, 2, 1, 0, 3>",
+    "symbol": "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi3EEEvNS_7Fc2ArgsE",
+    "text_bytes": 56320,
+    "compiler_sha256": "da674b7a02b38e6a259f066f3d289df89aa2a3b22d3e22346b701c5c86b29830",
+    "name": "fc2_mt_tx3_cr17_preset_t2",
+    "file": "fc2_mt_tx3_cr17_preset_t2.text",
+    "sha256": "03b902d58fa7e395dbfdb4707e92c0d8d11d05422cf7d55b49a01315352ac228"
+  },
+  "fz": {
+    "kernel": "fc1_kernel_wg<4, 1, 0, 0, 1, 0>",
+    "symbol": "_ZN21b12x_moe_prefill_fast13fc1_kernel_wgILi4ELi1ELi0ELi0ELi1ELi0EEEvNS_7Fc1ArgsE",
+    "text_bytes": 48640,
+    "compiler_sha256": "6d70c275116aa2236c8dfcf2d2dddf38bebf0739bd1d00a6b226271668e2c75f",
+    "name": "fz_cr17_preset",
+    "file": "fz_cr17_preset.text",
+    "sha256": "24f8cdddfe99a1082b4fde35e39b044a3ea4490189802b0e712885e39bf843fd"
+  },
   "texts": [
     {
       "kernel": "fc1",
-      "name": "fc1.fp1_PH",
-      "file": "fc1.fp1_PH.text",
-      "sha256": "57915be62f47230cd95142a8232155e2a19893e496194e132feb3e3a0efcdbec",
-      "from_cubin_sha256": "19402d4ef993af14d5864166571330dfd630c37e3cb8c434ff7ad868f6eaa664",
-      "built": "cubit, the record text's recipe with CUBIT_SCHED2_PACE=tensor and CUBIT_TENSOR_YIELD=holds",
-      "status": "measured on one card model (RTX PRO 6000 Blackwell Server Edition): for a test image only"
+      "name": "fc1_cr17_preset",
+      "file": "fc1_cr17_preset.text",
+      "sha256": "9041f460db4c02fa239e960bc58bd5aecbef55b223c8bf622c505b14934bb68a",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_LOAD_TOP=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
     },
     {
       "kernel": "fc2",
-      "name": "fc2.fp1_PH",
-      "file": "fc2.fp1_PH.text",
-      "sha256": "4a3e0a09ecc159de6ba97250152a7577a31c1fcd6bea67c049880feb85204339",
-      "from_cubin_sha256": "cf6ae451dace6701b675f57871a4b0af49bd39d320a54f625b38a2db01bf0d23",
-      "built": "cubit, the record text's recipe with CUBIT_SCHED2_PACE=tensor and CUBIT_TENSOR_YIELD=holds",
-      "status": "measured on one card model (RTX PRO 6000 Blackwell Server Edition): for a test image only"
+      "name": "fc2_cr17_preset",
+      "file": "fc2_cr17_preset.text",
+      "sha256": "93e87ff98b71e5662e757fbea5d2c93ae2f964cb9fa0b219df95d3ca243e4806",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_TENSOR_YIELD=holds CUBIT_LOAD_TOP=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
     },
     {
       "kernel": "fc1_mt",
-      "name": "fc1_l3_nomov_jit_brp_cr5",
-      "file": "fc1_l3_nomov_jit_brp_cr5.text",
-      "sha256": "02889dd03eaac89725fe7121f6828de5a2745b3446bcafb9f54ef01ae14689f5",
-      "built": "cubit L3 Zero-MOV A + mt-skip + W1 evict_first + JIT spread + RECIPE_B + structural BrP (-DVLLM_MOET_L3_FC12_OPT=1)",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (rt=0, OPEX=0, FLOW=0/0, DEP=0, war=0)"
+      "name": "fc1_mt_cr17_yh2n_nodiv",
+      "file": "fc1_mt_cr17_yh2n_nodiv.text",
+      "sha256": "85e481ec82d9144b2167d3f395714c29af41b5fdae315e7b8f7069ef6c131baf",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_LOAD_TOP=1 CUBIT_YIELD_HOLD=2n:nodiv CUBIT_TENSOR_YIELD=holds]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
     },
     {
       "kernel": "fc2_mt",
-      "name": "fc2_l3_pkk_ns_nl2r_cr5",
-      "file": "fc2_l3_pkk_ns_nl2r_cr5.text",
-      "sha256": "fcadc404e23cf57a87df99ab1b8aa8d3aeebeec493242da8ad4142ec0ce9aa6a",
-      "built": "cubit L3 per-kk A-load + unpredicated case 4 + mt-skip + full Nl2r (-DVLLM_MOET_L3_FC12_OPT=1)",
-      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (rt=0, OPEX=0, FLOW=0/0, DEP=0, war=0)"
+      "name": "fc2_mt_cr17_preset_t2",
+      "file": "fc2_mt_cr17_preset_t2.text",
+      "sha256": "b6039fc33c443cdd0b004e39ce14fee79430385abf0426d21eeacd8b422d7196",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [PRESET + CUBIT_SCHED2_PACE=tensor CUBIT_LOAD_TOP=1 CUBIT_SCHED_TIER2=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
     }
   ]
 }

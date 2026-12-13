@@ -1,0 +1,53 @@
+{
+  "_about": "Pinned native cubit_cr17_r2 schedules for the sm_120 fused wo_a MXFP8 GEMV kernels (mxfp8_gemv_sm120). Each text is the .text section bytes of one kernel scheduled natively from the compiler's text (0 Python SASS post-patches, 0 __raw__). splice_gemv_texts.py writes each pinned text over its kernel's .text section in the built extension only when it matches compiler_sha256 (or already holds the pinned sha256) and verifies unpinned kernels (woa_v3c_mt2..mt4) remain at compiler_sha256.",
+  "kernels": {
+    "woa_v3c_sk1": {
+      "kernel": "woa_gemv_quant_v3c_kernel<1, true, 8, 1, false, 1>",
+      "symbol": "_ZN15vllm_moet_sm12025woa_gemv_quant_v3c_kernelILi1ELb1ELi8ELi1ELb0ELi1EEEvNS_12WoaFusedArgsE",
+      "text_bytes": 10752,
+      "compiler_sha256": "9a3acad04dc61acba4ef36d7227aae0493cec7ba9c5c3ee8e42df0bcfce571a3"
+    },
+    "woa_v3c_mt1": {
+      "kernel": "woa_gemv_quant_v3c_kernel<1, false, 8, 2, false, 1>",
+      "symbol": "_ZN15vllm_moet_sm12025woa_gemv_quant_v3c_kernelILi1ELb0ELi8ELi2ELb0ELi1EEEvNS_12WoaFusedArgsE",
+      "text_bytes": 17152,
+      "compiler_sha256": "bea255517237d028b9bafd0a1450195612fe5cd7d4307cd6e9be606cf5804fb1"
+    },
+    "woa_v3c_mt2": {
+      "kernel": "woa_gemv_quant_v3c_kernel<2, false, 8, 2, false, 1>",
+      "symbol": "_ZN15vllm_moet_sm12025woa_gemv_quant_v3c_kernelILi2ELb0ELi8ELi2ELb0ELi1EEEvNS_12WoaFusedArgsE",
+      "text_bytes": 24064,
+      "compiler_sha256": "6ff2af94cdc7e2556f36c6761e3bb289505815dbe562f9c33b7f1f44663c639a"
+    },
+    "woa_v3c_mt3": {
+      "kernel": "woa_gemv_quant_v3c_kernel<3, false, 8, 2, false, 1>",
+      "symbol": "_ZN15vllm_moet_sm12025woa_gemv_quant_v3c_kernelILi3ELb0ELi8ELi2ELb0ELi1EEEvNS_12WoaFusedArgsE",
+      "text_bytes": 26368,
+      "compiler_sha256": "d6e664dab986d98402437ea5bd1aff10f0e074c4ecc509ea017ac08c7107c783"
+    },
+    "woa_v3c_mt4": {
+      "kernel": "woa_gemv_quant_v3c_kernel<4, false, 8, 2, false, 1>",
+      "symbol": "_ZN15vllm_moet_sm12025woa_gemv_quant_v3c_kernelILi4ELb0ELi8ELi2ELb0ELi1EEEvNS_12WoaFusedArgsE",
+      "text_bytes": 29568,
+      "compiler_sha256": "25eb2c16b442eed8fd5bc997199065407ee856efa7bd52d809c90f5288588b61"
+    }
+  },
+  "texts": [
+    {
+      "kernel": "woa_v3c_sk1",
+      "name": "woa_v3c_sk1_cr17_wda_wide",
+      "file": "woa_v3c_sk1_cr17_wda_wide.text",
+      "sha256": "c4904f78c1563afb0864bbfcd438a60ae578597cd5c2a355d41d80b2855903fd",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [BASE_S2_WP + CUBIT_WAIT_DRAINED=paths CUBIT_SB_KIND=wide CUBIT_SB_APART=1 CUBIT_LOAD_TOP=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
+    },
+    {
+      "kernel": "woa_v3c_mt1",
+      "name": "woa_v3c_mt1_cr17_wda_fr1",
+      "file": "woa_v3c_mt1_cr17_wda_fr1.text",
+      "sha256": "87eebb743868c3d8a82770b1959b6b89e806dbf492d079ad3956ca816cfe5f15",
+      "built": "native cubit_cr17_r2 (4f704d74) + sm120.json.gz (28977da8), 0 Python SASS patches, 0 __raw__ [BASE_S2_WP + CUBIT_WAIT_DRAINED=paths CUBIT_SB_KIND=wide CUBIT_SB_APART=1 CUBIT_LOAD_TOP=1 CUBIT_FLAG_RULE=1]",
+      "status": "verified bit-exact sm_120 RTX PRO 6000 SE (FLOW=0/0, DEP=0/0/0/0, REUSE=0, spills=0, memcheck=0)"
+    }
+  ]
+}

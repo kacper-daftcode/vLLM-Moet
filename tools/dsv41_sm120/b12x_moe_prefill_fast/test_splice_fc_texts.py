@@ -3,14 +3,16 @@
 call, no torch, no build. The cases:
 
   manifest   the tree's manifest and its text files: every text has its kernel, its kernel's size and the pinned digest, is not the
-             compiler's text, and the kernels' bits are 0 .. n-1.
+             compiler's text, and the kernels' bits are 0 .. n-1; optional `tx3` and `fz` manifest pins match their files.
   synthetic  a SYNTHETIC extension - junk, a host-like ELF header that is no cubin, then an ELF64 image with two kernels and their
-             twins - and a manifest of its own: --check fails before the step and passes after it; the step writes the text into
-             the TX = 1 twin and nowhere else (every byte outside that section stays), a second run writes nothing; it refuses,
-             writing nothing, when the kernel's own text or the TX = 2 twin is not the compiler's text of the manifest, when the
-             TX = 1 twin holds a third text, when a kernel without a text has a changed twin, when a text file is not the pinned
-             one or has another size, when the extension has no twins or two cubin images; --over-kernel writes a copy whose
-             kernel carries the text, leaves its input alone and never overwrites a file.
+             twins (plus TX = 3 and FZ sections) - and a manifest of its own: --check fails before the step and passes after it;
+             the step writes the text into the TX = 1 twin and nowhere else (every byte outside that section stays), a second run
+             writes nothing; it refuses, writing nothing, when the kernel's own text or the TX = 2 twin is not the compiler's text
+             of the manifest, when the TX = 1 twin holds a third text, when a kernel without a text has a changed twin, when a text
+             file is not the pinned one or has another size, when the extension has no twins or two cubin images; --over-kernel
+             writes a copy whose kernel carries the text, leaves its input alone and never overwrites a file; --tx3-text and
+             --fz-text splice idempotently, pass --check when spliced and fail --check when unspliced, and --fz-text fails closed
+             on compiler_sha256 mismatch or size mismatch.
   --so PATH  (optional) the tree's manifest against a built extension: prints the step's --check of it.
 
   python3 test_splice_fc_texts.py [--so PATH]
@@ -73,12 +75,16 @@ def elf(sections: list[tuple[str, bytes | None]]) -> bytes:
 
 
 SYM = {"ka": "_ZN4test2kaILi4ELi1ELi{TX}EEEvNS_4ArgsE", "kb": "_ZN4test2kbILi4ELi2ELi{TX}EEEvNS_4ArgsE"}
-SIZE = {"ka": 256, "kb": 512}
+TX3_SYM = "_ZN4test2kbILi4ELi2ELi3EEEvNS_4ArgsE"
+FZ_SYM = "_ZN4test2fzILi4ELi1ELi0EEEvNS_4ArgsE"
+SIZE = {"ka": 256, "kb": 512, "tx3": 512, "fz": 384}
 COMP = {k: blob("compiler " + k, n) for k, n in SIZE.items()}
 TEXT = blob("pinned ka", SIZE["ka"])
+TX3_TEXT = blob("pinned tx3", SIZE["tx3"])
+FZ_TEXT = blob("pinned fz", SIZE["fz"])
 
 
-def extension(twins: bool = True, images: int = 1, change: dict | None = None) -> bytes:
+def extension(twins: bool = True, images: int = 1, change: dict | None = None, with_opt: bool = False) -> bytes:
     """The synthetic extension; change = {(kernel, tx): bytes} replaces one section's bytes."""
     change = change or {}
     secs: list[tuple[str, bytes | None]] = [(".nv.info", blob("info", 100))]
@@ -87,18 +93,43 @@ def extension(twins: bool = True, images: int = 1, change: dict | None = None) -
             name = SYM[k].replace("Li{TX}E", "") if tx is None else SYM[k].replace("{TX}", str(tx))
             secs.append((".text." + name, change.get((k, tx), COMP[k])))
             secs.append((".nv.shared." + name, None))
+    if with_opt:
+        secs.append((".text." + TX3_SYM, change.get(("tx3", 3), COMP["tx3"])))
+        secs.append((".text." + FZ_SYM, change.get(("fz", 0), COMP["fz"])))
     image = elf(secs)
     host = b"\x7fELF" + bytes([2, 1, 1]) + blob("host", 700)  # an ELF magic that is no image with these kernels
     return host + blob("pad", 300) + b"".join(image + blob(f"gap{i}", 64) for i in range(images)) + blob("tail", 200)
 
 
-def manifest(d: Path, **over) -> None:
+def manifest(d: Path, with_opt: bool = False, **over) -> None:
     man = {"kernels": {k: {"bit": i, "kernel": f"{k}<4, {i + 1}, TX>", "symbol": SYM[k], "text_bytes": SIZE[k], "compiler_sha256": sha(COMP[k])}
                        for i, k in enumerate(("ka", "kb"))},
            "texts": [{"kernel": "ka", "name": "ka.t1", "file": "ka.t1.text", "sha256": over.get("sha256", sha(TEXT))}]}
+    if with_opt:
+        man["tx3"] = {
+            "kernel": "kb<4, 2, 3>",
+            "symbol": TX3_SYM,
+            "text_bytes": SIZE["tx3"],
+            "compiler_sha256": sha(COMP["tx3"]),
+            "name": "kb.tx3",
+            "file": "kb.tx3.text",
+            "sha256": over.get("tx3_sha256", sha(TX3_TEXT)),
+        }
+        man["fz"] = {
+            "kernel": "fz<4, 1, 0>",
+            "symbol": FZ_SYM,
+            "text_bytes": SIZE["fz"],
+            "compiler_sha256": sha(COMP["fz"]),
+            "name": "fz.t1",
+            "file": "fz.t1.text",
+            "sha256": over.get("fz_sha256", sha(FZ_TEXT)),
+        }
     d.mkdir(parents=True, exist_ok=True)
     (d / "fc_texts.json").write_text(json.dumps(man))
     (d / "ka.t1.text").write_bytes(over.get("body", TEXT))
+    if with_opt:
+        (d / "kb.tx3.text").write_bytes(over.get("tx3_body", TX3_TEXT))
+        (d / "fz.t1.text").write_bytes(over.get("fz_body", FZ_TEXT))
 
 
 def run(*args) -> tuple[int, str]:
@@ -117,13 +148,22 @@ def main() -> int:
         fails[0] += 0 if cond else 1
 
     # ---- the tree's manifest
-    man = sp.load_manifest(HERE / "fc_texts")
+    fdir = HERE / "fc_texts"
+    man = sp.load_manifest(fdir)
     ks = man["kernels"]
     check(len(man["texts"]) >= 1 and all(len(t["_bytes"]) == ks[t["kernel"]]["text_bytes"] for t in man["texts"]),
           f"the tree's manifest: {len(man['texts'])} text(s) for {len(ks)} kernels, each with its kernel's size and its pinned digest: "
           + ", ".join(f"{t['name']} -> {t['kernel']} ({len(t['_bytes'])} bytes)" for t in man["texts"]))
     check(sorted(k["bit"] for k in ks.values()) == list(range(len(ks))) and len({k["symbol"] for k in ks.values()}) == len(ks)
           and all("Li{TX}E" in k["symbol"] for k in ks.values()), "the kernels' bits are 0 .. n-1 and every symbol carries its TX place")
+    for opt_key in ("tx3", "fz"):
+        if opt_key in man:
+            oc = man[opt_key]
+            ob = (fdir / oc["file"]).read_bytes()
+            check(
+                len(ob) == oc["text_bytes"] and sha(ob) == oc["sha256"] and sha(ob) != oc["compiler_sha256"],
+                f"the tree's manifest {opt_key}: {oc['file']} matches pinned size ({len(ob)} B) and sha256",
+            )
 
     # ---- the synthetic extension
     tmp = Path(tempfile.mkdtemp(prefix="fc_texts_test_"))
@@ -149,11 +189,11 @@ def main() -> int:
         rc, out = run("--so", so, "--texts", texts, "--check")
         check(rc == 0 and "check ok" in out, "--check after the step: 0")
 
-        def refused(label: str, ext: bytes, needle: str, tdir: Path = texts) -> None:
+        def refused(label: str, ext: bytes, needle: str, tdir: Path = texts, extra: tuple = ()) -> None:
             p = tmp / "r.so"
             p.write_bytes(ext)
-            rc, out = run("--so", p, "--texts", tdir)
-            check(rc == 1 and needle in out and p.read_bytes() == ext, f"refused, nothing written: {label}")
+            rc_, out_ = run("--so", p, "--texts", tdir, *extra)
+            check(rc_ == 1 and needle in out_ and p.read_bytes() == ext, f"refused, nothing written: {label}")
 
         other = blob("a third text", SIZE["ka"])
         refused("the kernel's own text is not the manifest's compiler text", extension(change={("ka", 0): other}), "the kernel's own text is")
@@ -171,6 +211,42 @@ def main() -> int:
         same = tmp / "same"
         manifest(same, body=COMP["ka"], sha256=sha(COMP["ka"]))
         refused("a text that IS the compiler's text", orig, "not a text to pin", same)
+
+        # ---- --tx3-text and --fz-text (opt-in, fail-closed compiler_sha256, verified by --check)
+        topt = tmp / "texts_opt"
+        manifest(topt, with_opt=True)
+        so_opt = tmp / "ext_opt.so"
+        orig_opt = extension(with_opt=True)
+        so_opt.write_bytes(orig_opt)
+        opt_args = ("--tx3-text", topt / "kb.tx3.text", "--fz-text", topt / "fz.t1.text")
+
+        rc, out = run("--so", so_opt, "--texts", topt, *opt_args, "--check")
+        check(rc == 1 and "NOT SPLICED: fz" in out and "NOT SPLICED: fc2_mt_tx3" in out and so_opt.read_bytes() == orig_opt,
+              "--tx3-text + --fz-text --check before splice: 1, names unspliced targets, writes nothing")
+        rc, out = run("--so", so_opt, "--texts", topt, *opt_args)
+        got_opt = so_opt.read_bytes()
+        secs_opt = sp.find_cubin(orig_opt, [SYM["ka"].replace("{TX}", "0")])
+        o_tx3, s_tx3 = secs_opt[".text." + TX3_SYM]
+        o_fz, s_fz = secs_opt[".text." + FZ_SYM]
+        check(rc == 0 and got_opt[o_tx3:o_tx3 + s_tx3] == TX3_TEXT and got_opt[o_fz:o_fz + s_fz] == FZ_TEXT,
+              "--tx3-text + --fz-text splice writes TX=3 and FZ pinned bytes cleanly")
+        rc, out = run("--so", so_opt, "--texts", topt, *opt_args)
+        check(rc == 0 and "nothing to write" in out and so_opt.read_bytes() == got_opt,
+              "--tx3-text + --fz-text second run is idempotent")
+        rc, out = run("--so", so_opt, "--texts", topt, *opt_args, "--check")
+        check(rc == 0 and "check ok" in out, "--tx3-text + --fz-text --check after splice: 0")
+        rc, out = run("--so", so_opt, "--texts", topt, "--check")
+        check(rc == 0 and "check ok" in out, "plain --check remains backward-compatible after --tx3-text + --fz-text splice")
+
+        # Fail-closed --fz-text checks
+        refused("--fz-text refuses third unknown text", extension(with_opt=True, change={("fz", 0): blob("unknown fz", SIZE["fz"])}),
+                "neither the compiler's text", topt, ("--fz-text", topt / "fz.t1.text"))
+        fz_same = tmp / "fz_same.text"
+        fz_same.write_bytes(COMP["fz"])
+        refused("--fz-text refuses compiler text", orig_opt, "not a text to pin", topt, ("--fz-text", fz_same))
+        fz_short = tmp / "fz_short.text"
+        fz_short.write_bytes(FZ_TEXT[:-16])
+        refused("--fz-text refuses wrong size", orig_opt, "expected", topt, ("--fz-text", fz_short))
 
         # ---- --over-kernel: an extension without twins, a copy whose kernel carries the text
         plain = tmp / "plain.so"

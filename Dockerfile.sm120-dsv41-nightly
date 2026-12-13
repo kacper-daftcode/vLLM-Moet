@@ -64,6 +64,10 @@ RUN python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_mxfp8_gemv.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_wo_a_sm120.py \
     && python3 /opt/vllm-moet/dsv41_sm120/patch_vllm_moe_glue_sm120.py \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/sm120_gemv'); import mxfp8_gemv_sm120 as g; e = g._ext(); assert hasattr(e, 'mxfp8_gemv_grouped'); print('sm120 gemv extension built')" \
+    && python3 /opt/vllm-moet/dsv41_sm120/sm120_gemv/splice_gemv_texts.py \
+    && python3 /opt/vllm-moet/dsv41_sm120/sm120_gemv/splice_gemv_texts.py --check \
+    && python3 /opt/vllm-moet/dsv41_sm120/sm120_gemv/test_splice_gemv_texts.py \
+         --so /opt/vllm-moet/torch_extensions/vllm_moet_mxfp8_gemv_sm120/vllm_moet_mxfp8_gemv_sm120.so \
     && ls /opt/vllm-moet/torch_extensions/vllm_moet_mxfp8_gemv_sm120/*.so
 
 # 4. Reasoning-effort tiers.
@@ -326,8 +330,12 @@ RUN if [ "$VLLM_MOET_B12X_MOE_PREFILL_FAST_PATCH" = "1" ]; then python3 /opt/vll
     && grep -q "_moet_prefill_fast_launch" /usr/local/lib/python3.12/dist-packages/flashinfer/experimental/b12x/moe/fused_moe/_impl.py \
     && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast'); import b12x_moe_prefill_fast_sm120 as f; e = f._ext(); assert hasattr(e, 'moe_prefill_fast') and hasattr(e, 'set_fc_text'); print('sm120 fast prefill MoE extension built')" \
     && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
-         --tx3-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fc2_l3_pkk_sn_nl2r_cr5.text \
-    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py --check \
+         --tx3-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fc2_mt_tx3_cr17_preset_t2.text \
+         --fz-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fz_cr17_preset.text \
+    && python3 /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/splice_fc_texts.py \
+         --tx3-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fc2_mt_tx3_cr17_preset_t2.text \
+         --fz-text /opt/vllm-moet/dsv41_sm120/b12x_moe_prefill_fast/fc_texts/fz_cr17_preset.text \
+         --check \
     && ls /opt/vllm-moet/torch_extensions/vllm_moet_b12x_moe_prefill_fast_sm120/*.so; fi
 
 # 43. The MoET hybrid: the CPU expert tier inside the b12x MoE path (tools/dsv41_5090/, docs/moet-hybrid.md). The patcher
@@ -683,6 +691,8 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.r38-wave2="${VLLM_MOET_R38_WAVE2_PATCH}" \
       com.vllm-moet.r39-woa-fused-v3c="1" \
       com.vllm-moet.r40-p2p-twoshot-w2="${VLLM_MOET_P2P_AR_PATCH}" \
+      com.vllm-moet.r41-cubit-cr17="1" \
+      com.vllm-moet.r41-zero-raw-gemv="1" \
       com.vllm-moet.vmm-p2p-guard="${VLLM_MOET_VMM_COMPRESS_PATCH}" \
       com.vllm-moet.v41-kv-records="${VLLM_MOET_V41_KV_RECORDS}" \
       com.vllm-moet.cpu-tier="${VLLM_MOET_CPU_TIER_PATCH}" \

@@ -14,6 +14,11 @@ size, nothing else moves. The TX = 2 twin and the kernel itself keep the compile
   splice_fc_texts.py --so PATH --out PATH --over-kernel     for an extension WITHOUT twins: a copy (--out, never the input) whose
                                                             kernels themselves carry the texts - one state per file, no key
 
+Optional flags:
+  --tx3-text PATH  also splice a pinned .text onto fc2_mt TX = 3 (skip_neg); verified by --check when passed
+  --fz-text  PATH  also splice a pinned .text onto fc1 FZ (fc1_kernel_wg<4,1,0,0,1,0>, fail-closed compiler_sha256);
+                   verified by --check when passed
+
 It refuses (exit 1, nothing written) unless every kernel of the manifest - with a text or without - has the compiler's text the
 manifest names (`compiler_sha256`: the text a pinned one was made from) in its own section and in its TX = 2 twin, and the TX = 1
 twin holds that text or already the pinned one. After writing it reads the file again: each twin holds its pinned bytes and every
@@ -32,6 +37,13 @@ from pathlib import Path
 
 NAME = "vllm_moet_b12x_moe_prefill_fast_sm120"
 HERE = Path(__file__).resolve().parent
+TX3_DEFAULT_SYMBOL = "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi3EEEvNS_7Fc2ArgsE"
+FZ_DEFAULT = {
+    "kernel": "fc1_kernel_wg<4, 1, 0, 0, 1, 0>",
+    "symbol": "_ZN21b12x_moe_prefill_fast13fc1_kernel_wgILi4ELi1ELi0ELi0ELi1ELi0EEEvNS_7Fc1ArgsE",
+    "text_bytes": 48640,
+    "compiler_sha256": "6d70c275116aa2236c8dfcf2d2dddf38bebf0739bd1d00a6b226271668e2c75f",
+}
 
 
 def sha(b: bytes) -> str:
@@ -157,6 +169,68 @@ def survey(buf: bytes, man: dict, over_kernel: bool):
     return rows, problems, writes
 
 
+def survey_opt_targets(buf: bytes, man: dict, texts: Path, tx3_text: Path | None, fz_text: Path | None):
+    """Survey opt-in --tx3-text and --fz-text targets. Returns (rows, problems, writes)."""
+    rows, problems, writes = [], [], []
+    if tx3_text is not None:
+        tx3_cfg = man.get("tx3", {})
+        tx3_sym = tx3_cfg.get("symbol", TX3_DEFAULT_SYMBOL)
+        tx3_bytes = tx3_text.read_bytes()
+        want_tx3 = sha(tx3_bytes)
+        if tx3_cfg.get("file") and tx3_cfg.get("sha256") and tx3_text.resolve() == (texts / tx3_cfg["file"]).resolve():
+            if want_tx3 != tx3_cfg["sha256"]:
+                problems.append(f"fc2_mt_tx3: {tx3_text.name} has sha256 {want_tx3}, the manifest pins {tx3_cfg['sha256']}")
+                tx3_bytes = b""
+        if tx3_bytes:
+            secs_tx3 = find_cubin(buf, [tx3_sym])
+            tx3_sec = sec(buf, secs_tx3, tx3_sym)
+            if tx3_sec is None or tx3_sec[1] != len(tx3_bytes):
+                problems.append("fc2_mt_tx3: TX=3 section missing or size mismatch")
+            else:
+                d_tx3 = sha(tx3_sec[2])
+                if d_tx3 == want_tx3:
+                    rows.append(f"fc2_mt_tx3: twin 3 = the pinned text {tx3_text.stem}")
+                else:
+                    rows.append(f"fc2_mt_tx3: twin 3 = {d_tx3[:16]} (will write {tx3_text.stem})")
+                    writes.append(("fc2_mt_tx3", {"name": tx3_text.stem, "sha256": want_tx3, "_bytes": tx3_bytes}, tx3_sec, tx3_sec[2]))
+
+    if fz_text is not None:
+        fz_cfg = man.get("fz", FZ_DEFAULT)
+        fz_sym = fz_cfg["symbol"]
+        fz_comp = fz_cfg["compiler_sha256"]
+        fz_size = int(fz_cfg["text_bytes"])
+        fz_bytes = fz_text.read_bytes()
+        want_fz = sha(fz_bytes)
+        if fz_cfg.get("file") and fz_cfg.get("sha256") and fz_text.resolve() == (texts / fz_cfg["file"]).resolve():
+            if want_fz != fz_cfg["sha256"]:
+                problems.append(f"fz: {fz_text.name} has sha256 {want_fz}, the manifest pins {fz_cfg['sha256']}")
+                fz_bytes = b""
+        if fz_bytes and len(fz_bytes) != fz_size:
+            problems.append(f"fz: {fz_text.name} has {len(fz_bytes)} bytes, expected {fz_size}")
+            fz_bytes = b""
+        if fz_bytes and want_fz == fz_comp:
+            problems.append(f"fz: {fz_text.name} IS the compiler's text of fz - not a text to pin")
+            fz_bytes = b""
+        if fz_bytes:
+            secs_fz = find_cubin(buf, [fz_sym])
+            fz_sec = sec(buf, secs_fz, fz_sym)
+            if fz_sec is None or fz_sec[1] != fz_size:
+                problems.append("fz: section missing or size mismatch")
+            else:
+                d_fz = sha(fz_sec[2])
+                if d_fz == want_fz:
+                    rows.append(f"fz [{fz_cfg.get('kernel', 'fz')}]: kernel = the pinned text {fz_text.stem}")
+                elif d_fz == fz_comp:
+                    rows.append(f"fz [{fz_cfg.get('kernel', 'fz')}]: kernel = the compiler's text")
+                    writes.append(("fz", {"name": fz_text.stem, "sha256": want_fz, "_bytes": fz_bytes}, fz_sec, fz_sec[2]))
+                else:
+                    problems.append(
+                        f"fz: holds ANOTHER text ({d_fz[:16]}) - neither the compiler's text {fz_comp[:16]} "
+                        f"nor the pinned text {want_fz[:16]}"
+                    )
+    return rows, problems, writes
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--so", type=Path, default=None)
@@ -165,7 +239,9 @@ def main() -> int:
     ap.add_argument("--over-kernel", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--tx3-text", type=Path, default=None,
-                    help="opt-in: also splice verified cubit Nl2r .text onto fc2_mt TX=3 (skip_neg)")
+                    help="opt-in: also splice verified cubit .text onto fc2_mt TX=3 (skip_neg)")
+    ap.add_argument("--fz-text", type=Path, default=None,
+                    help="opt-in: also splice verified cubit .text onto fc1 FZ (<4,1,0,0,1,0>, fail-closed compiler_sha256)")
     a = ap.parse_args()
     so = a.so or Path(os.environ.get("TORCH_EXTENSIONS_DIR", "/opt/vllm-moet/torch_extensions")) / NAME / (NAME + ".so")
     if a.over_kernel and (a.out is None or a.out.exists() or a.check):
@@ -178,6 +254,10 @@ def main() -> int:
     buf = so.read_bytes()
     print(f"fc texts: {so} ({len(buf)} bytes, sha256 {sha(buf)}); manifest {a.texts / 'fc_texts.json'}: {len(man['texts'])} text(s) for {len(man['kernels'])} kernel(s)")
     rows, problems, writes = survey(buf, man, a.over_kernel)
+    opt_rows, opt_problems, opt_writes = survey_opt_targets(buf, man, a.texts, a.tx3_text, a.fz_text)
+    rows.extend(opt_rows)
+    problems.extend(opt_problems)
+    writes.extend(opt_writes)
     for r in rows:
         print("  " + r)
     if problems:
@@ -185,26 +265,17 @@ def main() -> int:
             print("  REFUSED: " + p)
         print(f"fc texts: {len(problems)} problem(s) - nothing written")
         return 1
+    total_targets = len(man["texts"]) + (1 if a.tx3_text is not None else 0) + (1 if a.fz_text is not None else 0)
     if a.check:
         if writes:
             for kid, t, _where, _ref in writes:
-                print(f"  NOT SPLICED: {kid} - twin 1 still holds the compiler's text, the manifest pins {t['name']}")
-            print(f"fc texts: check FAILED - {len(writes)} of {len(man['texts'])} text(s) not in their twins")
+                print(f"  NOT SPLICED: {kid} - section does not hold pinned text {t['name']}")
+            print(f"fc texts: check FAILED - {len(writes)} of {total_targets} text(s) not spliced")
             return 1
-        print(f"fc texts: check ok - {len(man['texts'])} of {len(man['texts'])} text(s) in their twins, every other section named in the manifest holds the compiler's text")
+        print(f"fc texts: check ok - {total_targets} of {total_targets} text(s) in place, every other section named in the manifest holds the compiler's text")
         return 0
-    if a.tx3_text is not None:
-        tx3_sym = "_ZN21b12x_moe_prefill_fast13fc2_kernel_wsILi4ELi2ELi1ELi0ELi3EEEvNS_7Fc2ArgsE"
-        tx3_bytes = a.tx3_text.read_bytes()
-        secs_tx3 = find_cubin(buf, [tx3_sym])
-        tx3_sec = sec(buf, secs_tx3, tx3_sym)
-        if tx3_sec is None or tx3_sec[1] != len(tx3_bytes):
-            print("fc texts: REFUSED - TX=3 section missing or size mismatch")
-            return 1
-        if sha(tx3_sec[2]) != sha(tx3_bytes):
-            writes.append(("fc2_mt_tx3", {"name": a.tx3_text.stem, "sha256": sha(tx3_bytes), "_bytes": tx3_bytes}, tx3_sec, tx3_sec[2]))
     if not writes:
-        print(f"fc texts: nothing to write - {len(man['texts'])} of {len(man['texts'])} text(s) already in place")
+        print(f"fc texts: nothing to write - {total_targets} of {total_targets} text(s) already in place")
         return 0
     new = bytearray(buf)
     spans = []
@@ -227,6 +298,9 @@ def main() -> int:
         pos = off + size
     outside_same = outside_same and got[pos:] == buf[pos:]
     _rows, problems, left = survey(got, man, a.over_kernel)
+    _opt_rows, opt_problems, opt_left = survey_opt_targets(got, man, a.texts, a.tx3_text, a.fz_text)
+    problems.extend(opt_problems)
+    left.extend(opt_left)
     if not outside_same or problems or left:
         print(f"fc texts: READ-BACK FAILED (bytes outside the sections unchanged: {outside_same}; problems {problems}; unwritten {[w[0] for w in left]})")
         return 1
