@@ -646,6 +646,22 @@ static inline CUresult make_weight_tmap(
 }
 
 template <int A_FMT, int N_MMA, int STAGES, bool PREPACKED_X, bool L2_SHARE_W>
+static int configure_impl() {
+    constexpr size_t smem_bytes =
+        STAGES * (32768 + 1024 + N_MMA * 256 + 1024) + 1024;
+    static bool configured = false;
+    if (!configured) {
+        cudaError_t err = cudaFuncSetAttribute(
+            d1_tcgen05_dense_kernel<A_FMT, N_MMA, STAGES, PREPACKED_X, L2_SHARE_W>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)smem_bytes);
+        if (err != cudaSuccess) return (int)err;
+        configured = true;
+    }
+    return 0;
+}
+
+template <int A_FMT, int N_MMA, int STAGES, bool PREPACKED_X, bool L2_SHARE_W>
 static int launch_impl(
     const CUtensorMap& tmap,
     const uint8_t* sfa,
@@ -660,15 +676,8 @@ static int launch_impl(
 ) {
     constexpr size_t smem_bytes =
         STAGES * (32768 + 1024 + N_MMA * 256 + 1024) + 1024;
-    static bool configured = false;
-    if (!configured) {
-        cudaError_t err = cudaFuncSetAttribute(
-            d1_tcgen05_dense_kernel<A_FMT, N_MMA, STAGES, PREPACKED_X, L2_SHARE_W>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            (int)smem_bytes);
-        if (err != cudaSuccess) return (int)err;
-        configured = true;
-    }
+    int cfg_rc = configure_impl<A_FMT, N_MMA, STAGES, PREPACKED_X, L2_SHARE_W>();
+    if (cfg_rc != 0) return cfg_rc;
     int n_tiles = N / 128;
     int t_tiles = (T + N_MMA - 1) / N_MMA;
     dim3 grid = L2_SHARE_W ? dim3(t_tiles, n_tiles, split_k) : dim3(n_tiles, t_tiles, split_k);
@@ -682,6 +691,23 @@ static int launch_impl(
 } // namespace d1_sm103
 
 extern "C" {
+
+// Pre-configure dynamic shared memory attributes for ALL template instantiations BEFORE
+// any CUDA Graph capture begins (avoids lazy cudaFuncSetAttribute inside stream capture!).
+int d1_init_kernels() {
+    int rc;
+    if ((rc = d1_sm103::configure_impl<4, 8,   5, false, false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<4, 24,  4, false, false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<4, 128, 3, true,  true >()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<4, 24,  4, true,  false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<4, 8,   5, true,  false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<0, 8,   5, false, false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<0, 24,  4, false, false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<0, 128, 3, true,  true >()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<0, 24,  4, true,  false>()) != 0) return rc;
+    if ((rc = d1_sm103::configure_impl<0, 8,   5, true,  false>()) != 0) return rc;
+    return 0;
+}
 
 int d1_create_tmap(void* out_map_128b, void* w_ptr, int a_fmt, int N, int K) {
     CUresult r = d1_sm103::make_weight_tmap(

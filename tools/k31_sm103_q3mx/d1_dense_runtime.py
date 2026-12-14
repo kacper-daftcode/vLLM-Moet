@@ -85,6 +85,12 @@ def load_d1_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ]
         subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(path))
+    if hasattr(lib, "d1_init_kernels"):
+        lib.d1_init_kernels.argtypes = []
+        lib.d1_init_kernels.restype = ctypes.c_int
+        init_rc = lib.d1_init_kernels()
+        if init_rc != 0:
+            raise RuntimeError(f"d1_init_kernels failed cudaError={init_rc}")
     lib.d1_create_tmap.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
     ]
@@ -242,7 +248,7 @@ def select_d1_mode_and_split_k(t: int, n_pad: int, k_pad: int, sms: int = 148) -
 class D1Scratch:
     """Shared per-device CUDA-Graph-safe scratch workspace for all D1 dense layers."""
 
-    def __init__(self, device: torch.device, max_t: int = 8192, max_n: int = 8192, max_k: int = 8192):
+    def __init__(self, device: torch.device, max_t: int = 8192, max_n: int = 8576, max_k: int = 7168):
         self.device = device
         self.max_t = max_t
         self.max_n = max_n
@@ -252,14 +258,17 @@ class D1Scratch:
         self.x_swiz = torch.empty((t_pad * max_k,), dtype=torch.uint8, device=device)
         # SFB TMEM scales: [t_tiles, k_stages * 2, 512]
         self.sfb_tmem = torch.empty(((t_pad // 128 + 1) * (max_k // 128) * 512,), dtype=torch.uint8, device=device)
-        # Split-K FP32 partials for decode (T <= 24, max_n <= 8192)
-        self.partials = torch.empty((24 * max_n,), dtype=torch.float32, device=device)
+        # Split-K FP32 partials for decode: kernel indexes `Partials[k_split * T * N]` with
+        # `split_k <= 12` and `T <= 24` -> must hold `12 * 24 * max_n` floats (never OOB!).
+        self.partials = torch.empty((12 * 24 * max_n,), dtype=torch.float32, device=device)
         # Self-resetting last-CTA done counters
         self.done_cnt = torch.zeros((max(1024, (max_n // 128) * 16),), dtype=torch.int32, device=device)
         # Padded BF16 output scratch when N_orig % 128 != 0 (e.g. KDA 6288 -> 6400)
         self.out_pad = torch.empty((max_t, max_n), dtype=torch.bfloat16, device=device)
-        # Small BF16 buffer for SharedFront float32 output conversion (T <= 64)
-        self.shared_bf16 = torch.empty((64, 2048), dtype=torch.bfloat16, device=device)
+        # Small BF16 buffer for SharedFront float32 output & Layer-0 PreparedDenseMLP (T <= 64)
+        self.shared_bf16 = torch.empty((64, max_n), dtype=torch.bfloat16, device=device)
+        # Graph-safe K-padding scratch for Layer-0 down_proj (`K=4224 -> 4352`) at decode `T <= 64`
+        self.x_pad_decode = torch.zeros((64, 4352), dtype=torch.bfloat16, device=device)
 
     def ensure_capacity(self, t: int, n_pad: int, k_pad: int) -> None:
         if t <= self.max_t and n_pad <= self.max_n and k_pad <= self.max_k:
@@ -274,9 +283,10 @@ class D1Scratch:
             dtype=torch.uint8,
             device=self.device,
         )
-        self.partials = torch.empty((24 * self.max_n,), dtype=torch.float32, device=self.device)
+        self.partials = torch.empty((12 * 24 * self.max_n,), dtype=torch.float32, device=self.device)
         self.done_cnt = torch.zeros((max(1024, (self.max_n // 128) * 16),), dtype=torch.int32, device=self.device)
         self.out_pad = torch.empty((self.max_t, self.max_n), dtype=torch.bfloat16, device=self.device)
+        self.shared_bf16 = torch.empty((64, self.max_n), dtype=torch.bfloat16, device=self.device)
 
 
 def get_d1_scratch(device: torch.device) -> D1Scratch:
@@ -381,14 +391,19 @@ class D1QuantWeight:
             res = out if out is not None else torch.empty((*orig_shape, self.n_orig), dtype=torch.bfloat16, device=self.device)
             return res
 
+        ws = get_d1_scratch(self.device)
+        ws.ensure_capacity(t, self.n_pad, self.k_pad)
         if self.k_pad != self.k_orig:
-            x_in = torch.zeros((t, self.k_pad), dtype=torch.bfloat16, device=self.device)
-            x_in[:, : self.k_orig].copy_(x2d)
+            if t <= ws.x_pad_decode.shape[0] and self.k_pad <= ws.x_pad_decode.shape[1]:
+                x_in = ws.x_pad_decode[:t, : self.k_pad]
+                x_in[:, : self.k_orig].copy_(x2d)
+                x_in[:, self.k_orig :].zero_()
+            else:
+                x_in = torch.zeros((t, self.k_pad), dtype=torch.bfloat16, device=self.device)
+                x_in[:, : self.k_orig].copy_(x2d)
         else:
             x_in = x2d.contiguous()
 
-        ws = get_d1_scratch(self.device)
-        ws.ensure_capacity(t, self.n_pad, self.k_pad)
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
 
         mode, split_k = select_d1_mode_and_split_k(t, self.n_pad, self.k_pad, self.sms)
@@ -460,13 +475,18 @@ class D1DecodeProjection:
 
 
 class D1SharedProjection:
-    """Drop-in replacement for `SharedFront`'s `PreparedProjection` (`gate_up` FP32 & `down` BF16)."""
+    """Drop-in replacement for `SharedFront` / `PreparedDenseMLP` `PreparedProjection`."""
 
     def __init__(self, d1_weight: D1QuantWeight, *, output_dtype: torch.dtype = torch.bfloat16) -> None:
         self.d1_weight = d1_weight
         self.output_dtype = output_dtype
 
+    def prepare(self) -> "D1SharedProjection":
+        return self
+
     def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        if x.shape[-1] > self.d1_weight.k_orig:
+            x = x[..., : self.d1_weight.k_orig]
         if self.output_dtype == torch.bfloat16 and out.dtype == torch.bfloat16:
             return self.d1_weight.run(x, out=out)
         ws = get_d1_scratch(self.d1_weight.device)

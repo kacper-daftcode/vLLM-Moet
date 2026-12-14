@@ -1611,6 +1611,31 @@ int q3mx_create_fp4_tmaps(
     return (int)r3;
 }
 
+static bool g_q3mx_cfg_s = false;
+static bool g_q3mx_cfg_g = false;
+
+// Pre-configure dynamic shared memory attributes for BOTH inline (<false>) and grouped (<true>)
+// persistent MoE kernels BEFORE CUDA Graph capture begins!
+int q3mx_init_kernels() {
+    if (!g_q3mx_cfg_s) {
+        constexpr size_t smem_s = 212992;
+        cudaError_t err = cudaFuncSetAttribute(
+            q3mx_moe::q3mx_persistent_moe_v12_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_s);
+        if (err != cudaSuccess) return (int)err;
+        g_q3mx_cfg_s = true;
+    }
+    if (!g_q3mx_cfg_g) {
+        constexpr size_t smem_g = 193536;
+        cudaError_t err = cudaFuncSetAttribute(
+            q3mx_moe::q3mx_persistent_moe_v12_kernel<true>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_g);
+        if (err != cudaSuccess) return (int)err;
+        g_q3mx_cfg_g = true;
+    }
+    return 0;
+}
+
 int q3mx_moe_run(
     const void* map_w13_128b,
     const void* map_w2_c2_128b,
@@ -1628,25 +1653,23 @@ int q3mx_moe_run(
 
     if (!use_grouped) {
         constexpr size_t smem_bytes = 212992; // ~208 KiB <= 227 KiB (5C+3M + Resident X + dyn FC2!)
-        static bool cfg_s = false;
-        if (!cfg_s) {
+        if (!g_q3mx_cfg_s) {
             cudaError_t err = cudaFuncSetAttribute(
                 q3mx_moe::q3mx_persistent_moe_v12_kernel<false>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
             if (err != cudaSuccess) return (int)err;
-            cfg_s = true;
+            g_q3mx_cfg_s = true;
         }
         q3mx_moe::q3mx_persistent_moe_v12_kernel<false><<<grid, 480, smem_bytes, st>>>(m13, m2_c2, m2_c1, P);
     } else {
         q3mx_moe::moe_prep_grouped_kernel<<<1 + P.T, 256, 0, st>>>(P);
         constexpr size_t smem_bytes = 193536; // ~189 KiB <= 227 KiB
-        static bool cfg_g = false;
-        if (!cfg_g) {
+        if (!g_q3mx_cfg_g) {
             cudaError_t err = cudaFuncSetAttribute(
                 q3mx_moe::q3mx_persistent_moe_v12_kernel<true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_bytes);
             if (err != cudaSuccess) return (int)err;
-            cfg_g = true;
+            g_q3mx_cfg_g = true;
         }
         q3mx_moe::q3mx_persistent_moe_v12_kernel<true><<<grid, 480, smem_bytes, st>>>(m13, m2_c2, m2_c1, P);
     }

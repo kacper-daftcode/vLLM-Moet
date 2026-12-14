@@ -123,6 +123,12 @@ def load_q3mx_lib(so_path: Path = DEFAULT_SO_PATH) -> ctypes.CDLL:
         ]
         subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(so_path))
+    if hasattr(lib, "q3mx_init_kernels"):
+        lib.q3mx_init_kernels.argtypes = []
+        lib.q3mx_init_kernels.restype = ctypes.c_int
+        init_rc = lib.q3mx_init_kernels()
+        if init_rc != 0:
+            raise RuntimeError(f"q3mx_init_kernels failed with cudaError={init_rc}")
     lib.q3mx_create_fp4_tmaps.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,

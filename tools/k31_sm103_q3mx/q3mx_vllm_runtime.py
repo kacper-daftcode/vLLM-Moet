@@ -114,7 +114,62 @@ def maybe_load_layer_q3mx(
         t = getattr(layer, attr, None)
         if isinstance(t, torch.Tensor):
             t.data = empty_u8
+    for attr in ("w13_weight_scale_lut", "w2_weight_scale_lut"):
+        if hasattr(layer, attr):
+            setattr(layer, attr, None)
     return pe
+
+
+def ensure_bf16_activations(
+    x: torch.Tensor,
+    a1q_scale: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Return unscaled BF16 `[T, K]` activations, defensively dequantizing MXFP8 if `a1q_scale` is provided."""
+    if a1q_scale is None:
+        return x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+    if x.ndim != 2:
+        raise RuntimeError(f"Q3_MX MXFP8 dequant expects 2D activations, got {tuple(x.shape)}")
+    t, k = int(x.shape[0]), int(x.shape[1])
+    if k % 32 != 0 or tuple(a1q_scale.shape) != (t, k // 32):
+        raise RuntimeError(
+            f"Q3_MX expects unquantized BF16 inputs (expects_unquantized_inputs=True) or "
+            f"unswizzled [T, K//32] UE8M0 a1q_scale; got x={tuple(x.shape)} ({x.dtype}), "
+            f"a1q_scale={tuple(a1q_scale.shape)} ({a1q_scale.dtype})"
+        )
+    x_fp8 = x.view(torch.float8_e4m3fn) if x.dtype == torch.uint8 else x
+    sf_u8 = a1q_scale.view(torch.uint8)
+    scale_f32 = torch.where(
+        sf_u8 == 0,
+        torch.zeros((t, k // 32), dtype=torch.float32, device=x.device),
+        torch.pow(2.0, sf_u8.float() - 127.0),
+    )
+    return (x_fp8.float().view(t, k // 32, 32) * scale_f32.unsqueeze(-1)).view(t, k).to(torch.bfloat16)
+
+
+def run_tiered_moe_expanded(
+    pe: TieredPersistentExperts,
+    x_bf16: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    a1q_scale: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Execute `TieredPersistentExperts` returning unfinalized route-major `[T * 16, 3584]` BF16."""
+    t_total = int(x_bf16.shape[0])
+    dev = pe.device
+    out_exp = torch.empty((t_total * 16, 3584), dtype=torch.bfloat16, device=dev)
+    if t_total == 0:
+        return out_exp
+    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
+    x_in = ensure_bf16_activations(x_bf16, a1q_scale)
+    ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    for s0 in range(0, t_total, chunk_size):
+        s1 = min(s0 + chunk_size, t_total)
+        ct = s1 - s0
+        sub_out = out_exp[s0 * 16 : s1 * 16]
+        pe.prepare(max_batch=ct, scratch=ws, out=sub_out)
+        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_out)
+    return out_exp
 
 
 def run_tiered_moe_chunked(
@@ -124,6 +179,7 @@ def run_tiered_moe_chunked(
     topk_weights: torch.Tensor,
     output: Optional[torch.Tensor] = None,
     chunk_size: int = 64,
+    a1q_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Execute `TieredPersistentExperts` for arbitrary `T` (WideMoE / Prefill) with exact top-16 reduction."""
     t_total = int(x_bf16.shape[0])
@@ -138,7 +194,7 @@ def run_tiered_moe_chunked(
     if t_total == 0:
         return out
 
-    x_in = x_bf16 if x_bf16.dtype == torch.bfloat16 else x_bf16.to(torch.bfloat16)
+    x_in = ensure_bf16_activations(x_bf16, a1q_scale)
     ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
     w_f32 = topk_weights.float()
 

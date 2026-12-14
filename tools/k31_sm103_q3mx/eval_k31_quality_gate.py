@@ -63,16 +63,32 @@ def extract_final_answer(text: str) -> Optional[str]:
     return normalize_number(nums[-1]) if nums else None
 
 
+DEFAULT_LOCAL_GSM8K_PATHS = (
+    Path("/root/.cache/epistemic-lab/datasets/gsm8k/gsm8k_200_seed42.jsonl"),
+    Path("/data/cache/vllm-k31/gsm8k_200.jsonl"),
+)
+
+
 def load_gsm8k_problems(n: int, dataset_path: Optional[Path] = None) -> list[dict[str, str]]:
-    """Load GSM8K test problems from local JSONL if provided, or HuggingFace `openai/gsm8k`."""
-    if dataset_path is not None and dataset_path.is_file():
+    """Load GSM8K test problems from local JSONL (explicit or auto-discovered), or HF `openai/gsm8k`."""
+    resolved = dataset_path
+    if resolved is None:
+        for cand in DEFAULT_LOCAL_GSM8K_PATHS:
+            if cand.is_file():
+                resolved = cand
+                break
+    if resolved is not None and resolved.is_file():
         rows: list[dict[str, str]] = []
-        for line in dataset_path.read_text(encoding="utf-8").splitlines():
+        for line in resolved.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
             obj = json.loads(line)
-            gold = extract_final_answer(str(obj["answer"]))
+            if "gold" in obj and obj["gold"] is not None:
+                gold = normalize_number(str(obj["gold"]))
+            else:
+                raw_ans = obj.get("answer") or obj.get("answer_raw") or ""
+                gold = extract_final_answer(str(raw_ans))
             if gold is not None:
                 rows.append({"question": str(obj["question"]), "gold": gold})
             if len(rows) >= n:

@@ -142,6 +142,68 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
             else:
                 os.environ["VLLM_K31_D1_DENSE"] = old
 
+    def test_d1_scratch_layer0_capacity_and_split_k_partials(self) -> None:
+        # Kimi-K3.1-Pro Layer-0 dense MLP at TP8: gate_up_proj N=8448, down_proj K=4224 -> k_pad=4352.
+        # Scratch must accommodate both WITHOUT reallocation during CUDA Graph capture, and `partials`
+        # must hold `split_k * T * N` for worst-case `split_k=12, T=24, N=max_n`.
+        ws = d1.D1Scratch(torch.device("cpu"), max_t=64, max_n=8576, max_k=7168)
+        self.assertGreaterEqual(ws.max_n, 8448)
+        self.assertGreaterEqual(ws.max_k, 7168)
+        self.assertGreaterEqual(ws.partials.numel(), 12 * 24 * 8576)
+        self.assertGreaterEqual(ws.shared_bf16.shape[1], 8448)
+        self.assertGreaterEqual(ws.x_pad_decode.shape[1], 4352)
+        orig_out_ptr = ws.out_pad.data_ptr()
+        ws.ensure_capacity(64, 8448, 7168)
+        self.assertEqual(ws.out_pad.data_ptr(), orig_out_ptr)
+
+    def test_q3mx_ensure_bf16_activations_mxfp8_dequant(self) -> None:
+        torch.manual_seed(7)
+        x_ref = torch.randn((4, 64), dtype=torch.bfloat16) * 2.5
+        # Quantize via D1's MXFP8 helper -> (e4m3_u8 [4, 64], sf_u8 [4, 2])
+        x_q_u8, sf_u8 = d1.quantize_weight_mxfp8(x_ref)
+        x_deq = q3r.ensure_bf16_activations(x_q_u8, sf_u8)
+        self.assertEqual(x_deq.dtype, torch.bfloat16)
+        self.assertEqual(tuple(x_deq.shape), (4, 64))
+        sqnr = _sqnr_db(x_ref, x_deq)
+        self.assertGreater(sqnr, 29.0, f"Expected MXFP8 activation dequant SQNR > 29 dB, got {sqnr:.2f}")
+        # Mismatched / swizzled scale shape must fail loudly instead of silently dropping scales
+        with self.assertRaises(RuntimeError):
+            q3r.ensure_bf16_activations(x_q_u8, torch.zeros((1, 8), dtype=torch.uint8))
+
+    def test_q3mx_run_tiered_moe_expanded_and_chunked_cpu_mock(self) -> None:
+        class _MockPE:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.sms = 148
+                self.calls = 0
+
+            def prepare(self, max_batch, scratch, out) -> None:
+                self._out = out
+
+            def run(self, x, ids, out=None) -> torch.Tensor:
+                self.calls += 1
+                buf = out if out is not None else self._out
+                # Write deterministic value = (token_idx + 1) per row across 16 experts
+                ct = int(x.shape[0])
+                for ti in range(ct):
+                    buf[ti * 16 : (ti + 1) * 16].fill_(float(x[ti, 0].item()))
+                return buf
+
+        pe = _MockPE()
+        x = torch.zeros((70, 3584), dtype=torch.bfloat16)
+        x[:, 0] = torch.arange(1, 71, dtype=torch.bfloat16)
+        ids = torch.zeros((70, 16), dtype=torch.int32)
+        weights = torch.full((70, 16), 1.0 / 16.0, dtype=torch.float32)
+
+        exp = q3r.run_tiered_moe_expanded(pe, x, ids, chunk_size=64)
+        self.assertEqual(tuple(exp.shape), (70 * 16, 3584))
+        self.assertEqual(pe.calls, 2)  # 64 + 6 chunks
+        self.assertAlmostEqual(float(exp[69 * 16, 0].item()), 70.0, places=2)
+
+        reduced = q3r.run_tiered_moe_chunked(pe, x, ids, weights, chunk_size=64)
+        self.assertEqual(tuple(reduced.shape), (70, 3584))
+        self.assertAlmostEqual(float(reduced[69, 0].item()), 70.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

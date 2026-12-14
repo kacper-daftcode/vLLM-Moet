@@ -51,12 +51,16 @@ NVL_TENANT="${NVL_TENANT:-prod_k31}"
 NVL_GPUS="${NVL_GPUS:-8}"
 NVL_SMS="${NVL_SMS:-128}"
 NVL_SPATIAL_MODE="${NVL_SPATIAL_MODE:-trusted_spatial_mps}"
+# NOTE: `fastsafetensors` peaks at ~215 GiB during initial weight load BEFORE `process_weights_after_loading`
+# swaps MoE onto Q3_MX (`-38.2 GiB`) and `SpecializedDecode` quantizes D1 dense (`-6.3 GiB`).
+# Keep `NVL_VRAM_GIB=224` (dmem.max) so loading never hits cgroup OOM while `NVL_VRAM_MIN_GIB` (dmem.min)
+# reflects steady-state resident working set (dynamic MemoryPressureController frees the surplus post-load).
 if [[ -n "$VLLM_K31_Q3MX_DIR" ]]; then
-  NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-152}"
-  NVL_VRAM_GIB="${NVL_VRAM_GIB:-184}"
+  NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-156}"
+  NVL_VRAM_GIB="${NVL_VRAM_GIB:-224}"
 else
   NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-176}"
-  NVL_VRAM_GIB="${NVL_VRAM_GIB:-216}"
+  NVL_VRAM_GIB="${NVL_VRAM_GIB:-224}"
 fi
 NVL_PREEMPT_LOWER="${NVL_PREEMPT_LOWER:-0}"
 NVL_QUEUE_TIMEOUT_SEC="${NVL_QUEUE_TIMEOUT_SEC:-7200}"

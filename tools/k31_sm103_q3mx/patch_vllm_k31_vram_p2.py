@@ -169,6 +169,14 @@ def edits_model_py() -> list[tuple[str, str, str]]:
 # 3. vllm/model_executor/layers/quantization/mxfp4.py (M1/M2 shard load)
 # =============================================================================
 def edits_mxfp4_py() -> list[tuple[str, str, str]]:
+    old_s6 = """                if is_scale_lut4_enabled is not None and is_scale_lut4_enabled():"""
+    new_s6 = f"""                import os as _os_q3  # {MARKER} M1/M2: skip S6 scale packing when Q3_MX replaces layer
+                if (
+                    is_scale_lut4_enabled is not None
+                    and is_scale_lut4_enabled()
+                    and not _os_q3.environ.get("VLLM_K31_Q3MX_DIR", "").strip()
+                ):"""
+
     old = """        # Build quant config
         self._build_moe_kernel(layer)"""
     new = f"""        # {MARKER} M1/M2: if VLLM_K31_Q3MX_DIR is set, swap layer onto TieredPersistentExperts
@@ -203,7 +211,10 @@ def edits_mxfp4_py() -> list[tuple[str, str, str]]:
 
         # Build quant config
         self._build_moe_kernel(layer)"""
-    return [("M1/M2: load .q3mx.safetensors in Mxfp4MoEMethod._setup_kernel", old, new)]
+    return [
+        ("M1/M2: skip S6 scale packing in mxfp4.py when VLLM_K31_Q3MX_DIR is active", old_s6, new_s6),
+        ("M1/M2: load .q3mx.safetensors in Mxfp4MoEMethod._setup_kernel", old, new),
+    ]
 
 
 # =============================================================================
@@ -244,12 +255,23 @@ def edits_trtllm_mxfp4_moe_py() -> list[tuple[str, str, str]]:
         # {MARKER} M1/M2: capture TieredPersistentExperts handle attached by Mxfp4MoEMethod._setup_kernel
         self._k31_q3mx_experts = getattr(layer, "_k31_q3mx_experts", None)"""
 
+    old_unq = """    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return False"""
+    new_unq = f"""    @property
+    def expects_unquantized_inputs(self) -> bool:
+        # {MARKER} M1/M2: TieredPersistentExperts quantizes BF16 -> MXFP8 internally (avoids upstream FP8+scale mismatch)
+        return self._k31_q3mx_experts is not None"""
+
     old_mono = """        from flashinfer import trtllm_fp4_block_scale_moe
 
         if a1q_scale is not None:"""
     new_mono = f"""        # {MARKER} M1/M2: chunked TieredPersistentExperts execution for Q3_MX/Q2_MX prefill
         if self._k31_q3mx_experts is not None:
-            from q3mx_vllm_runtime import run_tiered_moe_chunked
+            from q3mx_vllm_runtime import (
+                run_tiered_moe_chunked,
+                run_tiered_moe_expanded,
+            )
 
             scores = torch.sigmoid(router_logits.float())
             scores_for_choice = (
@@ -263,6 +285,23 @@ def edits_trtllm_mxfp4_moe_py() -> list[tuple[str, str, str]]:
             topk_weights = topk_weights / denom
             if routed_scaling_factor is not None:
                 topk_weights = topk_weights * float(routed_scaling_factor)
+            if self.moe_config.should_defer_moe_finalize(hidden_states.shape[0]):
+                from vllm.model_executor.layers.fused_moe.moe_output import (
+                    route_major_moe_output,
+                )
+
+                exp_q3 = run_tiered_moe_expanded(
+                    self._k31_q3mx_experts,
+                    hidden_states,
+                    topk_ids,
+                    a1q_scale=a1q_scale,
+                )
+                return route_major_moe_output(
+                    exp_q3,
+                    topk_weights.to(torch.bfloat16),
+                    topk_ids.to(torch.int32),
+                    None,
+                )
             out_q3 = torch.empty(
                 *hidden_states.shape[:-1],
                 self.hidden_dim_unpadded,
@@ -275,6 +314,7 @@ def edits_trtllm_mxfp4_moe_py() -> list[tuple[str, str, str]]:
                 topk_ids,
                 topk_weights,
                 output=out_q3,
+                a1q_scale=a1q_scale,
             )
 
         from flashinfer import trtllm_fp4_block_scale_moe
@@ -286,14 +326,36 @@ def edits_trtllm_mxfp4_moe_py() -> list[tuple[str, str, str]]:
         topk = topk_ids.size(-1)"""
     new_mod = f"""        # {MARKER} M1/M2: chunked TieredPersistentExperts execution for modular Q3_MX/Q2_MX prefill
         if self._k31_q3mx_experts is not None:
-            from q3mx_vllm_runtime import run_tiered_moe_chunked
+            from q3mx_vllm_runtime import (
+                run_tiered_moe_chunked,
+                run_tiered_moe_expanded,
+            )
 
+            _m = hidden_states.size(0)
+            if output is None or self.moe_config.should_defer_moe_finalize(_m):
+                from vllm.model_executor.layers.fused_moe.moe_output import (
+                    route_major_moe_output,
+                )
+
+                exp_q3 = run_tiered_moe_expanded(
+                    self._k31_q3mx_experts,
+                    hidden_states,
+                    topk_ids,
+                    a1q_scale=a1q_scale,
+                )
+                return route_major_moe_output(
+                    exp_q3,
+                    topk_weights,
+                    topk_ids.to(torch.int32),
+                    expert_map,
+                )
             run_tiered_moe_chunked(
                 self._k31_q3mx_experts,
                 hidden_states,
                 topk_ids,
                 topk_weights,
                 output=output,
+                a1q_scale=a1q_scale,
             )
             return None
 
@@ -304,6 +366,7 @@ def edits_trtllm_mxfp4_moe_py() -> list[tuple[str, str, str]]:
     return [
         ("M1/M2: init _k31_q3mx_experts on TrtLlmMxfp4ExpertsBase", old_init, new_init),
         ("M1/M2: bind _k31_q3mx_experts in process_weights_after_loading", old_proc, new_proc),
+        ("M1/M2: return expects_unquantized_inputs=True when Q3_MX is active", old_unq, new_unq),
         ("M1/M2: Q3_MX prefill dispatch in TrtLlmMxfp4ExpertsMonolithic.apply", old_mono, new_mono),
         ("M1/M2: Q3_MX prefill dispatch in TrtLlmMxfp4ExpertsModular.apply", old_mod, new_mod),
     ]
@@ -437,16 +500,21 @@ def edits_wide_py() -> list[tuple[str, str, str]]:
     new = f"""        _d1_gu = getattr(module.shared_experts.gate_up_proj, "_d1_weight", None)  # {MARKER} D1
         h = (_d1_gu.n_orig if _d1_gu is not None else module.shared_experts.gate_up_proj.weight.shape[0]) // 2"""
 
-    old_eng = """        for b in state.batches:
+    old_eng = """        self.shared, self.routing = batch_table(SHARED), batch_table(ROUTING)
+        for b in state.batches:
             defers = routed.moe_config.should_defer_moe_finalize(b)
             names[b] = engine(b, defers or not monolithic)"""
     new_eng = f"""        _is_q3mx = getattr(routed, "_k31_q3mx_experts", None) is not None  # {MARKER} M1/M2
+        # Under Q3_MX, disable 'sharded'/'listed' routing (which pass empty state.latent + CuTe list buffers
+        # instead of BF16 latent + [b, 16] topk_ids!) so WideMoE executes grouped routing -> (latent, ids).
+        self.shared = batch_table(SHARED)
+        self.routing = {{}} if _is_q3mx else batch_table(ROUTING)
         for b in state.batches:
             defers = routed.moe_config.should_defer_moe_finalize(b)
             names[b] = "spec" if _is_q3mx else engine(b, defers or not monolithic)"""
     return [
         ("D1: read n_orig for D1-quantized shared_experts in WideMoE", old, new),
-        ("M1/M2: force spec engine for Q3_MX in WideMoE", old_eng, new_eng),
+        ("M1/M2: force spec engine + grouped (latent, ids) routing for Q3_MX in WideMoE", old_eng, new_eng),
     ]
 
 
@@ -460,7 +528,9 @@ def edits_decode_py() -> list[tuple[str, str, str]]:
     new_pack = f"""        for d in layers:  # before the prefetch tables take the weight addresses
             if attention_kind(d.self_attn) == "dsa":
                 pack_dsa_projection(d.self_attn)
-        # {MARKER} D1: quantize dense BF16 projections -> B300 tcgen05 MXFP6/MXFP8 (-6.47 GiB/GPU)
+        # {MARKER} D1: quantize dense BF16 projections -> B300 tcgen05 MXFP6/MXFP8 (-6.3 GiB/GPU)
+        # Note: DSA `q_b_proj` (~0.16 GiB/GPU) intentionally stays BF16 because `QueryStage` (`MlaQuery`
+        # CuTeDSL kernel) consumes `wrapper.q_b_proj.weight` directly as BF16!
         try:
             from d1_dense_runtime import (
                 d1_dense_mode,
@@ -478,8 +548,6 @@ def edits_decode_py() -> list[tuple[str, str, str]]:
                     quantize_vllm_linear_inplace(_attn.in_proj_qkvgfab, _d1_fmt)
                 elif _ak == "dsa":
                     quantize_packed_dsa_projection_inplace(_attn, _d1_fmt)
-                    if hasattr(_attn, "q_b_proj"):
-                        quantize_vllm_linear_inplace(_attn.q_b_proj, _d1_fmt)
                 if d.is_moe_layer and hasattr(d.mlp, "shared_experts") and d.mlp.shared_experts is not None:
                     quantize_vllm_linear_inplace(d.mlp.shared_experts.gate_up_proj, _d1_fmt)
                     quantize_vllm_linear_inplace(d.mlp.shared_experts.down_proj, _d1_fmt)
@@ -497,6 +565,10 @@ def edits_decode_py() -> list[tuple[str, str, str]]:
                 is not None
                 or getattr(d.mlp.experts.routed_experts, "_k31_q3mx_experts", None)
                 is not None  # {MARKER} M1/M2
+                or (
+                    getattr(d.mlp, "shared_experts", None) is not None
+                    and getattr(d.mlp.shared_experts.gate_up_proj, "_d1_weight", None) is not None
+                )  # {MARKER} D1: SmallBatchChain expects BF16 shared_experts weights
             )
             for d in layers
         )"""
@@ -546,7 +618,93 @@ def edits_decode_py() -> list[tuple[str, str, str]]:
 
 
 # =============================================================================
-# 10. vllm/entrypoints/launchers/app.py (NVL-OS Layer-1 P0 Activity SHM hook)
+# 10. specialized_decode/cutedsl/moe/dense.py (D1 Layer-0 PreparedDenseMLP)
+# =============================================================================
+def edits_dense_py() -> list[tuple[str, str, str]]:
+    old = """        gate_up, down = mlp.gate_up_proj.weight, mlp.down_proj.weight
+        self.device, self.reduce = gate_up.device, reduce
+        self.hidden = hidden = gate_up.shape[0] // 2
+        self.padded = padded = (hidden + 127) // 128 * 128
+        linear = -1 if mlp.act_fn.linear_beta is None else mlp.act_fn.linear_beta
+        self.scalars = tuple(map(cutlass.Float32, (mlp.act_fn.beta, linear)))
+        if padded != hidden:
+            down = torch.nn.functional.pad(down.detach(), (0, padded - hidden))
+        self.gates = gate_up.new_empty((64, 2 * hidden))
+        self.hidden_rows = gate_up.new_empty((64, padded))
+        tile = {b: next(n for n in (8, 16, 32, 64) if b <= n) for b in batches}
+        up_tiles = {8: (64, 8, 4, 8), 16: (64, 16, 2, 8), 32: (64, 32, 2, 8)}
+        up_tiles[64] = (64, 64, 2, 5)
+        down_tiles = {8: (128, 8, 1, 6), 16: (128, 16, 1, 6), 32: (128, 32, 1, 5)}
+        down_tiles[64] = (64, 64, 1, 5)
+        policy = lambda tiles: {b: tiles[n] for b, n in tile.items()}
+        self.gate = PreparedProjection(gate_up, policy(up_tiles))
+        self.down = PreparedProjection(down, policy(down_tiles))
+        self.gate.prepare(), self.down.prepare()"""
+    new = f"""        # {MARKER} D1: support D1QuantWeight for Layer-0 dense MLP (`PreparedDenseMLP`)
+        _d1_gu = getattr(mlp.gate_up_proj, "_d1_weight", None)
+        _d1_dn = getattr(mlp.down_proj, "_d1_weight", None)
+        _use_d1_dense = _d1_gu is not None and _d1_dn is not None
+        gate_up, down = mlp.gate_up_proj.weight, mlp.down_proj.weight
+        self.device, self.reduce = gate_up.device, reduce
+        self.hidden = hidden = (_d1_gu.n_orig if _use_d1_dense else gate_up.shape[0]) // 2
+        self.padded = padded = (hidden + 127) // 128 * 128
+        linear = -1 if mlp.act_fn.linear_beta is None else mlp.act_fn.linear_beta
+        self.scalars = tuple(map(cutlass.Float32, (mlp.act_fn.beta, linear)))
+        if _use_d1_dense:
+            from d1_dense_runtime import D1SharedProjection
+
+            self.gates = torch.empty((64, 2 * hidden), dtype=torch.bfloat16, device=self.device)
+            self.hidden_rows = torch.empty((64, padded), dtype=torch.bfloat16, device=self.device)
+            self.gate = D1SharedProjection(_d1_gu, output_dtype=torch.bfloat16)
+            self.down = D1SharedProjection(_d1_dn, output_dtype=torch.bfloat16)
+        else:
+            if padded != hidden:
+                down = torch.nn.functional.pad(down.detach(), (0, padded - hidden))
+            self.gates = gate_up.new_empty((64, 2 * hidden))
+            self.hidden_rows = gate_up.new_empty((64, padded))
+            tile = {{b: next(n for n in (8, 16, 32, 64) if b <= n) for b in batches}}
+            up_tiles = {{8: (64, 8, 4, 8), 16: (64, 16, 2, 8), 32: (64, 32, 2, 8)}}
+            up_tiles[64] = (64, 64, 2, 5)
+            down_tiles = {{8: (128, 8, 1, 6), 16: (128, 16, 1, 6), 32: (128, 32, 1, 5)}}
+            down_tiles[64] = (64, 64, 1, 5)
+            policy = lambda tiles: {{b: tiles[n] for b, n in tile.items()}}
+            self.gate = PreparedProjection(gate_up, policy(up_tiles))
+            self.down = PreparedProjection(down, policy(down_tiles))
+            self.gate.prepare(), self.down.prepare()"""
+    return [("D1: wire D1SharedProjection into Layer-0 PreparedDenseMLP.__init__", old, new)]
+
+
+# =============================================================================
+# 11. vllm/models/kimi_k3/nvidia/low_latency_gemm.py (D1 guard in autotune_kda_qkvg)
+# =============================================================================
+def edits_low_latency_gemm_py() -> list[tuple[str, str, str]]:
+    old = """        if child._projection_overlap_max_tokens <= 0:
+            continue
+        children.append(child)"""
+    new = f"""        if (
+            child._projection_overlap_max_tokens <= 0
+            or getattr(child.in_proj_qkvgfab, "_d1_weight", None) is not None  # {MARKER} D1
+        ):
+            continue
+        children.append(child)"""
+    return [("D1: skip BF16 mm_bf16 autotune on D1-quantized KDA in_proj_qkvgfab", old, new)]
+
+
+# =============================================================================
+# 12. vllm/models/kimi_k3/nvidia/dsa.py (D1 guard in pack_projections)
+# =============================================================================
+def edits_dsa_py() -> list[tuple[str, str, str]]:
+    old = """    def pack_projections(self) -> None:
+        \"\"\"Enable the fused forward (as DeepseekV32Attention): pack"""
+    new = f"""    def pack_projections(self) -> None:
+        if getattr(self, "_d1_packed_projection", None) is not None:  # {MARKER} D1
+            return
+        \"\"\"Enable the fused forward (as DeepseekV32Attention): pack"""
+    return [("D1: guard DSA pack_projections when _d1_packed_projection is active", old, new)]
+
+
+# =============================================================================
+# 13. vllm/entrypoints/launchers/app.py (NVL-OS Layer-1 P0 Activity SHM hook)
 # =============================================================================
 def edits_app_py() -> list[tuple[str, str, str]]:
     old = """    init_exception_handler(app)
@@ -590,10 +748,13 @@ def main() -> int:
 
     targets = [
         (k3_root / "kda.py", edits_kda_py()),
+        (k3_root / "dsa.py", edits_dsa_py()),
+        (k3_root / "low_latency_gemm.py", edits_low_latency_gemm_py()),
         (k3_root / "model.py", edits_model_py()),
         (vllm_root / "model_executor/layers/quantization/mxfp4.py", edits_mxfp4_py()),
         (vllm_root / "model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py", edits_trtllm_mxfp4_moe_py()),
         (sd_root / "runtime/providers.py", edits_providers_py()),
+        (sd_root / "cutedsl/moe/dense.py", edits_dense_py()),
         (sd_root / "cutedsl/moe/front.py", edits_front_py()),
         (sd_root / "cutedsl/moe/tail_runtime.py", edits_tail_runtime_py()),
         (sd_root / "cutedsl/moe/wide.py", edits_wide_py()),
