@@ -961,7 +961,10 @@ def edits_mxfp4_py() -> list[tuple[str, str, str]]:
             replace_parameter(layer, "w13_weight", w13)
             replace_parameter(layer, "w2_weight", w2)
             # {MARKER} S6: lossless 4-bit UE8M0 scale LUT packing (<=16 distinct values)
-            if self.mxfp4_backend in TRTLLM_BACKENDS:
+            if self.mxfp4_backend in (
+                Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+                Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_BF16,
+            ):
                 try:
                     from scale_lut4 import (
                         is_scale_lut4_enabled,
