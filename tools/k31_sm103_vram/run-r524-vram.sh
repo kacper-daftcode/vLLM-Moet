@@ -52,7 +52,9 @@ NVL_PREEMPT_LOWER="${NVL_PREEMPT_LOWER:-0}"
 NVL_QUEUE_TIMEOUT_SEC="${NVL_QUEUE_TIMEOUT_SEC:-7200}"
 
 # Phase 0 + Phase 1 feature toggles (all independently revertible via env)
-PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+# NOTE: SimpleCPUOffloadConnector forbids expandable_segments:True unless cumem allocator is enabled;
+# max_split_size_mb:128 + S1's _scoped_allocator_max_split(20) + empty_cache() avoids fragmentation safely.
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128}"
 VLLM_K31_VRAM_S1="${VLLM_K31_VRAM_S1:-1}"
 VLLM_K31_SHARD_LATENT_MOE="${VLLM_K31_SHARD_LATENT_MOE:-1}"
 VLLM_K31_SCALE_LUT4="${VLLM_K31_SCALE_LUT4:-1}"
