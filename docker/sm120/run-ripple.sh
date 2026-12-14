@@ -26,6 +26,12 @@
 #            P2P_AR (1)         1 = sm_120 P2P all-reduce (PDL+XOR, one-shot <= 8, two-shot <= 128; 0 = PyNCCL)
 #            P2P_AR_TWOSHOT_W2 (1)  1 = Wave-2 SM120 two-shot TP4 all-reduce (PDL + XOR + contiguous slice +
 #                        low-CTA / 3-kernel fusion; +5.64 % core C1/C4/C8, +8.6 % C8, 20/20 bit-exact on -r8+; 0 = legacy)
+#            ZPLANE_BF16 (0)    1 = sm_120 Zero-Plane 12+4 bit-exact BF16 linears & lm_head (step 5; 0 = off)
+#            ZPLANE_LMHEAD (0)  1 = Zero-Plane 12+4 on lm_head only (step 5, M <= 8; 0 = off)
+#            ZPLANE_BF16_SITES (all)  comma-separated layer prefix substrings when ZPLANE_BF16=1
+#            ZPLANE_MAX_M (4)   max batch rows M routed to Zero-Plane BF16 linears (1..8; defaults to 4 when
+#                        ZPLANE_BF16=1 to avoid the M=8 crossover on 25-52.5 MiB linears, or 8 for lm_head-only;
+#                        M > max_m -> cuBLAS)
 #
 # Engine:    MAX_MODEL_LEN (524288)  the checkpoint allows 2,097,152; the drafter's positions are configured to 131,072
 #            MAX_NUM_SEQS (32)       MAX_NUM_BATCHED_TOKENS (8192: the prefill chunk)  GPU_MEM_UTIL (0.92)
@@ -103,6 +109,29 @@ case "$P2P_AR" in
   1) MOET_ENV+=(-e VLLM_MOET_P2P_AR=1 -e VLLM_MOET_P2P_AR_M_MAX=128 -e VLLM_MOET_P2P_AR_MAX_ROWS=128 -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8 -e VLLM_MOET_P2P_XOR=1 -e VLLM_MOET_P2P_AR_PDL=1 -e "VLLM_MOET_P2P_AR_TWOSHOT_W2=${P2P_AR_TWOSHOT_W2}") ;;
   *) echo "P2P_AR must be 0 or 1, got $P2P_AR" >&2; exit 1 ;;
 esac
+# Step 5: Opt-in Zero-Plane 12+4 bit-exact BF16 linears & lm_head (default OFF).
+ZPLANE_BF16="${ZPLANE_BF16:-0}"
+ZPLANE_LMHEAD="${ZPLANE_LMHEAD:-0}"
+ZPLANE_BF16_SITES="${ZPLANE_BF16_SITES:-all}"
+if [[ "$ZPLANE_BF16" == "1" ]]; then
+  ZPLANE_MAX_M="${ZPLANE_MAX_M:-4}"
+else
+  ZPLANE_MAX_M="${ZPLANE_MAX_M:-8}"
+fi
+case "$ZPLANE_BF16" in
+  0|1) ;;
+  *) echo "ZPLANE_BF16 must be 0 or 1, got $ZPLANE_BF16" >&2; exit 1 ;;
+esac
+case "$ZPLANE_LMHEAD" in
+  0|1) ;;
+  *) echo "ZPLANE_LMHEAD must be 0 or 1, got $ZPLANE_LMHEAD" >&2; exit 1 ;;
+esac
+[[ "$ZPLANE_MAX_M" =~ ^[1-8]$ ]] || { echo "ZPLANE_MAX_M must be an integer in 1..8, got $ZPLANE_MAX_M" >&2; exit 1; }
+[[ "$ZPLANE_BF16_SITES" =~ ^[a-zA-Z0-9_.*,/:-]+$ ]] || { echo "ZPLANE_BF16_SITES contains invalid characters: $ZPLANE_BF16_SITES" >&2; exit 1; }
+MOET_ENV+=(-e "VLLM_MOET_ZPLANE_BF16=${ZPLANE_BF16}" -e "VLLM_MOET_ZPLANE_LMHEAD=${ZPLANE_LMHEAD}")
+if [[ "$ZPLANE_BF16" == "1" || "$ZPLANE_LMHEAD" == "1" ]]; then
+  MOET_ENV+=(-e "VLLM_MOET_ZPLANE_BF16_SITES=${ZPLANE_BF16_SITES}" -e "VLLM_MOET_ZPLANE_MAX_M=${ZPLANE_MAX_M}" -e VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so)
+fi
 
 [[ -f "$MODEL_DIR/config.json" ]] || { echo "no config.json in MODEL_DIR=$MODEL_DIR" >&2; exit 1; }
 if [[ -n "$DRAFT_DIR" && "$SPEC_TOKENS" != "0" ]]; then

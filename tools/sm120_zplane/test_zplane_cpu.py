@@ -38,6 +38,8 @@ class TestZPlanePolicyAndCalibratorCpu(unittest.TestCase):
             self.assertFalse(self.zp.zplane_kv_enabled())
             self.assertAlmostEqual(self.zp.zplane_min_zero_line_frac(), 0.85)
             self.assertEqual(self.zp.zplane_max_m(), 8)
+            self.assertEqual(self.zp.zplane_bf16_max_m(), 4)
+            self.assertEqual(self.zp.zplane_lmhead_max_m(), 8)
             self.assertTrue(self.zp.zplane_keep_raw())
 
         with mock.patch.dict(
@@ -57,7 +59,32 @@ class TestZPlanePolicyAndCalibratorCpu(unittest.TestCase):
             self.assertTrue(self.zp.zplane_kv_enabled())
             self.assertAlmostEqual(self.zp.zplane_min_zero_line_frac(), 0.90)
             self.assertEqual(self.zp.zplane_max_m(), 4)
+            self.assertEqual(self.zp.zplane_bf16_max_m(), 4)
+            # With VLLM_MOET_ZPLANE_BF16=yes and no VLLM_MOET_ZPLANE_LMHEAD_MAX_M, lm_head keeps M <= 8
+            self.assertEqual(self.zp.zplane_lmhead_max_m(), 8)
             self.assertFalse(self.zp.zplane_keep_raw())
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VLLM_MOET_ZPLANE_LMHEAD": "1",
+                "VLLM_MOET_ZPLANE_MAX_M": "6",
+            },
+            clear=True,
+        ):
+            self.assertEqual(self.zp.zplane_bf16_max_m(), 6)
+            self.assertEqual(self.zp.zplane_lmhead_max_m(), 6)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VLLM_MOET_ZPLANE_BF16": "1",
+                "VLLM_MOET_ZPLANE_LMHEAD_MAX_M": "6",
+            },
+            clear=True,
+        ):
+            self.assertEqual(self.zp.zplane_bf16_max_m(), 4)
+            self.assertEqual(self.zp.zplane_lmhead_max_m(), 6)
 
     def test_site_filter_policy(self) -> None:
         self.assertTrue(self.zp.zplane_site_allowed("model.layers.0.self_attn.qkg_proj", "all"))
@@ -271,18 +298,22 @@ class TestZPlaneSplitKRouterCpu(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.zp = _load_mod("zplane_bf16_sm120_splitk_cpu_test", "zplane_bf16_sm120.py")
         bf16_path = HERE.parent / "dsv41_sm120" / "bf16_gemm" / "bf16_replica_gemm_sm120.py"
-        spec = importlib.util.spec_from_file_location("bf16_replica_gemm_sm120_cpu_test", str(bf16_path))
-        assert spec and spec.loader
-        cls.bf16_rep = importlib.util.module_from_spec(spec)
-        sys.modules["bf16_replica_gemm_sm120_cpu_test"] = cls.bf16_rep
-        spec.loader.exec_module(cls.bf16_rep)
+        if bf16_path.is_file():
+            spec = importlib.util.spec_from_file_location("bf16_replica_gemm_sm120_cpu_test", str(bf16_path))
+            assert spec and spec.loader
+            cls.bf16_rep = importlib.util.module_from_spec(spec)
+            sys.modules["bf16_replica_gemm_sm120_cpu_test"] = cls.bf16_rep
+            spec.loader.exec_module(cls.bf16_rep)
+        else:
+            cls.bf16_rep = None
 
     def test_router_switches_default_off_and_exact_on(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(self.zp.zplane_router_sites(), frozenset())
             self.assertTrue(self.zp.zplane_router_exact_enabled())
-            self.bf16_rep._zplane_router_sites.cache_clear()
-            self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset())
+            if self.bf16_rep is not None:
+                self.bf16_rep._zplane_router_sites.cache_clear()
+                self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset())
 
         with mock.patch.dict(
             os.environ,
@@ -294,9 +325,11 @@ class TestZPlaneSplitKRouterCpu(unittest.TestCase):
         ):
             self.assertEqual(self.zp.zplane_router_sites(), frozenset({"router", "compressor"}))
             self.assertFalse(self.zp.zplane_router_exact_enabled())
+            if self.bf16_rep is not None:
+                self.bf16_rep._zplane_router_sites.cache_clear()
+                self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset({"router", "compressor"}))
+        if self.bf16_rep is not None:
             self.bf16_rep._zplane_router_sites.cache_clear()
-            self.assertEqual(self.bf16_rep._zplane_router_sites(), frozenset({"router", "compressor"}))
-        self.bf16_rep._zplane_router_sites.cache_clear()
 
     def test_m8k64_and_m16k32_non_cuda_fallback(self) -> None:
         g = torch.Generator().manual_seed(7)
@@ -307,6 +340,149 @@ class TestZPlaneSplitKRouterCpu(unittest.TestCase):
         pw16 = self.zp.ZPlaneM16K32Weight.from_tensor(w)
         self.assertFalse(pw16.active)
         self.assertEqual(pw16.fallback_reason, "non_cuda_tensor")
+
+
+class TestZPlaneWiringCpu(unittest.TestCase):
+    """Verify Dockerfile & launcher Zero-Plane 12+4 wiring (default OFF, fail-closed, .ENL2 check)."""
+
+    def _repo_root(self) -> Path | None:
+        cand = HERE.parents[1]
+        if (cand / "Dockerfile.sm120-dsv41-nightly").is_file() and (cand / "docker/sm120/run-dsv41.sh").is_file():
+            return cand
+        return None
+
+    def test_enl2_fix_present_in_cuda_source(self) -> None:
+        cu_src = (HERE / "zplane_bf16_sm120.cu").read_text(encoding="utf-8")
+        self.assertIn("ld.global.ca.L2::256B.v4.b32", cu_src)
+        self.assertIn("ld.global.ca.L2::256B.v2.b32", cu_src)
+
+    def test_dockerfiles_and_launchers_opt_in_default_off(self) -> None:
+        root = self._repo_root()
+        if root is None:
+            self.skipTest("not running inside full repo tree")
+
+        df_ds = (root / "Dockerfile.sm120-dsv41-nightly").read_text(encoding="utf-8")
+        for tok in (
+            "COPY tools/sm120_zplane/ /opt/vllm-moet/sm120_zplane/",
+            "ARG VLLM_MOET_ZPLANE_PATCH=1",
+            "libzplane_bf16_sm120.so",
+            "patch_vllm_zplane_lm_head_sm120.py --check",
+            'com.vllm-moet.sm120-zplane="${VLLM_MOET_ZPLANE_PATCH}"',
+        ):
+            self.assertIn(tok, df_ds)
+
+        df_rp = (root / "Dockerfile.sm120-ripple").read_text(encoding="utf-8")
+        for tok in (
+            "COPY tools/sm120_zplane/ /opt/vllm-moet/sm120_zplane/",
+            "ARG VLLM_MOET_RIPPLE_ZPLANE_PATCH=1",
+            "libzplane_bf16_sm120.so",
+            "patch_vllm_zplane_bf16_sm120.py --check",
+            'com.vllm-moet.ripple.zplane="${VLLM_MOET_RIPPLE_ZPLANE_PATCH}"',
+        ):
+            self.assertIn(tok, df_rp)
+
+        run_ds = root / "docker/sm120/run-dsv41.sh"
+        run_rp = root / "docker/sm120/run-ripple.sh"
+        for sh in (run_ds, run_rp):
+            r = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"bash -n failed for {sh}: {r.stderr}")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            bin_dir = tdp / "bin"
+            model_dir = tdp / "model"
+            cache_dir = tdp / "cache"
+            bin_dir.mkdir()
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text("{}", encoding="utf-8")
+            argv_log = tdp / "docker_argv.txt"
+            mock_docker = bin_dir / "docker"
+            mock_docker.write_text(
+                "#!/usr/bin/env bash\nset -euo pipefail\n"
+                'cmd="${1:-}"\n'
+                'if [[ "$cmd" == "ps" || "$cmd" == "rm" ]]; then exit 0; fi\n'
+                'if [[ "$cmd" == "image" && "${2:-}" == "inspect" ]]; then\n'
+                '  if [[ "$*" == *"com.vllm-moet.kv-mode"* ]]; then echo "upstream"; fi\n'
+                '  if [[ "$*" == *"com.vllm-moet.v41-kv-records"* ]]; then echo "interleaved"; fi\n'
+                "  exit 0\nfi\n"
+                f'if [[ "$cmd" == "run" ]]; then printf "%s\\n" "$@" > "{argv_log}"; exit 0; fi\n',
+                encoding="utf-8",
+            )
+            mock_docker.chmod(0o755)
+
+            base_env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "MODEL_DIR": str(model_dir),
+                "CACHE_DIR": str(cache_dir),
+                "RUNTIME_AB_KEEP_FILE": "1",
+            }
+
+            # DS4.1 default OFF
+            env = dict(base_env, SERVED="1")
+            r = subprocess.run(["bash", str(run_ds)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("VLLM_MOET_ZPLANE_ROUTER_SITES=", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_LMHEAD=0", argv)
+
+            # DS4.1 opt-in router + EXTRA_DOCKER_ARGS override order
+            env = dict(base_env, SERVED="1", ZPLANE_ROUTER_SITES="router,compressor",
+                       EXTRA_DOCKER_ARGS="-e VLLM_MOET_ZPLANE_ROUTER_SITES=router")
+            r = subprocess.run(["bash", str(run_ds)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            i_set = argv.index("VLLM_MOET_ZPLANE_ROUTER_SITES=router,compressor")
+            i_ovr = argv.index("VLLM_MOET_ZPLANE_ROUTER_SITES=router")
+            self.assertLess(i_set, i_ovr)
+            self.assertIn("VLLM_MOET_ZPLANE_ROUTER_EXACT=1", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so", argv)
+
+            # DS4.1 fail-closed bad inputs
+            r = subprocess.run(["bash", str(run_ds)], env=dict(base_env, ZPLANE_ROUTER_SITES="bad;cmd"),
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            r = subprocess.run(["bash", str(run_ds)], env=dict(base_env, ZPLANE_LMHEAD="2"),
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+
+            # Ripple default OFF
+            r = subprocess.run(["bash", str(run_rp)], env=dict(base_env), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("VLLM_MOET_ZPLANE_BF16=0", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_LMHEAD=0", argv)
+
+            # Ripple opt-in BF16 ON (default ZPLANE_MAX_M=4 avoids M=8 crossover on small linears)
+            env = dict(base_env, ZPLANE_BF16="1", ZPLANE_BF16_SITES="qkg_proj,o_proj")
+            r = subprocess.run(["bash", str(run_rp)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("VLLM_MOET_ZPLANE_BF16=1", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_BF16_SITES=qkg_proj,o_proj", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_MAX_M=4", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so", argv)
+
+            # Ripple opt-in lm_head-only ON (retains M <= 8 on 640 MiB lm_head)
+            env = dict(base_env, ZPLANE_LMHEAD="1")
+            r = subprocess.run(["bash", str(run_rp)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("VLLM_MOET_ZPLANE_BF16=0", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_LMHEAD=1", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_MAX_M=8", argv)
+            self.assertIn("VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so", argv)
+
+            # Ripple explicit ZPLANE_MAX_M override honored
+            env = dict(base_env, ZPLANE_BF16="1", ZPLANE_MAX_M="2")
+            r = subprocess.run(["bash", str(run_rp)], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("VLLM_MOET_ZPLANE_MAX_M=2", argv)
+
+            # Ripple fail-closed bad ZPLANE_MAX_M
+            r = subprocess.run(["bash", str(run_rp)], env=dict(base_env, ZPLANE_MAX_M="16"),
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
 
 
 if __name__ == "__main__":

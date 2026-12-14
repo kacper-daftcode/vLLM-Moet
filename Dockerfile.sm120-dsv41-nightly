@@ -648,6 +648,27 @@ RUN if [ "$VLLM_MOET_R42_RD7" = "1" ]; then \
     && python3 /opt/vllm-moet/dsv41_sm120/sp_pipeline/test_device_comm_unit.py \
     && echo "r42 RD7 build gates verified"; fi
 
+# 63. Opt-in SM120 Zero-Plane 12+4 bit-exact BF16 GEMV/HMMA (m8k64 router/compressor + lm_head; all runtime
+#     switches default OFF: VLLM_MOET_ZPLANE_ROUTER_SITES="", VLLM_MOET_ZPLANE_LMHEAD=0). Prebuilds
+#     libzplane_bf16_sm120.so (with ld.global.ca.L2::256B .ENL2 warm-L2 fix) so nothing JIT-compiles at boot,
+#     and applies the anchored default-OFF lm_head patcher (reuses Step 59's VMM COMP_GENERIC=1 allocator).
+COPY tools/sm120_zplane/ /opt/vllm-moet/sm120_zplane/
+ARG VLLM_MOET_ZPLANE_PATCH=1
+RUN if [ "$VLLM_MOET_ZPLANE_PATCH" = "1" ]; then \
+       NVCC="$(command -v nvcc || echo /usr/local/cuda/bin/nvcc)" \
+    && "$NVCC" -O3 -std=c++17 -arch=sm_120 -shared -Xcompiler -fPIC \
+           /opt/vllm-moet/sm120_zplane/zplane_bf16_sm120.cu \
+           -o /opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so \
+    && nm -D /opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so | grep -q " zplane_gemm_m8k64_exact$" \
+    && nm -D /opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so | grep -q " zplane_gemm_bf16$" \
+    && grep -q "ld.global.ca.L2::256B.v4.b32" /opt/vllm-moet/sm120_zplane/zplane_bf16_sm120.cu \
+    && grep -q "ld.global.ca.L2::256B.v2.b32" /opt/vllm-moet/sm120_zplane/zplane_bf16_sm120.cu \
+    && python3 /opt/vllm-moet/sm120_zplane/patch_vllm_zplane_lm_head_sm120.py \
+    && python3 /opt/vllm-moet/sm120_zplane/patch_vllm_zplane_lm_head_sm120.py --check \
+    && python3 /opt/vllm-moet/sm120_zplane/test_zplane_cpu.py \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/sm120_zplane'); sys.path.insert(0, '/opt/vllm-moet/dsv41_sm120/bf16_gemm'); import zplane_bf16_sm120 as z, bf16_replica_gemm_sm120 as b; assert str(z.ensure_zplane_so()) == '/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so'; assert b._zplane_router_sites() == frozenset() and not z.zplane_lmhead_enabled(); print('sm120 zplane prebuilt and verified (default OFF)')" \
+    && ls -lh /opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so; fi
+
 # Labels: the launcher reads kv-mode and v41-kv-records; the tests and docs read the step flags.
 LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM main)" \
       org.opencontainers.image.description="DeepSeek-V4.1-Flash on sm_120: vllm/vllm-openai nightly df3bd094 with the sm_120 gaps closed and the decode / prefill kernels of vLLM-Moet (docs/dsv41-sm120.md)" \
@@ -702,6 +723,7 @@ LABEL org.opencontainers.image.title="vLLM-Moet DeepSeek-V4.1-Flash SM120 (vLLM 
       com.vllm-moet.mhc-mxfp8-rm="${VLLM_MOET_MHC_MXFP8_RM_PATCH}" \
       com.vllm-moet.ce-comm-v2="${VLLM_MOET_CE_COMM_V2_PATCH}" \
       com.vllm-moet.vmm-compress-b12x-scales="${VLLM_MOET_VMM_COMPRESS_PATCH}" \
+      com.vllm-moet.sm120-zplane="${VLLM_MOET_ZPLANE_PATCH}" \
       com.vllm-moet.engram-host-2m-pte="${VLLM_MOET_ENGRAM_HOST_2M_PTE_PATCH}" \
       com.vllm-moet.sparse-mla-prefill-v45="1" \
       com.vllm-moet.sparse-mla-prefill-v46="1" \

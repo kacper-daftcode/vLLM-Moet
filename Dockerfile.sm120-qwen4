@@ -47,6 +47,7 @@ RUN if [ "${VLLM_MOET_BUILD_EXL3}" = "1" ]; then \
     fi
 
 # Split COPY so Python edits do not invalidate CUDA compile layers
+COPY tools/sm120_perf/host_tma_sm120.cuh /opt/vllm-moet/sm120_perf/host_tma_sm120.cuh
 COPY tools/qwen4_sm120/trellis_kv_qsa/ /opt/vllm-moet/qwen4_sm120/trellis_kv_qsa/
 RUN TORCH_CUDA_ARCH_LIST=12.0 python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/qwen4_sm120'); import trellis_kv_qsa as t; e = t._load_ext(verbose=True); assert hasattr(e, 'store_trellis_kv_cache'); print('trellis_kv_qsa built OK')" \
     && ls -lh /opt/vllm-moet/qwen4_sm120/trellis_kv_qsa/build/*.so

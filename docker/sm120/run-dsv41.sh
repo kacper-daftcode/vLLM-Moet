@@ -78,6 +78,10 @@
 #            P2P_AR_M_MAX ("")       opt-in row cap for P2P two-shot all-reduce (sets VLLM_MOET_P2P_AR_M_MAX and
 #                        VLLM_MOET_P2P_AR_MAX_ROWS; "" keeps module default 64; set 256 with MAX_NUM_SEQS=32
 #                        MAX_CUDAGRAPH_CAPTURE_SIZE=256 for +2.00 % steady / +1.46 % batch C32, +1.12 % C24)
+#            ZPLANE_ROUTER_SITES ("")  opt-in comma-separated bf16_gemm sites routed through bit-exact m8k64
+#                        Zero-Plane 12+4 with PDL (step 63; e.g. "router" or "router,compressor"; "" = off)
+#            ZPLANE_ROUTER_EXACT (1)   1 = strict bit-exact cuBLAS K-slice parity (m8k64); 0 = m16k32
+#            ZPLANE_LMHEAD (0)         1 = bit-exact BF16 Zero-Plane 12+4 target lm_head for M <= 8 (0 = off)
 #
 # Reasoning effort: the image renders the checkpoint's tiers (low 50 / high 75 / max 100, default high; the OpenAI
 # aliases minimal 25 / medium 62 / xhigh 87 are accepted) - chat_template_kwargs {"reasoning_effort": 1..100} or the
@@ -190,6 +194,9 @@ KV_OFFLOAD_PROMPT_ONLY="${KV_OFFLOAD_PROMPT_ONLY:-1}"
 PROFILER="${PROFILER:-0}"
 P2P_AR_TWOSHOT_W2="${P2P_AR_TWOSHOT_W2:-1}"
 P2P_AR_M_MAX="${P2P_AR_M_MAX:-}"
+ZPLANE_ROUTER_SITES="${ZPLANE_ROUTER_SITES:-}"
+ZPLANE_ROUTER_EXACT="${ZPLANE_ROUTER_EXACT:-1}"
+ZPLANE_LMHEAD="${ZPLANE_LMHEAD:-0}"
 PROFILE_DIR="${PROFILE_DIR:-$PWD/profiles-$NAME}"
 NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-32}"
@@ -212,6 +219,25 @@ esac
 if [[ -n "$P2P_AR_M_MAX" ]]; then
   [[ "$P2P_AR_M_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "P2P_AR_M_MAX must be a positive integer, got $P2P_AR_M_MAX" >&2; exit 1; }
   SERVED_ENV+=(-e "VLLM_MOET_P2P_AR_M_MAX=${P2P_AR_M_MAX}" -e "VLLM_MOET_P2P_AR_MAX_ROWS=${P2P_AR_M_MAX}")
+fi
+case "$ZPLANE_ROUTER_EXACT" in
+  0|1) ;;
+  *) echo "ZPLANE_ROUTER_EXACT must be 0 or 1, got $ZPLANE_ROUTER_EXACT" >&2; exit 1 ;;
+esac
+case "$ZPLANE_LMHEAD" in
+  0|1) ;;
+  *) echo "ZPLANE_LMHEAD must be 0 or 1, got $ZPLANE_LMHEAD" >&2; exit 1 ;;
+esac
+if [[ -n "$ZPLANE_ROUTER_SITES" ]]; then
+  [[ "$ZPLANE_ROUTER_SITES" =~ ^[a-zA-Z0-9_,]+$ ]] || { echo "ZPLANE_ROUTER_SITES must be comma-separated site names, got $ZPLANE_ROUTER_SITES" >&2; exit 1; }
+  SERVED_ENV+=(-e "VLLM_MOET_ZPLANE_ROUTER_SITES=${ZPLANE_ROUTER_SITES}" -e "VLLM_MOET_ZPLANE_ROUTER_EXACT=${ZPLANE_ROUTER_EXACT}" -e VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so)
+else
+  SERVED_ENV+=(-e "VLLM_MOET_ZPLANE_ROUTER_SITES=")
+fi
+if [[ "$ZPLANE_LMHEAD" == "1" ]]; then
+  SERVED_ENV+=(-e VLLM_MOET_ZPLANE_LMHEAD=1 -e VLLM_MOET_TARGET_LM_HEAD_MXFP8=0 -e VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so)
+else
+  SERVED_ENV+=(-e VLLM_MOET_ZPLANE_LMHEAD=0)
 fi
 [[ -n "$MOE_BACKEND" ]] && ARGS+=(--moe-backend "$MOE_BACKEND")
 if [[ "$SPEC_TOKENS" != "0" ]]; then

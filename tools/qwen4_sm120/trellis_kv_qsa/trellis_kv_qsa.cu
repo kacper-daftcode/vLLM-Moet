@@ -29,6 +29,16 @@
 #include <cmath>
 #include <cstdint>
 
+#if defined(__has_include)
+#  if __has_include("host_tma_sm120.cuh")
+#    include "host_tma_sm120.cuh"
+#    define VLLM_MOET_HAS_HOST_TMA_CUH 1
+#  elif __has_include("../../sm120_perf/host_tma_sm120.cuh")
+#    include "../../sm120_perf/host_tma_sm120.cuh"
+#    define VLLM_MOET_HAS_HOST_TMA_CUH 1
+#  endif
+#endif
+
 namespace {
 
 constexpr int HEAD_DIM = 256;
@@ -787,6 +797,7 @@ __global__ void k_qsa_dedup_clear(
     }
 }
 
+template <bool IS_SMEM = false>
 __device__ __forceinline__ int32_t ht_dedup_insert(
     int32_t phys_blk,
     int32_t* __restrict__ ht_keys,
@@ -814,8 +825,14 @@ __device__ __forceinline__ int32_t ht_dedup_insert(
         if (prev == phys_blk) {
             int32_t u;
             do {
-                asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
-                             : "=r"(u) : "l"(&ht_vals[idx]) : "memory");
+                if constexpr (IS_SMEM) {
+                    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&ht_vals[idx]));
+                    asm volatile("ld.relaxed.cta.shared::cta.s32 %0, [%1];"
+                                 : "=r"(u) : "r"(smem_addr) : "memory");
+                } else {
+                    asm volatile("ld.relaxed.gpu.global.s32 %0, [%1];"
+                                 : "=r"(u) : "l"(&ht_vals[idx]) : "memory");
+                }
                 if (u == -1) {
 #if __CUDA_ARCH__ >= 700
                     __nanosleep(32);
@@ -1113,6 +1130,151 @@ __global__ void k_gather_qsa_t1_u4(
     }
 }
 
+// Opt-in 1-thread/CTA double-buffered Host-RAM TMA 1D gather (`host_tma_sm120.cuh`, SM120 52-54 GB/s).
+// Requires `fast_interleaved_4x2` (compress_ratio=4, H_kv=2, 1056 B/head = 2112 B/block, 16 B aligned).
+#if defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+__global__ void k_gather_qsa_blocks_host_tma(
+    const uint8_t* __restrict__ k_cache,
+    uint8_t* __restrict__ scratch_kv,         // [pool_blocks, 2, 4, 264]
+    const int32_t* __restrict__ gather_phys_blk,
+    const int32_t* __restrict__ total_slots,
+    int page_size,
+    int pool_blocks,
+    int64_t sk_blk, int64_t sk_tok, int64_t sk_head)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    constexpr uint32_t kHeadBytes = 4u * 2u * CACHE_BYTES;  // 1,056 B (multiple of 16)
+    constexpr uint32_t kBlockBytes = 2u * kHeadBytes;       // 2,112 B (multiple of 16)
+    __shared__ __align__(128) uint8_t sbuf[2][kBlockBytes];
+    __shared__ __align__(16) uint64_t mbar[2];
+
+    if (threadIdx.x != 0) return;
+
+    const int n_slots = min(*total_slots, pool_blocks);
+    const int bpp = page_size >> 2;  // compress_ratio == 4
+    moet_sm120::mbarrier_init(&mbar[0], 2u);
+    moet_sm120::mbarrier_init(&mbar[1], 2u);
+
+    int it = 0;
+    for (int u = blockIdx.x; u < n_slots; u += gridDim.x, ++it) {
+        const int st = it & 1;
+        const uint32_t ph = static_cast<uint32_t>((it >> 1) & 1);
+        if (it >= 2) {
+            moet_sm120::tma_bulk_group_wait_read_prior<1>();
+        }
+        const int32_t pblk = gather_phys_blk[u];
+        const int phys_page = pblk / bpp;
+        const int page_off = (pblk % bpp) * 4;
+        const uint8_t* base = k_cache + (int64_t)phys_page * sk_blk + (int64_t)page_off * sk_tok;
+        moet_sm120::tma_host_load_1d(sbuf[st], base, kHeadBytes, &mbar[st]);
+        moet_sm120::tma_host_load_1d(sbuf[st] + kHeadBytes, base + sk_head, kHeadBytes, &mbar[st]);
+        moet_sm120::mbarrier_wait_parity(&mbar[st], ph);
+        uint8_t* dst = scratch_kv + (int64_t)u * kBlockBytes;
+        moet_sm120::tma_host_store_1d(dst, sbuf[st], kBlockBytes);
+    }
+    moet_sm120::tma_bulk_group_wait_all();
+    moet_sm120::mbarrier_invalidate(&mbar[0]);
+    moet_sm120::mbarrier_invalidate(&mbar[1]);
+#else
+    (void)k_cache; (void)scratch_kv; (void)gather_phys_blk; (void)total_slots;
+    (void)page_size; (void)pool_blocks; (void)sk_blk; (void)sk_tok; (void)sk_head;
+#endif
+}
+
+__global__ void k_gather_qsa_t1_host_tma(
+    const uint8_t* __restrict__ k_cache,
+    const int32_t* __restrict__ block_ids,     // [1, block_topk]
+    const int32_t* __restrict__ block_table,   // [num_reqs, page_table_width]
+    const int32_t* __restrict__ token_to_req,  // [1]
+    const int64_t* __restrict__ positions,     // [1]
+    uint8_t* __restrict__ scratch_kv,          // [pool_blocks, 2, 4, 264]
+    int32_t* __restrict__ remap_bi,            // [block_topk]
+    int32_t* __restrict__ remap_tail,          // [1]
+    int num_reqs,
+    int num_cache_blocks,
+    int page_size,
+    int page_table_width,
+    int block_topk,
+    int pool_blocks,
+    int64_t sk_blk, int64_t sk_tok, int64_t sk_head,
+    int64_t sbt_req)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    constexpr uint32_t kHeadBytes = 4u * 2u * CACHE_BYTES;  // 1,056 B
+    constexpr uint32_t kBlockBytes = 2u * kHeadBytes;       // 2,112 B
+    __shared__ __align__(128) uint8_t sbuf[kBlockBytes];
+    __shared__ __align__(16) uint64_t mbar;
+
+    if (threadIdx.x != 0) return;
+
+    const int b = blockIdx.x;
+    const int req = token_to_req[0];
+    const int64_t pos = positions[0];
+    if (req < 0 || req >= num_reqs || pos < 0) {
+        if (b < block_topk) remap_bi[b] = -1;
+        else remap_tail[0] = -1;
+        return;
+    }
+
+    const int seq_len = (int)(pos + 1);
+    const int visible = seq_len >> 2;
+    const int n_exp = min(visible, block_topk);
+    const int tail_count = seq_len - (visible << 2);
+
+    int qsa_blk = -1;
+    if (b < block_topk) {
+        if (b < n_exp) qsa_blk = block_ids[b];
+    } else if (tail_count > 0) {
+        qsa_blk = visible;
+    }
+    if (qsa_blk < 0) {
+        if (b < block_topk) remap_bi[b] = -1;
+        else remap_tail[0] = -1;
+        return;
+    }
+
+    const int tok0 = qsa_blk << 2;
+    const int log_page = tok0 / page_size;
+    if (log_page >= page_table_width) {
+        if (b < block_topk) remap_bi[b] = -1;
+        else remap_tail[0] = -1;
+        return;
+    }
+    const int phys_page = block_table[(int64_t)req * sbt_req + log_page];
+    if (phys_page < 0 || phys_page >= num_cache_blocks) {
+        if (b < block_topk) remap_bi[b] = -1;
+        else remap_tail[0] = -1;
+        return;
+    }
+    if (b >= pool_blocks) {
+        if (b < block_topk) remap_bi[b] = -2;
+        else remap_tail[0] = -2;
+        return;
+    }
+
+    if (b < block_topk) remap_bi[b] = b;
+    else remap_tail[0] = b;
+
+    const int page_off = tok0 % page_size;
+    const uint8_t* base = k_cache + (int64_t)phys_page * sk_blk + (int64_t)page_off * sk_tok;
+    uint8_t* dst = scratch_kv + (int64_t)b * kBlockBytes;
+
+    moet_sm120::mbarrier_init(&mbar, 2u);
+    moet_sm120::tma_host_load_1d(sbuf, base, kHeadBytes, &mbar);
+    moet_sm120::tma_host_load_1d(sbuf + kHeadBytes, base + sk_head, kHeadBytes, &mbar);
+    moet_sm120::mbarrier_wait_parity(&mbar, 0u);
+    moet_sm120::tma_host_store_1d(dst, sbuf, kBlockBytes);
+    moet_sm120::tma_bulk_group_wait_all();
+    moet_sm120::mbarrier_invalidate(&mbar);
+#else
+    (void)k_cache; (void)block_ids; (void)block_table; (void)token_to_req; (void)positions;
+    (void)scratch_kv; (void)remap_bi; (void)remap_tail; (void)num_reqs; (void)num_cache_blocks;
+    (void)page_size; (void)page_table_width; (void)block_topk; (void)pool_blocks;
+    (void)sk_blk; (void)sk_tok; (void)sk_head; (void)sbt_req;
+#endif
+}
+#endif  // defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+
 // Single-CTA SMEM dedup for small decode/MTP batches (2 <= num_rows <= 8):
 // 4096-entry on-chip hash table (32 KB SMEM) -> zero global clear, zero global HT traffic!
 __global__ void k_qsa_dedup_insert_smem(
@@ -1176,7 +1338,7 @@ __global__ void k_qsa_dedup_insert_smem(
             const int phys_page = bt_row[log_page];
             if (phys_page < 0 || phys_page >= num_cache_blocks) { rbi_row[c] = -1; continue; }
             const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
-            rbi_row[c] = ht_dedup_insert(
+            rbi_row[c] = ht_dedup_insert<true>(
                 phys_blk, s_keys, s_vals, gather_phys_blk, &s_total, SMEM_MASK, pool_blocks);
         }
         if (tid == 0) {
@@ -1188,7 +1350,7 @@ __global__ void k_qsa_dedup_insert_smem(
                     const int phys_page = bt_row[log_page];
                     if (phys_page >= 0 && phys_page < num_cache_blocks) {
                         const int32_t phys_blk = phys_page * bpp + (tok0 % page_size) / compress_ratio;
-                        tail_slot = ht_dedup_insert(
+                        tail_slot = ht_dedup_insert<true>(
                             phys_blk, s_keys, s_vals, gather_phys_blk, &s_total, SMEM_MASK, pool_blocks);
                     }
                 }
@@ -1538,7 +1700,7 @@ void qsa_trellis_attention(
         compress_ratio, sm_scale, num_splits);
 }
 
-void qsa_trellis_attention_uva(
+void qsa_trellis_attention_uva_impl(
     torch::Tensor q,               // [num_rows, num_heads, 256] bf16
     torch::Tensor k_cache,         // [num_blocks, page_size, num_kv_heads, 132] uint8 (UVA or CUDA)
     torch::Tensor v_cache,         // [num_blocks, page_size, num_kv_heads, 132] uint8 (UVA or CUDA)
@@ -1560,7 +1722,8 @@ void qsa_trellis_attention_uva(
     torch::Tensor remap_tail,      // [>= num_rows] int32 (CUDA)
     int64_t compress_ratio,
     double sm_scale,
-    int64_t num_splits)
+    int64_t num_splits,
+    bool use_host_tma)
 {
     const int num_rows = (int)q.size(0);
     if (num_rows == 0) return;
@@ -1604,30 +1767,66 @@ void qsa_trellis_attention_uva(
         ((((uintptr_t)kc_ptr) & 15u) == 0u) &&
         ((k_cache.stride(0) & 15) == 0) && ((k_cache.stride(2) & 15) == 0);
 
+    bool run_host_tma = false;
+#if defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+    if (use_host_tma && fast_interleaved_4x2) {
+        int cc_major = 0;
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, q.device().index());
+        run_host_tma = (cc_major >= 9)
+            && moet_sm120::is_host_tma_1d_aligned(kc_ptr, 1056u)
+            && moet_sm120::is_host_tma_1d_aligned(scratch_kv.data_ptr<uint8_t>(), 2112u);
+    }
+#else
+    (void)use_host_tma;
+#endif
+
     if (num_rows == 1) {
         // Fast T=1 path (MTP draft steps & C=1 decode): zero dedup, zero hash-table clear, single gather launch!
-        k_gather_qsa_t1_u4<<<block_topk + 1, 128, 0, stream>>>(
-            kc_ptr,
-            vc_ptr,
-            bi32.data_ptr<int32_t>(),
-            bt32.data_ptr<int32_t>(),
-            t2r32.data_ptr<int32_t>(),
-            pos64.data_ptr<int64_t>(),
-            scratch_kv.data_ptr<uint8_t>(),
-            remap_bi.data_ptr<int32_t>(),
-            remap_tail.data_ptr<int32_t>(),
-            (int)bt32.size(0),
-            (int)k_cache.size(0),
-            num_kv_heads,
-            page_size,
-            (int)bt32.size(1),
-            block_topk,
-            (int)compress_ratio,
-            pool_blocks,
-            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-            bt32.stride(0),
-            fast_interleaved_4x2);
+#if defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+        if (run_host_tma) {
+            k_gather_qsa_t1_host_tma<<<block_topk + 1, 32, 0, stream>>>(
+                kc_ptr,
+                bi32.data_ptr<int32_t>(),
+                bt32.data_ptr<int32_t>(),
+                t2r32.data_ptr<int32_t>(),
+                pos64.data_ptr<int64_t>(),
+                scratch_kv.data_ptr<uint8_t>(),
+                remap_bi.data_ptr<int32_t>(),
+                remap_tail.data_ptr<int32_t>(),
+                (int)bt32.size(0),
+                (int)k_cache.size(0),
+                page_size,
+                (int)bt32.size(1),
+                block_topk,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                bt32.stride(0));
+        } else
+#endif
+        {
+            k_gather_qsa_t1_u4<<<block_topk + 1, 128, 0, stream>>>(
+                kc_ptr,
+                vc_ptr,
+                bi32.data_ptr<int32_t>(),
+                bt32.data_ptr<int32_t>(),
+                t2r32.data_ptr<int32_t>(),
+                pos64.data_ptr<int64_t>(),
+                scratch_kv.data_ptr<uint8_t>(),
+                remap_bi.data_ptr<int32_t>(),
+                remap_tail.data_ptr<int32_t>(),
+                (int)bt32.size(0),
+                (int)k_cache.size(0),
+                num_kv_heads,
+                page_size,
+                (int)bt32.size(1),
+                block_topk,
+                (int)compress_ratio,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                bt32.stride(0),
+                fast_interleaved_4x2);
+        }
     } else if (num_rows <= 8) {
         // Fast small-batch path (C=1/C=2 MTP3): single-CTA on-chip SMEM dedup (zero global clear!)
         k_qsa_dedup_insert_smem<<<1, 256, 0, stream>>>(
@@ -1650,19 +1849,33 @@ void qsa_trellis_attention_uva(
             bi32.stride(0),
             bt32.stride(0));
         const int gather_ctas = std::min<int>(num_rows * (block_topk + 1), 640);
-        k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
-            kc_ptr,
-            vc_ptr,
-            scratch_kv.data_ptr<uint8_t>(),
-            gather_phys_blk.data_ptr<int32_t>(),
-            total_slots.data_ptr<int32_t>(),
-            num_kv_heads,
-            page_size,
-            (int)compress_ratio,
-            pool_blocks,
-            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-            fast_interleaved_4x2);
+#if defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+        if (run_host_tma) {
+            k_gather_qsa_blocks_host_tma<<<gather_ctas, 32, 0, stream>>>(
+                kc_ptr,
+                scratch_kv.data_ptr<uint8_t>(),
+                gather_phys_blk.data_ptr<int32_t>(),
+                total_slots.data_ptr<int32_t>(),
+                page_size,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2));
+        } else
+#endif
+        {
+            k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
+                kc_ptr,
+                vc_ptr,
+                scratch_kv.data_ptr<uint8_t>(),
+                gather_phys_blk.data_ptr<int32_t>(),
+                total_slots.data_ptr<int32_t>(),
+                num_kv_heads,
+                page_size,
+                (int)compress_ratio,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                fast_interleaved_4x2);
+        }
     } else {
         // General high-concurrency / prefill sub-batch path: L2-resident 65536-entry dedup + persistent gather
         k_qsa_dedup_clear<<<(ht_size >> 2) / 256, 256, 0, stream>>>(
@@ -1693,19 +1906,33 @@ void qsa_trellis_attention_uva(
             bi32.stride(0),
             bt32.stride(0));
         const int gather_ctas = std::min<int>(num_rows * (block_topk + 1), 2048);
-        k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
-            kc_ptr,
-            vc_ptr,
-            scratch_kv.data_ptr<uint8_t>(),
-            gather_phys_blk.data_ptr<int32_t>(),
-            total_slots.data_ptr<int32_t>(),
-            num_kv_heads,
-            page_size,
-            (int)compress_ratio,
-            pool_blocks,
-            k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-            v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-            fast_interleaved_4x2);
+#if defined(VLLM_MOET_HAS_HOST_TMA_CUH)
+        if (run_host_tma) {
+            k_gather_qsa_blocks_host_tma<<<gather_ctas, 32, 0, stream>>>(
+                kc_ptr,
+                scratch_kv.data_ptr<uint8_t>(),
+                gather_phys_blk.data_ptr<int32_t>(),
+                total_slots.data_ptr<int32_t>(),
+                page_size,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2));
+        } else
+#endif
+        {
+            k_gather_qsa_blocks_u4<<<gather_ctas, 128, 0, stream>>>(
+                kc_ptr,
+                vc_ptr,
+                scratch_kv.data_ptr<uint8_t>(),
+                gather_phys_blk.data_ptr<int32_t>(),
+                total_slots.data_ptr<int32_t>(),
+                num_kv_heads,
+                page_size,
+                (int)compress_ratio,
+                pool_blocks,
+                k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                fast_interleaved_4x2);
+        }
     }
 
     // Stage 2: L2-hot VRAM QSA trellis attention (with seamless -2 overflow fallback)
@@ -1717,6 +1944,23 @@ void qsa_trellis_attention_uva(
         remap_tail.data_ptr<int32_t>(),
         true,
         compress_ratio, sm_scale, num_splits);
+}
+
+void qsa_trellis_attention_uva(
+    torch::Tensor q, torch::Tensor k_cache, torch::Tensor v_cache,
+    torch::Tensor block_ids, torch::Tensor block_table, torch::Tensor token_to_req,
+    torch::Tensor positions, torch::Tensor engine_table, torch::Tensor output_gate,
+    torch::Tensor out, torch::Tensor partial_o, torch::Tensor partial_lse,
+    torch::Tensor scratch_kv, torch::Tensor ht_keys, torch::Tensor ht_vals,
+    torch::Tensor gather_phys_blk, torch::Tensor total_slots,
+    torch::Tensor remap_bi, torch::Tensor remap_tail,
+    int64_t compress_ratio, double sm_scale, int64_t num_splits)
+{
+    qsa_trellis_attention_uva_impl(
+        q, k_cache, v_cache, block_ids, block_table, token_to_req, positions,
+        engine_table, output_gate, out, partial_o, partial_lse, scratch_kv,
+        ht_keys, ht_vals, gather_phys_blk, total_slots, remap_bi, remap_tail,
+        compress_ratio, sm_scale, num_splits, false);
 }
 
 torch::Tensor decode_trellis_rows(
@@ -1752,6 +1996,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "QSA sparse paged attention over 4-bit trellis-coded KV cache with fused FWHT + sigmoid gate");
     m.def("qsa_trellis_attention_uva", &qsa_trellis_attention_uva,
           "2-stage dedup + uint4 burst-gather + L2-hot QSA sparse attention over NUMA-local cold-RAM UVA trellis-kv");
+    m.def("qsa_trellis_attention_uva", &qsa_trellis_attention_uva_impl,
+          "2-stage dedup + opt-in Host-RAM TMA 1D / uint4 burst-gather + L2-hot QSA sparse attention over UVA trellis-kv");
     m.def("decode_trellis_rows", &decode_trellis_rows,
           "Decode contiguous [T, 132] trellis cache rows to fp32 [T, 256]");
 }

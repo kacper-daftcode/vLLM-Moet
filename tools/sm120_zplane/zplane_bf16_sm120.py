@@ -34,6 +34,7 @@ _HERE = Path(__file__).resolve().parent
 
 DEFAULT_MIN_ZERO_LINE_FRAC = 0.85
 DEFAULT_MAX_M = 8
+DEFAULT_BF16_MAX_M = 4
 MAX_SUPPORTED_M = 8
 REQUIRED_K_ALIGN = 512
 KV_PAGE_ELEM_ALIGN = 256
@@ -103,6 +104,26 @@ def zplane_max_m() -> int:
     if not raw:
         return DEFAULT_MAX_M
     return max(1, min(MAX_SUPPORTED_M, int(raw)))
+
+
+def zplane_bf16_max_m() -> int:
+    """Max M for BF16 linear layers (default 4 to avoid M=8 crossover on 25-52.5 MiB linears)."""
+    raw = os.environ.get("VLLM_MOET_ZPLANE_MAX_M", "").strip()
+    if not raw:
+        return DEFAULT_BF16_MAX_M
+    return max(1, min(MAX_SUPPORTED_M, int(raw)))
+
+
+def zplane_lmhead_max_m() -> int:
+    """Max M for lm_head (default 8; honors VLLM_MOET_ZPLANE_LMHEAD_MAX_M or lm_head-only MAX_M)."""
+    raw_lh = os.environ.get("VLLM_MOET_ZPLANE_LMHEAD_MAX_M", "").strip()
+    if raw_lh:
+        return max(1, min(MAX_SUPPORTED_M, int(raw_lh)))
+    if not zplane_bf16_enabled():
+        raw = os.environ.get("VLLM_MOET_ZPLANE_MAX_M", "").strip()
+        if raw:
+            return max(1, min(MAX_SUPPORTED_M, int(raw)))
+    return DEFAULT_MAX_M
 
 
 def zplane_keep_raw() -> bool:

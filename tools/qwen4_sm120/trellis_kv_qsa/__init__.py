@@ -102,6 +102,11 @@ def is_cold_ram_enabled() -> bool:
     return os.environ.get("VLLM_QWEN4_TRELLIS_CPU_RAM", "0") == "1"
 
 
+def is_uva_host_tma_enabled() -> bool:
+    """Opt-in 1-thread/CTA SM120 Host-RAM TMA 1D gather for Cold-RAM UVA (default OFF)."""
+    return os.environ.get("VLLM_QWEN4_TRELLIS_UVA_HOST_TMA", "0") == "1"
+
+
 def load_codebook_np(path: str | os.PathLike | None = None) -> np.ndarray:
     if path is None:
         path = os.environ.get("VLLM_QWEN4_TRELLIS_CODEBOOK") or (_DIR / "lloyd_kv12a.f32")
@@ -139,6 +144,13 @@ def _load_ext(verbose: bool = False):
     os.makedirs(build_dir, exist_ok=True)
     os.environ["TORCH_CUDA_ARCH_LIST"] = os.environ.get("TORCH_CUDA_ARCH_LIST", "12.0")
     extra_inc = []
+    for tma_inc in (
+        os.environ.get("VLLM_MOET_SM120_PERF_DIR", ""),
+        "/opt/vllm-moet/sm120_perf",
+        str(_DIR.parent.parent / "sm120_perf"),
+    ):
+        if tma_inc and os.path.isdir(tma_inc) and tma_inc not in extra_inc:
+            extra_inc.append(tma_inc)
     if not os.path.isfile("/usr/local/cuda/include/cuda_runtime.h"):
         for cand in (
             "/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include",
@@ -786,6 +798,7 @@ def qsa_trellis_paged_attention(
     block_topk = int(block_ids.shape[1])
     ust = _uva_scratch_state(q.device, num_kv_heads, int(compress_ratio), block_topk, pool_blocks=uva_pool_blocks)
     sub_batch = 64
+    use_host_tma = is_uva_host_tma_enabled()
     for r0 in range(0, num_rows, sub_batch):
         r1 = min(r0 + sub_batch, num_rows)
         sub_n = r1 - r0
@@ -801,15 +814,26 @@ def qsa_trellis_paged_attention(
         else:
             partial_o = st["partial_o"]
             partial_lse = st["partial_lse"]
-        ext.qsa_trellis_attention_uva(
-            q[r0:r1], k_cache, v_cache, block_ids[r0:r1], block_table,
-            token_to_req[r0:r1], positions[r0:r1],
-            st["table"], output_gate[r0:r1], out[r0:r1], partial_o, partial_lse,
-            ust["scratch_kv"], ust["ht_keys"], ust["ht_vals"],
-            ust["gather_phys_blk"], ust["total_slots"],
-            ust["remap_bi"], ust["remap_tail"],
-            int(compress_ratio), scale, splits,
-        )
+        if use_host_tma:
+            ext.qsa_trellis_attention_uva(
+                q[r0:r1], k_cache, v_cache, block_ids[r0:r1], block_table,
+                token_to_req[r0:r1], positions[r0:r1],
+                st["table"], output_gate[r0:r1], out[r0:r1], partial_o, partial_lse,
+                ust["scratch_kv"], ust["ht_keys"], ust["ht_vals"],
+                ust["gather_phys_blk"], ust["total_slots"],
+                ust["remap_bi"], ust["remap_tail"],
+                int(compress_ratio), scale, splits, True,
+            )
+        else:
+            ext.qsa_trellis_attention_uva(
+                q[r0:r1], k_cache, v_cache, block_ids[r0:r1], block_table,
+                token_to_req[r0:r1], positions[r0:r1],
+                st["table"], output_gate[r0:r1], out[r0:r1], partial_o, partial_lse,
+                ust["scratch_kv"], ust["ht_keys"], ust["ht_vals"],
+                ust["gather_phys_blk"], ust["total_slots"],
+                ust["remap_bi"], ust["remap_tail"],
+                int(compress_ratio), scale, splits,
+            )
 
 
 def decode_trellis_rows(
@@ -836,6 +860,7 @@ __all__ = [
     "get_uva_view_for_host_tensor",
     "is_cold_ram_enabled",
     "is_host_2m_backed",
+    "is_uva_host_tma_enabled",
     "load_codebook_np",
     "qsa_store_trellis_cache",
     "qsa_store_trellis_kv_cache",

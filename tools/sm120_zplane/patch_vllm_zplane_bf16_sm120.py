@@ -15,7 +15,8 @@ Runtime switches (all default OFF `0`):
   VLLM_MOET_ZPLANE_BF16=1              enable Zero-Plane 12+4 on BF16 linears & lm_head
   VLLM_MOET_ZPLANE_LMHEAD=1            enable Zero-Plane 12+4 on LogitsProcessor._apply_head only
   VLLM_MOET_ZPLANE_BF16_SITES=all      comma-separated layer prefix substrings (e.g. qkg_proj,o_proj,v_proj,dflash)
-  VLLM_MOET_ZPLANE_MAX_M=8             max batch rows M routed to Zero-Plane (1..8; M > max_m -> cuBLAS)
+  VLLM_MOET_ZPLANE_MAX_M=4             max batch rows M routed to Zero-Plane BF16 linears (1..8; default 4; M > max_m -> cuBLAS)
+  VLLM_MOET_ZPLANE_LMHEAD_MAX_M=8      max batch rows M routed to Zero-Plane lm_head (1..8; default 8)
   VLLM_MOET_ZPLANE_MIN_ZERO_LINE_FRAC=0.85  minimum 128 B zero-line fraction before falling back to RAW BF16
 
 Usage:
@@ -105,7 +106,7 @@ def _moet_zplane_maybe_pack_layer(layer: torch.nn.Module) -> None:
         )
         if packed.active:
             layer._moet_zplane_weight = packed
-            layer._moet_zplane_max_m = zp.zplane_max_m()
+            layer._moet_zplane_max_m = zp.zplane_bf16_max_m()
     except Exception:  # noqa: BLE001
         return
 
@@ -121,7 +122,7 @@ def _moet_zplane_try_apply(
     if not x.is_cuda or x.dtype != torch.bfloat16 or x.dim() < 2:
         return None
     m = x.numel() // x.shape[-1]
-    max_m = getattr(layer, "_moet_zplane_max_m", 8)
+    max_m = getattr(layer, "_moet_zplane_max_m", 4)
     if m < 1 or m > max_m:
         return None
     if bias is not None and (not bias.is_cuda or bias.dtype != torch.bfloat16):
@@ -213,7 +214,7 @@ def _moet_zplane_try_apply_head(
     zp = _moet_zplane_head_mod()
     if not zp:
         return None
-    max_m = zp.zplane_max_m()
+    max_m = zp.zplane_lmhead_max_m()
     m = hidden_states.numel() // hidden_states.shape[-1]
     if m < 1 or m > max_m:
         return None
