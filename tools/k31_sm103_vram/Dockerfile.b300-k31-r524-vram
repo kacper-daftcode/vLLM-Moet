@@ -1,0 +1,23 @@
+# Thin layered Phase 0 + Phase 1 VRAM-optimized image for Kimi-K3.1-Pro on 8x NVIDIA B300.
+# Base: vllm-moet-b300:k31-266e88c0-r5.2.3 (DECODE_BACKEND=latency_specialized intact).
+# Adds:
+#   - S1: CUDACachingAllocator max_split_size_mb=20 + empty_cache across load/profile/warmup
+#   - S5: Lossless TP8 sharding of gate + routed_expert_down_proj + routed_expert_up_proj + pack_front dedup (-9.355 GiB/GPU)
+#   - S6: Lossless 4-bit UE8M0 scale LUT in PersistentExperts (PRMT+LOP3) & TrtLlmMxfp4Experts (-4.845 GiB/GPU net, 100% bit-exact)
+#
+# Build (from /root/work/vLLM-Moet-wt-k31-p01):
+#   docker build -f tools/k31_sm103_vram/Dockerfile.b300-k31-r524-vram \
+#     -t vllm-moet-b300:k31-266e88c0-r5.2.4-vram tools/k31_sm103_vram
+FROM vllm-moet-b300:k31-266e88c0-r5.2.3
+
+COPY scale_lut4.py patch_vllm_k31_vram_p01.py /opt/vllm-moet/src_k31_vram_p01/
+
+RUN CUDA_VISIBLE_DEVICES="" python3 -B /opt/vllm-moet/src_k31_vram_p01/patch_vllm_k31_vram_p01.py \
+ && CUDA_VISIBLE_DEVICES="" python3 -B /opt/vllm-moet/src_k31_vram_p01/patch_vllm_k31_vram_p01.py --check \
+ && CUDA_VISIBLE_DEVICES="" python3 -B -c "import scale_lut4; from vllm.v1.worker import gpu_worker; from vllm.models.kimi_k3.nvidia import model, latent_moe_runner; from vllm.models.kimi_k3.nvidia.ops import latent_moe_tail; from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import providers, decode, prefetch; from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import experts, experts_runtime, tail_runtime, wide; from vllm.model_executor.layers.quantization import mxfp4; from vllm.model_executor.layers.fused_moe.experts import trtllm_mxfp4_moe; assert hasattr(model, '_ShardedGateLinear'); assert hasattr(experts, 'lut4_unpack8'); print('SELF_CHECK_IMPORTS_OK')" \
+ && rm -rf /opt/vllm-moet/src_k31_vram_p01
+
+ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+    VLLM_K31_VRAM_S1=1 \
+    VLLM_K31_SHARD_LATENT_MOE=1 \
+    VLLM_K31_SCALE_LUT4=1
