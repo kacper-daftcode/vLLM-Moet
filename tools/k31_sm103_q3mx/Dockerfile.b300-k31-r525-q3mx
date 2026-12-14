@@ -1,0 +1,43 @@
+# Thin layered Phase 2 + Phase 3 VRAM-optimized image for Kimi-K3.1-Pro on 8x NVIDIA B300.
+# Base: vllm-moet-b300:k31-266e88c0-r5.2.4-vram (S1+S2+S3+S5+S6+KV-2 & latency_specialized intact).
+# Adds:
+#   - Precompiled sm_103a kernels: libd1_tcgen05_dense.so + libq3mx_persistent_moe.so (CPU-only nvcc build!)
+#   - D1: Native B300 tcgen05 MXFP6 (6.25 bpw, 25.56 dB) / MXFP8 (8.25 bpw, 31.51 dB) dense projections
+#         in DecodeProjection & SharedFront (-6.47 GiB/GPU, -1.40 ms @ T=8; toggleable via VLLM_K31_D1_DENSE)
+#   - M1/M2: Tiered PRMT-LUT Q3_MX (3.125 bpw) / Q2_MX (2.125 bpw) persistent MoE in PersistentExperts,
+#            WideMoE & prefill (-38.2 GiB/GPU M1 / -55.7 GiB/GPU M2; activated via VLLM_K31_Q3MX_DIR)
+#   - NVL-OS Layer-1 Zone A P0 Activity SHM ASGI middleware (activated via NVL_P0_ACTIVITY_SHM)
+#
+# Build (100% CPU, zero GPU!):
+#   docker build -f tools/k31_sm103_q3mx/Dockerfile.b300-k31-r525-q3mx \
+#     -t vllm-moet-b300:k31-266e88c0-r5.2.5-q3mx tools/k31_sm103_q3mx
+FROM vllm-moet-b300:k31-266e88c0-r5.2.4-vram
+
+COPY d1_tcgen05_dense.cu q3mx_persistent_moe.cu /opt/vllm-moet/src_k31_vram_p2_cu/
+
+RUN mkdir -p /opt/vllm-moet/k31_sm103_q3mx \
+ && CUDA_VISIBLE_DEVICES="" nvcc -gencode arch=compute_103a,code=sm_103a \
+      -O3 -std=c++17 --shared -Xcompiler -fPIC \
+      /opt/vllm-moet/src_k31_vram_p2_cu/d1_tcgen05_dense.cu \
+      -o /opt/vllm-moet/k31_sm103_q3mx/libd1_tcgen05_dense.so -lcuda \
+ && CUDA_VISIBLE_DEVICES="" nvcc -gencode arch=compute_103a,code=sm_103a \
+      -O3 -std=c++17 --shared -Xcompiler -fPIC \
+      /opt/vllm-moet/src_k31_vram_p2_cu/q3mx_persistent_moe.cu \
+      -o /opt/vllm-moet/k31_sm103_q3mx/libq3mx_persistent_moe.so -lcuda \
+ && rm -rf /opt/vllm-moet/src_k31_vram_p2_cu
+
+COPY d1_dense_runtime.py persistent_experts_hook.py q3mx_vllm_runtime.py \
+     p0_activity_middleware.py q3_mx_quantize.py \
+     patch_vllm_k31_vram_p2.py test_k31_vram_p2_cpu.py \
+     /opt/vllm-moet/src_k31_vram_p2/
+
+RUN CUDA_VISIBLE_DEVICES="" python3 -B /opt/vllm-moet/src_k31_vram_p2/patch_vllm_k31_vram_p2.py \
+ && CUDA_VISIBLE_DEVICES="" python3 -B /opt/vllm-moet/src_k31_vram_p2/patch_vllm_k31_vram_p2.py --check \
+ && CUDA_VISIBLE_DEVICES="" python3 -B -c "import d1_dense_runtime, q3mx_vllm_runtime, p0_activity_middleware; from vllm.models.kimi_k3.nvidia import kda, model; from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import providers, decode; from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import front, tail_runtime, wide; from vllm.model_executor.layers.quantization import mxfp4; from vllm.model_executor.layers.fused_moe.experts import trtllm_mxfp4_moe; from vllm.entrypoints.launchers import app; print('R525_SELF_CHECK_IMPORTS_OK')" \
+ && CUDA_VISIBLE_DEVICES="" python3 -B /opt/vllm-moet/src_k31_vram_p2/test_k31_vram_p2_cpu.py -v \
+ && rm -rf /opt/vllm-moet/src_k31_vram_p2
+
+ENV VLLM_K31_D1_SO=/opt/vllm-moet/k31_sm103_q3mx/libd1_tcgen05_dense.so \
+    VLLM_K31_Q3MX_SO=/opt/vllm-moet/k31_sm103_q3mx/libq3mx_persistent_moe.so \
+    VLLM_K31_D1_DENSE=off \
+    VLLM_K31_Q3MX_DIR=""

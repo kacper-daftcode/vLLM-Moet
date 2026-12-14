@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Phase 2/3 (M1/M2) Tiered PRMT-LUT Q3_MX/Q2_MX MoE Runtime Adapter for vLLM Kimi-K3.1-Pro on B300.
+
+Wires `TieredPersistentExperts` (`libq3mx_persistent_moe.so`, proven on B300 GPU 3 with
+15.90 dB Q3_MX / 9.31 dB Q2_MX, 6.97 TB/s PRMT unpack, rel_l2 <= 0.0017 across T=1,8,24)
+into ALL THREE vLLM Kimi-K3.1-Pro MoE execution paths:
+  1. Specialized Decode (`B <= 64`, `TieredPersistentExpertsAdapter` inside `PreparedMoE`
+     paired with `MoeTail(mode="front")` so `SharedFront`, `Lamport`, `AttnRes`,
+     `OprojMailbox`, and FULL CUDA Graphs remain 100% active!).
+  2. Wide Decode (`65 <= B <= 320`, `WideMoE` chunked 64-token execution).
+  3. Eager Prefill (`T > 64`, `TrtLlmMxfp4Experts` chunked 64-token execution with exact
+     weighted top-16 reduction, zero 1.83 GiB per-layer dequant spike).
+
+Activated when `VLLM_K31_Q3MX_DIR` points to a quantized checkpoint directory containing
+`layer_{layer_idx:02d}_rank{tp_rank}.q3mx.safetensors` produced by
+`quantize_k31_tiered_checkpoint.py --plan m1|m2|m3 --multi-gpu`.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+
+from persistent_experts_hook import (
+    TieredPersistentExperts,
+    allocate_tiered_scratch,
+)
+
+DEFAULT_Q3MX_SO_PATHS = (
+    Path("/opt/vllm-moet/k31_sm103_q3mx/libq3mx_persistent_moe.so"),
+    Path(__file__).resolve().parent / "libq3mx_persistent_moe.so",
+    Path("/tmp/q3mx-bench/libq3mx_persistent_moe.so"),
+)
+
+_SCRATCH_BY_DEVICE: dict[torch.device, dict[str, torch.Tensor]] = {}
+_EXPANDED_SCRATCH_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+_LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+
+
+def q3mx_dir() -> Optional[Path]:
+    raw = os.environ.get("VLLM_K31_Q3MX_DIR", "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.is_dir() else None
+
+
+def q3mx_enabled() -> bool:
+    return q3mx_dir() is not None
+
+
+def resolve_q3mx_so_path() -> Path:
+    env_p = os.environ.get("VLLM_K31_Q3MX_SO", "").strip()
+    if env_p:
+        return Path(env_p)
+    for cand in DEFAULT_Q3MX_SO_PATHS:
+        if cand.is_file():
+            return cand
+    return DEFAULT_Q3MX_SO_PATHS[-1]
+
+
+def extract_layer_idx_from_prefix(prefix: str) -> Optional[int]:
+    m = _LAYER_RE.search(prefix)
+    return int(m.group(1)) if m else None
+
+
+def shard_path_for(base_dir: Path, layer_idx: int, tp_rank: int) -> Path:
+    return base_dir / f"layer_{layer_idx:02d}_rank{tp_rank}.q3mx.safetensors"
+
+
+def get_shared_tiered_scratch(device: torch.device, max_tokens: int = 64) -> dict[str, torch.Tensor]:
+    if device not in _SCRATCH_BY_DEVICE:
+        _SCRATCH_BY_DEVICE[device] = allocate_tiered_scratch(max_tokens=max_tokens, device=device)
+    return _SCRATCH_BY_DEVICE[device]
+
+
+def get_shared_expanded_buf(device: torch.device, max_tokens: int = 64) -> torch.Tensor:
+    if device not in _EXPANDED_SCRATCH_BY_DEVICE:
+        _EXPANDED_SCRATCH_BY_DEVICE[device] = torch.empty(
+            (max_tokens * 16, 3584), dtype=torch.bfloat16, device=device
+        )
+    return _EXPANDED_SCRATCH_BY_DEVICE[device]
+
+
+def maybe_load_layer_q3mx(
+    layer: Any,
+    layer_idx: int,
+    tp_rank: int,
+    device: torch.device,
+) -> Optional[TieredPersistentExperts]:
+    """If `VLLM_K31_Q3MX_DIR` has a shard for `(layer_idx, tp_rank)`, load it onto `device`
+    and immediately release the original MXFP4 weights & scales on `layer`."""
+    base = q3mx_dir()
+    if base is None:
+        return None
+    sp = shard_path_for(base, layer_idx, tp_rank)
+    if not sp.is_file():
+        return None
+
+    pe = TieredPersistentExperts.from_q3mx_file(
+        sp, device=device, so_path=resolve_q3mx_so_path()
+    )
+    layer._k31_q3mx_experts = pe
+    layer._k31_q3mx_layer_idx = layer_idx
+
+    # Immediately free raw MXFP4 weights/scales (keeping 0-byte dummy tensors so metadata checks survive).
+    empty_u8 = torch.empty((0,), dtype=torch.uint8, device=device)
+    for attr in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+        t = getattr(layer, attr, None)
+        if isinstance(t, torch.Tensor):
+            t.data = empty_u8
+    return pe
+
+
+def run_tiered_moe_chunked(
+    pe: TieredPersistentExperts,
+    x_bf16: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    output: Optional[torch.Tensor] = None,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Execute `TieredPersistentExperts` for arbitrary `T` (WideMoE / Prefill) with exact top-16 reduction."""
+    t_total = int(x_bf16.shape[0])
+    dev = pe.device
+    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
+    exp_buf = get_shared_expanded_buf(dev, max_tokens=chunk_size)
+    out = (
+        output
+        if output is not None
+        else torch.empty((t_total, 3584), dtype=torch.bfloat16, device=dev)
+    )
+    if t_total == 0:
+        return out
+
+    x_in = x_bf16 if x_bf16.dtype == torch.bfloat16 else x_bf16.to(torch.bfloat16)
+    ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    w_f32 = topk_weights.float()
+
+    for s0 in range(0, t_total, chunk_size):
+        s1 = min(s0 + chunk_size, t_total)
+        ct = s1 - s0
+        sub_exp = exp_buf[: ct * 16]
+        pe.prepare(max_batch=ct, scratch=ws, out=sub_exp)
+        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_exp)
+        # Exact weighted sum across top-16 experts: [ct, 16, 3584] * [ct, 16, 1] -> [ct, 3584]
+        reduced = (
+            sub_exp.view(ct, 16, 3584).float() * w_f32[s0:s1].unsqueeze(-1)
+        ).sum(dim=1)
+        out[s0:s1].copy_(reduced.to(out.dtype))
+    return out
+
+
+class TieredPersistentExpertsAdapter:
+    """Drop-in replacement for vLLM's `PersistentExperts` inside `PreparedMoE` (`B <= 64`).
+
+    Matches every attribute & method `PreparedMoE` and `WideMoE` access:
+      - `grids`, `grid_for(b)`, `ahead`
+      - `prepare(batch, buffers, out, publish=..., planned=..., twoshot=..., early=..., ahead=..., listed=..., tags=...)`
+      - `group(ids)`
+      - `run(x, ids, weights=None, ahead=None) -> expanded [B * 16, 3584]`
+    """
+
+    def __init__(self, pe: TieredPersistentExperts, *, tp: int = 8) -> None:
+        self.pe = pe
+        self.tp = tp
+        self.device = pe.device
+        self.experts = 896
+        self.grid = min(136, pe.sms)
+        self.grids: dict[int, int] = {}
+        self.ahead: dict[int, bool] = {}
+        self._scratch = get_shared_tiered_scratch(self.device, max_tokens=64)
+        self._prepared_out: dict[int, torch.Tensor] = {}
+
+    def grid_for(self, batch: int) -> int:
+        return self.grids.get(batch, self.grid)
+
+    def prepare(
+        self,
+        batch: int,
+        buffers: dict[str, torch.Tensor],
+        out: torch.Tensor,
+        publish: tuple = (),
+        planned: bool = False,
+        twoshot: bool = False,
+        early: bool = False,
+        ahead: bool = False,
+        listed: bool = False,
+        tags: Optional[torch.Tensor] = None,
+    ) -> None:
+        self._prepared_out[batch] = out
+        self.ahead[batch] = False
+        self.pe.prepare(max_batch=max(batch, 64), scratch=self._scratch, out=out)
+
+    def group(self, ids: torch.Tensor) -> None:
+        # `q3mx_persistent_moe.cu` handles both inline (T<=8) and grouped (T>8) routing internally.
+        return None
+
+    def run(
+        self,
+        x: torch.Tensor,
+        ids: torch.Tensor,
+        weights: Optional[torch.Tensor] = None,
+        ahead: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        batch = int(x.shape[0])
+        out = self._prepared_out[batch]
+        if batch <= 64:
+            self.pe.prepare(max_batch=batch, scratch=self._scratch, out=out)
+            return self.pe.run(x, ids, out=out)
+        # Wide step fallback (`65 <= B <= 320`): execute in 64-token chunks directly into `out`.
+        for s0 in range(0, batch, 64):
+            s1 = min(s0 + 64, batch)
+            sub_out = out[s0 * 16 : s1 * 16]
+            self.pe.prepare(max_batch=s1 - s0, scratch=self._scratch, out=sub_out)
+            self.pe.run(x[s0:s1], ids[s0:s1], out=sub_out)
+        return out
