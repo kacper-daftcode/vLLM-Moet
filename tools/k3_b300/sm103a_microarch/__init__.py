@@ -37,6 +37,19 @@ from .tcgen05_formats import (
     validate_rlvr_cross_arch_determinism,
     validate_tcgen05_sparse_idesc,
 )
+from .w4a8_mla_policy import (
+    B300_TMA_GATHER4_MIN_ROW_BYTES,
+    B300_W4A8_UBLKRED_MIN_FP8_WEIGHT_BYTES,
+    ENV_B300_MLA_TMA_GATHER4,
+    ENV_B300_W4A8_UBLKRED,
+    MlaGather4Decision,
+    W4A8UblkredDecision,
+    decide_mla_tma_gather4,
+    decide_w4a8_ublkred_admission,
+    is_mla_tma_gather4_requested,
+    is_w4a8_ublkred_requested,
+    recommended_w4a8_persist_clusters,
+)
 
 __all__ = [
     "AuditFinding",
@@ -71,4 +84,15 @@ __all__ = [
     "resolve_tcgen05_format",
     "validate_rlvr_cross_arch_determinism",
     "validate_tcgen05_sparse_idesc",
+    "B300_TMA_GATHER4_MIN_ROW_BYTES",
+    "B300_W4A8_UBLKRED_MIN_FP8_WEIGHT_BYTES",
+    "ENV_B300_MLA_TMA_GATHER4",
+    "ENV_B300_W4A8_UBLKRED",
+    "MlaGather4Decision",
+    "W4A8UblkredDecision",
+    "decide_mla_tma_gather4",
+    "decide_w4a8_ublkred_admission",
+    "is_mla_tma_gather4_requested",
+    "is_w4a8_ublkred_requested",
+    "recommended_w4a8_persist_clusters",
 ]
