@@ -11,7 +11,7 @@
 #
 # Examples:
 #   docker/publish_ghcr.sh                       # dry-run status of all mapped images
-#   docker/publish_ghcr.sh dsv41-r42 --push      # push only dsv41-r42
+#   docker/publish_ghcr.sh dsv41-r43 --push      # push only dsv41-r43
 #   docker/publish_ghcr.sh --push                # push every locally present image
 set -euo pipefail
 
@@ -34,7 +34,7 @@ done
 
 # Format: "<ghcr-tag>|<local-image-tag>|<dockerfile-or-note>"
 IMAGES=(
-  "dsv41-r42|vllm-moet-sm120:dsv41-nightly-df3bd094-r42|Dockerfile.sm120-dsv41-nightly"
+  "dsv41-r43|vllm-moet-sm120:dsv41-nightly-df3bd094-r43|Dockerfile.sm120-dsv41-nightly"
   "dsv41-hybrid-znver4-r39|vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram|Dockerfile.sm120-dsv41-nightly (CPU_TIER+ENGRAM_V2)"
   "glm53-base-2026.09.19-rc2|glm53-stack:2026.09.19-rc2|preserved base for Dockerfile.sm120-glm53"
   "glm53-exl3-r2|vllm-moet-sm120:glm53-exl3-r2|Dockerfile.sm120-glm53"

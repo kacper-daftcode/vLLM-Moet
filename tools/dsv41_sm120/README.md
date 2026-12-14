@@ -107,6 +107,6 @@ docker run --rm --gpus '"device=0,1,2,3"' --ipc host --entrypoint bash $IMAGE -c
 python3 tools/dsv41_sm120/cubit_gate.py $IMAGE     # every cubin the image ships round-trips through cubit
 ```
 
-Tests that need the checkpoint mount it at `/model` (`-v /srv/models/DeepSeek-V4.1-Flash-1017:/model:ro`);
+Tests that need the checkpoint mount it at `/model` (`-v /srv/models/DeepSeek-V4.1-Flash-1214:/model:ro`);
 next to a serving job use `--max-gpu-mem-gib 2.2` for the Engram tests and smaller `--experts` counts for
 the MoE tests.

@@ -74,7 +74,7 @@ def one(a, text, rep):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8066")
-    ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--prompt-file", required=True)
     ap.add_argument("--nonce", required=True)
     ap.add_argument("--out", required=True)

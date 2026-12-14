@@ -110,7 +110,7 @@ def verify_server(
         usage = cbody.get("usage") or {}
         comp_toks = int(usage.get("completion_tokens", 0))
         msg = cbody["choices"][0].get("message") or {}
-        content = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+        content = (msg.get("content") or "") + (msg.get("reasoning_content") or "") + (msg.get("reasoning") or "")
         tok_s = comp_toks / dt if comp_toks > 0 else 0.0
         ok = comp_toks > 0 and len(content.strip()) > 20
         checks.append({
