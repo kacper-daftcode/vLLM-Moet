@@ -1,0 +1,110 @@
+{
+  "m1_layer5_rank0": {
+    "summary": {
+      "plan": "m1",
+      "model_dir": "/data/models/Kimi-K3.1-Pro",
+      "out_dir": "/tmp/q3mx-bench/smoke_l5_m1",
+      "placement_file": "/root/work/vLLM-Moet-wt-k31-p23/tools/k31_sm120/exl3_moe/placement_m3d_573.json",
+      "acts_dir_present": false,
+      "tiers_per_layer": {
+        "MXFP4": 128,
+        "Q3_MX": 768,
+        "Q2_MX": 0
+      },
+      "q3_use_h32": false,
+      "q2_use_h32": true,
+      "layers_selected": 1,
+      "rank_mode": "single rank=0",
+      "per_layer_per_gpu_mb": 1449.0,
+      "projected_92L_moe_gib_per_gpu": 130.18,
+      "vram_saved_vs_mxfp4_gib_per_gpu": 38.21,
+      "projected_total_8gpu_checkpoint_gib": 1041.47
+    },
+    "shards": [
+      {
+        "layer": 5,
+        "rank": 0,
+        "plan": "m1",
+        "n_fp4": 128,
+        "n_q3": 768,
+        "n_q2": 0,
+        "file_mb": 1449.01,
+        "elapsed_s": 46.26,
+        "sample_sqnr_db": {
+          "q3_w13": 15.89,
+          "q3_w2": 15.81,
+          "q2_w13": null,
+          "q2_w2": null
+        },
+        "path": "/tmp/q3mx-bench/smoke_l5_m1/layer_05_rank0.q3mx.safetensors",
+        "kernel_verify": {
+          "MXFP4": {
+            "rel_l2": 0.00166,
+            "max_abs": 0.001951
+          },
+          "Q3_MX": {
+            "rel_l2": 0.001665,
+            "max_abs": 0.001892
+          }
+        },
+        "loaded_vram_mb": 1449.0
+      }
+    ]
+  },
+  "m2_layer5_rank0": {
+    "summary": {
+      "plan": "m2",
+      "model_dir": "/data/models/Kimi-K3.1-Pro",
+      "out_dir": "/tmp/q3mx-bench/smoke_l5_m2",
+      "placement_file": "/root/work/vLLM-Moet-wt-k31-p23/tools/k31_sm120/exl3_moe/placement_m3d_573.json",
+      "acts_dir_present": false,
+      "tiers_per_layer": {
+        "MXFP4": 64,
+        "Q3_MX": 509,
+        "Q2_MX": 323
+      },
+      "q3_use_h32": false,
+      "q2_use_h32": true,
+      "layers_selected": 1,
+      "rank_mode": "single rank=0",
+      "per_layer_per_gpu_mb": 1254.59,
+      "projected_92L_moe_gib_per_gpu": 112.72,
+      "vram_saved_vs_mxfp4_gib_per_gpu": 55.67,
+      "projected_total_8gpu_checkpoint_gib": 901.73
+    },
+    "shards": [
+      {
+        "layer": 5,
+        "rank": 0,
+        "plan": "m2",
+        "n_fp4": 64,
+        "n_q3": 509,
+        "n_q2": 323,
+        "file_mb": 1254.59,
+        "elapsed_s": 10.87,
+        "sample_sqnr_db": {
+          "q3_w13": 15.89,
+          "q3_w2": 15.85,
+          "q2_w13": 9.28,
+          "q2_w2": 9.31
+        },
+        "path": "/tmp/q3mx-bench/smoke_l5_m2/layer_05_rank0.q3mx.safetensors",
+        "kernel_verify": {
+          "MXFP4": {
+            "rel_l2": 0.001655,
+            "max_abs": 0.001951
+          },
+          "Q3_MX": {
+            "rel_l2": 0.001639,
+            "max_abs": 0.001916
+          },
+          "Q2_MX": {
+            "rel_l2": 0.001656,
+            "max_abs": 0.000989
+          }
+        },
+        "loaded_vram_mb": 1254.59
+      }
+    ]
+  }
+}
