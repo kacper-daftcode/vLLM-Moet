@@ -134,9 +134,11 @@ def _emit_decode_and_hmma(
     off_s = f"+0x{smem_off:x}" if smem_off else ""
     lines.append(f"    // ---- tile {tag} (smem{off_s}, A=R{a0}:R{a3}, B=R{b_reg}:R{b_reg+1}) ----")
 
-    # 0. Official SM120 async-copy drain (DEPBAR.LE SB0, 0x1 or 0x0) before reading a freshly-copied SMEM slot
+    # 0. Official SM120 async-copy drain (DEPBAR.LE SB0, 0x1 or 0x0) before reading a freshly-copied SMEM slot.
+    #    RD8 Front T C8: Blackwell DEPBAR.LE unconditionally requires S >= 4 for BOTH Y=0 and Y=1
+    #    (S01..S03 silently corrupts 100% at W=1 and 12.5%-55% at W=32 on all 4 tail sites where LDS follows immediately).
     if depbar_le is not None:
-        lines.append(f"    [B------:R-:W-:-:S02] DEPBAR.LE SB0, 0x{depbar_le:x} ;  // drain async weight copy group")
+        lines.append(f"    [B------:R-:W-:-:S04] DEPBAR.LE SB0, 0x{depbar_le:x} ;  // drain async weight copy group (RD8 Front T C8: S>=4)")
     # Advance this slot's weight pointer ONLY after DEPBAR + R3 read-barrier drain (>120 cy before next LDGSTS!)
     if advance_tr_reg is not None:
         lines.append(

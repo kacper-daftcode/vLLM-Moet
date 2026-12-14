@@ -55,8 +55,10 @@ against the silicon-verified B300 microarchitecture laws:
       B300's hardwired `7/8` (`112.0 B/cy/SM`) throttle (`2x STS.64`/`STSM.x2` yields `+13.9-15.7%`).
   18. `LDG_LTC256B_OVERFETCH`: flags `LDG.*.LTC256B` (`-33..-37%` sparse BW collapse, `2.64x`
       HBM3e `mJ/GB`, `0%` seq gain; use `L2::64B` on sparse `<=64 B` gathers for `-113..-154 W`).
-  19. `LDG_BARE_NA128_L2_EF_TRAP`: flags bare `LDG.E.NA.{64,128}` without `.ENL2` or an explicit
-      `createpolicy` `desc[UR]` (`0x16f`/`0x14f`), which silently demotes L2 to `1/16`-way `.EF`.
+  19. `LDG_BARE_NA128_L2_EF_TRAP`: flags bare `LDG.E.{NA,CS}.{64,128}` without `.ENL2` or an explicit
+      `createpolicy` `desc[UR]` (`0x16f`/`0x14f`), which silently demotes L2 to `1/16`-way `.EF` and
+      spills to HBM3e (`.NA`: `3.44x` dyn pJ/B, `63.7%` MemUtil, rescued `-68.1%` energy / `2.72x` BW /
+      `0.0%` MemUtil via `desc[0x16f00000]`; `.CS`: `2.28x`, `41.1%` MemUtil; RD8 Note `#028`).
   20. `B300_L1_ICACHE_32KB_CLIFF`: flags kernels whose `.text` exceeds B300's halved `32 KB/TPC`
       L1 I$ (`2.46x` W=1 miss penalty at `48 KB`; `+7-46%` warp-spec, `+14-64%` branchy `W<=16`).
   21. `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`: flags 2-MUFU `MUFU.EX2 + MUFU.RCP` elementwise
@@ -254,6 +256,7 @@ class KernelAuditResult:
     imad_wide_same_parity_ops: int = 0
     urf_128b_quad_conflicts: int = 0
     mov_pipe_flip_hazards: int = 0
+    ldg_bare_cs128_ops: int = 0
 
     @property
     def error_count(self) -> int:
@@ -843,6 +846,7 @@ def audit_parsed_entry(
     ldg_ltc256b_ops = 0
     first_ldg_ltc256b_idx: int | None = None
     ldg_bare_na128_ops = 0
+    ldg_bare_cs128_ops = 0
     first_ldg_bare_na128_idx: int | None = None
     last_ex2_idx: int | None = None
     mufu_ex2_rcp_pairs = 0
@@ -995,21 +999,23 @@ def audit_parsed_entry(
                     first_b2b_sts128_idx = prev_sts128_idx
             prev_sts128_idx = i
 
-        # Law 18 & 19: LDG.*.LTC256B over-fetch & bare LDG.E.NA.{64,128} 1-way .EF demotion trap
+        # Law 18 & 19: LDG.*.LTC256B over-fetch & bare LDG.E.{NA,CS}.{64,128} 1-way .EF / HBM3e spill trap (RD8 Note #028)
         if base == "LDG":
-            ldg_mods = set(op_parts[1:])
+            ldg_mods = set(op_upper.split(".")[1:])
             if "LTC256B" in ldg_mods:
                 ldg_ltc256b_ops += 1
                 if first_ldg_ltc256b_idx is None:
                     first_ldg_ltc256b_idx = i
             if (
-                "NA" in ldg_mods
+                bool(ldg_mods & {"NA", "CS"})
                 and bool(ldg_mods & {"128", "U128", "B128", "64", "U64", "B64"})
                 and not bool(ldg_mods & {"ENL2", "EFL2", "ELL2"})
             ):
                 dm = _DESC_UR_RE.search(rest)
                 if dm is None or dm.group(1).upper() in default_stream_desc_bases:
                     ldg_bare_na128_ops += 1
+                    if "CS" in ldg_mods:
+                        ldg_bare_cs128_ops += 1
                     if first_ldg_bare_na128_idx is None:
                         first_ldg_bare_na128_idx = i
 
@@ -1817,9 +1823,16 @@ def audit_parsed_entry(
             )
         )
 
-    # Law 19: Bare LDG.E.NA.{64,128} without .ENL2 or explicit createpolicy desc[UR]
+    # Law 19: Bare LDG.E.{NA,CS}.{64,128} without .ENL2 or explicit createpolicy desc[UR] (RD8 Note #028)
     if ldg_bare_na128_ops > 0 and first_ldg_bare_na128_idx is not None:
         na_insn = insns[first_ldg_bare_na128_idx]
+        na_only = ldg_bare_na128_ops - ldg_bare_cs128_ops
+        breakdown_parts: list[str] = []
+        if na_only > 0:
+            breakdown_parts.append(f"{na_only}x .NA")
+        if ldg_bare_cs128_ops > 0:
+            breakdown_parts.append(f"{ldg_bare_cs128_ops}x .CS")
+        breakdown = f" ({', '.join(breakdown_parts)})" if breakdown_parts else ""
         findings.append(
             AuditFinding(
                 law_id="LDG_BARE_NA128_L2_EF_TRAP",
@@ -1829,11 +1842,13 @@ def audit_parsed_entry(
                 location=_format_loc(na_insn),
                 opcode=na_insn["op"],
                 message=(
-                    f"Detected {ldg_bare_na128_ops} bare LDG.E.NA.{{64,128}} load(s) without .ENL2 "
-                    "or an explicit createpolicy desc[UR]; ptxas omits .ENL2 on .v4, silently "
-                    "demoting L2 fills to a 1/16-way .EF partition (49-60% retention). Attach "
-                    "createpolicy.fractional.L2::evict_normal (desc[0x16f00000_00000000]) or "
-                    "L2::evict_last (desc[0x14f00000_00000000]), or upgrade to .v8 (.ENL2.256)."
+                    f"Detected {ldg_bare_na128_ops} bare LDG.E.{{NA,CS}}.{{64,128}} load(s){breakdown} "
+                    "without .ENL2 or an explicit createpolicy desc[UR]; ptxas omits .ENL2 on .v4/.v2, "
+                    "silently demoting L2 fills to a 1/16-way .EF partition and spilling to HBM3e "
+                    "(.NA: 3.44x dyn pJ/B, 63.7% MemUtil; .CS: 2.28x dyn pJ/B, 41.1% MemUtil; RD8 Note #028). "
+                    "Attach createpolicy.fractional.L2::evict_normal (desc[0x16f00000_00000000]: "
+                    "rescues -68.1% energy / 2.72x BW / 0.0% MemUtil) or L2::evict_last "
+                    "(desc[0x14f00000_00000000]), or upgrade to .v8 (.ENL2.256)."
                 ),
             )
         )
@@ -2040,6 +2055,7 @@ def audit_parsed_entry(
         imad_wide_same_parity_ops=imad_wide_same_parity_ops,
         urf_128b_quad_conflicts=urf_128b_quad_conflicts,
         mov_pipe_flip_hazards=mov_pipe_flip_hazards,
+        ldg_bare_cs128_ops=ldg_bare_cs128_ops,
     )
 
 
