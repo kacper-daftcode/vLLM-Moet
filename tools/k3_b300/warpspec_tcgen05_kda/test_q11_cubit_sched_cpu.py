@@ -327,8 +327,188 @@ class TestQ11CubitSchedCPU(unittest.TestCase):
         self.assertIn("VLLM_MOET_Q11_CUBIT_BIN", run_k3)
         self.assertIn("VLLM_MOET_Q11_CUBIT_TABLES", run_k3)
         init_txt = (Path(__file__).resolve().parent / "__init__.py").read_text(encoding="utf-8")
-        for sym in ("decide_q11_cubit_sched", "schedule_q11_cubin", "schedule_q11_cubin_mode_a"):
+        for sym in (
+            "decide_q11_cubit_sched",
+            "schedule_q11_cubin",
+            "schedule_q11_cubin_mode_a",
+            "schedule_cubin_native_cr16",
+            "schedule_cubin_native_cr19",
+            "build_native_cr16_env",
+            "build_native_cr19_env",
+            "probe_cubit_native_cr16_capabilities",
+            "probe_cubit_native_cr19_capabilities",
+            "build_cubit_scheduled_shared_lib",
+        ):
             self.assertIn(sym, init_txt)
+        for m in (
+            "native_cr16",
+            "native_cr16_elide",
+            "native_cr16_elide_t2",
+            "native_cr19",
+            "native_cr19_elide",
+            "native_cr19_elide_t2",
+        ):
+            self.assertIn(m, run_k3)
+
+    def test_native_cr19_and_cr16_elide_t2_routing_pure_env_probe_and_ldtm_guard(self) -> None:
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr19"), qcs.Q11_CUBIT_MODE_NATIVE_CR19)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr19"), qcs.Q11_CUBIT_MODE_NATIVE_CR19)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native"), qcs.Q11_CUBIT_MODE_NATIVE_CR19)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr19_elide"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr19_elide"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_elide"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr19_elide_t2"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr19_elide_t2"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_elide_t2"), qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr16"), qcs.Q11_CUBIT_MODE_NATIVE_CR16)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr16"), qcs.Q11_CUBIT_MODE_NATIVE_CR16)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr16_elide"), qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr16_elide"), qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("native_cr16_elide_t2"), qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2)
+        self.assertEqual(qcs.normalize_q11_cubit_mode("cr16_elide_t2"), qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2)
+
+        for mode in qcs.Q11_CUBIT_NATIVE_MODES:
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_118ws_q11_gemm_kernelILi4ELi4ELi0ELb1ELi0ELi0EEE",
+                    mode=mode,
+                ),
+                mode,
+            )
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_118ws_q11_gemm_kernelILi4ELi8ELi0ELb1ELi1ELi0EEE",
+                    mode=mode,
+                ),
+                mode,
+            )
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_126ws_q11_consumer_standaloneILi4ELi8ELi1EEE",
+                    mode=mode,
+                ),
+                mode,
+            )
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_126ws_q11_consumer_standaloneILi4ELi8ELi0EEE",
+                    mode=mode,
+                ),
+                "skip",
+            )
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_118ws_gemm_kda_kernelILi1ELb1ELi0EEEvPKt",
+                    mode=mode,
+                ),
+                mode,
+            )
+            self.assertEqual(
+                qcs.classify_q11_symbol_sched_mode(
+                    "_ZN12_GLOBAL__N_118ws_gemm_kda_kernelILi0ELb0ELi0EEEvPKt",
+                    mode=mode,
+                ),
+                "skip",
+            )
+
+        # Verify pure Mode A env uses built-in sm103a with zero derived table / Python wrapper overrides
+        nenv = qcs.build_native_cr16_env(elide_membar_fence_rb=False, sched_tier2=False, base_env={"PATH": "/usr/bin"})
+        self.assertEqual(
+            nenv,
+            {
+                "PATH": "/usr/bin",
+                "CUBIT_SYNC_CLASSES": "1",
+                "CUBIT_SCHED2": "1",
+                "CUBIT_SCHED2_LAT": "sm103a",
+                "CUBIT_SCHED2_MEMSTALL": "table",
+                "CUBIT_SCHED2_LOWER": "1",
+                "CUBIT_WAIT_POLICY": "1",
+            },
+        )
+        eenv = qcs.build_native_cr16_env(elide_membar_fence_rb=True, sched_tier2=False, base_env={"PATH": "/usr/bin"})
+        self.assertEqual(eenv, dict(nenv, CUBIT_ELIDE_MEMBAR_FENCE_RB="1"))
+        t2env = qcs.build_native_cr16_env(elide_membar_fence_rb=True, sched_tier2=True, base_env={"PATH": "/usr/bin"})
+        self.assertEqual(t2env, dict(eenv, CUBIT_SCHED_TIER2="1"))
+
+        # Verify LDTM :R read barrier is rejected fail-closed
+        bad_ldtm = "\n".join([
+            ".entry bad_ldtm_k",
+            "    [B------:R1:W5:Y:S01] LDTM.x32 R36, tmem[UR4] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        ok_l, r_l = qcs.verify_mode_a_frozen_sass(bad_ldtm)
+        self.assertFalse(ok_l)
+        self.assertIn("post_emit_ldtm_read_bar", r_l)
+
+        good_probe_out = "\n".join([
+            ".entry q11_mode_a_capability_probe",
+            "    [B------:R-:W0:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:-:S13] R2UR.BROADCAST UR12, R2 ;",
+            "    [B0-----:R0:W-:-:S02] UTCHMMA gdesc[UR12], gdesc[UR14], tmem[UR6], tmem[UR4], idesc[UR5], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            fake_bin = tdp / "cubit_cr16_r3"
+            _write_fake_cubit_script(fake_bin, probe_frozen_sass=good_probe_out)
+            (tdp / "sm103a.json.gz").write_bytes(b"gz")
+            (tdp / "dep_latency_sm103a.json").write_text(_valid_mode_a_dep_table_json(), encoding="utf-8")
+
+            env_def = {
+                qcs.ENV_Q11_CUBIT_SCHED: "1",
+                qcs.ENV_Q11_CUBIT_MODE: "native_cr16",
+                qcs.ENV_Q11_CUBIT_BIN: str(fake_bin),
+                qcs.ENV_Q11_CUBIT_TABLES: td,
+            }
+            dec_def = qcs.decide_q11_cubit_sched(sm_arch=103, env=env_def)
+            self.assertTrue(dec_def.enabled)
+            self.assertEqual(dec_def.mode, qcs.Q11_CUBIT_MODE_NATIVE_CR16)
+            self.assertEqual(dec_def.reason, "ok_sm103a_native_cr16")
+            tag_def = qcs.compute_cubit_sched_cache_tag(dec_def)
+            self.assertTrue(tag_def.startswith("cubit_native_cr16_"))
+
+            env_el = dict(env_def, **{qcs.ENV_Q11_CUBIT_MODE: "native_cr16_elide"})
+            dec_el = qcs.decide_q11_cubit_sched(sm_arch=103, env=env_el)
+            self.assertTrue(dec_el.enabled)
+            self.assertEqual(dec_el.mode, qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE)
+            self.assertEqual(dec_el.reason, "ok_sm103a_native_cr16_elide")
+            tag_el = qcs.compute_cubit_sched_cache_tag(dec_el)
+            self.assertTrue(tag_el.startswith("cubit_native_cr16_elide_"))
+
+            env_t2 = dict(env_def, **{qcs.ENV_Q11_CUBIT_MODE: "native_cr16_elide_t2"})
+            dec_t2 = qcs.decide_q11_cubit_sched(sm_arch=103, env=env_t2)
+            self.assertTrue(dec_t2.enabled)
+            self.assertEqual(dec_t2.mode, qcs.Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2)
+            self.assertEqual(dec_t2.reason, "ok_sm103a_native_cr16_elide_t2")
+            tag_t2 = qcs.compute_cubit_sched_cache_tag(dec_t2)
+            self.assertTrue(tag_t2.startswith("cubit_native_cr16_elide_t2_"))
+            self.assertEqual(len({tag_def, tag_el, tag_t2}), 3)
+
+            env_cr19 = dict(env_def, **{qcs.ENV_Q11_CUBIT_MODE: "native_cr19"})
+            dec_19 = qcs.decide_q11_cubit_sched(sm_arch=103, env=env_cr19)
+            self.assertTrue(dec_19.enabled)
+            self.assertEqual(dec_19.mode, qcs.Q11_CUBIT_MODE_NATIVE_CR19)
+            self.assertEqual(dec_19.reason, "ok_sm103a_native_cr19")
+            self.assertTrue(qcs.compute_cubit_sched_cache_tag(dec_19).startswith("cubit_native_cr19_"))
+
+            env_cr19_t2 = dict(env_def, **{qcs.ENV_Q11_CUBIT_MODE: "native_cr19_elide_t2"})
+            dec_19_t2 = qcs.decide_q11_cubit_sched(sm_arch=103, env=env_cr19_t2)
+            self.assertTrue(dec_19_t2.enabled)
+            self.assertEqual(dec_19_t2.mode, qcs.Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2)
+            self.assertEqual(dec_19_t2.reason, "ok_sm103a_native_cr19_elide_t2")
+            self.assertTrue(qcs.compute_cubit_sched_cache_tag(dec_19_t2).startswith("cubit_native_cr19_elide_t2_"))
+
+            for elide, t2 in ((False, False), (True, False), (True, True)):
+                ok_p, r_p = qcs.probe_cubit_native_cr19_capabilities(
+                    cubit_bin=str(fake_bin),
+                    isa_table=str(tdp / "sm103a.json.gz"),
+                    work_dir=tdp / f"p_nat_{int(elide)}_{int(t2)}",
+                    elide_membar_fence_rb=elide,
+                    sched_tier2=t2,
+                )
+                self.assertTrue(ok_p, r_p)
 
 
 if __name__ == "__main__":

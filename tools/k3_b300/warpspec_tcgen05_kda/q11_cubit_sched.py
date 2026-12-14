@@ -52,10 +52,31 @@ ENV_Q11_CUBIT_MODE = "VLLM_MOET_Q11_CUBIT_MODE"
 Q11_CUBIT_MODE_B = "mode_b"
 Q11_CUBIT_MODE_FUSED_A = "fused_mode_a"
 Q11_CUBIT_MODE_AUTO = "auto"
+Q11_CUBIT_MODE_NATIVE_CR16 = "native_cr16"
+Q11_CUBIT_MODE_NATIVE_CR16_ELIDE = "native_cr16_elide"
+Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2 = "native_cr16_elide_t2"
+Q11_CUBIT_MODE_NATIVE_CR19 = "native_cr19"
+Q11_CUBIT_MODE_NATIVE_CR19_ELIDE = "native_cr19_elide"
+Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2 = "native_cr19_elide_t2"
+Q11_CUBIT_NATIVE_CR16_MODES: tuple[str, ...] = (
+    Q11_CUBIT_MODE_NATIVE_CR16,
+    Q11_CUBIT_MODE_NATIVE_CR16_ELIDE,
+    Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+)
+Q11_CUBIT_NATIVE_CR19_MODES: tuple[str, ...] = (
+    Q11_CUBIT_MODE_NATIVE_CR19,
+    Q11_CUBIT_MODE_NATIVE_CR19_ELIDE,
+    Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+)
+Q11_CUBIT_NATIVE_MODES: tuple[str, ...] = (
+    *Q11_CUBIT_NATIVE_CR16_MODES,
+    *Q11_CUBIT_NATIVE_CR19_MODES,
+)
 Q11_CUBIT_VALID_MODES: tuple[str, ...] = (
     Q11_CUBIT_MODE_B,
     Q11_CUBIT_MODE_FUSED_A,
     Q11_CUBIT_MODE_AUTO,
+    *Q11_CUBIT_NATIVE_MODES,
 )
 
 Q11_CUBIT_MIN_SM = 103
@@ -108,6 +129,11 @@ _DEP_RE = re.compile(
 )
 _FLOW_RE = re.compile(
     r"CUBIT_VERIFY_FLOW: (\d+) unprotected RAW, (\d+) broken WAR, (\d+) recycle-stale"
+)
+_TIER2_RE = re.compile(
+    r"tier2 reorder:\s*(\d+)/(\d+) block\(s\) reordered,\s*(\d+) insn\(s\) moved,\s*"
+    r"span (\d+) -> (\d+) \(([+-]?\d+) cyc\),\s*peak R (\d+) -> (\d+),\s*"
+    r"UR (\d+) -> (\d+) \((\d+) spills\)"
 )
 _R2UR_DST_RE = re.compile(r"R2UR(?:\.BROADCAST)?\s+(UR\d+)")
 
@@ -171,6 +197,7 @@ class Q11ModeAResult:
     verify_flow: tuple[int, int, int] = (-1, -1, -1)
     out_cubin: Path | None = None
     sha256: str | None = None
+    tier2_stats: dict[str, int] | None = None
 
 
 def is_q11_cubit_sched_requested(env: dict[str, str] | None = None) -> bool:
@@ -185,7 +212,7 @@ def normalize_q11_cubit_mode(
     mode: str | None = None,
     env: dict[str, str] | None = None,
 ) -> str | None:
-    """Resolve requested scheduling mode ('mode_b', 'fused_mode_a', or 'auto'); None if invalid."""
+    """Resolve requested scheduling mode ('mode_b', 'fused_mode_a', 'auto', 'native_cr16*', or 'native_cr19*'); None if invalid."""
     e = os.environ if env is None else env
     raw = e.get(ENV_Q11_CUBIT_MODE, "") if mode is None else mode
     norm = str(raw).strip().lower()
@@ -195,20 +222,47 @@ def normalize_q11_cubit_mode(
         return Q11_CUBIT_MODE_FUSED_A
     if norm == "auto":
         return Q11_CUBIT_MODE_AUTO
+    if norm in ("native_cr19", "cr19", "native"):
+        return Q11_CUBIT_MODE_NATIVE_CR19
+    if norm in ("native_cr19_elide", "cr19_elide", "native_elide"):
+        return Q11_CUBIT_MODE_NATIVE_CR19_ELIDE
+    if norm in ("native_cr19_elide_t2", "cr19_elide_t2", "native_elide_t2"):
+        return Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2
+    if norm in ("native_cr16", "cr16"):
+        return Q11_CUBIT_MODE_NATIVE_CR16
+    if norm in ("native_cr16_elide", "cr16_elide"):
+        return Q11_CUBIT_MODE_NATIVE_CR16_ELIDE
+    if norm in ("native_cr16_elide_t2", "cr16_elide_t2"):
+        return Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2
     return None
 
 
-def classify_q11_symbol_sched_mode(symbol: str) -> str:
-    """Classify a mangled Q11/KDA kernel symbol for `mode='auto'` routing.
+def classify_q11_symbol_sched_mode(symbol: str, *, mode: str = Q11_CUBIT_MODE_AUTO) -> str:
+    """Classify a mangled Q11/KDA kernel symbol for `auto` or `native_cr16*` routing.
 
     Returns:
-      - `'fused_mode_a'` for fused Q11 `tcgen05` 4+4 / 4+8 kernels (`ws_q11_gemm_kernel`
-        with `FUSED=true`).
-      - `'mode_b'` for standalone Q11 B2 dequant consumers (`ws_q11_consumer_standalone`
-        with `KIND=1`).
-      - `'skip'` for non-beneficial or unrecognized kernels (`gemm_r0`, `kda_fused`,
-        standalone B1, etc.).
+      - Under `mode in ('native_cr16', 'native_cr16_elide', 'native_cr16_elide_t2')` (100% pure
+        native Rust `cubit_cr16`, zero Python SASS rewriting): `mode` for ALL 16 fused Q11
+        `tcgen05` 4+4/4+8 kernels (`ws_q11_gemm_kernel` with `FUSED=true`), ALL 3 standalone Q11
+        B2 dequant consumers (`ws_q11_consumer_standalone` with `KIND=1`), and ALL 4 fused KDA
+        kernels (`ws_gemm_kda_kernel` with `FUSED=true`); `'skip'` for all other symbols.
+      - Under `mode='auto'` (default): `'fused_mode_a'` for fused Q11 `tcgen05` 4+4 / 4+8 kernels,
+        `'mode_b'` for standalone Q11 B2 dequant consumers, `'skip'` for other kernels (`gemm_r0`,
+        `kda_fused`, standalone B1, etc.).
     """
+    if mode in Q11_CUBIT_NATIVE_MODES:
+        if "ws_q11_gemm_kernel" in symbol:
+            if "ELb1E" in symbol and ("ILi4ELi4E" in symbol or "ILi4ELi8E" in symbol):
+                return mode
+            return "skip"
+        if "ws_gemm_kda_kernel" in symbol:
+            if "ELb1E" in symbol:
+                return mode
+            return "skip"
+        if "ws_q11_consumer_standalone" in symbol and "ELi1EE" in symbol:
+            return mode
+        return "skip"
+
     if "ws_q11_gemm_kernel" in symbol:
         if "ELb1E" in symbol and ("ILi4ELi4E" in symbol or "ILi4ELi8E" in symbol):
             return Q11_CUBIT_MODE_FUSED_A
@@ -329,7 +383,11 @@ def decide_q11_cubit_sched(
             mode=resolved_mode,
         )
 
-    if resolved_mode in (Q11_CUBIT_MODE_FUSED_A, Q11_CUBIT_MODE_AUTO):
+    if resolved_mode in (
+        Q11_CUBIT_MODE_FUSED_A,
+        Q11_CUBIT_MODE_AUTO,
+        *Q11_CUBIT_NATIVE_MODES,
+    ):
         dep_ok, dep_reason = validate_sm103a_dep_table_for_mode_a(dep)
         if not dep_ok:
             return Q11CubitSchedDecision(
@@ -346,6 +404,12 @@ def decide_q11_cubit_sched(
         Q11_CUBIT_MODE_B: "ok_sm103a_mode_b",
         Q11_CUBIT_MODE_FUSED_A: "ok_sm103a_fused_mode_a",
         Q11_CUBIT_MODE_AUTO: "ok_sm103a_auto",
+        Q11_CUBIT_MODE_NATIVE_CR16: "ok_sm103a_native_cr16",
+        Q11_CUBIT_MODE_NATIVE_CR16_ELIDE: "ok_sm103a_native_cr16_elide",
+        Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2: "ok_sm103a_native_cr16_elide_t2",
+        Q11_CUBIT_MODE_NATIVE_CR19: "ok_sm103a_native_cr19",
+        Q11_CUBIT_MODE_NATIVE_CR19_ELIDE: "ok_sm103a_native_cr19_elide",
+        Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2: "ok_sm103a_native_cr19_elide_t2",
     }
     return Q11CubitSchedDecision(
         enabled=True,
@@ -502,9 +566,11 @@ def verify_mode_a_frozen_sass(
         return False, "post_emit_opaque_raw_instructions"
 
     for idx, it in enumerate(insns):
-        _li, st, y_flag, _wb, _rb, _bw, op = it
+        _li, st, y_flag, _wb, rb, _bw, op = it
         if st >= 12 and y_flag == "Y":
             return False, f"post_emit_yield_hazard_at_{idx}: S{st:02d}:Y on {op}"
+        if base_opcode(op) == "LDTM" and rb != "-":
+            return False, f"post_emit_ldtm_read_bar_at_{idx}: R{rb} on {op}"
 
     # Check FENCE.VIEW.ASYNC.* -> UTC* barrier wait ordering
     for i, it in enumerate(insns):
@@ -966,6 +1032,25 @@ def schedule_q11_cubin(
             if effective_mode == "skip":
                 return Q11ModeAResult(False, f"auto_skip_symbol {symbol}", Q11_CUBIT_MODE_AUTO, 0, 0, 0, 0)
 
+    if effective_mode in Q11_CUBIT_NATIVE_MODES:
+        return schedule_cubin_native_cr19(
+            base_cubin=base_cubin,
+            symbol=symbol,
+            out_cubin=out_cubin,
+            work_dir=work_dir,
+            decision=decision,
+            elide_membar_fence_rb=effective_mode in (
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE,
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+            ),
+            sched_tier2=effective_mode in (
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+            ),
+            mode_tag=effective_mode,
+        )
     if effective_mode == Q11_CUBIT_MODE_FUSED_A:
         return schedule_q11_cubin_mode_a(
             base_cubin=base_cubin,
@@ -985,3 +1070,582 @@ def schedule_q11_cubin(
             min_stall=min_stall,
         )
     return Q11ModeAResult(False, f"unsupported_mode {effective_mode}", effective_mode, 0, 0, 0, 0)
+
+
+def build_native_cr16_env(
+    *,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return 100% pure native Rust Mode A (`cubit_cr16`, built-in `sm103a` 897-cell K4-L Phase 2) environment.
+
+    ZERO derived dependency table patching and ZERO Python SASS post-patching!
+    - `elide_membar_fence_rb=True` -> opt-in `native_cr16_elide` (`CUBIT_ELIDE_MEMBAR_FENCE_RB=1`).
+    - `elide_membar_fence_rb=True, sched_tier2=True` -> opt-in `native_cr16_elide_t2` (`+ CUBIT_SCHED_TIER2=1`).
+    """
+    env = (
+        {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+        if base_env is None
+        else dict(base_env)
+    )
+    env.update({
+        "CUBIT_SYNC_CLASSES": "1",
+        "CUBIT_SCHED2": "1",
+        "CUBIT_SCHED2_LAT": "sm103a",
+        "CUBIT_SCHED2_MEMSTALL": "table",
+        "CUBIT_SCHED2_LOWER": "1",
+        "CUBIT_WAIT_POLICY": "1",
+    })
+    if elide_membar_fence_rb:
+        env["CUBIT_ELIDE_MEMBAR_FENCE_RB"] = "1"
+    if sched_tier2:
+        env["CUBIT_SCHED_TIER2"] = "1"
+    return env
+
+
+def probe_cubit_native_cr16_capabilities(
+    *,
+    cubit_bin: str,
+    isa_table: str,
+    work_dir: Path,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed live probe verifying `cubit_bin` supports native built-in `sm103a` Mode A (+ optional Tier-2)."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    probe_sass = work_dir / "native_cr16_probe.sass"
+    probe_cubin = work_dir / "native_cr16_probe.cubin"
+    probe_fz = work_dir / "native_cr16_probe.frozen.sass"
+    probe_sass.write_text(_MODE_A_CAPABILITY_PROBE_SASS, encoding="utf-8")
+
+    base_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+    env = build_native_cr16_env(
+        elide_membar_fence_rb=elide_membar_fence_rb,
+        sched_tier2=sched_tier2,
+        base_env=base_env,
+    )
+    try:
+        r_asm = subprocess.run(
+            [cubit_bin, "asm", str(probe_sass), "-t", isa_table, "-o", str(probe_cubin)],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        if r_asm.returncode != 0:
+            return False, f"cubit_native_cr16_probe_asm_failed: {(r_asm.stderr or r_asm.stdout)[:200]}"
+        r_dis = subprocess.run(
+            [cubit_bin, "disassemble", "-t", isa_table, "--frozen", str(probe_cubin), "-o", str(probe_fz)],
+            capture_output=True, text=True, env=base_env, timeout=60,
+        )
+        if r_dis.returncode != 0 or not probe_fz.is_file():
+            return False, f"cubit_native_cr16_probe_disasm_failed: {(r_dis.stderr or r_dis.stdout)[:200]}"
+        fz_text = probe_fz.read_text(encoding="utf-8")
+        ok, reason = verify_mode_a_frozen_sass(fz_text)
+        if not ok:
+            return False, f"cubit_native_cr16_probe_capability_missing: {reason}"
+        _lines, insns, _in_loop = parse_frozen_sass(fz_text)
+        has_fence = any("FENCE.VIEW.ASYNC" in it[6] and it[3].isdigit() for it in insns)
+        has_r2ur = any("R2UR.BROADCAST" in it[6] and it[1] >= 13 and it[2] == "-" for it in insns)
+        has_utc = any(base_opcode(it[6]) == "UTCHMMA" for it in insns)
+        if not (has_fence and has_r2ur and has_utc):
+            return False, "cubit_native_cr16_probe_incomplete_schedule"
+        return True, "ok"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"cubit_native_cr16_probe_error: {exc}"
+    finally:
+        for p in (probe_sass, probe_cubin, probe_fz):
+            p.unlink(missing_ok=True)
+
+
+def build_native_cr19_env(
+    *,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return 100% pure native Rust Mode A (`cubit_cr19`, built-in `sm103a`) environment (ZERO Python SASS patching)."""
+    return build_native_cr16_env(
+        elide_membar_fence_rb=elide_membar_fence_rb,
+        sched_tier2=sched_tier2,
+        base_env=base_env,
+    )
+
+
+def probe_cubit_native_cr19_capabilities(
+    *,
+    cubit_bin: str,
+    isa_table: str,
+    work_dir: Path,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+) -> tuple[bool, str]:
+    """Fail-closed live probe verifying `cubit_bin` supports native built-in `sm103a` Mode A (+ optional Tier-2)."""
+    return probe_cubit_native_cr16_capabilities(
+        cubit_bin=cubit_bin,
+        isa_table=isa_table,
+        work_dir=work_dir,
+        elide_membar_fence_rb=elide_membar_fence_rb,
+        sched_tier2=sched_tier2,
+    )
+
+
+def schedule_cubin_native_cr19(
+    *,
+    base_cubin: Path,
+    symbol: str,
+    out_cubin: Path,
+    work_dir: Path,
+    decision: Q11CubitSchedDecision,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+    skip_probe: bool = False,
+    mode_tag: str | None = None,
+) -> Q11ModeAResult:
+    """Schedule a zero-`__raw__` Q11 or KDA `sm_103a` cubin with 100% native Rust `cubit_cr19` Mode A.
+
+    Invokes `cubit_bin asm` directly using ONLY the canonical Mode A env vars (`CUBIT_SYNC_CLASSES=1`,
+    `CUBIT_SCHED2=1`, `CUBIT_SCHED2_LAT=sm103a`, `CUBIT_SCHED2_MEMSTALL=table`, `CUBIT_SCHED2_LOWER=1`,
+    `CUBIT_WAIT_POLICY=1`, plus `CUBIT_ELIDE_MEMBAR_FENCE_RB=1` for `*_elide` and
+    `+ CUBIT_SCHED_TIER2=1` for `*_elide_t2`) — ZERO Python SASS rewriting and ZERO
+    derived dep-table patching!
+    """
+    if mode_tag is None:
+        if sched_tier2 and elide_membar_fence_rb:
+            mode_tag = Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2
+        elif elide_membar_fence_rb:
+            mode_tag = Q11_CUBIT_MODE_NATIVE_CR19_ELIDE
+        else:
+            mode_tag = Q11_CUBIT_MODE_NATIVE_CR19
+    if not decision.enabled or not decision.cubit_bin or not decision.isa_table or not decision.dep_table:
+        return Q11ModeAResult(False, decision.reason, mode_tag, 0, 0, 0, 0)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if not skip_probe:
+        cap_ok, cap_reason = probe_cubit_native_cr16_capabilities(
+            cubit_bin=decision.cubit_bin,
+            isa_table=decision.isa_table,
+            work_dir=work_dir / "_probe",
+            elide_membar_fence_rb=elide_membar_fence_rb,
+            sched_tier2=sched_tier2,
+        )
+        if not cap_ok:
+            return Q11ModeAResult(False, cap_reason, mode_tag, 0, 0, 0, 0)
+
+    v0_sass = work_dir / "v0.frozen.sass"
+    uf_sass = work_dir / "v0.unfrozen.sass"
+    out_fz = work_dir / f"{mode_tag}.frozen.sass"
+    base_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+
+    subprocess.run(
+        [decision.cubit_bin, "disassemble", "-t", decision.isa_table, "--frozen", "-k", symbol, str(base_cubin), "-o", str(v0_sass)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    v0_text = v0_sass.read_text(encoding="utf-8")
+    _v0_l, v0_insns, v0_loop_mask = parse_frozen_sass(v0_text)
+    if any(it[1] < 0 for it in v0_insns):
+        return Q11ModeAResult(False, "refused_opaque_raw_instructions", mode_tag, 0, 0, 0, 0)
+
+    v0_stall = sum(it[1] for it in v0_insns)
+    v0_loop = sum(it[1] for i, it in enumerate(v0_insns) if v0_loop_mask[i])
+    uf_sass.write_text(strip_control_words(v0_text), encoding="utf-8")
+
+    # Pure 100% native Rust Mode A assembly (ZERO Python SASS post-patching!)
+    native_env = build_native_cr16_env(
+        elide_membar_fence_rb=elide_membar_fence_rb,
+        sched_tier2=sched_tier2,
+        base_env=base_env,
+    )
+    r_asm = subprocess.run(
+        [decision.cubit_bin, "asm", str(uf_sass), "-T", str(base_cubin), "-k", symbol, "-t", decision.isa_table, "-o", str(out_cubin)],
+        capture_output=True, text=True, env=native_env,
+    )
+    if r_asm.returncode != 0 or not out_cubin.is_file():
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(
+            False,
+            f"{mode_tag}_asm_failed: {(r_asm.stderr or r_asm.stdout)[:200]}",
+            mode_tag,
+            v0_stall, v0_stall, v0_loop, v0_loop,
+        )
+
+    tier2_stats: dict[str, int] | None = None
+    asm_log = (r_asm.stdout or "") + "\n" + (r_asm.stderr or "")
+    t2_m = _TIER2_RE.search(asm_log)
+    if t2_m is not None:
+        tier2_stats = {
+            "blocks_reordered": int(t2_m.group(1)),
+            "blocks_considered": int(t2_m.group(2)),
+            "moved": int(t2_m.group(3)),
+            "span_before": int(t2_m.group(4)),
+            "span_after": int(t2_m.group(5)),
+            "span_delta": int(t2_m.group(6)),
+            "peak_r_before": int(t2_m.group(7)),
+            "peak_r_after": int(t2_m.group(8)),
+            "peak_ur_before": int(t2_m.group(9)),
+            "peak_ur_after": int(t2_m.group(10)),
+            "spills": int(t2_m.group(11)),
+        }
+        if tier2_stats["spills"] != 0:
+            out_cubin.unlink(missing_ok=True)
+            return Q11ModeAResult(
+                False,
+                f"{mode_tag}_tier2_spills_nonzero: {tier2_stats['spills']}",
+                mode_tag,
+                v0_stall, v0_stall, v0_loop, v0_loop,
+                tier2_stats=tier2_stats,
+            )
+
+    # Independent static verification: DEP_VERIFY == [0,0,0,0], FLOW == [0,0,*], roundtrip-strict, 0 Y@S12+, 0 LDTM:R, 0 __raw__
+    subprocess.run(
+        [decision.cubit_bin, "disassemble", "-t", decision.isa_table, "--frozen", "-k", symbol, str(out_cubin), "-o", str(out_fz)],
+        check=True, capture_output=True, text=True, env=base_env,
+    )
+    ver_env = dict(
+        base_env,
+        CUBIT_SYNC_CLASSES="1",
+        CUBIT_DEP_TABLE=decision.dep_table,
+        CUBIT_DEP_VERIFY="1",
+        CUBIT_VERIFY="1",
+        CUBIT_VERIFY_FLOW="1",
+        CUBIT_HAZ="1",
+    )
+    r_ver = subprocess.run(
+        [decision.cubit_bin, "asm", str(out_fz), "-t", decision.isa_table, "-o", "/dev/null"],
+        capture_output=True, text=True, env=ver_env,
+    )
+    log = r_ver.stdout + "\n" + r_ver.stderr
+    dep_m = [tuple(map(int, m)) for m in _DEP_RE.findall(log)]
+    fl_m = [tuple(map(int, m)) for m in _FLOW_RE.findall(log)]
+    dep_v = dep_m[0] if dep_m else (-1, -1, -1, -1)
+    fl_v = fl_m[0] if fl_m else (-1, -1, -1)
+
+    if r_ver.returncode != 0 or dep_v != (0, 0, 0, 0):
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"{mode_tag}_dep_verify_failed: {list(dep_v)}", mode_tag, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v, tier2_stats=tier2_stats)
+    if fl_v[0] != 0 or fl_v[1] != 0:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"{mode_tag}_flow_verify_failed: {list(fl_v)}", mode_tag, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v, tier2_stats=tier2_stats)
+
+    r_rt = subprocess.run(
+        [decision.cubit_bin, "roundtrip-strict", "-t", decision.isa_table, str(out_cubin)],
+        capture_output=True, text=True, env=base_env,
+    )
+    if r_rt.returncode != 0:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, f"{mode_tag}_roundtrip_failed: {r_rt.stderr[:160]}", mode_tag, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v, tier2_stats=tier2_stats)
+
+    out_text = out_fz.read_text(encoding="utf-8")
+    post_ok, post_reason = verify_mode_a_frozen_sass(out_text)
+    if not post_ok:
+        out_cubin.unlink(missing_ok=True)
+        return Q11ModeAResult(False, post_reason, mode_tag, v0_stall, v0_stall, v0_loop, v0_loop, dep_v, fl_v, tier2_stats=tier2_stats)
+
+    _ol, new_insns, new_loop_mask = parse_frozen_sass(out_text)
+    new_stall = sum(it[1] for it in new_insns)
+    new_loop = sum(it[1] for i, it in enumerate(new_insns) if new_loop_mask[i])
+    return Q11ModeAResult(
+        applied=True,
+        reason="ok",
+        mode=mode_tag,
+        v0_stall=v0_stall,
+        new_stall=new_stall,
+        v0_loop_stall=v0_loop,
+        new_loop_stall=new_loop,
+        dep_verify=dep_v,
+        verify_flow=fl_v,
+        out_cubin=out_cubin,
+        sha256=hashlib.sha256(out_cubin.read_bytes()).hexdigest(),
+        tier2_stats=tier2_stats,
+    )
+
+
+def schedule_cubin_native_cr16(
+    *,
+    base_cubin: Path,
+    symbol: str,
+    out_cubin: Path,
+    work_dir: Path,
+    decision: Q11CubitSchedDecision,
+    elide_membar_fence_rb: bool = False,
+    sched_tier2: bool = False,
+    skip_probe: bool = False,
+) -> Q11ModeAResult:
+    """Backward-compatible alias targeting `native_cr16*` mode tags via pure native Rust Mode A."""
+    if sched_tier2 and elide_membar_fence_rb:
+        tag = Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2
+    elif elide_membar_fence_rb:
+        tag = Q11_CUBIT_MODE_NATIVE_CR16_ELIDE
+    else:
+        tag = Q11_CUBIT_MODE_NATIVE_CR16
+    return schedule_cubin_native_cr19(
+        base_cubin=base_cubin,
+        symbol=symbol,
+        out_cubin=out_cubin,
+        work_dir=work_dir,
+        decision=decision,
+        elide_membar_fence_rb=elide_membar_fence_rb,
+        sched_tier2=sched_tier2,
+        skip_probe=skip_probe,
+        mode_tag=tag,
+    )
+
+
+def compute_cubit_sched_cache_tag(decision: Q11CubitSchedDecision) -> str:
+    """Compute deterministic cache-key suffix for a `cubit`-scheduled `.so` build."""
+    if not decision.enabled or not decision.cubit_bin or not decision.isa_table or not decision.dep_table:
+        return "stock"
+    h = hashlib.sha256()
+    h.update(f"mode={decision.mode}:sm={decision.sm_arch}:v6".encode("utf-8"))
+    for p_str in (decision.cubit_bin, decision.isa_table, decision.dep_table):
+        p = Path(p_str)
+        if p.is_file():
+            h.update(hashlib.sha256(p.read_bytes()).hexdigest().encode("utf-8"))
+    return f"cubit_{decision.mode}_{h.hexdigest()[:12]}"
+
+
+def build_cubit_scheduled_shared_lib(
+    *,
+    cu_file: Path,
+    include_dir: Path,
+    nvcc_path: str,
+    nvcc_extra_flags: Sequence[str],
+    out_so: Path,
+    ptxas_path: Path,
+    decision: Q11CubitSchedDecision,
+) -> dict[str, object]:
+    """Build a `.so` embedding `cubit`-scheduled `sm_103a` cubin via `nvcc --keep` + fatbin relink.
+
+    Fail-closed: if `decision.enabled` is False or scheduling/verification fails, leaves the
+    verified stock `.so` in `out_so` and returns `{"applied": False, ...}`.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="vllm_moet_cubit_so_") as td_str:
+        td = Path(td_str)
+        keep_dir = td / "keep"
+        keep_dir.mkdir(parents=True, exist_ok=True)
+        stock_so = td / "stock.so"
+        base_cmd = [
+            nvcc_path,
+            "-gencode", "arch=compute_103a,code=sm_103a",
+            "-O3",
+            "-std=c++17",
+            *list(nvcc_extra_flags),
+            "--shared",
+            "-Xcompiler", "-fPIC",
+            "-Xptxas=-v",
+            "-I", str(include_dir),
+            "--keep", "--keep-dir", str(keep_dir),
+            str(cu_file),
+            "-o", str(stock_so),
+        ]
+        proc = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"nvcc compilation failed (rc={proc.returncode}):\n"
+                f"CMD: {' '.join(base_cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        ptxas_text = (proc.stderr or "") + (proc.stdout or "")
+        ptxas_path.write_text(ptxas_text, encoding="utf-8")
+
+        cubins = sorted(keep_dir.glob("*.cubin"))
+        cubins = [c for c in cubins if "dlink" not in c.name]
+        if not decision.enabled or not cubins:
+            out_so.write_bytes(stock_so.read_bytes())
+            return {"applied": False, "reason": "disabled_or_no_cubin", "mode": decision.mode, "scheduled_symbols": []}
+
+        # Run fail-closed capability probe once up front for pure native modes (cr16 & cr19)
+        if decision.mode in Q11_CUBIT_NATIVE_MODES and decision.cubit_bin and decision.isa_table:
+            use_elide = decision.mode in (
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE,
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+            )
+            use_t2 = decision.mode in (
+                Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+            )
+            cap_ok, cap_reason = probe_cubit_native_cr19_capabilities(
+                cubit_bin=decision.cubit_bin,
+                isa_table=decision.isa_table,
+                work_dir=td / "_probe",
+                elide_membar_fence_rb=use_elide,
+                sched_tier2=use_t2,
+            )
+            if not cap_ok:
+                out_so.write_bytes(stock_so.read_bytes())
+                return {"applied": False, "reason": cap_reason, "mode": decision.mode, "scheduled_symbols": []}
+
+        work_cubin = cubins[0]
+        nm_proc = subprocess.run(["nm", str(work_cubin)], capture_output=True, text=True, check=False)
+        if nm_proc.returncode != 0:
+            out_so.write_bytes(stock_so.read_bytes())
+            return {"applied": False, "reason": "nm_failed", "mode": decision.mode, "scheduled_symbols": []}
+
+        all_syms = [parts[2] for line in nm_proc.stdout.splitlines() if len((parts := line.split())) >= 3]
+        scheduled_syms: list[dict[str, object]] = []
+        failed_syms: list[dict[str, str]] = []
+        cur_cubin = work_cubin
+        sched_dir = td / "sched"
+        sched_dir.mkdir(parents=True, exist_ok=True)
+
+        for idx_s, sym in enumerate(all_syms):
+            sym_mode = classify_q11_symbol_sched_mode(sym, mode=decision.mode)
+            if sym_mode == "skip":
+                continue
+            nxt_cubin = sched_dir / f"step_{idx_s:02d}.cubin"
+            sym_dec = Q11CubitSchedDecision(
+                enabled=True,
+                reason=decision.reason,
+                sm_arch=decision.sm_arch,
+                cubit_bin=decision.cubit_bin,
+                isa_table=decision.isa_table,
+                dep_table=decision.dep_table,
+                mode=sym_mode,
+            )
+            if sym_mode in Q11_CUBIT_NATIVE_MODES:
+                res = schedule_cubin_native_cr19(
+                    base_cubin=cur_cubin,
+                    symbol=sym,
+                    out_cubin=nxt_cubin,
+                    work_dir=sched_dir / f"w_{idx_s:02d}",
+                    decision=sym_dec,
+                    elide_membar_fence_rb=sym_mode in (
+                        Q11_CUBIT_MODE_NATIVE_CR16_ELIDE,
+                        Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                        Q11_CUBIT_MODE_NATIVE_CR19_ELIDE,
+                        Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+                    ),
+                    sched_tier2=sym_mode in (
+                        Q11_CUBIT_MODE_NATIVE_CR16_ELIDE_T2,
+                        Q11_CUBIT_MODE_NATIVE_CR19_ELIDE_T2,
+                    ),
+                    skip_probe=True,
+                    mode_tag=sym_mode,
+                )
+            else:
+                res = schedule_q11_cubin(
+                    base_cubin=cur_cubin,
+                    symbol=sym,
+                    out_cubin=nxt_cubin,
+                    work_dir=sched_dir / f"w_{idx_s:02d}",
+                    decision=sym_dec,
+                )
+            if res.applied and nxt_cubin.is_file():
+                cur_cubin = nxt_cubin
+                sym_entry: dict[str, object] = {
+                    "symbol": sym,
+                    "mode": sym_mode,
+                    "v0_stall": res.v0_stall,
+                    "new_stall": res.new_stall,
+                    "v0_loop_stall": res.v0_loop_stall,
+                    "new_loop_stall": res.new_loop_stall,
+                    "sha256": res.sha256,
+                }
+                if isinstance(res, Q11ModeAResult):
+                    sym_entry["dep_verify"] = list(res.dep_verify)
+                    sym_entry["verify_flow"] = list(res.verify_flow)
+                    if res.tier2_stats is not None:
+                        sym_entry["tier2_stats"] = res.tier2_stats
+                scheduled_syms.append(sym_entry)
+            else:
+                failed_syms.append({"symbol": sym, "mode": sym_mode, "reason": res.reason})
+
+        if not scheduled_syms or (decision.mode in Q11_CUBIT_NATIVE_MODES and failed_syms):
+            out_so.write_bytes(stock_so.read_bytes())
+            return {
+                "applied": False,
+                "reason": "symbol_scheduling_failed" if failed_syms else "no_matching_symbols_scheduled",
+                "mode": decision.mode,
+                "scheduled_symbols": [],
+                "failed_symbols": failed_syms[:8],
+            }
+
+        # Final fail-closed roundtrip-strict verification on the combined multi-symbol cubin
+        if decision.cubit_bin and decision.isa_table:
+            base_env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "/root")}
+            r_rt_all = subprocess.run(
+                [decision.cubit_bin, "roundtrip-strict", "-t", decision.isa_table, str(cur_cubin)],
+                capture_output=True, text=True, env=base_env,
+            )
+            if r_rt_all.returncode != 0:
+                out_so.write_bytes(stock_so.read_bytes())
+                return {
+                    "applied": False,
+                    "reason": f"combined_roundtrip_strict_failed: {(r_rt_all.stderr or r_rt_all.stdout)[:180]}",
+                    "mode": decision.mode,
+                    "scheduled_symbols": [],
+                }
+
+        # Overwrite kept cubin with multi-symbol patched cubin and replay post-ptxas commands from nvcc --dryrun
+        work_cubin.write_bytes(cur_cubin.read_bytes())
+        sched_so = td / "sched.so"
+        dry_cmd = [
+            nvcc_path, "--dryrun",
+            "-gencode", "arch=compute_103a,code=sm_103a",
+            "-O3",
+            "-std=c++17",
+            *list(nvcc_extra_flags),
+            "--shared",
+            "-Xcompiler", "-fPIC",
+            "-I", str(include_dir),
+            "--keep", "--keep-dir", str(keep_dir),
+            str(cu_file),
+            "-o", str(sched_so),
+        ]
+        dry = subprocess.run(dry_cmd, capture_output=True, text=True, check=False)
+        if dry.returncode != 0:
+            out_so.write_bytes(stock_so.read_bytes())
+            return {"applied": False, "reason": "nvcc_dryrun_failed", "mode": decision.mode, "scheduled_symbols": []}
+
+        dry_env = os.environ.copy()
+        post_cmds: list[str] = []
+        seen_ptxas = False
+        for raw_line in (dry.stderr + "\n" + dry.stdout).splitlines():
+            if not raw_line.startswith("#$ "):
+                continue
+            body = raw_line[3:].strip()
+            if not body:
+                continue
+            if not seen_ptxas:
+                if "=" in body and not body.startswith(("gcc", "g++", "cudafe", "ptxas", "fatbinary", "nvlink", "\"")):
+                    k, v = body.split("=", 1)
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                        v_exp = os.path.expandvars(v.strip().strip('"'))
+                        dry_env[k] = v_exp
+                if body.startswith("ptxas ") or " ptxas " in body:
+                    seen_ptxas = True
+                continue
+            if body.startswith("rm "):
+                continue
+            post_cmds.append(body)
+
+        if not post_cmds:
+            out_so.write_bytes(stock_so.read_bytes())
+            return {"applied": False, "reason": "no_post_ptxas_cmds", "mode": decision.mode, "scheduled_symbols": []}
+
+        for cmd_str in post_cmds:
+            r_step = subprocess.run(cmd_str, shell=True, cwd=str(keep_dir), env=dry_env, capture_output=True, text=True)
+            if r_step.returncode != 0:
+                out_so.write_bytes(stock_so.read_bytes())
+                return {
+                    "applied": False,
+                    "reason": f"relink_step_failed: {r_step.stderr[:180]}",
+                    "mode": decision.mode,
+                    "scheduled_symbols": [],
+                }
+
+        if not sched_so.is_file():
+            out_so.write_bytes(stock_so.read_bytes())
+            return {"applied": False, "reason": "sched_so_missing", "mode": decision.mode, "scheduled_symbols": []}
+
+        out_so.write_bytes(sched_so.read_bytes())
+        return {
+            "applied": True,
+            "reason": "ok",
+            "mode": decision.mode,
+            "scheduled_count": len(scheduled_syms),
+            "scheduled_symbols": scheduled_syms,
+            "cubin_sha256": hashlib.sha256(cur_cubin.read_bytes()).hexdigest(),
+            "so_sha256": hashlib.sha256(out_so.read_bytes()).hexdigest(),
+        }

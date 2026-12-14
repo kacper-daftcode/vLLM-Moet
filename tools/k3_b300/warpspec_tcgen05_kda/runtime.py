@@ -32,6 +32,14 @@ if str(_K3_B300_DIR) not in sys.path:
     sys.path.insert(0, str(_K3_B300_DIR))
 
 import l2_persist_k3 as k3l2  # noqa: E402
+from .q11_cubit_sched import (  # noqa: E402
+    Q11_CUBIT_MIN_SM,
+    Q11_CUBIT_NATIVE_MODES,
+    build_cubit_scheduled_shared_lib,
+    compute_cubit_sched_cache_tag,
+    decide_q11_cubit_sched,
+    is_q11_cubit_sched_requested,
+)
 
 ENV_WARPSPEC_MODE = "VLLM_MOET_K3_WARPSPEC_MODE"
 ENV_CACHE_DIR = "VLLM_MOET_K3_WARPSPEC_CACHE_DIR"
@@ -249,9 +257,17 @@ def parse_ptxas_log(text: str) -> list[dict[str, int | str]]:
 class WarpspecLib:
     """Thin ctypes handle around libwarpspec_tcgen05_kda.so (zero PyTorch C++ ABI coupling)."""
 
-    def __init__(self, so_path: Path, ptxas_log_path: Path) -> None:
+    def __init__(
+        self,
+        so_path: Path,
+        ptxas_log_path: Path,
+        cubit_sched_info: dict[str, object] | None = None,
+    ) -> None:
         self.so_path = so_path
         self.ptxas_log_path = ptxas_log_path
+        self.cubit_sched_info: dict[str, object] = (
+            dict(cubit_sched_info) if cubit_sched_info is not None else {"applied": False, "reason": "stock"}
+        )
         self._cdll = ctypes.CDLL(str(so_path))
 
         self._cdll.ws_launch_gemm_kda.argtypes = [ctypes.POINTER(_WsGemmKdaParams), ctypes.c_void_p]
@@ -446,8 +462,22 @@ def build_or_load_lib(
     nvcc_path: str | None = None,
     force_rebuild: bool = False,
 ) -> WarpspecLib:
-    """Compile (if needed) and load the sm_103a shared library."""
+    """Compile (if needed) and load the sm_103a shared library.
+
+    Default OFF for cubit scheduling (`VLLM_MOET_Q11_CUBIT_SCHED` unset -> zero-overhead stock build).
+    When opted in with `VLLM_MOET_Q11_CUBIT_MODE=native_cr16`, `native_cr16_elide`, or
+    `native_cr16_elide_t2` (100% native Rust `cubit_cr16`, zero Python SASS patching) on `sm_103a`,
+    embeds the verified scheduled KDA cubin (prior `S3_wp1` is intentionally skipped on KDA to avoid
+    its `+5.2..+5.7%` scoreboard regression).
+    """
     digest = _source_digest()
+    sched_decision = decide_q11_cubit_sched(sm_arch=Q11_CUBIT_MIN_SM) if is_q11_cubit_sched_requested() else None
+    use_cubit = bool(
+        sched_decision is not None
+        and sched_decision.enabled
+        and sched_decision.mode in Q11_CUBIT_NATIVE_MODES
+    )
+    sched_tag = compute_cubit_sched_cache_tag(sched_decision) if use_cubit else "stock"
     base_dir = (
         Path(cache_dir)
         if cache_dir is not None
@@ -459,13 +489,16 @@ def build_or_load_lib(
         )
     )
     base_dir.mkdir(parents=True, exist_ok=True)
-    so_path = base_dir / f"libwarpspec_tcgen05_kda_{digest}.so"
-    ptxas_path = base_dir / f"libwarpspec_tcgen05_kda_{digest}.ptxas.log"
+    suffix = "" if sched_tag == "stock" else f"_{sched_tag}"
+    so_path = base_dir / f"libwarpspec_tcgen05_kda_{digest}{suffix}.so"
+    ptxas_path = base_dir / f"libwarpspec_tcgen05_kda_{digest}{suffix}.ptxas.log"
+    meta_path = base_dir / f"libwarpspec_tcgen05_kda_{digest}{suffix}.cubit.json"
     cache_key = str(so_path)
 
     if not force_rebuild and cache_key in _LIB_CACHE and so_path.is_file():
         return _LIB_CACHE[cache_key]
 
+    sched_info: dict[str, object] = {"applied": False, "reason": "stock"}
     if force_rebuild or not so_path.is_file():
         nvcc = nvcc_path or find_nvcc()
         cu_file = _THIS_DIR / "warpspec_tcgen05_kda.cu"
@@ -473,35 +506,56 @@ def build_or_load_lib(
             dir=str(base_dir), prefix=".tmp_ws_", suffix=".so", delete=False
         ) as tf:
             tmp_so = Path(tf.name)
-        cmd = [
-            nvcc,
-            "-gencode",
-            "arch=compute_103a,code=sm_103a",
-            "-O3",
-            "-std=c++17",
-            "-maxrregcount=80",
-            "--shared",
-            "-Xcompiler",
-            "-fPIC",
-            "-Xptxas=-v",
-            "-I",
-            str(_THIS_DIR),
-            str(cu_file),
-            "-o",
-            str(tmp_so),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0:
-            tmp_so.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"warpspec_tcgen05_kda: nvcc compilation failed (rc={proc.returncode}):\n"
-                f"CMD: {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-            )
-        ptxas_text = (proc.stderr or "") + (proc.stdout or "")
-        ptxas_path.write_text(ptxas_text, encoding="utf-8")
-        os.replace(tmp_so, so_path)
+        if use_cubit and sched_decision is not None:
+            try:
+                sched_info = build_cubit_scheduled_shared_lib(
+                    cu_file=cu_file,
+                    include_dir=_THIS_DIR,
+                    nvcc_path=nvcc,
+                    nvcc_extra_flags=("-maxrregcount=80",),
+                    out_so=tmp_so,
+                    ptxas_path=ptxas_path,
+                    decision=sched_decision,
+                )
+            except Exception:
+                tmp_so.unlink(missing_ok=True)
+                raise
+            import json as _json
+            meta_path.write_text(_json.dumps(sched_info, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_so, so_path)
+        else:
+            cmd = [
+                nvcc,
+                "-gencode",
+                "arch=compute_103a,code=sm_103a",
+                "-O3",
+                "-std=c++17",
+                "-maxrregcount=80",
+                "--shared",
+                "-Xcompiler",
+                "-fPIC",
+                "-Xptxas=-v",
+                "-I",
+                str(_THIS_DIR),
+                str(cu_file),
+                "-o",
+                str(tmp_so),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                tmp_so.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"warpspec_tcgen05_kda: nvcc compilation failed (rc={proc.returncode}):\n"
+                    f"CMD: {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                )
+            ptxas_text = (proc.stderr or "") + (proc.stdout or "")
+            ptxas_path.write_text(ptxas_text, encoding="utf-8")
+            os.replace(tmp_so, so_path)
+    elif meta_path.is_file():
+        import json as _json
+        sched_info = _json.loads(meta_path.read_text(encoding="utf-8"))
 
-    lib = WarpspecLib(so_path, ptxas_path)
+    lib = WarpspecLib(so_path, ptxas_path, cubit_sched_info=sched_info)
     _LIB_CACHE[cache_key] = lib
     return lib
 
