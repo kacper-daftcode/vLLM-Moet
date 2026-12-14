@@ -1,0 +1,428 @@
+{
+  "device": "NVIDIA B300 SXM6 AC",
+  "sm_count": 148,
+  "exl3_mul1_b300_t8_ms_92L": 16.39,
+  "correctness_verification": {
+    "fp4_8b_plain_T1": {
+      "MXFP4": {
+        "max_abs": 0.003361,
+        "rel_l2": 0.00166
+      },
+      "Q3_MX": {
+        "max_abs": 0.003724,
+        "rel_l2": 0.001669
+      },
+      "Q2_MX": {
+        "max_abs": 0.001949,
+        "rel_l2": 0.001673
+      }
+    },
+    "fp4_8b_plain_T8": {
+      "MXFP4": {
+        "max_abs": 0.003738,
+        "rel_l2": 0.001656
+      },
+      "Q3_MX": {
+        "max_abs": 0.003402,
+        "rel_l2": 0.001662
+      },
+      "Q2_MX": {
+        "max_abs": 0.001991,
+        "rel_l2": 0.001667
+      }
+    },
+    "fp4_8b_plain_T24": {
+      "MXFP4": {
+        "max_abs": 0.003896,
+        "rel_l2": 0.001657
+      },
+      "Q3_MX": {
+        "max_abs": 0.008395,
+        "rel_l2": 0.001791
+      },
+      "Q2_MX": {
+        "max_abs": 0.003515,
+        "rel_l2": 0.00166
+      }
+    },
+    "fp4_8b_h32_T1": {
+      "MXFP4": {
+        "max_abs": 0.003799,
+        "rel_l2": 0.001667
+      },
+      "Q3_MX": {
+        "max_abs": 0.003145,
+        "rel_l2": 0.001669
+      },
+      "Q2_MX": {
+        "max_abs": 0.003838,
+        "rel_l2": 0.001684
+      }
+    },
+    "fp4_8b_h32_T8": {
+      "MXFP4": {
+        "max_abs": 0.003861,
+        "rel_l2": 0.001664
+      },
+      "Q3_MX": {
+        "max_abs": 0.002544,
+        "rel_l2": 0.00166
+      },
+      "Q2_MX": {
+        "max_abs": 0.003114,
+        "rel_l2": 0.001682
+      }
+    },
+    "fp4_8b_h32_T24": {
+      "MXFP4": {
+        "max_abs": 0.004353,
+        "rel_l2": 0.001709
+      },
+      "Q3_MX": {
+        "max_abs": 0.00368,
+        "rel_l2": 0.001676
+      },
+      "Q2_MX": {
+        "max_abs": 0.003645,
+        "rel_l2": 0.001692
+      }
+    },
+    "fp4_4b_plain_T1": {
+      "MXFP4": {
+        "max_abs": 0.00386,
+        "rel_l2": 0.001667
+      },
+      "Q3_MX": {
+        "max_abs": 0.00197,
+        "rel_l2": 0.001668
+      },
+      "Q2_MX": {
+        "max_abs": 0.002647,
+        "rel_l2": 0.001664
+      }
+    },
+    "fp4_4b_plain_T8": {
+      "MXFP4": {
+        "max_abs": 0.003858,
+        "rel_l2": 0.001686
+      },
+      "Q3_MX": {
+        "max_abs": 0.00386,
+        "rel_l2": 0.00167
+      },
+      "Q2_MX": {
+        "max_abs": 0.002589,
+        "rel_l2": 0.001669
+      }
+    },
+    "fp4_4b_plain_T24": {
+      "MXFP4": {
+        "max_abs": 0.003906,
+        "rel_l2": 0.001659
+      },
+      "Q3_MX": {
+        "max_abs": 0.003879,
+        "rel_l2": 0.001699
+      },
+      "Q2_MX": {
+        "max_abs": 0.003702,
+        "rel_l2": 0.001692
+      }
+    },
+    "fp4_4b_h32_T1": {
+      "MXFP4": {
+        "max_abs": 0.001951,
+        "rel_l2": 0.001672
+      },
+      "Q3_MX": {
+        "max_abs": 0.001953,
+        "rel_l2": 0.001653
+      },
+      "Q2_MX": {
+        "max_abs": 0.001953,
+        "rel_l2": 0.001663
+      }
+    },
+    "fp4_4b_h32_T8": {
+      "MXFP4": {
+        "max_abs": 0.003861,
+        "rel_l2": 0.00166
+      },
+      "Q3_MX": {
+        "max_abs": 0.003722,
+        "rel_l2": 0.001664
+      },
+      "Q2_MX": {
+        "max_abs": 0.002718,
+        "rel_l2": 0.001652
+      }
+    },
+    "fp4_4b_h32_T24": {
+      "MXFP4": {
+        "max_abs": 0.004699,
+        "rel_l2": 0.001721
+      },
+      "Q3_MX": {
+        "max_abs": 0.0039,
+        "rel_l2": 0.001661
+      },
+      "Q2_MX": {
+        "max_abs": 0.003851,
+        "rel_l2": 0.001674
+      }
+    }
+  },
+  "benchmarks": {
+    "Native_PE_MXFP4_4.25": {
+      "T=1  (16 uniq)": {
+        "avg_uniq_e": 16.0,
+        "us_per_layer": 13.39,
+        "ms_92L": 1.232,
+        "eff_tbps": 2.62
+      },
+      "T=8  B1_q8 (~80 E)": {
+        "avg_uniq_e": 79.4,
+        "us_per_layer": 31.4,
+        "ms_92L": 2.889,
+        "eff_tbps": 5.54
+      },
+      "T=8  B1_q8 (~114 E)": {
+        "avg_uniq_e": 120.8,
+        "us_per_layer": 45.19,
+        "ms_92L": 4.157,
+        "eff_tbps": 5.86
+      },
+      "T=24 B3_q8 (~200 E)": {
+        "avg_uniq_e": 201.8,
+        "us_per_layer": 79.49,
+        "ms_92L": 7.313,
+        "eff_tbps": 5.57
+      }
+    },
+    "M0_MXFP4_8bScale": {
+      "moe_vram_gib": 168.59,
+      "scenarios": {
+        "T=1  (16 uniq)": {
+          "avg_uniq_e": 16.0,
+          "avg_hbm_mb": 35.09,
+          "us_per_layer": 20.59,
+          "ms_92L": 1.894,
+          "eff_tbps": 1.7,
+          "speedup_vs_native_pe": 0.65,
+          "delta_ms_92L_vs_native_pe": 0.662,
+          "speedup_vs_exl3_mul1_t8": null
+        },
+        "T=8  B1_q8 (~80 E)": {
+          "avg_uniq_e": 79.4,
+          "avg_hbm_mb": 174.1,
+          "us_per_layer": 45.45,
+          "ms_92L": 4.181,
+          "eff_tbps": 3.83,
+          "speedup_vs_native_pe": 0.691,
+          "delta_ms_92L_vs_native_pe": 1.292,
+          "speedup_vs_exl3_mul1_t8": 3.92
+        },
+        "T=8  B1_q8 (~114 E)": {
+          "avg_uniq_e": 120.8,
+          "avg_hbm_mb": 264.85,
+          "us_per_layer": 57.76,
+          "ms_92L": 5.314,
+          "eff_tbps": 4.59,
+          "speedup_vs_native_pe": 0.782,
+          "delta_ms_92L_vs_native_pe": 1.157,
+          "speedup_vs_exl3_mul1_t8": 3.08
+        },
+        "T=24 B3_q8 (~200 E)": {
+          "avg_uniq_e": 201.8,
+          "avg_hbm_mb": 442.52,
+          "us_per_layer": 135.86,
+          "ms_92L": 12.499,
+          "eff_tbps": 3.26,
+          "speedup_vs_native_pe": 0.585,
+          "delta_ms_92L_vs_native_pe": 5.186,
+          "speedup_vs_exl3_mul1_t8": null
+        }
+      }
+    },
+    "M0_MXFP4_4bScale": {
+      "moe_vram_gib": 163.44,
+      "scenarios": {
+        "T=1  (16 uniq)": {
+          "avg_uniq_e": 16.0,
+          "avg_hbm_mb": 34.06,
+          "us_per_layer": 22.08,
+          "ms_92L": 2.031,
+          "eff_tbps": 1.54,
+          "speedup_vs_native_pe": 0.606,
+          "delta_ms_92L_vs_native_pe": 0.799,
+          "speedup_vs_exl3_mul1_t8": null
+        },
+        "T=8  B1_q8 (~80 E)": {
+          "avg_uniq_e": 79.4,
+          "avg_hbm_mb": 168.98,
+          "us_per_layer": 46.59,
+          "ms_92L": 4.286,
+          "eff_tbps": 3.63,
+          "speedup_vs_native_pe": 0.674,
+          "delta_ms_92L_vs_native_pe": 1.397,
+          "speedup_vs_exl3_mul1_t8": 3.82
+        },
+        "T=8  B1_q8 (~114 E)": {
+          "avg_uniq_e": 120.8,
+          "avg_hbm_mb": 257.06,
+          "us_per_layer": 62.29,
+          "ms_92L": 5.731,
+          "eff_tbps": 4.13,
+          "speedup_vs_native_pe": 0.725,
+          "delta_ms_92L_vs_native_pe": 1.574,
+          "speedup_vs_exl3_mul1_t8": 2.86
+        },
+        "T=24 B3_q8 (~200 E)": {
+          "avg_uniq_e": 201.8,
+          "avg_hbm_mb": 429.5,
+          "us_per_layer": 146.39,
+          "ms_92L": 13.468,
+          "eff_tbps": 2.93,
+          "speedup_vs_native_pe": 0.543,
+          "delta_ms_92L_vs_native_pe": 6.155,
+          "speedup_vs_exl3_mul1_t8": null
+        }
+      }
+    },
+    "M1_128FP4_768Q3": {
+      "moe_vram_gib": 129.47,
+      "scenarios": {
+        "T=1  (16 uniq)": {
+          "avg_uniq_e": 16.0,
+          "avg_hbm_mb": 27.29,
+          "us_per_layer": 23.23,
+          "ms_92L": 2.137,
+          "eff_tbps": 1.18,
+          "speedup_vs_native_pe": 0.577,
+          "delta_ms_92L_vs_native_pe": 0.905,
+          "speedup_vs_exl3_mul1_t8": null
+        },
+        "T=8  B1_q8 (~80 E)": {
+          "avg_uniq_e": 79.4,
+          "avg_hbm_mb": 146.7,
+          "us_per_layer": 53.9,
+          "ms_92L": 4.959,
+          "eff_tbps": 2.72,
+          "speedup_vs_native_pe": 0.583,
+          "delta_ms_92L_vs_native_pe": 2.07,
+          "speedup_vs_exl3_mul1_t8": 3.31
+        },
+        "T=8  B1_q8 (~114 E)": {
+          "avg_uniq_e": 120.8,
+          "avg_hbm_mb": 204.14,
+          "us_per_layer": 76.91,
+          "ms_92L": 7.076,
+          "eff_tbps": 2.65,
+          "speedup_vs_native_pe": 0.587,
+          "delta_ms_92L_vs_native_pe": 2.919,
+          "speedup_vs_exl3_mul1_t8": 2.32
+        },
+        "T=24 B3_q8 (~200 E)": {
+          "avg_uniq_e": 201.8,
+          "avg_hbm_mb": 370.31,
+          "us_per_layer": 166.18,
+          "ms_92L": 15.289,
+          "eff_tbps": 2.23,
+          "speedup_vs_native_pe": 0.478,
+          "delta_ms_92L_vs_native_pe": 7.976,
+          "speedup_vs_exl3_mul1_t8": null
+        }
+      }
+    },
+    "M2_64FP4_509Q3_323Q2": {
+      "moe_vram_gib": 112.37,
+      "scenarios": {
+        "T=1  (16 uniq)": {
+          "avg_uniq_e": 16.0,
+          "avg_hbm_mb": 23.78,
+          "us_per_layer": 22.93,
+          "ms_92L": 2.11,
+          "eff_tbps": 1.04,
+          "speedup_vs_native_pe": 0.584,
+          "delta_ms_92L_vs_native_pe": 0.878,
+          "speedup_vs_exl3_mul1_t8": null
+        },
+        "T=8  B1_q8 (~80 E)": {
+          "avg_uniq_e": 79.4,
+          "avg_hbm_mb": 139.84,
+          "us_per_layer": 54.32,
+          "ms_92L": 4.997,
+          "eff_tbps": 2.57,
+          "speedup_vs_native_pe": 0.578,
+          "delta_ms_92L_vs_native_pe": 2.108,
+          "speedup_vs_exl3_mul1_t8": 3.28
+        },
+        "T=8  B1_q8 (~114 E)": {
+          "avg_uniq_e": 120.8,
+          "avg_hbm_mb": 177.16,
+          "us_per_layer": 76.87,
+          "ms_92L": 7.072,
+          "eff_tbps": 2.3,
+          "speedup_vs_native_pe": 0.588,
+          "delta_ms_92L_vs_native_pe": 2.915,
+          "speedup_vs_exl3_mul1_t8": 2.32
+        },
+        "T=24 B3_q8 (~200 E)": {
+          "avg_uniq_e": 201.8,
+          "avg_hbm_mb": 339.44,
+          "us_per_layer": 170.49,
+          "ms_92L": 15.685,
+          "eff_tbps": 1.99,
+          "speedup_vs_native_pe": 0.466,
+          "delta_ms_92L_vs_native_pe": 8.372,
+          "speedup_vs_exl3_mul1_t8": null
+        }
+      }
+    },
+    "M3_896Q3_Uniform": {
+      "moe_vram_gib": 123.82,
+      "scenarios": {
+        "T=1  (16 uniq)": {
+          "avg_uniq_e": 16.0,
+          "avg_hbm_mb": 25.8,
+          "us_per_layer": 22.97,
+          "ms_92L": 2.113,
+          "eff_tbps": 1.12,
+          "speedup_vs_native_pe": 0.583,
+          "delta_ms_92L_vs_native_pe": 0.881,
+          "speedup_vs_exl3_mul1_t8": null
+        },
+        "T=8  B1_q8 (~80 E)": {
+          "avg_uniq_e": 79.4,
+          "avg_hbm_mb": 128.02,
+          "us_per_layer": 55.85,
+          "ms_92L": 5.138,
+          "eff_tbps": 2.29,
+          "speedup_vs_native_pe": 0.562,
+          "delta_ms_92L_vs_native_pe": 2.249,
+          "speedup_vs_exl3_mul1_t8": 3.19
+        },
+        "T=8  B1_q8 (~114 E)": {
+          "avg_uniq_e": 120.8,
+          "avg_hbm_mb": 194.75,
+          "us_per_layer": 77.97,
+          "ms_92L": 7.173,
+          "eff_tbps": 2.5,
+          "speedup_vs_native_pe": 0.58,
+          "delta_ms_92L_vs_native_pe": 3.016,
+          "speedup_vs_exl3_mul1_t8": 2.28
+        },
+        "T=24 B3_q8 (~200 E)": {
+          "avg_uniq_e": 201.8,
+          "avg_hbm_mb": 325.38,
+          "us_per_layer": 181.35,
+          "ms_92L": 16.684,
+          "eff_tbps": 1.79,
+          "speedup_vs_native_pe": 0.438,
+          "delta_ms_92L_vs_native_pe": 9.371,
+          "speedup_vs_exl3_mul1_t8": null
+        }
+      }
+    }
+  }
+}
