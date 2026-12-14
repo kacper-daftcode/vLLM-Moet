@@ -140,10 +140,29 @@ RUN if [ "$VLLM_MOET_K31_R4_HW_LEVERS" = "1" ]; then \
 
 ENV PYTHONPATH=/opt/vllm-moet/k3_b300:${PYTHONPATH}
 
+# 6. (-r5 opt-in, default OFF) Silicon-certified B300 (sm_103a) DeepGEMM TMEM epilogue & PTX 9.1 LDTM.MAXABS patch:
+#    - Copies sm103a_microarch helpers (sass_audit_sm103a.py, sm103a_epilogue_and_fabric.cuh, tcgen05_formats.*)
+#      and patch_deepgemm_sm103a_epilogue.py into /opt/vllm-moet/k3_b300/.
+#    - When built with --build-arg VLLM_MOET_K31_DEEPGEMM_SM103A_EPILOGUE=1, applies ONLY the promoted
+#      sm_103a header upgrades: non-transposed BF16 32dp32b8x->32x (-4.938% 40/40), missing FP32
+#      fence_view_async_tmem_load in swap_ab (BF16 16dp256b1x + STSM_T kept intact), and official PTX 9.1
+#      tcgen05.ld.red.32x32b.{x32,x16}.max.abs.f32 primitives (-10.20/-10.30% 40/40, zero SASS patching).
+ARG VLLM_MOET_K31_DEEPGEMM_SM103A_EPILOGUE=0
+COPY tools/k3_b300/sm103a_microarch/ /opt/vllm-moet/k3_b300/sm103a_microarch/
+COPY tools/k3_b300/patch_deepgemm_sm103a_epilogue.py /opt/vllm-moet/k3_b300/patch_deepgemm_sm103a_epilogue.py
+RUN python3 -m py_compile \
+      /opt/vllm-moet/k3_b300/patch_deepgemm_sm103a_epilogue.py \
+      /opt/vllm-moet/k3_b300/sm103a_microarch/sass_audit_sm103a.py \
+      /opt/vllm-moet/k3_b300/sm103a_microarch/tcgen05_formats.py \
+ && if [ "$VLLM_MOET_K31_DEEPGEMM_SM103A_EPILOGUE" = "1" ]; then \
+      python3 /opt/vllm-moet/k3_b300/patch_deepgemm_sm103a_epilogue.py --check \
+   && python3 /opt/vllm-moet/k3_b300/patch_deepgemm_sm103a_epilogue.py; fi
+
 LABEL org.opencontainers.image.title="vLLM-Moet B300 Kimi-K3.1 (-r4)" \
       org.opencontainers.image.description="vllm/vllm-openai:kimi-k31 + 148-SM B300 grid cap + r2/r3/api patch sets + r4 opt-in sm_103a Q11/Q12 HBM3e VMM compression, 48 MiB L2 persist & 2 MiB host PTE modules" \
       org.opencontainers.image.source="https://github.com/kacper-daftcode/vLLM-Moet" \
       com.vllm-moet.k31.r2="${VLLM_MOET_K31_R2_PATCH}" \
       com.vllm-moet.k31.r3="${VLLM_MOET_K31_R3_PATCH}" \
       com.vllm-moet.k31.api="${VLLM_MOET_K31_API_PATCH}" \
-      com.vllm-moet.k31.r4-hw-levers="${VLLM_MOET_K31_R4_HW_LEVERS}"
+      com.vllm-moet.k31.r4-hw-levers="${VLLM_MOET_K31_R4_HW_LEVERS}" \
+      com.vllm-moet.k31.deepgemm-sm103a-epilogue="${VLLM_MOET_K31_DEEPGEMM_SM103A_EPILOGUE}"

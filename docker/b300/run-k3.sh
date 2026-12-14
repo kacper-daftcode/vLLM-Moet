@@ -125,6 +125,14 @@
 #            RUST_FRONTEND (1)       0 = vLLM's Python API server
 #            FABRIC_WAIT_MIN (15)    how long to wait for nvidia-fabricmanager to register all GPUs (after a boot)
 #            GPU_FREE_WAIT_MIN (10)  how long to wait for the previous server's GPU memory to be released
+#            B300_VMM_COMPRESS (0)   1 = opt-in sm_103a HBM3e VMM COMP_GENERIC=1 for UE8M0 scales & zero-padded MoE
+#                        scratch (silicon-certified -1.536% 39/40 stacked, -45..-186 W HBM3e rail power; never target
+#                        COMP_GENERIC=1 with B300 UBLKRED, which wipes comptags). Forces B300_L2_PERSIST_MB <= 48 MiB.
+#            B300_L2_PERSIST_MB (0)  opt-in KDA persisting L2 window in MiB (cap <= 48 with B300_VMM_COMPRESS=1 to
+#                        stay below B300's 63.25 MiB half-L2 write cliff; exports VLLM_MOET_K3_L2_PERSIST_MB and
+#                        VLLM_MOET_B300_Q12_L2_PERSIST_MB alongside legacy VLLM_MOET_L2_PERSIST_MB)
+#            B300_HOST_2M_PTE (off)  off|uvm|vmm opt-in 2 MiB host GMMU PTE allocator (exports VLLM_MOET_B300_HOST_2M_PTE
+#                        alongside legacy VLLM_MOET_HOST_2M_PTE)
 #            EXTRA_ARGS / EXTRA_DOCKER_ARGS   appended to `vllm serve` / `docker run`
 set -euo pipefail
 
@@ -314,8 +322,11 @@ if [[ "$B300_VMM_COMPRESS" == "1" ]] && (( B300_L2_PERSIST_MB > 48 )); then
   exit 1
 fi
 [[ "$B300_VMM_COMPRESS" == "1" ]] && ENV_ARGS+=(-e VLLM_MOET_B300_VMM_COMPRESS=1)
-(( B300_L2_PERSIST_MB > 0 )) && ENV_ARGS+=(-e VLLM_MOET_L2_PERSIST_MB="$B300_L2_PERSIST_MB")
-[[ "$B300_HOST_2M_PTE" != "off" ]] && ENV_ARGS+=(-e VLLM_MOET_HOST_2M_PTE="$B300_HOST_2M_PTE")
+if (( B300_L2_PERSIST_MB > 0 )); then
+  ENV_ARGS+=(-e VLLM_MOET_L2_PERSIST_MB="$B300_L2_PERSIST_MB" -e VLLM_MOET_K3_L2_PERSIST_MB="$B300_L2_PERSIST_MB")
+  [[ "$B300_VMM_COMPRESS" == "1" ]] && ENV_ARGS+=(-e VLLM_MOET_B300_Q12_L2_PERSIST_MB="$B300_L2_PERSIST_MB")
+fi
+[[ "$B300_HOST_2M_PTE" != "off" ]] && ENV_ARGS+=(-e VLLM_MOET_HOST_2M_PTE="$B300_HOST_2M_PTE" -e VLLM_MOET_B300_HOST_2M_PTE="$B300_HOST_2M_PTE")
 if [[ "$B300_Q11_CUBIT_SCHED" == "1" ]]; then
   ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_SCHED=1 -e VLLM_MOET_K3_Q11_CUBIT_SCHED=1)
   [[ -n "$B300_Q11_CUBIT_MODE" ]] && ENV_ARGS+=(-e VLLM_MOET_Q11_CUBIT_MODE="$B300_Q11_CUBIT_MODE")
