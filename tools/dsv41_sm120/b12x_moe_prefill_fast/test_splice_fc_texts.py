@@ -49,6 +49,23 @@ def blob(seed: str, n: int) -> bytes:
     return out[:n]
 
 
+def sass_blob(seed: str, n_insns: int, n_waits: int, *, body_seed: str | None = None, mutate_body_insns: int = 0, stall: int = 2) -> bytes:
+    """Synthesize a 16B-aligned Blackwell SASS .text buffer with exact wait-barrier count and controlled body diff."""
+    bseed = body_seed if body_seed is not None else seed
+    raw = bytearray(blob(bseed, n_insns * 16))
+    for i in range(n_insns):
+        lo, hi = struct.unpack_from("<QQ", raw, i * 16)
+        if i < mutate_body_insns:
+            lo ^= 0x1055  # flip opcode & operand bits to simulate Tier-2 instruction reordering
+        # Clear hi[61:41] control bits and set deterministic stall + wait mask
+        hi &= ~(((1 << 21) - 1) << 41) & ((1 << 64) - 1)
+        hi |= ((stall & 0xF) << 41) | (1 << 45) | (7 << 46) | (7 << 49)  # stall, Y=1, wr=-, rd=-
+        if i < n_waits:
+            hi |= 1 << 52  # wait on SB0
+        struct.pack_into("<QQ", raw, i * 16, lo, hi)
+    return bytes(raw)
+
+
 def elf(sections: list[tuple[str, bytes | None]]) -> bytes:
     """An ELF64 little-endian image with these sections (None = a section without bytes in the file)."""
     names = b"\0"
@@ -78,10 +95,10 @@ SYM = {"ka": "_ZN4test2kaILi4ELi1ELi{TX}EEEvNS_4ArgsE", "kb": "_ZN4test2kbILi4EL
 TX3_SYM = "_ZN4test2kbILi4ELi2ELi3EEEvNS_4ArgsE"
 FZ_SYM = "_ZN4test2fzILi4ELi1ELi0EEEvNS_4ArgsE"
 SIZE = {"ka": 256, "kb": 512, "tx3": 512, "fz": 384}
-COMP = {k: blob("compiler " + k, n) for k, n in SIZE.items()}
-TEXT = blob("pinned ka", SIZE["ka"])
-TX3_TEXT = blob("pinned tx3", SIZE["tx3"])
-FZ_TEXT = blob("pinned fz", SIZE["fz"])
+COMP = {k: sass_blob("compiler " + k, n // 16, max(4, n // 32), stall=2) for k, n in SIZE.items()}
+TEXT = sass_blob("pinned ka", SIZE["ka"] // 16, SIZE["ka"] // 32, body_seed="compiler ka", stall=1)
+TX3_TEXT = sass_blob("pinned tx3", SIZE["tx3"] // 16, SIZE["tx3"] // 32, body_seed="compiler tx3", stall=1)
+FZ_TEXT = sass_blob("pinned fz", SIZE["fz"] // 16, SIZE["fz"] // 32, body_seed="compiler fz", stall=1)
 
 
 def extension(twins: bool = True, images: int = 1, change: dict | None = None, with_opt: bool = False) -> bytes:
@@ -263,6 +280,85 @@ def main() -> int:
         check(rc == 1 and outp.read_bytes() == ob, "--over-kernel never overwrites an existing file")
         rc, out = run("--so", plain, "--texts", texts, "--out", tmp / "x.so")
         check(rc == 1 and not (tmp / "x.so").exists(), "--out without --over-kernel is refused")
+
+        # ---- Fail-closed wait-barrier (<= 1.05x nvcc) & Tier-2 body-diff (> 0) regression guards
+        # 1. Exact broken -r42 counts vs nvcc twin MUST BE CAUGHT; repaired -r43 counts MUST PASS:
+        #    fc2:        nvcc=355 | broken r42=643 (1.811x -> FAIL) | repaired r43=357 (1.006x -> PASS)
+        #    fc2_mt:     nvcc=484 | broken r42=836 (1.727x -> FAIL) | repaired r43=460 (0.950x -> PASS)
+        #    fc2_mt_tx3: nvcc=484 | broken r42=824 (1.702x -> FAIL) | repaired r43=477 (0.986x -> PASS)
+        for label, fname, n_ins, w_nvcc, w_bad, w_good, is_t2 in [
+            ("fc2", "fc2_cr17_preset.text", 2568, 355, 643, 357, False),
+            ("fc2_mt", "fc2_mt_cr17_preset_t2.text", 3520, 484, 836, 460, True),
+            ("fc2_mt_tx3", "fc2_mt_tx3_cr17_preset_t2.text", 3520, 484, 824, 477, True),
+        ]:
+            comp_s = sass_blob(f"nvcc_{label}", n_ins, w_nvcc)
+            bad_s = sass_blob(f"r42_brk_{label}", n_ins, w_bad, body_seed=f"nvcc_{label}", mutate_body_insns=0)
+            good_s = sass_blob(
+                f"r43_fix_{label}", n_ins, w_good, body_seed=f"nvcc_{label}", mutate_body_insns=(414 if is_t2 else 0),
+            )
+            bad_probs = sp.check_schedule_quality(label, Path(fname).stem, fname, bad_s, comp_s)
+            good_probs = sp.check_schedule_quality(label, Path(fname).stem, fname, good_s, comp_s)
+            check(
+                any("WAIT-BARRIER GUARD REFUSED" in p for p in bad_probs)
+                and (not is_t2 or any("TIER-2 BODY-DIFF GUARD REFUSED" in p for p in bad_probs)),
+                f"guard catches broken -r42 {label} ({w_bad} vs {w_nvcc} waits"
+                + (", 0 T2 moves)" if is_t2 else ")"),
+            )
+            check(
+                len(good_probs) == 0,
+                f"guard passes repaired -r43 {label} ({w_good} vs {w_nvcc} waits"
+                + (", T2 reordered)" if is_t2 else ")"),
+            )
+
+        # 2. Verify real tree fc_texts/ payloads meet repaired -r43 wait-barrier ceilings (< 1.05x nvcc):
+        for fname, max_waits in [
+            ("fc2_cr17_preset.text", int(355 * 1.05)),
+            ("fc2_mt_cr17_preset_t2.text", int(484 * 1.05)),
+            ("fc2_mt_tx3_cr17_preset_t2.text", int(484 * 1.05)),
+        ]:
+            st = sp.decode_sass_ctrl_stats((fdir / fname).read_bytes())
+            check(
+                st["wait_barriers"] <= max_waits,
+                f"tree {fname} wait_barriers={st['wait_barriers']} <= {max_waits} (1.05x nvcc ceiling)",
+            )
+
+        # 3. End-to-end CLI refusal when wait barriers explode (> 1.05x) or *_t2.text has 0 body diffs:
+        guard_dir = tmp / "guard_wait"
+        bad_wait_text = sass_blob("bad_wait", SIZE["ka"] // 16, 15, body_seed="compiler ka")
+        manifest(guard_dir, body=bad_wait_text, sha256=sha(bad_wait_text))
+        refused("wait-barrier explosion (> 1.05x compiler twin)", orig, "WAIT-BARRIER GUARD REFUSED", guard_dir)
+
+        guard_t2_dir = tmp / "guard_t2"
+        t2_zero_move = sass_blob("t2_zero", SIZE["ka"] // 16, SIZE["ka"] // 32, body_seed="compiler ka", mutate_body_insns=0)
+        # Ensure t2_zero_move differs from COMP["ka"] in control word (stall=3 vs 2) so digest differs while body is identical
+        raw_t2z = bytearray(t2_zero_move)
+        lo0, hi0 = struct.unpack_from("<QQ", raw_t2z, 0)
+        hi0 = (hi0 & ~(0xF << 41)) | (3 << 41)
+        struct.pack_into("<QQ", raw_t2z, 0, lo0, hi0)
+        t2_zero_move = bytes(raw_t2z)
+        guard_t2_dir.mkdir(parents=True, exist_ok=True)
+        man_t2 = {
+            "kernels": {
+                k: {"bit": i, "kernel": f"{k}<4, {i + 1}, TX>", "symbol": SYM[k], "text_bytes": SIZE[k], "compiler_sha256": sha(COMP[k])}
+                for i, k in enumerate(("ka", "kb"))
+            },
+            "texts": [{"kernel": "ka", "name": "ka_preset_t2", "file": "ka_preset_t2.text", "sha256": sha(t2_zero_move)}],
+        }
+        (guard_t2_dir / "fc_texts.json").write_text(json.dumps(man_t2))
+        (guard_t2_dir / "ka_preset_t2.text").write_bytes(t2_zero_move)
+        refused("*_t2.text with 0 Tier-2 reordered instructions", orig, "TIER-2 BODY-DIFF GUARD REFUSED", guard_t2_dir)
+
+        # End-to-end CLI pass when *_t2.text has reordered instructions (> 0 body diffs) and waits <= 1.05x:
+        t2_moved = sass_blob("t2_ok", SIZE["ka"] // 16, SIZE["ka"] // 32, body_seed="compiler ka", mutate_body_insns=4)
+        man_t2["texts"][0]["sha256"] = sha(t2_moved)
+        (guard_t2_dir / "fc_texts.json").write_text(json.dumps(man_t2))
+        (guard_t2_dir / "ka_preset_t2.text").write_bytes(t2_moved)
+        so_t2_ok = tmp / "t2_ok.so"
+        so_t2_ok.write_bytes(orig)
+        rc, out = run("--so", so_t2_ok, "--texts", guard_t2_dir)
+        check(rc == 0, "guard allows *_t2.text with > 0 Tier-2 reordered insns and waits <= 1.05x")
+        rc, out = run("--so", so_t2_ok, "--texts", guard_t2_dir, "--check")
+        check(rc == 0 and "check ok" in out, "--check passes on valid *_t2.text after splice")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

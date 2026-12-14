@@ -46,8 +46,111 @@ FZ_DEFAULT = {
 }
 
 
+MAX_WAIT_BARRIER_RATIO = 1.05
+_CTRL_BITS_MASK = ~(((1 << 21) - 1) << 41) & ((1 << 64) - 1)
+
+
 def sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
+
+
+def decode_sass_ctrl_stats(text: bytes) -> dict[str, int]:
+    """Decode Blackwell 128-bit SASS upper control words (hi[61:41])."""
+    if len(text) % 16 != 0:
+        raise ValueError(f"SASS .text length {len(text)} is not a multiple of 16 bytes")
+    n = len(text) // 16
+    wait_barriers = 0
+    total_stall = 0
+    wr_barriers = 0
+    rd_barriers = 0
+    yields = 0
+    reuse_flags = 0
+    for i in range(n):
+        _lo, hi = struct.unpack_from("<QQ", text, i * 16)
+        total_stall += (hi >> 41) & 0xF
+        if (hi >> 45) & 1:
+            yields += 1
+        if ((hi >> 46) & 0x7) != 7:
+            wr_barriers += 1
+        if ((hi >> 49) & 0x7) != 7:
+            rd_barriers += 1
+        if (hi >> 52) & 0x3F:
+            wait_barriers += 1
+        rmask = (hi >> 58) & 0xF
+        if rmask:
+            reuse_flags += rmask.bit_count()
+    return {
+        "n_insns": n,
+        "wait_barriers": wait_barriers,
+        "total_stall": total_stall,
+        "wr_barriers": wr_barriers,
+        "rd_barriers": rd_barriers,
+        "yields": yields,
+        "reuse_flags": reuse_flags,
+    }
+
+
+def count_body_diff_insns(cand: bytes, ref: bytes) -> tuple[int, int]:
+    """Count (diff_opcodes, diff_insn_body) ignoring Blackwell 21-bit control words hi[61:41]."""
+    n = min(len(cand), len(ref)) // 16
+    diff_opcodes = 0
+    diff_body = 0
+    for i in range(n):
+        lo1, hi1 = struct.unpack_from("<QQ", cand, i * 16)
+        lo2, hi2 = struct.unpack_from("<QQ", ref, i * 16)
+        if (lo1 & 0xFFF) != (lo2 & 0xFFF):
+            diff_opcodes += 1
+        if lo1 != lo2 or (hi1 & _CTRL_BITS_MASK) != (hi2 & _CTRL_BITS_MASK):
+            diff_body += 1
+    return diff_opcodes, diff_body
+
+
+def check_schedule_quality(
+    kid: str,
+    name: str,
+    filename: str,
+    cand: bytes,
+    comp_ref: bytes,
+    *,
+    max_wait_ratio: float = MAX_WAIT_BARRIER_RATIO,
+    require_tier2_reorder: bool | None = None,
+) -> list[str]:
+    """Fail-closed SM120 SASS schedule-quality regression guard against the compiler's twin.
+
+    1. Wait-barrier ceiling: wait_barriers(cand) <= max_wait_ratio * wait_barriers(comp_ref) (1.05x).
+       Catches silently disabled CUBIT_SM120_PRESET=1 (missing CUBIT_SYNC_CLASSES=1 / CUBIT_WAIT_POLICY=1),
+       which inflated wait barriers by +72%..+81% over nvcc.
+    2. Tier-2 body-diff check: *_t2.text payloads must reorder > 0 instructions relative to the compiler's
+       twin (diff_insn_body > 0). Catches silently skipped CUBIT_SCHED_TIER2=1 (e.g. frozen input SASS).
+    """
+    problems: list[str] = []
+    if len(cand) % 16 != 0 or len(comp_ref) % 16 != 0 or len(cand) != len(comp_ref):
+        problems.append(
+            f"{kid} ({name}): schedule guard refused - non-16B-aligned or mismatched .text size "
+            f"({len(cand)} vs {len(comp_ref)})"
+        )
+        return problems
+    c_st = decode_sass_ctrl_stats(cand)
+    r_st = decode_sass_ctrl_stats(comp_ref)
+    if r_st["wait_barriers"] > 0:
+        ratio = c_st["wait_barriers"] / r_st["wait_barriers"]
+        if ratio > max_wait_ratio:
+            problems.append(
+                f"{kid} ({name}): WAIT-BARRIER GUARD REFUSED - {c_st['wait_barriers']} wait barriers vs "
+                f"compiler twin's {r_st['wait_barriers']} ({ratio:.3f}x > {max_wait_ratio:.2f}x ceiling; "
+                "ensure CUBIT_SYNC_CLASSES=1 CUBIT_WAIT_POLICY=1 CUBIT_SM120_PRESET=1)"
+            )
+    is_t2 = require_tier2_reorder if require_tier2_reorder is not None else (
+        filename.endswith("_t2.text") or name.endswith("_t2")
+    )
+    if is_t2:
+        _dop, dbody = count_body_diff_insns(cand, comp_ref)
+        if dbody <= 0:
+            problems.append(
+                f"{kid} ({name}): TIER-2 BODY-DIFF GUARD REFUSED - 0 reordered instructions vs compiler twin "
+                "(diff_insn_body == 0; ensure non-frozen SASS with CUBIT_SCHED_TIER2=1)"
+            )
+    return problems
 
 
 def elf_sections(buf: bytes, base: int):
@@ -143,6 +246,7 @@ def survey(buf: bytes, man: dict, over_kernel: bool):
                 continue
             rows.append(f"{kid} [{k['kernel']}]: kernel = {what(d_own)}")
             if d_own == k["compiler_sha256"]:
+                problems.extend(check_schedule_quality(kid, t["name"], t["file"], t["_bytes"], own[2]))
                 writes.append((kid, t, own, own[2]))
             elif d_own != t["sha256"]:
                 problems.append(f"{kid}: the kernel holds {what(d_own)} - neither the compiler's text nor the pinned one")
@@ -163,8 +267,13 @@ def survey(buf: bytes, man: dict, over_kernel: bool):
             if d1 != k["compiler_sha256"]:
                 problems.append(f"{kid}: twin 1 holds {what(d1)} and the manifest has no text for this kernel")
         elif d1 == k["compiler_sha256"]:
+            if d_own == k["compiler_sha256"]:
+                problems.extend(check_schedule_quality(kid, t["name"], t["file"], t["_bytes"], own[2]))
             writes.append((kid, t, tw1, own[2]))
-        elif d1 != t["sha256"]:
+        elif d1 == t["sha256"]:
+            if d_own == k["compiler_sha256"]:
+                problems.extend(check_schedule_quality(kid, t["name"], t["file"], t["_bytes"], own[2]))
+        else:
             problems.append(f"{kid}: twin 1 holds {what(d1)} - neither the compiler's text nor the pinned one")
     return rows, problems, writes
 
@@ -188,9 +297,22 @@ def survey_opt_targets(buf: bytes, man: dict, texts: Path, tx3_text: Path | None
                 problems.append("fc2_mt_tx3: TX=3 section missing or size mismatch")
             else:
                 d_tx3 = sha(tx3_sec[2])
+                fc2_mt_cfg = man.get("kernels", {}).get("fc2_mt")
+                fc2_mt_tw2 = sec(buf, secs_tx3, fc2_mt_cfg["symbol"].replace("{TX}", "2")) if fc2_mt_cfg else None
                 if d_tx3 == want_tx3:
                     rows.append(f"fc2_mt_tx3: twin 3 = the pinned text {tx3_text.stem}")
+                    if fc2_mt_tw2 is not None and len(fc2_mt_tw2[2]) == len(tx3_bytes):
+                        problems.extend(
+                            check_schedule_quality(
+                                "fc2_mt_tx3", tx3_text.stem, tx3_text.name, tx3_bytes, fc2_mt_tw2[2],
+                                require_tier2_reorder=False,
+                            )
+                        )
                 else:
+                    comp_ref = tx3_sec[2]
+                    problems.extend(
+                        check_schedule_quality("fc2_mt_tx3", tx3_text.stem, tx3_text.name, tx3_bytes, comp_ref)
+                    )
                     rows.append(f"fc2_mt_tx3: twin 3 = {d_tx3[:16]} (will write {tx3_text.stem})")
                     writes.append(("fc2_mt_tx3", {"name": tx3_text.stem, "sha256": want_tx3, "_bytes": tx3_bytes}, tx3_sec, tx3_sec[2]))
 
@@ -221,6 +343,7 @@ def survey_opt_targets(buf: bytes, man: dict, texts: Path, tx3_text: Path | None
                 if d_fz == want_fz:
                     rows.append(f"fz [{fz_cfg.get('kernel', 'fz')}]: kernel = the pinned text {fz_text.stem}")
                 elif d_fz == fz_comp:
+                    problems.extend(check_schedule_quality("fz", fz_text.stem, fz_text.name, fz_bytes, fz_sec[2]))
                     rows.append(f"fz [{fz_cfg.get('kernel', 'fz')}]: kernel = the compiler's text")
                     writes.append(("fz", {"name": fz_text.stem, "sha256": want_fz, "_bytes": fz_bytes}, fz_sec, fz_sec[2]))
                 else:
