@@ -250,6 +250,41 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
         self.assertEqual(tuple(reduced.shape), (70, 3584))
         self.assertAlmostEqual(float(reduced[69, 0].item()), 70.0, places=2)
 
+    def test_q3mx_adapter_publishes_latent_for_wavemoetail_batches(self) -> None:
+        published_calls: list[tuple] = []
+
+        class _MockPE:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.sms = 128
+                self.run_grids: list[int | None] = []
+
+            def prepare(self, max_batch, scratch, out) -> None:
+                self._out = out
+
+            def run(self, x, ids, out=None, grid=None) -> torch.Tensor:
+                self.run_grids.append(grid)
+                return out if out is not None else self._out
+
+            def publish_latent(self, expanded, weights, latent_mc, parity, rank, *, tp=8, capacity=64) -> None:
+                published_calls.append((int(weights.shape[0]), latent_mc, parity, rank, tp))
+
+        pe = _MockPE()
+        with mock.patch.object(q3r, "get_shared_tiered_scratch", return_value={}):
+            adapter = q3r.TieredPersistentExpertsAdapter(pe, tp=8)
+
+        out1 = torch.empty((16, 3584), dtype=torch.bfloat16)
+        out4 = torch.empty((64, 3584), dtype=torch.bfloat16)
+        adapter.prepare(1, {}, out1, publish=())
+        adapter.prepare(4, {}, out4, publish=(0x7F0010000000, 2, 3))
+
+        adapter.run(torch.zeros((1, 3584), dtype=torch.bfloat16), torch.zeros((1, 16), dtype=torch.int32), torch.ones((1, 16), dtype=torch.bfloat16))
+        self.assertEqual(published_calls, [])
+
+        adapter.run(torch.zeros((4, 3584), dtype=torch.bfloat16), torch.zeros((4, 16), dtype=torch.int32), torch.ones((4, 16), dtype=torch.bfloat16))
+        self.assertEqual(published_calls, [(4, 0x7F0010000000, 2, 3, 8)])
+        self.assertEqual(pe.run_grids, [128, 128])
+
 
 if __name__ == "__main__":
     unittest.main()

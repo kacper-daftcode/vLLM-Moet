@@ -232,6 +232,7 @@ class TieredPersistentExpertsAdapter:
         self.ahead: dict[int, bool] = {}
         self._scratch = get_shared_tiered_scratch(self.device, max_tokens=64)
         self._prepared_out: dict[int, torch.Tensor] = {}
+        self._publish: dict[int, tuple[int, int, int]] = {}
 
     def grid_for(self, batch: int) -> int:
         return self.grids.get(batch, self.grid)
@@ -251,6 +252,11 @@ class TieredPersistentExpertsAdapter:
     ) -> None:
         self._prepared_out[batch] = out
         self.ahead[batch] = False
+        if publish and not twoshot:
+            mc, par, rank = publish
+            self._publish[batch] = (int(mc), int(par), int(rank))
+        else:
+            self._publish.pop(batch, None)
         self.pe.prepare(max_batch=max(batch, 64), scratch=self._scratch, out=out)
 
     def group(self, ids: torch.Tensor) -> None:
@@ -266,13 +272,20 @@ class TieredPersistentExpertsAdapter:
     ) -> torch.Tensor:
         batch = int(x.shape[0])
         out = self._prepared_out[batch]
+        grid = self.grid_for(batch)
         if batch <= 64:
             self.pe.prepare(max_batch=batch, scratch=self._scratch, out=out)
-            return self.pe.run(x, ids, out=out)
+            self.pe.run(x, ids, out=out, grid=grid)
+            pub = self._publish.get(batch)
+            if pub is not None:
+                assert weights is not None, f"WaveMoeTail publish for batch={batch} requires routing weights"
+                mc, par, rank = pub
+                self.pe.publish_latent(out, weights, mc, par, rank, tp=self.tp)
+            return out
         # Wide step fallback (`65 <= B <= 320`): execute in 64-token chunks directly into `out`.
         for s0 in range(0, batch, 64):
             s1 = min(s0 + 64, batch)
             sub_out = out[s0 * 16 : s1 * 16]
             self.pe.prepare(max_batch=s1 - s0, scratch=self._scratch, out=sub_out)
-            self.pe.run(x[s0:s1], ids[s0:s1], out=sub_out)
+            self.pe.run(x[s0:s1], ids[s0:s1], out=sub_out, grid=grid)
         return out

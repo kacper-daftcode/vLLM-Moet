@@ -479,17 +479,14 @@ def edits_front_py() -> list[tuple[str, str, str]]:
 
 
 # =============================================================================
-# 7. specialized_decode/cutedsl/moe/tail_runtime.py (M1/M2 MoeTail front mode)
+# 7. specialized_decode/cutedsl/moe/tail_runtime.py
+#    NOTE: Native `published(tp, batch)` is preserved unchanged (`B <= 2` uses
+#    1-wave `MoeTail(mode="front")`; `B >= 3` uses 1-wave 112-CTA `WaveMoeTail`
+#    fed by `TieredPersistentExperts.publish_latent`). Forcing `MoeTail(mode="front")`
+#    for `B >= 4` deadlocks on 128-SM MPS because its 392..6,272 CTAs exceed 1 wave!
 # =============================================================================
 def edits_tail_runtime_py() -> list[tuple[str, str, str]]:
-    old = """    return batch > (2 if tp == 8 else 8)"""
-    new = f"""    # {MARKER} M1/M2: TieredPersistentExperts writes expanded [B*16, 3584] for MoeTail(mode="front")
-    import os as _os
-
-    if _os.environ.get("VLLM_K31_Q3MX_DIR", "").strip():
-        return False
-    return batch > (2 if tp == 8 else 8)"""
-    return [("M1/M2: route PreparedTail through MoeTail(mode='front') under Q3_MX", old, new)]
+    return []
 
 
 # =============================================================================

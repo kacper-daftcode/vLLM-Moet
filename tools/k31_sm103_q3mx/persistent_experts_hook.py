@@ -146,6 +146,13 @@ def load_q3mx_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
     ]
     lib.q3mx_moe_run.restype = ctypes.c_int
+    if hasattr(lib, "q3mx_publish_latent"):
+        lib.q3mx_publish_latent.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.q3mx_publish_latent.restype = ctypes.c_int
     _LIB_CACHE[so_path] = lib
     return lib
 
@@ -212,8 +219,10 @@ class TieredPersistentExperts:
         self.expert_tier = expert_tier.contiguous()
         self.expert_slot = expert_slot.contiguous()
         self.fp4_use_4b_scales = int(fp4_use_4b_scales)
-        self.q3_use_h32 = int(q3_use_h32)
-        self.q2_use_h32 = int(q2_use_h32)
+        has_q3 = w13_q3_stg is not None and w13_q3_stg.numel() > 0
+        has_q2 = w13_q2_stg is not None and w13_q2_stg.numel() > 0
+        self.q3_use_h32 = int(q3_use_h32) if has_q3 else 0
+        self.q2_use_h32 = int(q2_use_h32) if has_q2 else 0
 
         self._dummy = torch.zeros((1,), dtype=torch.uint8, device=self.device)
         dummy_lut = torch.full((16,), 127, dtype=torch.uint8, device=self.device)
@@ -330,6 +339,7 @@ class TieredPersistentExperts:
         x_bf16: torch.Tensor,
         topk_ids: torch.Tensor,
         out: Optional[torch.Tensor] = None,
+        grid: Optional[int] = None,
     ) -> torch.Tensor:
         """Execute fused mixed-tier FC1 -> SiTU(4,25) -> FC2 into `[T*16, 3584]` BF16."""
         assert self._scratch is not None, "Call prepare(max_batch, scratch, out) before run()"
@@ -338,10 +348,9 @@ class TieredPersistentExperts:
         T = int(x_bf16.shape[0])
         ws = self._scratch
 
-        # Keep conversions alive until the launch. A raw data_ptr() does not
-        # retain its tensor across a subsequent allocation or graph capture.
-        x_in = x_bf16.to(torch.bfloat16).contiguous()
-        ids_in = topk_ids.to(torch.int32).contiguous()
+        # Zero-copy when caller already supplies contiguous BF16 / INT32 (CUDA Graph safe!).
+        x_in = x_bf16 if (x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous()) else x_bf16.to(torch.bfloat16).contiguous()
+        ids_in = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
         params = MoeTierParams(
             expert_tier=self.expert_tier.data_ptr(),
             expert_slot=self.expert_slot.data_ptr(),
@@ -390,15 +399,49 @@ class TieredPersistentExperts:
             Out_expanded=out_buf.data_ptr(),
             T=T,
         )
+        launch_grid = self.sms if grid is None else max(1, min(int(grid), self.sms))
         stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
         rc = self.lib.q3mx_moe_run(
             ctypes.byref(self._m13),
             ctypes.byref(self._m2_c2),
             ctypes.byref(self._m2_c1),
             ctypes.byref(params),
-            self.sms,
+            launch_grid,
             stream,
         )
         if rc != 0:
             raise RuntimeError(f"q3mx_moe_run failed with cudaError={rc}")
         return out_buf
+
+    def publish_latent(
+        self,
+        expanded: torch.Tensor,
+        weights: torch.Tensor,
+        latent_mc: int,
+        parity: int,
+        rank: int,
+        *,
+        tp: int = 8,
+        capacity: int = 64,
+        use_multimem: bool = True,
+    ) -> None:
+        """Weighted top-16 reduction of `[T*16, 3584]` -> NVLink `multimem.st` into `WaveMoeTail` mailbox."""
+        T = int(weights.shape[0])
+        if T <= 0:
+            return
+        w_in = weights if (weights.dtype == torch.bfloat16 and weights.is_contiguous()) else weights.to(torch.bfloat16).contiguous()
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        rc = self.lib.q3mx_publish_latent(
+            ctypes.c_void_p(expanded.data_ptr()),
+            ctypes.c_void_p(w_in.data_ptr()),
+            ctypes.c_uint64(int(latent_mc)),
+            ctypes.c_int(int(parity)),
+            ctypes.c_int(int(rank)),
+            ctypes.c_int(int(tp)),
+            ctypes.c_int(int(capacity)),
+            ctypes.c_int(T),
+            ctypes.c_int(1 if use_multimem else 0),
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q3mx_publish_latent failed with cudaError={rc}")

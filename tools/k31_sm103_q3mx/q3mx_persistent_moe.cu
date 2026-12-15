@@ -1677,3 +1677,107 @@ int q3mx_moe_run(
 }
 
 } // extern "C"
+
+namespace q3mx_moe {
+
+__device__ __forceinline__ uint32_t pack_bf16x2_latent(float lo, float hi) {
+    uint32_t w;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(w) : "f"(lo), "f"(hi));
+    // Strip negative BF16 zero (0x8000) so no word equals WaveMoeTail's 0x80000000 sentinel.
+    if ((w & 0xFFFFu) == 0x8000u) w &= 0xFFFF0000u;
+    if ((w >> 16) == 0x8000u)     w &= 0x0000FFFFu;
+    return w;
+}
+
+__global__ void q3mx_publish_latent_kernel(
+    const __nv_bfloat16* __restrict__ expanded,
+    const __nv_bfloat16* __restrict__ weights,
+    uint64_t latent_mc,
+    int parity,
+    int rank,
+    int tp,
+    int capacity,
+    int T,
+    int use_multimem
+) {
+    const int tok = blockIdx.y;
+    const int vec_idx = blockIdx.x * blockDim.x + threadIdx.x; // 0..447 (448 * 8 = 3584 cols)
+    if (tok >= T || vec_idx >= 448) return;
+
+    const int col8 = vec_idx * 8;
+    const __nv_bfloat16* w_row = weights + (size_t)tok * 16;
+    const __nv_bfloat16* exp_base = expanded + (size_t)tok * 16 * K_HID + col8;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float w = __bfloat162float(w_row[j]);
+        const uint4 raw = *reinterpret_cast<const uint4*>(exp_base + (size_t)j * K_HID);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+        const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+        a0 = fmaf(f0.x, w, a0);
+        a1 = fmaf(f0.y, w, a1);
+        a2 = fmaf(f1.x, w, a2);
+        a3 = fmaf(f1.y, w, a3);
+        a4 = fmaf(f2.x, w, a4);
+        a5 = fmaf(f2.y, w, a5);
+        a6 = fmaf(f3.x, w, a6);
+        a7 = fmaf(f3.y, w, a7);
+    }
+
+    const uint32_t p0 = pack_bf16x2_latent(a0, a1);
+    const uint32_t p1 = pack_bf16x2_latent(a2, a3);
+    const uint32_t p2 = pack_bf16x2_latent(a4, a5);
+    const uint32_t p3 = pack_bf16x2_latent(a6, a7);
+
+    const uint64_t row = (uint64_t)(parity * tp + rank) * (uint64_t)capacity + (uint64_t)tok;
+    const uint64_t dst_addr = latent_mc + (row * (uint64_t)K_HID + (uint64_t)col8) * 2ULL;
+
+    if (use_multimem) {
+        asm volatile(
+            "multimem.st.relaxed.sys.global.v4.f32 [%0], {%1, %2, %3, %4};"
+            :: "l"(dst_addr),
+               "f"(__uint_as_float(p0)),
+               "f"(__uint_as_float(p1)),
+               "f"(__uint_as_float(p2)),
+               "f"(__uint_as_float(p3))
+            : "memory"
+        );
+    } else {
+        *reinterpret_cast<uint4*>(dst_addr) = make_uint4(p0, p1, p2, p3);
+    }
+}
+
+} // namespace q3mx_moe
+
+extern "C" int q3mx_publish_latent(
+    const void* expanded_bf16,
+    const void* weights_bf16,
+    uint64_t latent_mc,
+    int parity,
+    int rank,
+    int tp,
+    int capacity,
+    int T,
+    int use_multimem,
+    void* stream_ptr
+) {
+    if (T <= 0) return 0;
+    cudaStream_t st = (cudaStream_t)stream_ptr;
+    dim3 grid(4, (unsigned)T);
+    q3mx_moe::q3mx_publish_latent_kernel<<<grid, 128, 0, st>>>(
+        reinterpret_cast<const __nv_bfloat16*>(expanded_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(weights_bf16),
+        latent_mc,
+        parity,
+        rank,
+        tp,
+        capacity,
+        T,
+        use_multimem
+    );
+    return (int)cudaGetLastError();
+}
