@@ -387,7 +387,8 @@ def quantize_q_mx(
     hessian_diag: Optional[torch.Tensor] = None,
     hessian_chol_blocks: Optional[torch.Tensor] = None,
     scale_lut: Optional[torch.Tensor] = None,
-) -> tuple[QuantizedMXTensor, torch.Tensor]:
+    return_deq: bool = True,
+) -> tuple[QuantizedMXTensor, Optional[torch.Tensor]]:
     """Quantize [N, K] float weight matrix to Q3_MX (3.125 bpw) or Q2_MX (2.125 bpw).
 
     Supports:
@@ -443,9 +444,9 @@ def quantize_q_mx(
         best_codes = torch.where(better.unsqueeze(-1), idx, best_codes)
 
     # Step 2: build or apply 16-entry UE8M0 scale LUT (4-bit index per 32 weights!)
-    uniq_vals, counts = torch.unique(best_exp, return_counts=True)
-    n_distinct = int(uniq_vals.numel())
     if scale_lut is None:
+        uniq_vals, counts = torch.unique(best_exp, return_counts=True)
+        n_distinct = int(uniq_vals.numel())
         if n_distinct <= 16:
             lut_vals = torch.zeros(16, dtype=torch.uint8, device=device)
             lut_vals[:n_distinct] = uniq_vals.to(torch.uint8)
@@ -456,17 +457,20 @@ def quantize_q_mx(
             # Keep top-16 contiguous/most-frequent exponents covering >99.99% of blocks
             top_idx = torch.argsort(counts, descending=True)[:16]
             scale_lut = torch.sort(uniq_vals[top_idx]).values.to(torch.uint8)
+    else:
+        n_distinct = int(scale_lut.numel())
 
     # Map every block exponent to its nearest entry in scale_lut (exact when n_distinct <= 16!)
-    # If any block exponent was clamped to LUT, re-quantize its codes against the LUT scale.
+    # Zero-sync branchless clamping: only blocks whose exponent moved are re-bucketized.
     lut_i32 = scale_lut.to(torch.int32)  # [16]
     dist = (best_exp.unsqueeze(-1) - lut_i32.view(1, 1, 16)).abs()
     sf_idx_4b = dist.argmin(dim=-1).to(torch.uint8)  # [N, K//32]
     mapped_exp = lut_i32[sf_idx_4b.long()]
-    if not torch.equal(mapped_exp, best_exp):
-        inv_s = torch.pow(2.0, 127.0 - mapped_exp.float()).unsqueeze(-1)
-        best_codes = torch.bucketize(w_blk * inv_s, mids).to(torch.int32)
-        best_exp = mapped_exp
+    clamped = mapped_exp != best_exp
+    inv_s_mapped = torch.pow(2.0, 127.0 - mapped_exp.float()).unsqueeze(-1)
+    mapped_codes = torch.bucketize(w_blk * inv_s_mapped, mids).to(torch.int32)
+    best_codes = torch.where(clamped.unsqueeze(-1), mapped_codes, best_codes)
+    best_exp = mapped_exp
 
     # Step 3: optional block-32 Cholesky LDLQ error-feedback refinement (when Hessian Cholesky is provided!)
     if hessian_chol_blocks is not None:
@@ -493,10 +497,13 @@ def quantize_q_mx(
                 w_res[:, :, :j] += err_j.unsqueeze(-1) * u_col.unsqueeze(0)
         best_codes = codes_ldlq
 
-    # Reconstruct in original space
-    s_final = torch.pow(2.0, best_exp.float() - 127.0).unsqueeze(-1)
-    w_rot_deq = (c_f32[best_codes] * s_final).view(N, K)
-    w_deq = apply_h32(w_rot_deq, H32) if use_h32 else w_rot_deq
+    # Reconstruct in original space (skip when caller doesn't need dequantized reference)
+    if return_deq:
+        s_final = torch.pow(2.0, best_exp.float() - 127.0).unsqueeze(-1)
+        w_rot_deq = (c_f32[best_codes] * s_final).view(N, K)
+        w_deq: Optional[torch.Tensor] = apply_h32(w_rot_deq, H32) if use_h32 else w_rot_deq
+    else:
+        w_deq = None
 
     best_codes_2d = best_codes.view(N, K)
     packed_w = pack_q3_tiles(best_codes_2d) if bits == 3 else pack_q2_tiles(best_codes_2d)

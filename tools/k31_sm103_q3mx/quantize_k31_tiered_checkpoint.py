@@ -292,25 +292,49 @@ def quantize_one_layer_rank(
         h_diag_13 = hess.get("w13_diag") if hess else None
         h_diag_2 = hess.get("w2_diag") if hess else None
 
-        for i, e in enumerate(q3_ids):
-            w13_f = q3q.decode_mxfp4_weight(*w13_raw[e], device)
-            w2_f = q3q.decode_mxfp4_weight(*w2_raw[e], device)
+        q_batch = 32
+        for i0 in range(0, n1, q_batch):
+            chunk_ids = q3_ids[i0 : i0 + q_batch]
+            b = len(chunk_ids)
+            need_deq = i0 < 16
+            w13_f = q3q.decode_mxfp4_weight(
+                torch.cat([w13_raw[e][0] for e in chunk_ids], dim=0),
+                torch.cat([w13_raw[e][1] for e in chunk_ids], dim=0),
+                device,
+            )
+            w2_f = q3q.decode_mxfp4_weight(
+                torch.cat([w2_raw[e][0] for e in chunk_ids], dim=0),
+                torch.cat([w2_raw[e][1] for e in chunk_ids], dim=0),
+                device,
+            )
             qt13, d13 = q3q.quantize_q_mx(
                 w13_f, bits=3, use_h32=q3_use_h32, codebook_tuple=cb13_q3,
-                scale_lut=s13_lut_q3, hessian_diag=h_diag_13,
+                scale_lut=s13_lut_q3, hessian_diag=h_diag_13, return_deq=need_deq,
             )
             qt2, d2 = q3q.quantize_q_mx(
                 w2_f, bits=3, use_h32=q3_use_h32, codebook_tuple=cb2_q3,
-                scale_lut=s2_lut_q3, hessian_diag=h_diag_2,
+                scale_lut=s2_lut_q3, hessian_diag=h_diag_2, return_deq=need_deq,
             )
-            w13_q3_stg[i] = q3q.pack_qmx_stages_w13(qt13.packed_weights, qt13.packed_scales_4b).cpu()
-            w2_q3_stg[i] = q3q.pack_qmx_stages_w2_paired(qt2.packed_weights, qt2.packed_scales_4b).cpu()
-            if i < 16:
-                sqnr_stats["q3_w13"].append(q3q.metrics(w13_f, d13)["sqnr_db"])
-                sqnr_stats["q3_w2"].append(q3q.metrics(w2_f, d2)["sqnr_db"])
-            if verify_kernel and i < 8:
-                ref_deq_w13[e] = d13
-                ref_deq_w2[e] = d2
+            w13_q3_stg[i0 : i0 + b] = q3q.pack_qmx_stages_w13(
+                qt13.packed_weights, qt13.packed_scales_4b
+            ).view(b, 6, 14, 12800).cpu()
+            w2_q3_stg[i0 : i0 + b] = q3q.pack_qmx_stages_w2_paired(
+                qt2.packed_weights, qt2.packed_scales_4b
+            ).view(b, 14, 3, 12800).cpu()
+            if need_deq:
+                assert d13 is not None and d2 is not None
+                for k, e in enumerate(chunk_ids):
+                    idx = i0 + k
+                    if idx < 16:
+                        sqnr_stats["q3_w13"].append(
+                            q3q.metrics(w13_f[k * 768 : (k + 1) * 768], d13[k * 768 : (k + 1) * 768])["sqnr_db"]
+                        )
+                        sqnr_stats["q3_w2"].append(
+                            q3q.metrics(w2_f[k * 3584 : (k + 1) * 3584], d2[k * 3584 : (k + 1) * 3584])["sqnr_db"]
+                        )
+                    if verify_kernel and idx < 8:
+                        ref_deq_w13[e] = d13[k * 768 : (k + 1) * 768].clone()
+                        ref_deq_w2[e] = d2[k * 3584 : (k + 1) * 3584].clone()
 
         tensors.update({
             "w13_q3_stg": w13_q3_stg,
@@ -351,25 +375,49 @@ def quantize_one_layer_rank(
         h_diag_13 = hess.get("w13_diag") if hess else None
         h_diag_2 = hess.get("w2_diag") if hess else None
 
-        for i, e in enumerate(q2_ids):
-            w13_f = q3q.decode_mxfp4_weight(*w13_raw[e], device)
-            w2_f = q3q.decode_mxfp4_weight(*w2_raw[e], device)
+        q_batch = 32
+        for i0 in range(0, n2, q_batch):
+            chunk_ids = q2_ids[i0 : i0 + q_batch]
+            b = len(chunk_ids)
+            need_deq = i0 < 16
+            w13_f = q3q.decode_mxfp4_weight(
+                torch.cat([w13_raw[e][0] for e in chunk_ids], dim=0),
+                torch.cat([w13_raw[e][1] for e in chunk_ids], dim=0),
+                device,
+            )
+            w2_f = q3q.decode_mxfp4_weight(
+                torch.cat([w2_raw[e][0] for e in chunk_ids], dim=0),
+                torch.cat([w2_raw[e][1] for e in chunk_ids], dim=0),
+                device,
+            )
             qt13, d13 = q3q.quantize_q_mx(
                 w13_f, bits=2, use_h32=q2_use_h32, codebook_tuple=cb13_q2,
-                scale_lut=s13_lut_q2, hessian_diag=h_diag_13,
+                scale_lut=s13_lut_q2, hessian_diag=h_diag_13, return_deq=need_deq,
             )
             qt2, d2 = q3q.quantize_q_mx(
                 w2_f, bits=2, use_h32=q2_use_h32, codebook_tuple=cb2_q2,
-                scale_lut=s2_lut_q2, hessian_diag=h_diag_2,
+                scale_lut=s2_lut_q2, hessian_diag=h_diag_2, return_deq=need_deq,
             )
-            w13_q2_stg[i] = q3q.pack_qmx_stages_w13(qt13.packed_weights, qt13.packed_scales_4b).cpu()
-            w2_q2_stg[i] = q3q.pack_qmx_stages_w2_paired(qt2.packed_weights, qt2.packed_scales_4b).cpu()
-            if i < 16:
-                sqnr_stats["q2_w13"].append(q3q.metrics(w13_f, d13)["sqnr_db"])
-                sqnr_stats["q2_w2"].append(q3q.metrics(w2_f, d2)["sqnr_db"])
-            if verify_kernel and i < 8:
-                ref_deq_w13[e] = d13
-                ref_deq_w2[e] = d2
+            w13_q2_stg[i0 : i0 + b] = q3q.pack_qmx_stages_w13(
+                qt13.packed_weights, qt13.packed_scales_4b
+            ).view(b, 6, 14, 8704).cpu()
+            w2_q2_stg[i0 : i0 + b] = q3q.pack_qmx_stages_w2_paired(
+                qt2.packed_weights, qt2.packed_scales_4b
+            ).view(b, 14, 3, 8704).cpu()
+            if need_deq:
+                assert d13 is not None and d2 is not None
+                for k, e in enumerate(chunk_ids):
+                    idx = i0 + k
+                    if idx < 16:
+                        sqnr_stats["q2_w13"].append(
+                            q3q.metrics(w13_f[k * 768 : (k + 1) * 768], d13[k * 768 : (k + 1) * 768])["sqnr_db"]
+                        )
+                        sqnr_stats["q2_w2"].append(
+                            q3q.metrics(w2_f[k * 3584 : (k + 1) * 3584], d2[k * 3584 : (k + 1) * 3584])["sqnr_db"]
+                        )
+                    if verify_kernel and idx < 8:
+                        ref_deq_w13[e] = d13[k * 768 : (k + 1) * 768].clone()
+                        ref_deq_w2[e] = d2[k * 3584 : (k + 1) * 3584].clone()
 
         tensors.update({
             "w13_q2_stg": w13_q2_stg,
