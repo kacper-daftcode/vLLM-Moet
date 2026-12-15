@@ -285,6 +285,105 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
         self.assertEqual(published_calls, [(4, 0x7F0010000000, 2, 3, 8)])
         self.assertEqual(pe.run_grids, [128, 128])
 
+    def test_q3mx_prefill_scratch_aliasing_and_vram_budget(self) -> None:
+        ws = experts.allocate_prefill_scratch(max_tokens=128, need_h32=False, device="cpu")
+        # X_su, SFB_su, and Out_exp must alias the single disjoint-lifetime slab_u8!
+        slab_ptr = ws["slab_u8"].untyped_storage().data_ptr()
+        self.assertEqual(ws["X_su"].untyped_storage().data_ptr(), slab_ptr)
+        self.assertEqual(ws["SFB_su"].untyped_storage().data_ptr(), slab_ptr)
+        self.assertEqual(ws["Out_exp"].untyped_storage().data_ptr(), slab_ptr)
+        self.assertEqual(ws["X_su"].data_ptr() + ws["X_su"].numel(), ws["SFB_su"].data_ptr())
+        self.assertEqual(ws["X_fp8_h32"].numel(), 1)
+
+        # Verify shared scratch size at T=8192 stays well below 4 GiB (~0.95 GiB M1, ~0.98 GiB M2)
+        max_m = 8192 * 16
+        max_t64 = experts.E_TOTAL + (max_m + 63) // 64 + 64
+        slab_b = max(max_t64 * 14 * (16384 + 1024), max_m * experts.K_HID * 2)
+        est_total_gib = (slab_b + 8192 * (3584 + 112) * 2 + max_m * (384 + 12)) / (1024 ** 3)
+        self.assertLess(est_total_gib, 1.1)
+
+        # Verify lazy H32 upgrade in get_shared_prefill_scratch
+        dev = torch.device("cpu")
+        with mock.patch.dict(q3r._PREFILL_SCRATCH_BY_DEVICE, {}, clear=True):
+            ws1 = q3r.get_shared_prefill_scratch(dev, min_tokens=100, need_h32=False)
+            self.assertEqual(ws1["X_fp8_h32"].numel(), 1)
+            ws2 = q3r.get_shared_prefill_scratch(dev, min_tokens=100, need_h32=True)
+            self.assertIs(ws1, ws2)
+            self.assertEqual(ws2["X_fp8_h32"].shape[1], 3584)
+            self.assertGreaterEqual(ws2["X_fp8_h32"].shape[0], 100)
+
+    def test_q3mx_fast_prefill_dispatch_threshold_toggle_and_multichunk_cpu_mock(self) -> None:
+        class _MockPrefillPE:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.sms = 128
+                self.q3_use_h32 = 0
+                self.q2_use_h32 = 0
+                self.decode_calls = 0
+                self.prefill_calls: list[tuple[int, bool]] = []
+
+            def has_prefill_kernel(self) -> bool:
+                return True
+
+            def prepare(self, max_batch, scratch, out) -> None:
+                self._out = out
+
+            def run(self, x, ids, out=None) -> torch.Tensor:
+                self.decode_calls += 1
+                buf = out if out is not None else self._out
+                for ti in range(int(x.shape[0])):
+                    buf[ti * 16 : (ti + 1) * 16].fill_(float(x[ti, 0].item()))
+                return buf
+
+            def run_prefill(self, x, ids, weights=None, *, scratch, out, expanded=False, grid=None) -> torch.Tensor:
+                ct = int(x.shape[0])
+                self.prefill_calls.append((ct, expanded))
+                if expanded:
+                    for ti in range(ct):
+                        out[ti * 16 : (ti + 1) * 16].fill_(float(x[ti, 0].item()))
+                else:
+                    assert weights is not None
+                    for ti in range(ct):
+                        out[ti].fill_(float(x[ti, 0].item()) * float(weights[ti].sum().item()))
+                return out
+
+        pe = _MockPrefillPE()
+        x = torch.zeros((70, 3584), dtype=torch.bfloat16)
+        x[:, 0] = torch.arange(1, 71, dtype=torch.bfloat16)
+        ids = torch.zeros((70, 16), dtype=torch.int32)
+        weights = torch.full((70, 16), 1.0 / 16.0, dtype=torch.float32)
+
+        with mock.patch.dict(q3r._PREFILL_SCRATCH_BY_DEVICE, {}, clear=True), \
+                mock.patch.object(q3r, "get_shared_prefill_scratch", return_value={"X_fp8": torch.empty((128, 3584), dtype=torch.uint8)}):
+            # 1) T=64 (< default min_t=65) stays on decode chunked path
+            out64 = q3r.run_tiered_moe_chunked(pe, x[:64], ids[:64], weights[:64], chunk_size=64)
+            self.assertEqual(pe.decode_calls, 1)
+            self.assertEqual(pe.prefill_calls, [])
+            self.assertAlmostEqual(float(out64[63, 0].item()), 64.0, places=2)
+
+            # 2) T=70 (>= 65) dispatches to fast prefill for BOTH chunked & expanded
+            out70 = q3r.run_tiered_moe_chunked(pe, x, ids, weights, chunk_size=64)
+            exp70 = q3r.run_tiered_moe_expanded(pe, x, ids, chunk_size=64)
+            self.assertEqual(pe.prefill_calls, [(70, False), (70, True)])
+            self.assertAlmostEqual(float(out70[69, 0].item()), 70.0, places=2)
+            self.assertAlmostEqual(float(exp70[69 * 16, 0].item()), 70.0, places=2)
+
+            # 3) Multi-chunking when T > PREFILL_MAX_CHUNK
+            pe.prefill_calls.clear()
+            with mock.patch.object(q3r, "PREFILL_MAX_CHUNK", 32):
+                out_mc = q3r.run_tiered_moe_chunked(pe, x, ids, weights, chunk_size=64)
+            self.assertEqual(pe.prefill_calls, [(32, False), (32, False), (6, False)])
+            self.assertAlmostEqual(float(out_mc[69, 0].item()), 70.0, places=2)
+
+            # 4) VLLM_K31_Q3MX_PREFILL_FAST=0 forces legacy chunked fallback
+            pe.prefill_calls.clear()
+            pe.decode_calls = 0
+            with mock.patch.dict(os.environ, {"VLLM_K31_Q3MX_PREFILL_FAST": "0"}):
+                out_fb = q3r.run_tiered_moe_chunked(pe, x, ids, weights, chunk_size=64)
+            self.assertEqual(pe.prefill_calls, [])
+            self.assertEqual(pe.decode_calls, 2)
+            self.assertAlmostEqual(float(out_fb[69, 0].item()), 70.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

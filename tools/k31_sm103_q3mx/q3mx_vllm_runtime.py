@@ -28,7 +28,9 @@ import torch
 
 from persistent_experts_hook import (
     TieredPersistentExperts,
+    allocate_prefill_scratch,
     allocate_tiered_scratch,
+    prefill_scratch_bytes,
 )
 
 DEFAULT_Q3MX_SO_PATHS = (
@@ -37,9 +39,56 @@ DEFAULT_Q3MX_SO_PATHS = (
     Path("/tmp/q3mx-bench/libq3mx_persistent_moe.so"),
 )
 
+PREFILL_MAX_CHUNK = 8192
+_PREFILL_CAP_BUCKETS = (512, 2048, 8192)
+
 _SCRATCH_BY_DEVICE: dict[torch.device, dict[str, torch.Tensor]] = {}
 _EXPANDED_SCRATCH_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+_PREFILL_SCRATCH_BY_DEVICE: dict[torch.device, dict[str, torch.Tensor]] = {}
 _LAYER_RE = re.compile(r"\.layers\.(\d+)\.")
+
+
+def q3mx_prefill_fast_enabled() -> bool:
+    raw = os.environ.get("VLLM_K31_Q3MX_PREFILL_FAST", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def q3mx_prefill_min_tokens() -> int:
+    raw = os.environ.get("VLLM_K31_Q3MX_PREFILL_MIN_T", "65").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 65
+
+
+def get_shared_prefill_scratch(
+    device: torch.device,
+    min_tokens: int,
+    *,
+    need_h32: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Return a single reusable per-device prefill scratch dict shared across all 92 layers (<= 220 MiB @ T=8192)."""
+    want = min(PREFILL_MAX_CHUNK, max(1, int(min_tokens)))
+    cur = _PREFILL_SCRATCH_BY_DEVICE.get(device)
+    if cur is not None:
+        cur_cap = int(cur["X_fp8"].shape[0])
+        has_h32 = cur["X_fp8_h32"].numel() >= cur_cap * 3584
+        if cur_cap >= want:
+            if need_h32 and not has_h32:
+                cur["X_fp8_h32"] = torch.empty((cur_cap, 3584), dtype=torch.uint8, device=device)
+                cur["XSF_h32"] = torch.empty((cur_cap, 112), dtype=torch.uint8, device=device)
+            return cur
+        # Release smaller workspace before upgrading bucket so peak extra VRAM stays bounded.
+        del _PREFILL_SCRATCH_BY_DEVICE[device]
+        need_h32 = need_h32 or has_h32
+    cap = PREFILL_MAX_CHUNK
+    for b in _PREFILL_CAP_BUCKETS:
+        if want <= b:
+            cap = b
+            break
+    ws = allocate_prefill_scratch(max_tokens=cap, need_h32=need_h32, device=device)
+    _PREFILL_SCRATCH_BY_DEVICE[device] = ws
+    return ws
 
 
 def q3mx_dir() -> Optional[Path]:
@@ -146,6 +195,13 @@ def ensure_bf16_activations(
     return (x_fp8.float().view(t, k // 32, 32) * scale_f32.unsqueeze(-1)).view(t, k).to(torch.bfloat16)
 
 
+def _can_use_fast_prefill(pe: Any, t_total: int) -> bool:
+    if t_total < q3mx_prefill_min_tokens() or not q3mx_prefill_fast_enabled():
+        return False
+    has_fn = getattr(pe, "has_prefill_kernel", None)
+    return bool(has_fn()) if callable(has_fn) else False
+
+
 def run_tiered_moe_expanded(
     pe: TieredPersistentExperts,
     x_bf16: torch.Tensor,
@@ -160,9 +216,22 @@ def run_tiered_moe_expanded(
     out_exp = torch.empty((t_total * 16, 3584), dtype=torch.bfloat16, device=dev)
     if t_total == 0:
         return out_exp
-    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
     x_in = ensure_bf16_activations(x_bf16, a1q_scale)
     ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+    if _can_use_fast_prefill(pe, t_total):
+        need_h32 = bool(getattr(pe, "q3_use_h32", 0) or getattr(pe, "q2_use_h32", 0))
+        pf_ws = get_shared_prefill_scratch(dev, min(t_total, PREFILL_MAX_CHUNK), need_h32=need_h32)
+        for s0 in range(0, t_total, PREFILL_MAX_CHUNK):
+            s1 = min(s0 + PREFILL_MAX_CHUNK, t_total)
+            pe.run_prefill(
+                x_in[s0:s1],
+                ids_i32[s0:s1],
+                scratch=pf_ws,
+                out=out_exp[s0 * 16 : s1 * 16],
+                expanded=True,
+            )
+        return out_exp
+    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
     for s0 in range(0, t_total, chunk_size):
         s1 = min(s0 + chunk_size, t_total)
         ct = s1 - s0
@@ -184,8 +253,6 @@ def run_tiered_moe_chunked(
     """Execute `TieredPersistentExperts` for arbitrary `T` (WideMoE / Prefill) with exact top-16 reduction."""
     t_total = int(x_bf16.shape[0])
     dev = pe.device
-    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
-    exp_buf = get_shared_expanded_buf(dev, max_tokens=chunk_size)
     out = (
         output
         if output is not None
@@ -196,8 +263,25 @@ def run_tiered_moe_chunked(
 
     x_in = ensure_bf16_activations(x_bf16, a1q_scale)
     ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
-    w_f32 = topk_weights.float()
+    w_f32 = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.float().contiguous()
 
+    if _can_use_fast_prefill(pe, t_total):
+        need_h32 = bool(getattr(pe, "q3_use_h32", 0) or getattr(pe, "q2_use_h32", 0))
+        pf_ws = get_shared_prefill_scratch(dev, min(t_total, PREFILL_MAX_CHUNK), need_h32=need_h32)
+        for s0 in range(0, t_total, PREFILL_MAX_CHUNK):
+            s1 = min(s0 + PREFILL_MAX_CHUNK, t_total)
+            pe.run_prefill(
+                x_in[s0:s1],
+                ids_i32[s0:s1],
+                w_f32[s0:s1],
+                scratch=pf_ws,
+                out=out[s0:s1],
+                expanded=False,
+            )
+        return out
+
+    ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
+    exp_buf = get_shared_expanded_buf(dev, max_tokens=chunk_size)
     for s0 in range(0, t_total, chunk_size):
         s1 = min(s0 + chunk_size, t_total)
         ct = s1 - s0

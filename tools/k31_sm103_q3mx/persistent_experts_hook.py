@@ -40,6 +40,7 @@ K_HID = 3584
 I_RANK = 384
 MAX_UNITS = 1024
 MAX_CTAS = 160
+PF_MAX_SU_TOKS = 192
 
 _LIB_CACHE: dict[Path, ctypes.CDLL] = {}
 
@@ -92,6 +93,66 @@ class MoeTierParams(ctypes.Structure):
         ("fc1_pflag", ctypes.c_void_p),
         ("Out_expanded", ctypes.c_void_p),
         ("T", ctypes.c_int),
+    ]
+
+
+class MoePrefillParams(ctypes.Structure):
+    _fields_ = [
+        ("expert_tier", ctypes.c_void_p),
+        ("expert_slot", ctypes.c_void_p),
+        ("s13_fp4", ctypes.c_void_p),
+        ("s2_fp4", ctypes.c_void_p),
+        ("fp4_use_4b_scales", ctypes.c_int),
+        ("w13_q3", ctypes.c_void_p),
+        ("w2_q3", ctypes.c_void_p),
+        ("r13_q3_0", ctypes.c_uint32),
+        ("r13_q3_1", ctypes.c_uint32),
+        ("r2_q3_0", ctypes.c_uint32),
+        ("r2_q3_1", ctypes.c_uint32),
+        ("s13_q3_lut", ctypes.c_uint32 * 4),
+        ("s2_q3_lut", ctypes.c_uint32 * 4),
+        ("q3_use_h32", ctypes.c_int),
+        ("w13_q2", ctypes.c_void_p),
+        ("w2_q2", ctypes.c_void_p),
+        ("r13_q2_0", ctypes.c_uint32),
+        ("r2_q2_0", ctypes.c_uint32),
+        ("s13_q2_lut", ctypes.c_uint32 * 4),
+        ("s2_q2_lut", ctypes.c_uint32 * 4),
+        ("q2_use_h32", ctypes.c_int),
+        ("s13_fp4_lut", ctypes.c_uint32 * 4),
+        ("s2_fp4_lut", ctypes.c_uint32 * 4),
+        ("X_bf16", ctypes.c_void_p),
+        ("topk_ids", ctypes.c_void_p),
+        ("topk_weights", ctypes.c_void_p),
+        ("Out_bf16", ctypes.c_void_p),
+        ("T", ctypes.c_int),
+        ("expanded_mode", ctypes.c_int),
+        ("max_su", ctypes.c_int),
+        ("max_t64", ctypes.c_int),
+        ("X_fp8", ctypes.c_void_p),
+        ("XSF", ctypes.c_void_p),
+        ("X_fp8_h32", ctypes.c_void_p),
+        ("XSF_h32", ctypes.c_void_p),
+        ("X_su", ctypes.c_void_p),
+        ("SFB_su", ctypes.c_void_p),
+        ("Out_exp", ctypes.c_void_p),
+        ("H_fp8", ctypes.c_void_p),
+        ("HSF", ctypes.c_void_p),
+        ("expert_counts", ctypes.c_void_p),
+        ("expert_offsets", ctypes.c_void_p),
+        ("expert_write_pos", ctypes.c_void_p),
+        ("sorted_tok", ctypes.c_void_p),
+        ("sorted_pair", ctypes.c_void_p),
+        ("su_count", ctypes.c_void_p),
+        ("su_expert", ctypes.c_void_p),
+        ("su_start", ctypes.c_void_p),
+        ("su_len", ctypes.c_void_p),
+        ("su_t64_base", ctypes.c_void_p),
+        ("su_reused", ctypes.c_void_p),
+        ("t64_start", ctypes.c_void_p),
+        ("t64_len", ctypes.c_void_p),
+        ("t64_h32", ctypes.c_void_p),
+        ("job_ctrs", ctypes.c_void_p),
     ]
 
 
@@ -153,6 +214,12 @@ def load_q3mx_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
             ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
         ]
         lib.q3mx_publish_latent.restype = ctypes.c_int
+    if hasattr(lib, "q3mx_moe_prefill_run"):
+        lib.q3mx_moe_prefill_run.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.q3mx_moe_prefill_run.restype = ctypes.c_int
     _LIB_CACHE[so_path] = lib
     return lib
 
@@ -177,6 +244,73 @@ def allocate_tiered_scratch(max_tokens: int = 64, device: torch.device | str = "
         "fc1_partials": torch.empty((2 * 2 * MAX_CTAS * 8 * 128,), dtype=torch.float32, device=dev),
         "fc1_pflag": torch.zeros((2 * 2 * MAX_CTAS,), dtype=torch.int32, device=dev),
     }
+
+
+def allocate_prefill_scratch(
+    max_tokens: int = 8192,
+    *,
+    need_h32: bool = False,
+    device: torch.device | str = "cuda",
+) -> dict[str, torch.Tensor]:
+    """Allocate reusable per-device prefill scratch shared across all 92 MoE layers (~0.95 GiB @ T=8192).
+
+    `X_su + SFB_su` (used only in FC1) and `Out_exp` (used only in FC2 + reduce) have strictly
+    disjoint lifetimes and alias the same `slab_u8` buffer to minimize peak VRAM!
+    """
+    dev = torch.device(device)
+    max_t = max(1, int(max_tokens))
+    max_m = max_t * 16
+    max_su = E_TOTAL + (max_m + PF_MAX_SU_TOKS - 1) // PF_MAX_SU_TOKS + 16
+    max_t64 = E_TOTAL + (max_m + 63) // 64 + 64
+    x_su_bytes = max_t64 * 14 * 16384
+    sfb_su_bytes = max_t64 * 14 * 1024
+    out_exp_bytes = max_m * K_HID * 2
+    slab_bytes = max(x_su_bytes + sfb_su_bytes, out_exp_bytes)
+    slab_u8 = torch.empty((slab_bytes,), dtype=torch.uint8, device=dev)
+    return {
+        "slab_u8": slab_u8,
+        "X_su": slab_u8[:x_su_bytes],
+        "SFB_su": slab_u8[x_su_bytes : x_su_bytes + sfb_su_bytes],
+        "Out_exp": slab_u8[:out_exp_bytes].view(torch.bfloat16).view(max_m, K_HID),
+        "X_fp8": torch.empty((max_t, K_HID), dtype=torch.uint8, device=dev),
+        "XSF": torch.empty((max_t, K_HID // 32), dtype=torch.uint8, device=dev),
+        "X_fp8_h32": torch.empty((max_t, K_HID), dtype=torch.uint8, device=dev)
+        if need_h32
+        else torch.empty((1,), dtype=torch.uint8, device=dev),
+        "XSF_h32": torch.empty((max_t, K_HID // 32), dtype=torch.uint8, device=dev)
+        if need_h32
+        else torch.empty((1,), dtype=torch.uint8, device=dev),
+        "H_fp8": torch.empty((max_m, I_RANK), dtype=torch.uint8, device=dev),
+        "HSF": torch.empty((max_m, I_RANK // 32), dtype=torch.uint8, device=dev),
+        "expert_counts": torch.empty((E_TOTAL,), dtype=torch.int32, device=dev),
+        "expert_offsets": torch.empty((E_TOTAL + 1,), dtype=torch.int32, device=dev),
+        "expert_write_pos": torch.empty((E_TOTAL,), dtype=torch.int32, device=dev),
+        "sorted_tok": torch.empty((max_m,), dtype=torch.int32, device=dev),
+        "sorted_pair": torch.empty((max_m,), dtype=torch.int32, device=dev),
+        "su_count": torch.empty((1,), dtype=torch.int32, device=dev),
+        "su_expert": torch.empty((max_su,), dtype=torch.int32, device=dev),
+        "su_start": torch.empty((max_su,), dtype=torch.int32, device=dev),
+        "su_len": torch.empty((max_su,), dtype=torch.int32, device=dev),
+        "su_t64_base": torch.empty((max_su,), dtype=torch.int32, device=dev),
+        "su_reused": torch.empty((max_su,), dtype=torch.uint8, device=dev),
+        "t64_start": torch.empty((max_t64,), dtype=torch.int32, device=dev),
+        "t64_len": torch.empty((max_t64,), dtype=torch.uint8, device=dev),
+        "t64_h32": torch.empty((max_t64,), dtype=torch.uint8, device=dev),
+        "job_ctrs": torch.empty((4,), dtype=torch.int32, device=dev),
+    }
+
+
+def prefill_scratch_bytes(scratch: dict[str, torch.Tensor]) -> int:
+    seen: set[int] = set()
+    total = 0
+    for t in scratch.values():
+        if isinstance(t, torch.Tensor):
+            st = t.untyped_storage()
+            ptr = int(st.data_ptr())
+            if ptr not in seen:
+                seen.add(ptr)
+                total += int(st.nbytes())
+    return total
 
 
 class TieredPersistentExperts:
@@ -445,3 +579,129 @@ class TieredPersistentExperts:
         )
         if rc != 0:
             raise RuntimeError(f"q3mx_publish_latent failed with cudaError={rc}")
+
+    def has_prefill_kernel(self) -> bool:
+        return hasattr(self.lib, "q3mx_moe_prefill_run")
+
+    def run_prefill(
+        self,
+        x_bf16: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: Optional[torch.Tensor] = None,
+        *,
+        scratch: dict[str, torch.Tensor],
+        out: torch.Tensor,
+        expanded: bool = False,
+        grid: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Execute high-throughput B300 weight-stationary N_MMA=64 prefill engine.
+
+        When `expanded=False`: computes weighted top-16 reduction directly into `out` (`[T, 3584]` BF16).
+        When `expanded=True`: writes unfinalized route-major `[T * 16, 3584]` BF16 into `out`.
+        """
+        T = int(x_bf16.shape[0])
+        if T <= 0:
+            return out
+        if not expanded and topk_weights is None:
+            raise ValueError("run_prefill(..., expanded=False) requires topk_weights")
+        if int(scratch["X_fp8"].shape[0]) < T:
+            raise ValueError(
+                f"Prefill scratch capacity ({scratch['X_fp8'].shape[0]}) < T ({T})"
+            )
+        if (self.q3_use_h32 or self.q2_use_h32) and scratch["X_fp8_h32"].numel() < T * K_HID:
+            raise ValueError("Prefill scratch missing H32 buffers required by this layer")
+
+        x_in = (
+            x_bf16
+            if (x_bf16.dtype == torch.bfloat16 and x_bf16.is_contiguous())
+            else x_bf16.to(torch.bfloat16).contiguous()
+        )
+        ids_in = (
+            topk_ids
+            if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous())
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        w_in = None
+        if not expanded:
+            assert topk_weights is not None
+            w_in = (
+                topk_weights
+                if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+                else topk_weights.to(torch.float32).contiguous()
+            )
+
+        out_is_direct = out.dtype == torch.bfloat16 and out.is_contiguous()
+        out_buf = out if out_is_direct else torch.empty_like(out, dtype=torch.bfloat16)
+
+        params = MoePrefillParams(
+            expert_tier=self.expert_tier.data_ptr(),
+            expert_slot=self.expert_slot.data_ptr(),
+            s13_fp4=self.s13_fp4.data_ptr(),
+            s2_fp4=self.s2_fp4.data_ptr(),
+            fp4_use_4b_scales=self.fp4_use_4b_scales,
+            w13_q3=self.w13_q3_stg.data_ptr(),
+            w2_q3=self.w2_q3_stg.data_ptr(),
+            r13_q3_0=self.r13_q3_0,
+            r13_q3_1=self.r13_q3_1,
+            r2_q3_0=self.r2_q3_0,
+            r2_q3_1=self.r2_q3_1,
+            s13_q3_lut=self.s13_q3_lut,
+            s2_q3_lut=self.s2_q3_lut,
+            q3_use_h32=self.q3_use_h32,
+            w13_q2=self.w13_q2_stg.data_ptr(),
+            w2_q2=self.w2_q2_stg.data_ptr(),
+            r13_q2_0=self.r13_q2_0,
+            r2_q2_0=self.r2_q2_0,
+            s13_q2_lut=self.s13_q2_lut,
+            s2_q2_lut=self.s2_q2_lut,
+            q2_use_h32=self.q2_use_h32,
+            s13_fp4_lut=self.s13_fp4_lut,
+            s2_fp4_lut=self.s2_fp4_lut,
+            X_bf16=x_in.data_ptr(),
+            topk_ids=ids_in.data_ptr(),
+            topk_weights=w_in.data_ptr() if w_in is not None else 0,
+            Out_bf16=out_buf.data_ptr(),
+            T=T,
+            expanded_mode=1 if expanded else 0,
+            max_su=int(scratch["su_expert"].numel()),
+            max_t64=int(scratch["t64_start"].numel()),
+            X_fp8=scratch["X_fp8"].data_ptr(),
+            XSF=scratch["XSF"].data_ptr(),
+            X_fp8_h32=scratch["X_fp8_h32"].data_ptr(),
+            XSF_h32=scratch["XSF_h32"].data_ptr(),
+            X_su=scratch["X_su"].data_ptr(),
+            SFB_su=scratch["SFB_su"].data_ptr(),
+            Out_exp=scratch["Out_exp"].data_ptr(),
+            H_fp8=scratch["H_fp8"].data_ptr(),
+            HSF=scratch["HSF"].data_ptr(),
+            expert_counts=scratch["expert_counts"].data_ptr(),
+            expert_offsets=scratch["expert_offsets"].data_ptr(),
+            expert_write_pos=scratch["expert_write_pos"].data_ptr(),
+            sorted_tok=scratch["sorted_tok"].data_ptr(),
+            sorted_pair=scratch["sorted_pair"].data_ptr(),
+            su_count=scratch["su_count"].data_ptr(),
+            su_expert=scratch["su_expert"].data_ptr(),
+            su_start=scratch["su_start"].data_ptr(),
+            su_len=scratch["su_len"].data_ptr(),
+            su_t64_base=scratch["su_t64_base"].data_ptr(),
+            su_reused=scratch["su_reused"].data_ptr(),
+            t64_start=scratch["t64_start"].data_ptr(),
+            t64_len=scratch["t64_len"].data_ptr(),
+            t64_h32=scratch["t64_h32"].data_ptr(),
+            job_ctrs=scratch["job_ctrs"].data_ptr(),
+        )
+        launch_grid = self.sms if grid is None else max(1, min(int(grid), self.sms))
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        rc = self.lib.q3mx_moe_prefill_run(
+            ctypes.byref(self._m13),
+            ctypes.byref(self._m2_c2),
+            ctypes.byref(self._m2_c1),
+            ctypes.byref(params),
+            launch_grid,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"q3mx_moe_prefill_run failed with cudaError={rc}")
+        if not out_is_direct:
+            out.copy_(out_buf)
+        return out
