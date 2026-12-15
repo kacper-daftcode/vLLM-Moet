@@ -222,12 +222,14 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
                 self.device = torch.device("cpu")
                 self.sms = 148
                 self.calls = 0
+                self.grids: list[int | None] = []
 
             def prepare(self, max_batch, scratch, out) -> None:
                 self._out = out
 
-            def run(self, x, ids, out=None) -> torch.Tensor:
+            def run(self, x, ids, out=None, grid=None) -> torch.Tensor:
                 self.calls += 1
+                self.grids.append(grid)
                 buf = out if out is not None else self._out
                 # Write deterministic value = (token_idx + 1) per row across 16 experts
                 ct = int(x.shape[0])
@@ -249,6 +251,8 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
         reduced = q3r.run_tiered_moe_chunked(pe, x, ids, weights, chunk_size=64)
         self.assertEqual(tuple(reduced.shape), (70, 3584))
         self.assertAlmostEqual(float(reduced[69, 0].item()), 70.0, places=2)
+        # Uniform decode grid (min(136, sms)) matches TieredPersistentExpertsAdapter on 148-SM GPUs
+        self.assertEqual(pe.grids, [136, 136, 136, 136])
 
     def test_q3mx_adapter_publishes_latent_for_wavemoetail_batches(self) -> None:
         published_calls: list[tuple] = []
@@ -328,7 +332,7 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
             def prepare(self, max_batch, scratch, out) -> None:
                 self._out = out
 
-            def run(self, x, ids, out=None) -> torch.Tensor:
+            def run(self, x, ids, out=None, grid=None) -> torch.Tensor:
                 self.decode_calls += 1
                 buf = out if out is not None else self._out
                 for ti in range(int(x.shape[0])):
@@ -383,6 +387,101 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
             self.assertEqual(pe.prefill_calls, [])
             self.assertEqual(pe.decode_calls, 2)
             self.assertAlmostEqual(float(out_fb[69, 0].item()), 70.0, places=2)
+
+    def test_m2_q2_h32_prefill_dispatch_and_scratch_validation(self) -> None:
+        seen_need_h32: list[bool] = []
+
+        class _MockM2PE:
+            def __init__(self) -> None:
+                self.device = torch.device("cpu")
+                self.sms = 128
+                self.q3_use_h32 = 0
+                self.q2_use_h32 = 1
+                self.prefill_calls: list[tuple[int, bool, int]] = []
+
+            def has_prefill_kernel(self) -> bool:
+                return True
+
+            def run_prefill(self, x, ids, weights=None, *, scratch, out, expanded=False, grid=None) -> torch.Tensor:
+                ct = int(x.shape[0])
+                h32_numel = int(scratch["X_fp8_h32"].numel())
+                assert h32_numel >= ct * experts.K_HID
+                assert int(scratch["XSF_h32"].numel()) >= ct * (experts.K_HID // 32)
+                self.prefill_calls.append((ct, expanded, h32_numel))
+                out.fill_(1.0)
+                return out
+
+        pe = _MockM2PE()
+        x = torch.randn((70, 3584), dtype=torch.bfloat16)
+        ids = torch.zeros((70, 16), dtype=torch.int32)
+        weights = torch.full((70, 16), 1.0 / 16.0, dtype=torch.float32)
+
+        orig_get = q3r.get_shared_prefill_scratch
+
+        def _spy_get(dev, min_tokens, *, need_h32=False):
+            seen_need_h32.append(bool(need_h32))
+            return orig_get(dev, min_tokens, need_h32=need_h32)
+
+        with mock.patch.dict(q3r._PREFILL_SCRATCH_BY_DEVICE, {}, clear=True), \
+                mock.patch.object(q3r, "get_shared_prefill_scratch", side_effect=_spy_get):
+            out = q3r.run_tiered_moe_chunked(pe, x, ids, weights)
+            exp = q3r.run_tiered_moe_expanded(pe, x, ids)
+            self.assertEqual(seen_need_h32, [True, True])
+            self.assertEqual(len(pe.prefill_calls), 2)
+            self.assertEqual(tuple(out.shape), (70, 3584))
+            self.assertEqual(tuple(exp.shape), (70 * 16, 3584))
+
+        # TieredPersistentExperts.run_prefill must reject missing H32 scratch when q2_use_h32=1
+        pe_real = object.__new__(experts.TieredPersistentExperts)
+        pe_real.q3_use_h32 = 0
+        pe_real.q2_use_h32 = 1
+        ws_no_h32 = experts.allocate_prefill_scratch(max_tokens=128, need_h32=False, device="cpu")
+        with self.assertRaises(ValueError):
+            pe_real.run_prefill(
+                x, ids, weights, scratch=ws_no_h32, out=torch.empty((70, 3584), dtype=torch.bfloat16)
+            )
+
+    def test_m2_q2_h32_quant_roundtrip_and_placement_tier_map(self) -> None:
+        import q3_mx_quantize as q3q
+        import quantize_k31_tiered_checkpoint as qk
+
+        # 1) Verify Q2_MX H32 pack/unpack round-trip is bit-exact against dequantized rotated weights
+        torch.manual_seed(13)
+        w = torch.randn((256, 384), dtype=torch.float32) * 0.03
+        qt, w_deq = q3q.quantize_q_mx(w, bits=2, use_h32=True)
+        self.assertTrue(qt.use_h32)
+        self.assertEqual(qt.bits, 2)
+        self.assertEqual(tuple(qt.packed_weights.shape), (2, 3, 4096))
+        self.assertEqual(tuple(qt.packed_scales_4b.shape), (2, 3, 256))
+        unpacked_fp8 = q3q.unpack_q2_tiles(qt.packed_weights, qt.codebook_u8).view(torch.float8_e4m3fn).float()
+        sf_tmem = q3q.unpack_scales_4b_tmem(qt.packed_scales_4b, qt.scale_lut)
+        sf_lin = sf_tmem.view(2, 3, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(256, 12)
+        recon_rot = unpacked_fp8 * torch.pow(2.0, sf_lin.float() - 127.0).repeat_interleave(32, dim=1)
+        recon = q3q.apply_h32(recon_rot)
+        self.assertLess((recon - w_deq).abs().max().item(), 1e-6)
+        self.assertGreater(_sqnr_db(w, w_deq), 8.5)
+
+        # 2) Verify M2 tier partition preserves BOTH resident and cold descending hotness ordering
+        #    (critical for the 45/92 layers where len(resident) < 573, e.g. Layer 12 with 352 slots!)
+        fake_res = list(range(895, 895 - 352, -1))
+        fake_cold = list(range(895 - 352, -1, -1))
+        fake_pl = {"layers": {"12": {"resident": fake_res, "cold": fake_cold}}}
+        fp4, q3, q2 = qk.resolve_layer_tier_map("m2", 12, fake_pl)
+        self.assertEqual((len(fp4), len(q3), len(q2)), (64, 509, 323))
+        self.assertEqual(len(set(fp4) | set(q3) | set(q2)), 896)
+        self.assertEqual(fp4, fake_res[:64])
+        self.assertEqual(q3, fake_res[64:] + fake_cold[: 573 - 352])
+        self.assertEqual(q2, fake_cold[573 - 352 :])
+
+        # 3) Verify real placement_m3d_573.json produces valid disjoint 64/509/323 maps across all 92 layers
+        if qk.DEFAULT_PLACEMENT.is_file():
+            import json
+
+            pl = json.loads(qk.DEFAULT_PLACEMENT.read_text())
+            for layer_idx in range(1, 93):
+                fp4_l, q3_l, q2_l = qk.resolve_layer_tier_map("m2", layer_idx, pl)
+                self.assertEqual((len(fp4_l), len(q3_l), len(q2_l)), (64, 509, 323))
+                self.assertEqual(len(set(fp4_l) | set(q3_l) | set(q2_l)), 896)
 
 
 if __name__ == "__main__":

@@ -97,9 +97,17 @@ def resolve_layer_tier_map(
 
     ranked: list[int]
     if placement_data is not None and str(layer_idx) in placement_data.get("layers", {}):
-        res = list(placement_data["layers"][str(layer_idx)]["resident"])
-        res_set = set(res)
-        ranked = res + [e for e in range(E_TOTAL) if e not in res_set]
+        layer_pl = placement_data["layers"][str(layer_idx)]
+        res = list(layer_pl["resident"])
+        cold = list(layer_pl.get("cold", []))
+        seen: set[int] = set()
+        ranked = []
+        for e in res + cold:
+            if e not in seen:
+                seen.add(e)
+                ranked.append(e)
+        if len(ranked) < E_TOTAL:
+            ranked.extend(e for e in range(E_TOTAL) if e not in seen)
     else:
         ranked = list(range(E_TOTAL))
 

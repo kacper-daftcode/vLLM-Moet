@@ -740,7 +740,8 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
     int32_t*  rt_u_count     = reinterpret_cast<int32_t*>(smem + OFF_MISC + 2960);
     int32_t*  rt_warp_cnt    = reinterpret_cast<int32_t*>(smem + OFF_MISC + 2976);
     int32_t*  rt_uof         = reinterpret_cast<int32_t*>(smem + OFF_MISC + 2992);
-    int32_t*  dyn_fc2_jobs   = reinterpret_cast<int32_t*>(smem + OFF_MISC + 3504); // 128 ints = 512 B (ends +4016)
+    int32_t*  dyn_fc2_jobs   = reinterpret_cast<int32_t*>(smem + OFF_MISC + 3504); // 32-slot ring = 128 B
+    int32_t*  dyn_fc2_gen    = reinterpret_cast<int32_t*>(smem + OFF_MISC + 3632); // 32-slot gen  = 128 B (ends +3760)
 
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -794,13 +795,15 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
         for (int i = tid; i < XSF_BYTES / 4; i += 480) xsf_u32[i] = 0u;
         uint32_t* hsf_u32 = reinterpret_cast<uint32_t*>(smem + OFF_HSF);
         for (int i = tid; i < HSF_BYTES / 4; i += 480) hsf_u32[i] = 0u;
-        if (tid < 128) dyn_fc2_jobs[tid] = -2;
+        if (tid < 32) dyn_fc2_gen[tid] = -1;
     }
     if (cta == 0) {
         int32_t* other_hd = P.h_done + (parity ^ 1) * 1024;
         for (int u = tid; u < 1024; u += 480) other_hd[u] = 0;
         int32_t* other_pf = P.fc1_pflag + (parity ^ 1) * (2 * MAX_CTAS);
         if (tid < 2 * MAX_CTAS) other_pf[tid] = 0;
+        // Keep inactive CTA call_counter slots synchronized across varying grid sizes.
+        if (tid >= grid && tid < MAX_CTAS) P.call_counter[tid] = call_id;
     }
 
     if constexpr (!GROUPED) {
@@ -979,12 +982,15 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
             // Dynamic FC2 work-stealing (claims 2 contiguous pairs at a time -> minimal H reloads + 0 tail straggler!)
             const int total_fc2_pairs = U * W2_PAIRS;
             int dj = 0;
-            while (dj < 126) {
+            for (;;) {
                 int j_base = atomicAdd(&h_done_cur[1023], 2);
                 if (j_base >= total_fc2_pairs) break;
                 int j_end = (j_base + 2 <= total_fc2_pairs) ? (j_base + 2) : total_fc2_pairs;
                 for (int j = j_base; j < j_end; ++j) {
-                    st_release_cta_smem(&dyn_fc2_jobs[dj++], j);
+                    int dslot = dj & 31;
+                    dyn_fc2_jobs[dslot] = j;
+                    st_release_cta_smem(&dyn_fc2_gen[dslot], dj);
+                    ++dj;
                     int u = j / W2_PAIRS, p = j % W2_PAIRS;
                     int e = get_unit_expert(u);
                     uint8_t tier = P.expert_tier[e];
@@ -994,7 +1000,11 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
                     issue_stage(1, 2, tier, slot, p, 0);
                 }
             }
-            st_release_cta_smem(&dyn_fc2_jobs[dj], -1);
+            {
+                int dslot = dj & 31;
+                dyn_fc2_jobs[dslot] = -1;
+                st_release_cta_smem(&dyn_fc2_gen[dslot], dj);
+            }
         }
     }
     // ========================================================================
@@ -1063,8 +1073,9 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
             }
         }
         for (int dj = 0; ; ++dj) {
-            int j;
-            do { j = ld_acquire_cta_smem(&dyn_fc2_jobs[dj]); } while (j == -2);
+            int dslot = dj & 31;
+            while (ld_acquire_cta_smem(&dyn_fc2_gen[dslot]) != dj) {}
+            int j = dyn_fc2_jobs[dslot];
             if (j < 0) break;
             uint8_t tier = P.expert_tier[get_unit_expert(j / W2_PAIRS)];
             unpack_stage(true, tier);
@@ -1153,7 +1164,9 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
         for (int dj = 0; ; ++dj) {
             int j = -2;
             if (lane == 0) {
-                do { j = ld_acquire_cta_smem(&dyn_fc2_jobs[dj]); } while (j == -2);
+                int dslot = dj & 31;
+                while (ld_acquire_cta_smem(&dyn_fc2_gen[dslot]) != dj) {}
+                j = dyn_fc2_jobs[dslot];
             }
             j = __shfl_sync(0xffffffff, j, 0);
             if (j < 0) break;
@@ -1284,8 +1297,9 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
         int ord = -1;
         int hbuf = 0;
         for (int dj = 0; ; ++dj) {
-            int j;
-            do { j = ld_acquire_cta_smem(&dyn_fc2_jobs[dj]); } while (j == -2);
+            int dslot = dj & 31;
+            while (ld_acquire_cta_smem(&dyn_fc2_gen[dslot]) != dj) {}
+            int j = dyn_fc2_jobs[dslot];
             if (j < 0) break;
             int u = j / W2_PAIRS;
             uint8_t tier = P.expert_tier[get_unit_expert(u)];
@@ -1533,8 +1547,9 @@ __global__ __launch_bounds__(480, 1) void q3mx_persistent_moe_v12_kernel(
         }
 
         for (int dj = 0; ; ++dj) {
-            int j;
-            do { j = ld_acquire_cta_smem(&dyn_fc2_jobs[dj]); } while (j == -2);
+            int dslot = dj & 31;
+            while (ld_acquire_cta_smem(&dyn_fc2_gen[dslot]) != dj) {}
+            int j = dyn_fc2_jobs[dslot];
             if (j < 0) break;
             int u = j / W2_PAIRS;
             int p = j % W2_PAIRS;

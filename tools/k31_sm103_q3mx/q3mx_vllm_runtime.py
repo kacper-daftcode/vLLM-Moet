@@ -202,6 +202,15 @@ def _can_use_fast_prefill(pe: Any, t_total: int) -> bool:
     return bool(has_fn()) if callable(has_fn) else False
 
 
+def default_decode_grid(pe: Any) -> int:
+    """Uniform decode CTA grid shared by `TieredPersistentExpertsAdapter` and chunked fallbacks.
+
+    Using a consistent grid across all callers sharing `get_shared_tiered_scratch` prevents
+    `call_counter[cta]` parity skew on 148-SM GPUs where `pe.sms (148) != adapter.grid (136)`.
+    """
+    return min(136, int(getattr(pe, "sms", 136)))
+
+
 def run_tiered_moe_expanded(
     pe: TieredPersistentExperts,
     x_bf16: torch.Tensor,
@@ -232,12 +241,13 @@ def run_tiered_moe_expanded(
             )
         return out_exp
     ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
+    grid = default_decode_grid(pe)
     for s0 in range(0, t_total, chunk_size):
         s1 = min(s0 + chunk_size, t_total)
         ct = s1 - s0
         sub_out = out_exp[s0 * 16 : s1 * 16]
         pe.prepare(max_batch=ct, scratch=ws, out=sub_out)
-        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_out)
+        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_out, grid=grid)
     return out_exp
 
 
@@ -282,12 +292,13 @@ def run_tiered_moe_chunked(
 
     ws = get_shared_tiered_scratch(dev, max_tokens=chunk_size)
     exp_buf = get_shared_expanded_buf(dev, max_tokens=chunk_size)
+    grid = default_decode_grid(pe)
     for s0 in range(0, t_total, chunk_size):
         s1 = min(s0 + chunk_size, t_total)
         ct = s1 - s0
         sub_exp = exp_buf[: ct * 16]
         pe.prepare(max_batch=ct, scratch=ws, out=sub_exp)
-        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_exp)
+        pe.run(x_in[s0:s1], ids_i32[s0:s1], out=sub_exp, grid=grid)
         # Exact weighted sum across top-16 experts: [ct, 16, 3584] * [ct, 16, 1] -> [ct, 3584]
         reduced = (
             sub_exp.view(ct, 16, 3584).float() * w_f32[s0:s1].unsqueeze(-1)
@@ -311,7 +322,7 @@ class TieredPersistentExpertsAdapter:
         self.tp = tp
         self.device = pe.device
         self.experts = 896
-        self.grid = min(136, pe.sms)
+        self.grid = default_decode_grid(pe)
         self.grids: dict[int, int] = {}
         self.ahead: dict[int, bool] = {}
         self._scratch = get_shared_tiered_scratch(self.device, max_tokens=64)

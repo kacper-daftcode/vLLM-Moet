@@ -70,7 +70,14 @@ def check_moe(q3mx_dir: Path, layer: int, rank: int) -> None:
         expanded = q3.run_tiered_moe_expanded(pe, x.contiguous(), ids.int())
         reduced = q3.run_tiered_moe_chunked(pe, x, ids, weights)
         ref = (expanded.view(t, 16, -1).float() * weights[..., None]).sum(1).bfloat16()
-        torch.testing.assert_close(reduced, ref, atol=0, rtol=0)
+        uses_fast_prefill = t >= q3.q3mx_prefill_min_tokens() and q3.q3mx_prefill_fast_enabled() and pe.has_prefill_kernel()
+        if uses_fast_prefill:
+            # Native tcgen05 prefill uses CUDA FMA reduction (and non-split-K N_MMA=64) vs PyTorch sum / split-K decode.
+            red_rel = ((reduced.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-8)).item()
+            if not red_rel < 5e-3:
+                raise AssertionError(f"Prefill weighted reduction T={t}: rel_l2={red_rel}")
+        else:
+            torch.testing.assert_close(reduced, ref, atol=0, rtol=0)
         if not expanded.isfinite().all() or not expanded.count_nonzero():
             raise AssertionError(f"Invalid MoE output T={t}")
         adapter.prepare(t, {}, torch.empty_like(expanded))
@@ -78,7 +85,12 @@ def check_moe(q3mx_dir: Path, layer: int, rank: int) -> None:
         with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
             captured = adapter.run(x, ids)
         graph.replay()
-        torch.testing.assert_close(captured, expanded, atol=0, rtol=0)
+        if uses_fast_prefill:
+            cap_rel = ((captured.float() - expanded.float()).norm() / expanded.float().norm().clamp(min=1e-8)).item()
+            if not cap_rel < 1e-2:
+                raise AssertionError(f"Prefill vs decode graph T={t}: rel_l2={cap_rel}")
+        else:
+            torch.testing.assert_close(captured, expanded, atol=0, rtol=0)
         print(f"MoE layer={layer} T={t}: expanded, weighted reduction and graph agree", flush=True)
 
 
