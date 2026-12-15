@@ -56,7 +56,7 @@ NVL_SPATIAL_MODE="${NVL_SPATIAL_MODE:-trusted_spatial_mps}"
 # Keep `NVL_VRAM_GIB=224` (dmem.max) so loading never hits cgroup OOM while `NVL_VRAM_MIN_GIB` (dmem.min)
 # reflects steady-state resident working set (dynamic MemoryPressureController frees the surplus post-load).
 if [[ -n "$VLLM_K31_Q3MX_DIR" ]]; then
-  NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-156}"
+  NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-168}"
   NVL_VRAM_GIB="${NVL_VRAM_GIB:-224}"
 else
   NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-176}"
