@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -21,6 +22,7 @@ if str(HERE) not in sys.path:
 
 import d1_dense_runtime as d1  # noqa: E402
 import p0_activity_middleware as p0  # noqa: E402
+import persistent_experts_hook as experts  # noqa: E402
 import q3mx_vllm_runtime as q3r  # noqa: E402
 
 
@@ -155,6 +157,50 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
         orig_out_ptr = ws.out_pad.data_ptr()
         ws.ensure_capacity(64, 8448, 7168)
         self.assertEqual(ws.out_pad.data_ptr(), orig_out_ptr)
+
+    def test_d1_workspace_matches_packed_cuda_rows(self) -> None:
+        # The native ABI only takes pointers and dimensions, not PyTorch strides.
+        t, n, k = 4, 144, 300
+        q = d1.D1QuantWeight.from_bf16(torch.zeros(n, k, dtype=torch.bfloat16), fmt="mxfp8")
+        ws = d1.D1Scratch(torch.device("cpu"), max_t=8, max_n=1024, max_k=1024)
+        x = torch.arange(t, dtype=torch.bfloat16)[:, None].expand(t, k)
+        ref = torch.arange(t * q.n_pad, dtype=torch.bfloat16).view(t, q.n_pad)
+        ws.out_pad.fill_(float("nan"))
+
+        def gemm(_map, _sf, xp, _xs, _sfb, yp, *_args):
+            self.assertEqual(xp.value, ws.x_pad_decode.data_ptr())
+            self.assertEqual(yp.value, ws.out_pad.data_ptr())
+            packed_x = ws.x_pad_decode.view(-1)[:t * q.k_pad].view(t, q.k_pad)
+            torch.testing.assert_close(packed_x[:, :k], x)
+            self.assertEqual(packed_x[:, k:].count_nonzero().item(), 0)
+            ws.out_pad.view(-1)[:ref.numel()].copy_(ref.flatten())
+            return 0
+
+        q.lib = mock.Mock()
+        q.lib.d1_gemm_run.side_effect = gemm
+        with mock.patch.object(d1, "get_d1_scratch", return_value=ws), \
+                mock.patch.object(torch.cuda, "current_stream", return_value=mock.Mock(cuda_stream=0)):
+            torch.testing.assert_close(q.run(x), ref[:, :n])
+            dest = torch.empty((n, t), dtype=torch.float32).t()
+            self.assertIs(q.run(x, dest), dest)
+            torch.testing.assert_close(dest, ref[:, :n].float())
+
+    def test_q3mx_prebuilt_needs_neither_source_nor_nvcc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            so = Path(td) / "libq3mx_persistent_moe.so"
+            so.write_bytes(b"stub")
+            lib = mock.Mock()
+            lib.q3mx_init_kernels.return_value = 0
+            with mock.patch.object(experts, "CU_SRC", Path(td) / "missing.cu"), \
+                    mock.patch.dict(experts._LIB_CACHE, {}, clear=True), \
+                    mock.patch.dict(os.environ, {"VLLM_K31_Q3MX_SO": str(so)}), \
+                    mock.patch.object(experts.ctypes, "CDLL", return_value=lib) as load, \
+                    mock.patch.object(experts.subprocess, "run") as compile_lib:
+                self.assertIs(experts.load_q3mx_lib(so), lib)
+                self.assertIs(experts.load_q3mx_lib(), lib)
+                load.assert_called_once_with(str(so))
+                compile_lib.assert_not_called()
+                lib.q3mx_init_kernels.assert_called_once()
 
     def test_q3mx_ensure_bf16_activations_mxfp8_dequant(self) -> None:
         torch.manual_seed(7)

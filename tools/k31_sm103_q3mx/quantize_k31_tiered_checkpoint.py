@@ -546,7 +546,9 @@ def main():
                 cmd.append("--q3-h32")
             if args.no_q2_h32:
                 cmd.append("--no-q2-h32")
-            if args.verify_kernel:
+            # Children receive --layers, not --smoke-layer; propagate its
+            # implicit verification so every TP shard actually runs the kernel.
+            if args.verify_kernel or args.smoke_layer is not None:
                 cmd.append("--verify-kernel")
             procs.append(subprocess.Popen(cmd, env=env))
         rcs = [p.wait() for p in procs]

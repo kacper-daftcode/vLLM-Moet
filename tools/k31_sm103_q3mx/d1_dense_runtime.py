@@ -295,6 +295,12 @@ def get_d1_scratch(device: torch.device) -> D1Scratch:
     return _SCRATCH_CACHE[device]
 
 
+def _packed_rows(storage: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    # The CUDA ABI takes T, N, K but no strides. A rectangular slice would
+    # keep the maximum workspace width as its pitch on all rows after row 0.
+    return storage.view(-1)[: rows * cols].view(rows, cols)
+
+
 class D1QuantWeight:
     """Quantized MXFP6/MXFP8 weight + 128B CUtensorMap executing `d1_tcgen05_dense.cu`."""
 
@@ -395,7 +401,7 @@ class D1QuantWeight:
         ws.ensure_capacity(t, self.n_pad, self.k_pad)
         if self.k_pad != self.k_orig:
             if t <= ws.x_pad_decode.shape[0] and self.k_pad <= ws.x_pad_decode.shape[1]:
-                x_in = ws.x_pad_decode[:t, : self.k_pad]
+                x_in = _packed_rows(ws.x_pad_decode, t, self.k_pad)
                 x_in[:, : self.k_orig].copy_(x2d)
                 x_in[:, self.k_orig :].zero_()
             else:
@@ -426,7 +432,7 @@ class D1QuantWeight:
             assert out is not None
             out_buf = out.reshape(t, self.n_pad)
         else:
-            out_buf = ws.out_pad[:t, : self.n_pad]
+            out_buf = _packed_rows(ws.out_pad, t, self.n_pad)
 
         rc = self.lib.d1_gemm_run(
             ctypes.byref(self._tmap),
@@ -452,7 +458,7 @@ class D1QuantWeight:
             return out  # type: ignore[return-value]
         sliced = out_buf[:, : self.n_orig]
         if out is not None:
-            out.reshape(t, self.n_orig).copy_(sliced)
+            out.copy_(sliced.reshape(out.shape))
             return out
         return sliced.clone().reshape(*orig_shape, self.n_orig)
 
@@ -492,7 +498,7 @@ class D1SharedProjection:
         ws = get_d1_scratch(self.d1_weight.device)
         t = int(x.shape[0])
         if t <= ws.shared_bf16.shape[0] and self.d1_weight.n_orig <= ws.shared_bf16.shape[1]:
-            tmp = ws.shared_bf16[:t, : self.d1_weight.n_orig]
+            tmp = _packed_rows(ws.shared_bf16, t, self.d1_weight.n_orig)
             self.d1_weight.run(x, out=tmp)
             out.copy_(tmp)
             return out

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -110,12 +111,18 @@ def pack_codebook_regs(cb_u8: torch.Tensor) -> tuple[int, int]:
     return r0, r1
 
 
-def load_q3mx_lib(so_path: Path = DEFAULT_SO_PATH) -> ctypes.CDLL:
-    so_path = Path(so_path)
+def load_q3mx_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
+    so_path = Path(so_path or os.environ.get("VLLM_K31_Q3MX_SO", "").strip() or DEFAULT_SO_PATH)
     if so_path in _LIB_CACHE:
         return _LIB_CACHE[so_path]
-    so_path.parent.mkdir(parents=True, exist_ok=True)
-    if (not so_path.exists()) or (CU_SRC.stat().st_mtime > so_path.stat().st_mtime):
+    # Runtime images ship only the prebuilt library. Only the development
+    # cache should be recompiled based on the source timestamp.
+    if not so_path.is_file() or (
+        so_path == DEFAULT_SO_PATH and CU_SRC.is_file() and CU_SRC.stat().st_mtime > so_path.stat().st_mtime
+    ):
+        if not CU_SRC.is_file():
+            raise FileNotFoundError(f"Missing Q3_MX library {so_path} and CUDA source {CU_SRC}")
+        so_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
             "nvcc", "-gencode", "arch=compute_103a,code=sm_103a",
             "-O3", "-std=c++17", "--shared", "-Xcompiler", "-fPIC",
@@ -195,7 +202,7 @@ class TieredPersistentExperts:
         q2_s2_lut: Optional[torch.Tensor] = None,
         q2_use_h32: bool = True,
         metadata: Optional[dict] = None,
-        so_path: Path = DEFAULT_SO_PATH,
+        so_path: Optional[Path] = None,
     ):
         self.device = expert_tier.device
         self.sms = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -258,7 +265,7 @@ class TieredPersistentExperts:
         cls,
         shard_path: str | Path,
         device: torch.device | str = "cuda",
-        so_path: Path = DEFAULT_SO_PATH,
+        so_path: Optional[Path] = None,
     ) -> "TieredPersistentExperts":
         """Load one quantized `(layer, rank)` `.q3mx.safetensors` file directly onto GPU."""
         dev = str(torch.device(device))
@@ -331,6 +338,10 @@ class TieredPersistentExperts:
         T = int(x_bf16.shape[0])
         ws = self._scratch
 
+        # Keep conversions alive until the launch. A raw data_ptr() does not
+        # retain its tensor across a subsequent allocation or graph capture.
+        x_in = x_bf16.to(torch.bfloat16).contiguous()
+        ids_in = topk_ids.to(torch.int32).contiguous()
         params = MoeTierParams(
             expert_tier=self.expert_tier.data_ptr(),
             expert_slot=self.expert_slot.data_ptr(),
@@ -359,8 +370,8 @@ class TieredPersistentExperts:
             q2_use_h32=self.q2_use_h32,
             s13_fp4_lut=self.s13_fp4_lut,
             s2_fp4_lut=self.s2_fp4_lut,
-            X_bf16=x_bf16.contiguous().data_ptr(),
-            topk_ids=topk_ids.to(torch.int32).contiguous().data_ptr(),
+            X_bf16=x_in.data_ptr(),
+            topk_ids=ids_in.data_ptr(),
             X_plan=ws["X_plan"].data_ptr(),
             XSF_plan=ws["XSF_plan"].data_ptr(),
             X_plan_h32=ws["X_plan_h32"].data_ptr(),
