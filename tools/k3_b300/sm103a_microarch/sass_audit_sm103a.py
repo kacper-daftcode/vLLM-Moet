@@ -89,6 +89,23 @@ against the silicon-verified B300 microarchitecture laws:
   29. `MOV_PIPE_FLIP_B300`: P0/P1 (#024) flags `MOV -> FFMA/FADD/FMUL/FFMA2` RAW gaps `< 5c` on
       B300 (`sm_103a` executes `MOV` on the INT32 pipe: `MOV -> FFMA = 5c`, `MOV -> IADD3 = 4c`,
       mirror of SM120 `4c / 5c`).
+  30. `RD9_B300_Y1_STALL_GE12`: P0 universal B300 `[Y=1, S12..S15]` silent stall-collapse ban
+      (`S12/S13` execute as `<= 1c`, `S14/S15` collapse to `2..7c` at `W=32`, `444/444` silent
+      corruption; require strict `Y=0` whenever `stall >= 12`).
+  31. `RD9_B300_TCGEN05_UR_UP_LATENCY`: P0 5-tier stratified `tcgen05` `UR/UP` latency floor across
+      `UTCQMMA`/`UTCHMMA`/`UTCOMMA`/`UTCMMA`/`UTCIMMA`/`UTCBAR` (checking BOTH operands AND `@UPx`
+      predicate guard, expanding `gdesc[UR_k]` to `{UR_k, UR_{k+1}}`): `UMOV->tmem = 1c`,
+      `UMOV->gdesc = 2c` (`[Y=1, S01]` fails `444/444`), `UIADD3/ULOP3/ULEA/UIMAD/USHF/USEL/UPRMT
+      -> gdesc/tmem = 8c`, `UISETP/UFSETP/UPLOP3 -> acc UPx = 9c`, `UISETP/UFSETP/UPLOP3 -> @UPx
+      guard = 10c`, strict `Y=0` at `>= 12c`.
+  32. `PDL_REDUNDANT_FENCE_BEFORE_PREEXIT`: P1 warning flagging redundant `__threadfence()`
+      (`MEMBAR.{SC,ALL}.GPU` / `CCTL.IVALL`) within `<= 8` insns before `PREEXIT` with no
+      intervening global store/atomic (`+397 ns/k` SM120 / `+502 ns/k` B300; PTX `ACQBULK` already
+      guarantees primary CTA completion + global visibility).
+  33. `NONFTZ_EX2_WRAPPER_TRAP`: P1 warning flagging the 4-insn non-FTZ `ex2.approx.f32` wrapper
+      (`FSETP.GEU.* -126` -> `@!P FMUL 0.5` -> `MUFU.EX2` -> `@!P FMUL`; raw `MUFU.EX2` early-out
+      is `biased_exp >= 0x86` / `|x| >= 128.0f`, opening the `(-256.0, -126.0)` trap and costing
+      `-4.72%..-5.33%` TF / `+4.96%..+5.80%` J on B300).
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
@@ -111,6 +128,16 @@ SCALAR_FP32_OPS: frozenset[str] = frozenset({"FFMA", "FMUL", "FADD"})
 PACKED_FP32_OPS: frozenset[str] = frozenset({"FFMA2", "FMUL2", "FADD2"})
 FFMA2_HAZARD_OPS: frozenset[str] = frozenset({"IMAD", "HFMA2", "HMUL2", "HADD2"})
 TCGEN05_MMA_OPS: frozenset[str] = frozenset({"UTCHMMA", "UTCQMMA", "UTCOMMA", "UTCMMA"})
+TCGEN05_LAT_CONSUMERS: frozenset[str] = frozenset(
+    {"UTCQMMA", "UTCHMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCBAR"}
+)
+UDP_ALU_PRODUCERS: frozenset[str] = frozenset(
+    {"UIADD3", "ULOP3", "ULEA", "UIMAD", "USHF", "USEL", "UPRMT"}
+)
+UPRED_PRODUCERS: frozenset[str] = frozenset({"UISETP", "UFSETP", "UPLOP3"})
+GLOBAL_STORE_OR_ATOMIC_OPS: frozenset[str] = frozenset(
+    {"STG", "ATOMG", "REDG", "UTMASTG", "UTMAREDG"}
+)
 TMA_LOAD_OPS: frozenset[str] = frozenset({"UTMALDG", "UBLKCP"})
 DEFER_BLOCKING_FORCE_OPS: frozenset[str] = frozenset(
     {
@@ -146,6 +173,11 @@ B300_L1_ICACHE_BYTES: int = 32 * 1024
 B300_L15_ICACHE_BYTES: int = 128 * 1024
 _DESC_UR_RE = re.compile(r"\bdesc\[(UR\d+)\]", re.IGNORECASE)
 _POLICY_HI_IMM_RE = re.compile(r"^0x(?:1[0246][0f]0{5}|1[0246]0)$", re.IGNORECASE)
+_GDESC_UR_RE = re.compile(r"\bgdesc\[(UR\d+)\]", re.IGNORECASE)
+_TMEM_UR_RE = re.compile(r"\btmem\[(UR\d+)\]", re.IGNORECASE)
+_GUARD_UP_RE = re.compile(r"^@!?(UP\d+)$", re.IGNORECASE)
+_UP_OPERAND_RE = re.compile(r"(?<![A-Za-z0-9_])!?(UP\d+)\b", re.IGNORECASE)
+_FSETP_NEG126_RE = re.compile(r"(?<!\w)(?:-126(?:\.0+)?|0x[cC]2[fF][cC]0000)(?!\w)")
 
 _VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
 _PRED_TOK_RE = re.compile(r"^!?U?(?:P\d+|PT)$", re.IGNORECASE)
@@ -257,6 +289,10 @@ class KernelAuditResult:
     urf_128b_quad_conflicts: int = 0
     mov_pipe_flip_hazards: int = 0
     ldg_bare_cs128_ops: int = 0
+    y1_stall_ge12_hazards: int = 0
+    tcgen05_ur_up_latency_hazards: int = 0
+    pdl_redundant_fence_preexit: int = 0
+    nonftz_ex2_wrappers: int = 0
 
     @property
     def error_count(self) -> int:
@@ -388,6 +424,7 @@ def _parse_cuobjdump_entries(text: str) -> list[dict[str, Any]]:
                     "label": pending_label,
                     "stall": 1,
                     "y": False,
+                    "cubit_y": False,
                     "hw_stall": 1,
                     "has_ctrl": False,
                     "pred": im.group("pred") or "",
@@ -407,6 +444,8 @@ def _parse_cuobjdump_entries(text: str) -> list[dict[str, Any]]:
                 s, y = decode_blackwell_ctrl_word(hi_word)
                 last["stall"] = s
                 last["y"] = y
+                # Hardware hi[45]==1 corresponds to cubit's `Y` flag (yield_flag=True; illegal at S12..S15).
+                last["cubit_y"] = ((hi_word >> 45) & 1) == 1
                 last["hw_stall"] = max(2, s) if y else s
                 last["has_ctrl"] = True
 
@@ -476,6 +515,7 @@ def _parse_cubit_entries(text: str) -> list[dict[str, Any]]:
                     "label": lbl,
                     "stall": st,
                     "y": y,
+                    "cubit_y": y,
                     "hw_stall": max(2, st) if y else st,
                     "has_ctrl": True,
                     "pred": fm.group("pred") or "",
@@ -501,6 +541,7 @@ def _parse_cubit_entries(text: str) -> list[dict[str, Any]]:
                     "label": lbl,
                     "stall": 1,
                     "y": False,
+                    "cubit_y": False,
                     "hw_stall": 1,
                     "has_ctrl": False,
                     "pred": "",
@@ -527,6 +568,7 @@ def _parse_cubit_entries(text: str) -> list[dict[str, Any]]:
                     "label": lbl,
                     "stall": 1,
                     "y": False,
+                    "cubit_y": False,
                     "hw_stall": 1,
                     "has_ctrl": False,
                     "pred": um.group("pred") or "",
@@ -730,6 +772,67 @@ def _analyze_urf_quad_sources(op_upper: str, rest: str) -> set[int]:
     return quads
 
 
+def _parse_uniform_defs(op_upper: str, rest: str) -> tuple[set[str], set[str]]:
+    """Return `(dst_urs, dst_ups)` written by a uniform SASS instruction."""
+    parts = op_upper.split(".")
+    base = parts[0]
+    mods = set(parts[1:])
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if not ops:
+        return set(), set()
+
+    dst_urs: set[str] = set()
+    dst_ups: set[str] = set()
+    if base in UPRED_PRODUCERS:
+        for tok in ops[:2]:
+            t = tok.lstrip("!").upper()
+            if re.fullmatch(r"UP\d+", t):
+                dst_ups.add(t)
+        return dst_urs, dst_ups
+
+    if base in ("UMOV", "R2UR", "S2UR", "CS2UR", "LDCU", "ULDC") or base in UDP_ALU_PRODUCERS:
+        for idx_tok, tok in enumerate(ops[:2]):
+            t = tok.lstrip("!").upper()
+            if re.fullmatch(r"UR\d+", t):
+                n = int(t[2:])
+                width = 4 if bool(mods & {"128", "U128", "B128"}) else (2 if bool(mods & {"64", "U64", "B64"}) else 1)
+                for off in range(width):
+                    dst_urs.add(f"UR{n + off}")
+                break
+            if idx_tok == 0 and re.fullmatch(r"UP\d+", t):
+                dst_ups.add(t)
+        if len(ops) >= 2 and base in UDP_ALU_PRODUCERS:
+            t1 = ops[1].lstrip("!").upper()
+            if re.fullmatch(r"UP\d+", t1):
+                dst_ups.add(t1)
+    return dst_urs, dst_ups
+
+
+def _tcgen05_ur_up_requirements(pred: str, rest: str) -> list[tuple[str, str]]:
+    """Collect `(reg_key, tier)` requirements from BOTH `@UPx` pred guard AND operands on `UTC*`."""
+    tier_prio = {"guard": 4, "acc": 3, "gdesc": 2, "tmem": 1}
+    reqs: dict[str, str] = {}
+
+    def _add(reg: str, tier: str) -> None:
+        prev = reqs.get(reg)
+        if prev is None or tier_prio[tier] > tier_prio[prev]:
+            reqs[reg] = tier
+
+    gm = _GUARD_UP_RE.match(pred.strip())
+    if gm:
+        _add(gm.group(1).upper(), "guard")
+    for um in _UP_OPERAND_RE.finditer(rest):
+        _add(um.group(1).upper(), "acc")
+    for dm in _GDESC_UR_RE.finditer(rest):
+        u = int(dm.group(1)[2:])
+        _add(f"UR{u}", "gdesc")
+        _add(f"UR{u + 1}", "gdesc")
+    for tm in _TMEM_UR_RE.finditer(rest):
+        u = int(tm.group(1)[2:])
+        _add(f"UR{u}", "tmem")
+    return list(reqs.items())
+
+
 def _format_loc(insn: dict[str, Any]) -> str:
     if insn["pc"] is not None:
         return f"0x{insn['pc']:04x} (line {insn['lineno']})"
@@ -878,6 +981,13 @@ def audit_parsed_entry(
     mov_def_gaps: dict[str, tuple[int, int]] = {}
     mov_pipe_flip_hazards = 0
 
+    # RD9 trackers (Laws 30-33: Y1@S>=12, 5-tier tcgen05 UR/UP latency, PDL fence before PREEXIT, non-FTZ ex2)
+    y1_stall_ge12_hazards = 0
+    tcgen05_ur_up_latency_hazards = 0
+    last_gpu_fence_idx: int | None = None
+    pdl_redundant_fence_preexit = 0
+    nonftz_ex2_wrappers = 0
+
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
 
@@ -906,6 +1016,7 @@ def audit_parsed_entry(
             membar_sc_sys_idx = None
             saw_errbar_since_sc_sys = False
             mov_def_gaps.clear()
+            last_gpu_fence_idx = None
             # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
             if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
                 a_keep_active = False
@@ -1073,9 +1184,11 @@ def audit_parsed_entry(
                         location=_format_loc(insn),
                         opcode=op,
                         message=(
-                            "UTCOMMA K=96 (k_size=1) shifts FP32 RTZ block-scale rounding boundaries and "
-                            "diverges on 19.92% (204/1,024, max_ulp=16) of varying-scale MXFP4 vectors vs "
-                            "K=64 and SM120 OMMA.SF; pin k_size=0 (K=64) for deterministic cross-arch RLVR."
+                            "UTCOMMA K=96 (k_size=1) executes as a single unified 36-bit RTZ accumulator "
+                            "window (max_S=35; -14.6% fJ/FLOP, +5.30% TDP TFLOPS vs NVFP4 K=64) that "
+                            "shifts FP32 RTZ block-scale rounding boundaries and diverges on 19.92% "
+                            "(204/1,024, max_ulp=16) of varying-scale MXFP4 vectors vs K=64 and SM120 "
+                            "OMMA.SF; pin k_size=0 (K=64) for deterministic cross-arch RLVR."
                         ),
                     )
                 )
@@ -1546,6 +1659,153 @@ def audit_parsed_entry(
                 max_urf_quads_seen = len(urf_quads)
             if first_urf_quad_idx is None:
                 first_urf_quad_idx = i
+
+        # Law 30 (RD9): Universal B300 [Y=1, S12..S15] silent stall-collapse ban
+        if insn["has_ctrl"] and insn.get("cubit_y", False) and int(insn["stall"]) >= 12:
+            y1_stall_ge12_hazards += 1
+            findings.append(
+                AuditFinding(
+                    law_id="RD9_B300_Y1_STALL_GE12",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=op,
+                    message=(
+                        f"B300 sm_103a instruction carries Y=1 with S{int(insn['stall']):02d} (>= S12); "
+                        "[Y=1, S12..S13] execute as <= 1c and [Y=1, S14..S15] collapse to 2..7c at W=32 "
+                        "(444/444 silent corruption) — require strict Y=0 (-:S12..S15)."
+                    ),
+                )
+            )
+
+        # Law 31 (RD9): 5-tier stratified tcgen05 UR/UP latency floor (operands AND @UPx pred guard)
+        if base in TCGEN05_LAT_CONSUMERS and insn["has_ctrl"]:
+            for reg_key, tier in _tcgen05_ur_up_requirements(insn["pred"], rest):
+                need_pred = tier in ("guard", "acc")
+                for k in range(i - 1, -1, -1):
+                    if bb_id[k] != bb_id[i]:
+                        break
+                    p_ins = insns[k]
+                    p_op_upper = p_ins["op"].upper()
+                    p_base = p_op_upper.split(".")[0]
+                    if p_base in ("BAR", "BSYNC"):
+                        break
+                    p_urs, p_ups = _parse_uniform_defs(p_op_upper, p_ins["rest"])
+                    hit_def = (reg_key in p_ups) if need_pred else (reg_key in p_urs)
+                    if not hit_def:
+                        continue
+                    dist = sum(max(1, int(insns[m]["stall"])) for m in range(k, i))
+                    has_y1_ge12 = any(
+                        insns[m]["has_ctrl"] and insns[m].get("cubit_y", False) and int(insns[m]["stall"]) >= 12
+                        for m in range(k, i)
+                    )
+                    p_cubit_y = bool(p_ins["has_ctrl"] and p_ins.get("cubit_y", False))
+                    req_floor: int | None = None
+                    violated = False
+                    if p_base == "UMOV" and tier == "tmem":
+                        req_floor = 1
+                        violated = dist < 1
+                    elif p_base == "UMOV" and tier == "gdesc":
+                        req_floor = 2
+                        # Hardware [Y=0, S01] executes as 2c (PASS), whereas [Y=1, S01] fails 444/444!
+                        violated = (dist < 1) or (dist == 1 and p_cubit_y) or has_y1_ge12
+                    elif p_base in UDP_ALU_PRODUCERS and tier in ("gdesc", "tmem"):
+                        req_floor = 8
+                        violated = (dist < 8) or has_y1_ge12
+                    elif p_base in UPRED_PRODUCERS and tier == "acc":
+                        req_floor = 9
+                        violated = (dist < 9) or has_y1_ge12
+                    elif p_base in UPRED_PRODUCERS and tier == "guard":
+                        req_floor = 10
+                        violated = (dist < 10) or has_y1_ge12
+                    if violated and req_floor is not None:
+                        tcgen05_ur_up_latency_hazards += 1
+                        y_note = " (with Y=1 stall collapse!)" if (has_y1_ge12 or (p_base == "UMOV" and dist == 1 and p_cubit_y)) else ""
+                        findings.append(
+                            AuditFinding(
+                                law_id="RD9_B300_TCGEN05_UR_UP_LATENCY",
+                                severity="error",
+                                entry=entry_name,
+                                insn_index=i,
+                                location=_format_loc(insn),
+                                opcode=f"{p_ins['op']} -> {op}",
+                                message=(
+                                    f"B300 tcgen05 {p_base} -> {op} ({tier} {reg_key}) gap is {dist}c{y_note} "
+                                    f"(< {req_floor}c silicon floor; 5-tier floors: UMOV->tmem 1c, UMOV->gdesc 2c, "
+                                    "UIADD3/ULOP3/ULEA->gdesc 8c, UISETP->acc 9c, UISETP->@UPx guard 10c; "
+                                    "strict Y=0 at >=12c)."
+                                ),
+                            )
+                        )
+                    break
+
+        # Law 32 (RD9 / COM-017): Redundant __threadfence() (MEMBAR.{SC,ALL}.GPU / CCTL.IVALL) before PREEXIT
+        if base in GLOBAL_STORE_OR_ATOMIC_OPS:
+            last_gpu_fence_idx = None
+        elif op_upper.startswith(("MEMBAR.SC.GPU", "MEMBAR.ALL.GPU", "CCTL.IVALL")):
+            last_gpu_fence_idx = i
+        elif base == "PREEXIT":
+            if last_gpu_fence_idx is not None and (i - last_gpu_fence_idx) <= 8:
+                pdl_redundant_fence_preexit += 1
+                f_ins = insns[last_gpu_fence_idx]
+                findings.append(
+                    AuditFinding(
+                        law_id="PDL_REDUNDANT_FENCE_BEFORE_PREEXIT",
+                        severity="warn",
+                        entry=entry_name,
+                        insn_index=last_gpu_fence_idx,
+                        location=_format_loc(f_ins),
+                        opcode=f"{f_ins['op']} -> {op}",
+                        message=(
+                            f"Redundant {f_ins['op']} issued {i - last_gpu_fence_idx} insn(s) before PREEXIT "
+                            "with no intervening global store/atomic; PTX ACQBULK already guarantees primary "
+                            "CTA completion and global write visibility (+397 ns/k SM120 / +502 ns/k B300; "
+                            "remove __threadfence() before griddepcontrol.launch_dependents)."
+                        ),
+                    )
+                )
+            last_gpu_fence_idx = None
+
+        # Law 33 (RD9 / COM-018): 4-insn non-FTZ ex2.approx.f32 wrapper (FSETP.GEU -126 + @!P FMUL + MUFU.EX2)
+        if (
+            base == "FSETP"
+            and bool(set(op_parts[1:]) & {"GEU", "GE"})
+            and "FTZ" not in op_parts[1:]
+            and _FSETP_NEG126_RE.search(rest)
+        ):
+            dst_p = rest.split(",")[0].strip().upper()
+            if re.fullmatch(r"P\d+", dst_p):
+                saw_ex2 = False
+                saw_pred_fmul = False
+                for j in range(i + 1, min(n, i + 9)):
+                    if bb_id[j] != bb_id[i]:
+                        break
+                    jop_u = insns[j]["op"].upper()
+                    jpred_u = insns[j]["pred"].upper()
+                    if jop_u.startswith("MUFU.EX2"):
+                        saw_ex2 = True
+                    elif jpred_u == f"@!{dst_p}" and jop_u.startswith("FMUL"):
+                        saw_pred_fmul = True
+                if saw_ex2 and saw_pred_fmul:
+                    nonftz_ex2_wrappers += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="NONFTZ_EX2_WRAPPER_TRAP",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=f"{op} + MUFU.EX2",
+                            message=(
+                                "Detected 4-insn non-FTZ ex2.approx.f32 wrapper (FSETP.GEU -126 -> @!P FMUL -> "
+                                "MUFU.EX2 -> @!P FMUL); raw MUFU.EX2 early-out triggers at |x| >= 128.0f "
+                                "(biased_exp >= 0x86), opening the (-256.0, -126.0) trap and costing "
+                                "-4.72%..-5.33% TF / +4.96%..+5.80% J on B300 (-1.38% TF SM120) — use "
+                                "ex2.approx.ftz.f32 or -ftz=true / --use_fast_math unless subnormal 2^-127 is required."
+                            ),
+                        )
+                    )
 
     if shfl_bfly_fmnmx > 0 and credux_max_f32 == 0:
         findings.append(
@@ -2056,6 +2316,10 @@ def audit_parsed_entry(
         urf_128b_quad_conflicts=urf_128b_quad_conflicts,
         mov_pipe_flip_hazards=mov_pipe_flip_hazards,
         ldg_bare_cs128_ops=ldg_bare_cs128_ops,
+        y1_stall_ge12_hazards=y1_stall_ge12_hazards,
+        tcgen05_ur_up_latency_hazards=tcgen05_ur_up_latency_hazards,
+        pdl_redundant_fence_preexit=pdl_redundant_fence_preexit,
+        nonftz_ex2_wrappers=nonftz_ex2_wrappers,
     )
 
 

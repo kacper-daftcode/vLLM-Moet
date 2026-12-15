@@ -290,6 +290,14 @@ __device__ __forceinline__ void stamp(const Args& a, int k, int ph, int j) {
 // RS: the partial's rows of peer p into p's receive slot, in `pieces` pieces (a flag per piece); AG: the nsrc source tensors into p's
 // arena (one piece, one flag). team = 1: the pushers enter / leave every peer phase together (go word, team barrier, optional link token);
 // team = 0: each CTA walks its three peers on its own (MK-5 (b)) - the per-piece arrival words still count all n_push CTAs per piece.
+//
+// One-PCIe-Aperture-Egress Law (SM120 guardrail): concurrent posted writes across distinct PCIe target
+// apertures (BAR1+BAR1, BAR1+Host-Pinned SysMem, or CE(peerA)+SM/TMA(peerB)) collapse 12x-18x
+// (1.71-4.47 GB/s; CE drops 56.5 -> 3.92 GB/s). Keep team = 1 (with link_token = 1 when two groups
+// overlap) whenever root-port PCIe bandwidth matters, and avoid overlapping SM BAR1 writes with
+// concurrent CE transfers to another peer or GPU-direct stores to Host-DDR5. For asymmetric 3-GPU
+// {x8, x16, x16} topologies use AsymAltCycle (30.95 CE / 30.11 STG / 28.85 TMA GB/s BusBW); for
+// co-executed TMA P2P + Cold-GDDR7 decode isolate via CUDA 13.2 Green Contexts (180+8 SMs).
 __device__ void pusher(const Args& a, uint4* ring) {
   const int k = blockIdx.x, lane = threadIdx.x;
   const int par = a.par;

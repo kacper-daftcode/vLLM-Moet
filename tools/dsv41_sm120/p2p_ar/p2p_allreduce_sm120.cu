@@ -18,6 +18,8 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 // hidden size of the message rows: 5120 (DeepSeek-V4.1-Flash) unless the build passes -DP2P_AR_H=<width> (4096 for
@@ -723,8 +725,43 @@ __global__ void assemble_contig_kernel(int rank, int M_MAX, __nv_bfloat16* rbuf,
 // ---- host ---------------------------------------------------------------------------------------------------------
 static void check(cudaError_t e, const char* what) { TORCH_CHECK(e == cudaSuccess, what, ": ", cudaGetErrorString(e)); }
 
+// Match hardware L1/SMEM carveout bin on 0 B-SMEM PDL kernels to prevent CTA-piling serialization
+// against >0 B-SMEM neighbors (33% on sm_120 128 KB L1/SMEM; 16% on sm_100/103 256 KB L1/SMEM).
+static inline void set_pdl_matched_carveout(const void* fn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+  const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
+  static std::mutex mu;
+  static std::unordered_map<const void*, uint64_t> configured;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = configured.find(fn);
+    if (it != configured.end() && (it->second & bit) != 0) return;
+  }
+  int major = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+    if (fa.sharedSizeBytes == 0) {
+      const int carveout = (major == 12) ? 33 : (major == 10 ? 16 : -1);
+      if (carveout > 0 &&
+          cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+    }
+  } else {
+    (void)cudaGetLastError();
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  configured[fn] |= bit;
+}
+
 template <typename Fn, typename... Args>
 static void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, Fn fn, Args... args) {
+  set_pdl_matched_carveout(reinterpret_cast<const void*>(fn));
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attr[0].val.programmaticStreamSerializationAllowed = 1;

@@ -11,14 +11,19 @@
 // Build without fast-math, with -ftz=true (Triton's libdevice reflect).
 //
 // The PDL launch (pdl=true) reads the bias rows and the image-token test before griddepcontrol.wait and releases its
-// dependents before the stores. The default is the plain launch: in the served decode graph a PDL top-k behind the
-// router's early trigger ends ~3.5 us later than a plain one, and the MoE input quantization behind it ~1.8 us later.
+// dependents before the stores. Because dsv4_topk_kernel uses 0 B of shared memory, PDL launches set
+// cudaFuncAttributePreferredSharedMemoryCarveout (33% on sm_120, 16% on sm_100/103) so the kernel shares the same
+// hardware L1/SMEM carveout bin as >0 B-SMEM PDL neighbors instead of serializing CTAs via carveout-mismatch piling
+// (which previously caused PDL top-k to finish ~3.5 us later and MoE input quantization ~1.8 us later).
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 
 namespace {
 
@@ -149,9 +154,47 @@ __global__ void __launch_bounds__(256) dsv4_topk_kernel(float* logits,
   }
 }
 
+// Match hardware L1/SMEM carveout bin on 0 B-SMEM PDL kernels to prevent CTA-piling serialization
+// against >0 B-SMEM neighbors (33% on sm_120 128 KB L1/SMEM; 16% on sm_100/103 256 KB L1/SMEM).
+static inline void set_pdl_matched_carveout(const void* fn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+  const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
+  static std::mutex mu;
+  static std::unordered_map<const void*, uint64_t> configured;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = configured.find(fn);
+    if (it != configured.end() && (it->second & bit) != 0) return;
+  }
+  int major = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+    if (fa.sharedSizeBytes == 0) {
+      const int carveout = (major == 12) ? 33 : (major == 10 ? 16 : -1);
+      if (carveout > 0 &&
+          cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+    }
+  } else {
+    (void)cudaGetLastError();
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  configured[fn] |= bit;
+}
+
 template <int E, bool HP, bool HV, typename IdT, bool PDL, typename TokT>
 void launch_one(int blocks, int threads, cudaStream_t st, float* lg, const float* bias, bool* pad,
                 float* ow, IdT* oi, float scale, const TokT* ids, const float* bvl, int64_t lo, int T) {
+  auto* kern = dsv4_topk_kernel<E, HP, HV, IdT, PDL, TokT>;
+  if constexpr (PDL) {
+    set_pdl_matched_carveout(reinterpret_cast<const void*>(kern));
+  }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(blocks);
   cfg.blockDim = dim3(threads);
@@ -162,8 +205,7 @@ void launch_one(int blocks, int threads, cudaStream_t st, float* lg, const float
   attr[0].val.programmaticStreamSerializationAllowed = PDL ? 1 : 0;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
-  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, dsv4_topk_kernel<E, HP, HV, IdT, PDL, TokT>, lg, bias, pad, ow, oi, scale, ids, bvl,
-                                    lo, T));
+  C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, lg, bias, pad, ow, oi, scale, ids, bvl, lo, T));
 }
 
 template <int E, typename IdT, typename TokT>

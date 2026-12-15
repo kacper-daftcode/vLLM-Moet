@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -1291,6 +1293,40 @@ void splitk_hmma_m16k32_kernel(
     }
 }
 
+// Match hardware L1/SMEM carveout bin on 0 B-SMEM PDL kernels to prevent CTA-piling serialization
+// against >0 B-SMEM neighbors (33% on sm_120 128 KB L1/SMEM; 16% on sm_100/103 256 KB L1/SMEM).
+static inline void set_pdl_matched_carveout(const void* fn) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
+    static std::mutex mu;
+    static std::unordered_map<const void*, uint64_t> configured;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = configured.find(fn);
+        if (it != configured.end() && (it->second & bit) != 0) return;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+        if (fa.sharedSizeBytes == 0) {
+            const int carveout = (major == 12) ? 33 : (major == 10 ? 16 : -1);
+            if (carveout > 0 &&
+                cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    configured[fn] |= bit;
+}
+
 template <bool HI_M, bool OUT_BF16, int W_CTA, int N_SUB>
 cudaError_t launch_m16k32(
     dim3 grid, bool pdl, cudaStream_t stream,
@@ -1303,13 +1339,15 @@ cudaError_t launch_m16k32(
             lo8, mid4, hi4, X, Y, ws, cnt, M, N, K, ldx, bias_sh, mode, base32);
         return cudaGetLastError();
     }
+    auto* kern = splitk_hmma_m16k32_kernel<HI_M, OUT_BF16, W_CTA, N_SUB, true>;
+    set_pdl_matched_carveout(reinterpret_cast<const void*>(kern));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid; cfg.blockDim = dim3(W_CTA * 32, 1, 1); cfg.stream = stream;
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    return cudaLaunchKernelEx(&cfg, splitk_hmma_m16k32_kernel<HI_M, OUT_BF16, W_CTA, N_SUB, true>,
+    return cudaLaunchKernelEx(&cfg, kern,
                               lo8, mid4, hi4, X, Y, ws, cnt, M, N, K, ldx, bias_sh, mode, base32);
 }
 
@@ -1537,13 +1575,15 @@ cudaError_t launch_m8k64_burst(
             lo8, mid4, hi4, X, Y, ws, cnt, M, N, K, ldx, S, bias_sh, mode, base32);
         return cudaGetLastError();
     }
+    auto* kern = exact_m8k64_burst_kernel<STEPS64, HI_M, OUT_BF16, W_CTA, true>;
+    set_pdl_matched_carveout(reinterpret_cast<const void*>(kern));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid; cfg.blockDim = dim3(W_CTA * 32, 1, 1); cfg.stream = stream;
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = attr; cfg.numAttrs = 1;
-    return cudaLaunchKernelEx(&cfg, exact_m8k64_burst_kernel<STEPS64, HI_M, OUT_BF16, W_CTA, true>,
+    return cudaLaunchKernelEx(&cfg, kern,
                               lo8, mid4, hi4, X, Y, ws, cnt, M, N, K, ldx, S, bias_sh, mode, base32);
 }
 
@@ -2078,10 +2118,14 @@ int zplane_gemm_m8k64_exact(uint64_t lo8_ptr, uint64_t mid4_ptr, uint64_t hi4_pt
         cudaLaunchConfig_t cfg = {}; cfg.gridDim = grid; cfg.blockDim = dim3(128, 1, 1); cfg.stream = stream;
         cudaLaunchAttribute attr[1]; attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attr[0].val.programmaticStreamSerializationAllowed = 1; cfg.attrs = attr; cfg.numAttrs = 1;
-        if (!hi_m && !out_bf16) return static_cast<int>(cudaLaunchKernelEx(&cfg, exact_m8k64_chain_kernel<false, false, true>, lo8, mid4, hi4, xp, yp, M, N, K, ldx, bias_sh, mode, base32));
-        else if (!hi_m)         return static_cast<int>(cudaLaunchKernelEx(&cfg, exact_m8k64_chain_kernel<false, true,  true>, lo8, mid4, hi4, xp, yp, M, N, K, ldx, bias_sh, mode, base32));
-        else if (!out_bf16)     return static_cast<int>(cudaLaunchKernelEx(&cfg, exact_m8k64_chain_kernel<true,  false, true>, lo8, mid4, hi4, xp, yp, M, N, K, ldx, bias_sh, mode, base32));
-        else                    return static_cast<int>(cudaLaunchKernelEx(&cfg, exact_m8k64_chain_kernel<true,  true,  true>, lo8, mid4, hi4, xp, yp, M, N, K, ldx, bias_sh, mode, base32));
+        auto launch_chain_pdl = [&](auto* kern) -> int {
+            set_pdl_matched_carveout(reinterpret_cast<const void*>(kern));
+            return static_cast<int>(cudaLaunchKernelEx(&cfg, kern, lo8, mid4, hi4, xp, yp, M, N, K, ldx, bias_sh, mode, base32));
+        };
+        if (!hi_m && !out_bf16) return launch_chain_pdl(exact_m8k64_chain_kernel<false, false, true>);
+        else if (!hi_m)         return launch_chain_pdl(exact_m8k64_chain_kernel<false, true,  true>);
+        else if (!out_bf16)     return launch_chain_pdl(exact_m8k64_chain_kernel<true,  false, true>);
+        else                    return launch_chain_pdl(exact_m8k64_chain_kernel<true,  true,  true>);
     }
 
     int ctas_x = (S + w_cta - 1) / w_cta;

@@ -1036,8 +1036,189 @@ class TestSassAuditSm103a(unittest.TestCase):
         kr_lf = sa.audit_sass_text(lds_ffma2).kernels[0]
         f_lf = [f for f in kr_lf.findings if f.law_id == "FFMA2_NO_REUSE_RF_WALL"]
         self.assertEqual(len(f_lf), 1)
+        self.assertEqual(kr_lf.ffma2_3vec_no_reuse_loop, 4)
         self.assertIn("-3.7%", f_lf[0].message)
         self.assertIn("LDS.128", f_lf[0].message)
+
+    def test_rd9_b300_y1_stall_ge12_ban(self) -> None:
+        # Positive: [Y=1, S12..S15] all emit RD9_B300_Y1_STALL_GE12 error
+        for stall in (12, 13, 14, 15):
+            pos = "\n".join([
+                f".entry rd9_y1_s{stall}_pos",
+                f"    [B------:R-:W-:Y:S{stall:02d}] UMOV UR4, 0x10 ;",
+                "    [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr = sa.audit_sass_text(pos).kernels[0]
+            f_y = [f for f in kr.findings if f.law_id == "RD9_B300_Y1_STALL_GE12"]
+            self.assertEqual(len(f_y), 1, f"expected Y1@S{stall} error")
+            self.assertEqual(f_y[0].severity, "error")
+            self.assertEqual(kr.y1_stall_ge12_hazards, 1)
+
+        # Negative: Y=0 (-:S12..S15) and Y=1@S11 are clean
+        neg = "\n".join([
+            ".entry rd9_y0_ge12_ok",
+            "    [B------:R-:W-:-:S12] UMOV UR4, 0x10 ;",
+            "    [B------:R-:W-:-:S15] UMOV UR5, 0x20 ;",
+            "    [B------:R-:W-:Y:S11] UMOV UR6, 0x30 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ok = sa.audit_sass_text(neg).kernels[0]
+        self.assertEqual(kr_ok.y1_stall_ge12_hazards, 0)
+        self.assertEqual(len(kr_ok.findings), 0)
+
+        # cuobjdump hex polarity check: hi[45]==0 (-:S13, ptxas legal) passes; hi[45]==1 (Y:S13) fails!
+        hi_s13_ptxas_ok = (13 << 41)
+        hi_s13_cubit_y1_bad = (13 << 41) | (1 << 45)
+        hi_s05_ok = (5 << 41)
+        cuobj_ok = "\n".join([
+            "        Function : _Z10cuobj_y0_kv",
+            "        /*0000*/ ISETP.GT.U32.AND P0, PT, R7, 0xff, PT ; /* 0x000000ff0700780c */",
+            f"                                                          /* 0x{hi_s13_ptxas_ok:016x} */",
+            "        /*0010*/ EXIT ; /* 0x000000000000794d */",
+            f"                        /* 0x{hi_s05_ok:016x} */",
+        ])
+        self.assertEqual(sa.audit_sass_text(cuobj_ok).kernels[0].y1_stall_ge12_hazards, 0)
+        cuobj_bad = cuobj_ok.replace(f"0x{hi_s13_ptxas_ok:016x}", f"0x{hi_s13_cubit_y1_bad:016x}")
+        self.assertEqual(sa.audit_sass_text(cuobj_bad).kernels[0].y1_stall_ge12_hazards, 1)
+
+    def test_rd9_b300_tcgen05_5tier_ur_up_latency(self) -> None:
+        # Tier 1: UMOV -> tmem[UR20] passes at S01:Y (1c floor)
+        t1_ok = "\n".join([
+            ".entry t1_umov_tmem_ok",
+            "    [B------:R-:W-:Y:S01] UMOV UR20, 0x0 ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR10], tmem[UR20], idesc[UR17], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(t1_ok).kernels[0].findings), 0)
+
+        # Tier 2: UMOV -> gdesc[UR8] (both lo UR8 and hi UR9) fails S01:Y, passes S01:- and S02:Y
+        for dst_ur in ("UR8", "UR9"):
+            t2_fail = "\n".join([
+                f".entry t2_umov_{dst_ur}_fail",
+                f"    [B------:R-:W-:Y:S01] UMOV {dst_ur}, 0x0 ;",
+                "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR10], tmem[UR20], idesc[UR17], !UPT ;",
+                "    [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr = sa.audit_sass_text(t2_fail).kernels[0]
+            self.assertEqual(kr.tcgen05_ur_up_latency_hazards, 1, dst_ur)
+            self.assertEqual(kr.findings[0].law_id, "RD9_B300_TCGEN05_UR_UP_LATENCY")
+            self.assertEqual(kr.findings[0].severity, "error")
+
+            for ctrl in ("-:S01", "Y:S02"):
+                t2_pass = t2_fail.replace("Y:S01", ctrl)
+                self.assertEqual(len(sa.audit_sass_text(t2_pass).kernels[0].findings), 0)
+
+        # Tier 3: UIADD3/ULOP3/ULEA -> gdesc[UR10] (including odd UR11) fails 7c, passes 8c
+        for prod in ("UIADD3 UR11, UR11, 0x10, URZ", "ULOP3.LUT UR10, UR10, 0xf, URZ, 0xc0, !UPT", "ULEA UR11, UR10, 0x4"):
+            t3_fail = "\n".join([
+                ".entry t3_udp_fail",
+                f"    [B------:R-:W-:-:S07] {prod} ;",
+                "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR8], gdesc[UR10], tmem[UR20], idesc[UR17], !UPT ;",
+                "    [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr = sa.audit_sass_text(t3_fail).kernels[0]
+            self.assertEqual(kr.tcgen05_ur_up_latency_hazards, 1, prod)
+            t3_pass = t3_fail.replace("-:S07", "-:S08")
+            self.assertEqual(len(sa.audit_sass_text(t3_pass).kernels[0].findings), 0)
+
+        # Tier 4: UISETP -> acc UP3 fails 8c, passes 9c
+        t4_fail = "\n".join([
+            ".entry t4_acc_fail",
+            "    [B------:R-:W-:-:S08] UISETP.NE.AND UP3, UPT, UR4, URZ, UPT ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR8], gdesc[UR10], tmem[UR20], idesc[UR17], UP3 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr4 = sa.audit_sass_text(t4_fail).kernels[0]
+        self.assertEqual(kr4.tcgen05_ur_up_latency_hazards, 1)
+        self.assertEqual(len(sa.audit_sass_text(t4_fail.replace("-:S08", "-:S09")).kernels[0].findings), 0)
+
+        # Tier 5: UISETP -> @UP0 guard fails 9c, passes 10c; Y=1@S12 fails BOTH Y1 & latency rules
+        t5_fail = "\n".join([
+            ".entry t5_guard_fail",
+            "    [B------:R-:W-:-:S09] UISETP.NE.AND UP0, UPT, UR4, URZ, UPT ;",
+            "    [B------:R-:W0:-:S02] @UP0 UTCOMMA gdesc[UR8], gdesc[UR10], tmem[UR20], idesc[UR17], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr5 = sa.audit_sass_text(t5_fail).kernels[0]
+        self.assertEqual(kr5.tcgen05_ur_up_latency_hazards, 1)
+        self.assertEqual(len(sa.audit_sass_text(t5_fail.replace("-:S09", "-:S10")).kernels[0].findings), 0)
+
+        t5_y12 = t5_fail.replace("-:S09", "Y:S12")
+        kr5_y = sa.audit_sass_text(t5_y12).kernels[0]
+        laws_y = {f.law_id for f in kr5_y.findings}
+        self.assertIn("RD9_B300_Y1_STALL_GE12", laws_y)
+        self.assertIn("RD9_B300_TCGEN05_UR_UP_LATENCY", laws_y)
+
+    def test_rd9_pdl_redundant_fence_before_preexit_and_nonftz_ex2_wrapper(self) -> None:
+        # Positive COM-017: MEMBAR.SC.GPU + CCTL.IVALL right before PREEXIT -> warn
+        pos_fence = "\n".join([
+            ".entry pdl_redundant_fence_pos",
+            "    [B------:R-:W-:-:S02] STG.E [R2.64], R4 ;",
+            "    [B------:R-:W-:-:S02] MEMBAR.SC.GPU ;",
+            "    [B------:R-:W-:-:S02] ERRBAR ;",
+            "    [B------:R-:W-:-:S02] CGAERRBAR ;",
+            "    [B------:R-:W-:-:S02] CCTL.IVALL ;",
+            "    [B------:R-:W-:-:S02] PREEXIT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_f = sa.audit_sass_text(pos_fence).kernels[0]
+        f_pdl = [f for f in kr_f.findings if f.law_id == "PDL_REDUNDANT_FENCE_BEFORE_PREEXIT"]
+        self.assertEqual(len(f_pdl), 1)
+        self.assertEqual(f_pdl[0].severity, "warn")
+        self.assertEqual(kr_f.pdl_redundant_fence_preexit, 1)
+
+        # Negative COM-017: clean STG -> PREEXIT -> EXIT (no redundant GPU fence), OR fence followed by STG -> PREEXIT
+        neg_clean = "\n".join([
+            ".entry pdl_clean_preexit_ok",
+            "    [B------:R-:W-:-:S02] STG.E [R2.64], R4 ;",
+            "    [B------:R-:W-:-:S02] PREEXIT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_clean).kernels[0].findings), 0)
+
+        neg_intervening_stg = "\n".join([
+            ".entry pdl_fence_before_flag_stg_ok",
+            "    [B------:R-:W-:-:S02] MEMBAR.SC.GPU ;",
+            "    [B------:R-:W-:-:S02] STG.E [R2.64], R4 ;",
+            "    [B------:R-:W-:-:S02] PREEXIT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_intervening_stg).kernels[0].findings), 0)
+
+        # Positive COM-018: 4-insn non-FTZ ex2.approx.f32 wrapper (real ptxas 13.2 sm_103a sequence)
+        pos_ex2 = "\n".join([
+            ".entry nonftz_ex2_wrapper_pos",
+            "    [B------:R-:W-:-:S02] FSETP.GEU.AND P0, PT, R0, -126, PT ;",
+            "    [B------:R-:W-:-:S02] @!P0 FMUL R0, R0, 0.5 ;",
+            "    [B------:R-:W0:-:S04] MUFU.EX2 R2, R0 ;",
+            "    [B0-----:R-:W-:-:S02] @!P0 FMUL R2, R2, R2 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_e = sa.audit_sass_text(pos_ex2).kernels[0]
+        f_e = [f for f in kr_e.findings if f.law_id == "NONFTZ_EX2_WRAPPER_TRAP"]
+        self.assertEqual(len(f_e), 1)
+        self.assertEqual(f_e[0].severity, "warn")
+        self.assertEqual(kr_e.nonftz_ex2_wrappers, 1)
+
+        # Negative COM-018: clean bare FTZ MUFU.EX2 -> 0 findings
+        neg_ex2 = "\n".join([
+            ".entry ftz_ex2_clean_ok",
+            "    [B------:R-:W0:-:S04] MUFU.EX2 R2, R0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_ex2).kernels[0].findings), 0)
 
 
 class TestTcgen05Formats(unittest.TestCase):

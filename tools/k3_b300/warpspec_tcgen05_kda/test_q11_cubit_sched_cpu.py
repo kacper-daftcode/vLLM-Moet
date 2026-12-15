@@ -510,6 +510,91 @@ class TestQ11CubitSchedCPU(unittest.TestCase):
                 )
                 self.assertTrue(ok_p, r_p)
 
+    def test_rd9_5tier_tcgen05_ur_up_latency_and_y1_ge12_in_mode_a(self) -> None:
+        # Verify REQUIRED_MODE_A_DEP_CELLS requires all 5 RD9 tiers
+        for req in (
+            ("UMOV", "UTCHMMA", "u0"),
+            ("UMOV", "UTCQMMA", "u1"),
+            ("UIADD3", "UTCHMMA", "u1"),
+            ("ULOP3", "UTCQMMA", "u1"),
+            ("ULEA", "UTCHMMA", "u0"),
+            ("UISETP", "UTCHMMA", "p"),
+            ("UISETP", "UTCQMMA", "p"),
+            ("UISETP", "UTCHMMA", "g"),
+            ("UISETP", "UTCQMMA", "g"),
+        ):
+            self.assertIn(req, qcs.REQUIRED_MODE_A_DEP_CELLS)
+
+        # Tier 1: UMOV -> tmem[UR6] S01:Y passes
+        t1_ok = "\n".join([
+            ".entry t1_ok",
+            "    [B------:R-:W-:Y:S01] UMOV UR6, 0x0 ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR12], gdesc[UR14], tmem[UR6], tmem[UR4], idesc[UR5], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t1_ok)[0])
+
+        # Tier 2: UMOV -> gdesc[UR14] (odd hi UR15) fails S01:Y, passes S01:- and S02:Y
+        t2_bad = "\n".join([
+            ".entry t2_bad",
+            "    [B------:R-:W-:Y:S01] UMOV UR15, 0x0 ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA gdesc[UR12], gdesc[UR14], tmem[UR6], tmem[UR4], idesc[UR5], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        ok2, r2 = qcs.verify_mode_a_frozen_sass(t2_bad)
+        self.assertFalse(ok2)
+        self.assertIn("rd9_tcgen05_ur_up_under_floor", r2)
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t2_bad.replace("Y:S01", "-:S01"))[0])
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t2_bad.replace("Y:S01", "Y:S02"))[0])
+
+        # Tier 3: UIADD3/ULOP3/ULEA -> gdesc[UR14] fails 7c, passes 8c
+        t3_bad = "\n".join([
+            ".entry t3_bad",
+            "    [B------:R-:W-:-:S07] ULOP3.LUT UR15, UR15, 0xf, URZ, 0xc0, !UPT ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR12], gdesc[UR14], tmem[UR6], idesc[UR5], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        ok3, r3 = qcs.verify_mode_a_frozen_sass(t3_bad)
+        self.assertFalse(ok3)
+        self.assertIn("rd9_tcgen05_ur_up_under_floor", r3)
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t3_bad.replace("-:S07", "-:S08"))[0])
+
+        # Tier 4: UISETP -> acc UP3 fails 8c, passes 9c
+        t4_bad = "\n".join([
+            ".entry t4_bad",
+            "    [B------:R-:W-:-:S08] UISETP.NE.AND UP3, UPT, UR4, URZ, UPT ;",
+            "    [B------:R-:W0:-:S02] UTCQMMA gdesc[UR12], gdesc[UR14], tmem[UR6], idesc[UR5], UP3 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        ok4, r4 = qcs.verify_mode_a_frozen_sass(t4_bad)
+        self.assertFalse(ok4)
+        self.assertIn("rd9_tcgen05_ur_up_under_floor", r4)
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t4_bad.replace("-:S08", "-:S09"))[0])
+
+        # Tier 5: UISETP -> @UP0 guard fails 9c, passes 10c
+        t5_bad = "\n".join([
+            ".entry t5_bad",
+            "    [B------:R-:W-:-:S09] UISETP.NE.AND UP0, UPT, UR4, URZ, UPT ;",
+            "    [B------:R-:W0:-:S02] @UP0 UTCOMMA gdesc[UR12], gdesc[UR14], tmem[UR6], idesc[UR5], !UPT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        ok5, r5 = qcs.verify_mode_a_frozen_sass(t5_bad)
+        self.assertFalse(ok5)
+        self.assertIn("rd9_tcgen05_ur_up_under_floor", r5)
+        self.assertTrue(qcs.verify_mode_a_frozen_sass(t5_bad.replace("-:S09", "-:S10"))[0])
+
+        # Universal [Y=1, S12..S15] ban
+        for st in (12, 13, 14, 15):
+            y_bad = f".entry y{st}\n    [B------:R-:W-:Y:S{st:02d}] UMOV UR4, 0x0 ;\n    [B------:R-:W-:-:S05] EXIT ;\n.endentry\n"
+            ok_y, r_y = qcs.verify_mode_a_frozen_sass(y_bad)
+            self.assertFalse(ok_y)
+            self.assertIn("RD9_B300_Y1_STALL_GE12", r_y)
+
 
 if __name__ == "__main__":
     unittest.main()

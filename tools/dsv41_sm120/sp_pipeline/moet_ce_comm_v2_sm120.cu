@@ -10,6 +10,16 @@
 //
 // Cross-mode safety: ALL modes signal peer_rs_done and peer_ag_consumed to ALL 3 peers (4-B CE DMA, <0.2 us)
 // so live mode switches between requests NEVER mismatch reuse counters!
+//
+// One-PCIe-Aperture-Egress Law (SM120 guardrail):
+//   Copy Engine (CE) is NOT immune to multi-aperture PCIe egress collapse: concurrent CE(peerA) +
+//   SM/TMA(peerB) collapses BOTH CE (56.5 -> 3.92 GB/s, 14.4x) and SM to 7.84-10.69 GB/s, and
+//   concurrent BAR1 + Host-Pinned SysMem collapses 12x-18x (2.83-4.47 GB/s; whereas same-peer
+//   CE+SM reaches 53.59 GB/s). Never overlap HYBRID=4 (V2_ring_K4 CE AG) or V2_ring_K* CE streams
+//   with SM P2P writes to a different peer or GPU-direct stores to Host-DDR5. For asymmetric 3-GPU
+//   {x8, x16, x16} Gen5 topologies use AsymAltCycle (30.95 CE / 30.11 STG / 28.85 TMA GB/s BusBW);
+//   when co-executing SM/TMA P2P with Cold-GDDR7 decode, isolate via CUDA 13.2 Green Contexts
+//   (180+8 SMs: 1,898.4 + 100.04 GB/s, Pareto-dominating CE P2P in both compute and P2P).
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

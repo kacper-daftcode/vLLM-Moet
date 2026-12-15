@@ -956,12 +956,49 @@ static LaunchMode launch_mode(int pdl, int ev) {
   return m;
 }
 
+// Match hardware L1/SMEM carveout bin on 0 B-SMEM PDL kernels to prevent CTA-piling serialization
+// against >0 B-SMEM neighbors (33% on sm_120 128 KB L1/SMEM; 16% on sm_100/103 256 KB L1/SMEM).
+static inline void set_pdl_matched_carveout(const void* fn) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+  const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
+  static std::mutex mu;
+  static std::unordered_map<const void*, uint64_t> configured;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = configured.find(fn);
+    if (it != configured.end() && (it->second & bit) != 0) return;
+  }
+  int major = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return;
+  }
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+    if (fa.sharedSizeBytes == 0) {
+      const int carveout = (major == 12) ? 33 : (major == 10 ? 16 : -1);
+      if (carveout > 0 &&
+          cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+    }
+  } else {
+    (void)cudaGetLastError();
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  configured[fn] |= bit;
+}
+
 template <typename... KArgs, typename... Args>
 static void launch_kernel(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
                           bool pdl, Args... args) {
   if (!pdl) {
     kernel<<<grid, block, smem, stream>>>(args...);
     return;
+  }
+  if (smem == 0) {
+    set_pdl_matched_carveout(reinterpret_cast<const void*>(kernel));
   }
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = grid;
@@ -2207,6 +2244,7 @@ static void woa_launch_ex(Fn* fn, dim3 grid, dim3 block, cudaStream_t stream, bo
     fn<<<grid, block, 0, stream>>>(p);
     return;
   }
+  set_pdl_matched_carveout(reinterpret_cast<const void*>(fn));
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;

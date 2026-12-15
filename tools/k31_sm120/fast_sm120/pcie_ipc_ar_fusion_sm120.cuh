@@ -89,6 +89,18 @@ __device__ __forceinline__ void fused_store16_bf16(nv_bfloat16* p, const float i
 // Invariant: for H in {3584, 7168} and M >= 1, `part = num_packs / 4` is an exact
 // multiple of PACKS_PER_THREAD, so all PACKS_PER_THREAD packs share the same island
 // `owner` and `cross_owner`.
+//
+// PCIe One-PCIe-Aperture-Egress Law (SM120 silicon guardrail):
+//   Concurrent posted writes across distinct PCIe target apertures (BAR1+BAR1 across peers,
+//   BAR1+Host-Pinned SysMem, or CE(peerA)+SM/TMA(peerB)) collapse 12x-18x (1.71-4.47 GB/s;
+//   CE itself drops 56.5 -> 3.92 GB/s, 14.4x) on switchless root-port PCIe topologies.
+//   Phase 1 (3 island owners across 448 threads) and Phase 3 (interleaved 16 B writes across
+//   3 island peers) intentionally rely on tiny decode payloads (T in [1..8], <=112 KB) behind
+//   a PCIe switch (4+4 dual-socket switch pairs). Do NOT generalize this unphased multi-peer
+//   store pattern to larger payloads or switchless root-port topologies: serialize 1 target
+//   aperture per phase, use AsymAltCycle on asymmetric 3-GPU {x8, x16, x16} topologies
+//   (30.95 CE / 30.11 STG / 28.85 TMA GB/s BusBW), and isolate concurrent TMA P2P + decode
+//   compute via CUDA 13.2 Green Contexts (180+8 SMs: 1,898.4 + 100.04 GB/s).
 template <int PACKS_PER_THREAD>
 __device__ __forceinline__ void tp8_sentinel_push_packs(
     const uint64_t (&tmp_ptrs)[kMaxWorldSize],

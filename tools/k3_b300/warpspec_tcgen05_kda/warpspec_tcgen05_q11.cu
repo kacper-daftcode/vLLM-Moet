@@ -110,6 +110,9 @@ __device__ __forceinline__ uint32_t load_word_policy(const uint32_t* p) {
 }
 
 // Explicit hardware MUFU sigmoid in Q8.8: round_to_even(256 / (1 + 2^(-log2(e) * abs_gate_q / 256))).
+// Uses .ftz variants so ptxas emits single-instruction MUFU.EX2 + MUFU.RCP instead of the 4-insn
+// non-FTZ ex2 subnormal wrapper + 6-insn non-FTZ rcp range-scale wrapper (bit-identical for all
+// abs_gate_q >= 0 because x <= 0 -> e in [0, 1] and 1.0f + subnormal == 1.0f -> d in [1, 2], r in [0.5, 1]).
 __device__ __forceinline__ int mufu_sigmoid_q(int abs_gate_q) {
     int q;
     const float g = float(abs_gate_q) * (1.0f / 256.0f);
@@ -117,9 +120,9 @@ __device__ __forceinline__ int mufu_sigmoid_q(int abs_gate_q) {
         "{.reg .f32 x,e,d,r,a;\n\t"
         "neg.f32 x, %1;\n\t"
         "mul.f32 x, x, 0f3FB8AA3B;\n\t"
-        "ex2.approx.f32 e, x;\n\t"
+        "ex2.approx.ftz.f32 e, x;\n\t"
         "add.f32 d, e, 0f3F800000;\n\t"
-        "rcp.approx.f32 r, d;\n\t"
+        "rcp.approx.ftz.f32 r, d;\n\t"
         "mul.f32 a, r, 0f43800000;\n\t"
         "cvt.rni.s32.f32 %0, a;}"
         : "=r"(q)

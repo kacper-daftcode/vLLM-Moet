@@ -90,6 +90,8 @@ FFMA2_ANTI_PAIR_OPS: frozenset[str] = frozenset({"IMAD", "HFMA2", "HMUL2", "HADD
 
 # Required sm_103a silicon-verified dependency cells for Mode A on tcgen05 kernels:
 # (producer, consumer, role) -> minimum required latency L.
+# Covers Stage-0 R2UR (13c) plus the RD9 5-tier tcgen05 UR/UP latency floors:
+# UMOV->tmem 1c, UMOV->gdesc 2c, UIADD3/ULOP3/ULEA->gdesc 8c, UISETP->acc 9c, UISETP->@UPx guard 10c.
 REQUIRED_MODE_A_DEP_CELLS: dict[tuple[str, str, str], int] = {
     ("R2UR", "UTCHMMA", "u0"): 13,
     ("R2UR", "UTCQMMA", "u0"): 13,
@@ -97,8 +99,39 @@ REQUIRED_MODE_A_DEP_CELLS: dict[tuple[str, str, str], int] = {
     ("R2UR", "UTCCP", "u0"): 13,
     ("R2UR", "UTCATOMSWS", "u1"): 13,
     ("R2UR", "LDTM", "u1"): 13,
+    ("UMOV", "UTCHMMA", "u0"): 2,
+    ("UMOV", "UTCHMMA", "u1"): 2,
+    ("UMOV", "UTCQMMA", "u0"): 2,
+    ("UMOV", "UTCQMMA", "u1"): 2,
+    ("UIADD3", "UTCHMMA", "u0"): 8,
+    ("UIADD3", "UTCHMMA", "u1"): 8,
     ("UIADD3", "UTCQMMA", "u0"): 9,
+    ("UIADD3", "UTCQMMA", "u1"): 8,
+    ("ULOP3", "UTCHMMA", "u0"): 8,
+    ("ULOP3", "UTCHMMA", "u1"): 8,
+    ("ULOP3", "UTCQMMA", "u0"): 8,
+    ("ULOP3", "UTCQMMA", "u1"): 8,
+    ("ULEA", "UTCHMMA", "u0"): 8,
+    ("ULEA", "UTCHMMA", "u1"): 8,
+    ("ULEA", "UTCQMMA", "u0"): 8,
+    ("ULEA", "UTCQMMA", "u1"): 8,
+    ("UISETP", "UTCHMMA", "p"): 9,
+    ("UISETP", "UTCQMMA", "p"): 9,
+    ("UISETP", "UTCHMMA", "g"): 10,
+    ("UISETP", "UTCQMMA", "g"): 10,
 }
+
+_TCGEN05_LAT_CONSUMERS: frozenset[str] = frozenset({
+    "UTCQMMA", "UTCHMMA", "UTCOMMA", "UTCMMA", "UTCIMMA", "UTCBAR",
+})
+_UDP_ALU_PRODS: frozenset[str] = frozenset({
+    "UIADD3", "ULOP3", "ULEA", "UIMAD", "USHF", "USEL", "UPRMT",
+})
+_UPRED_PRODS: frozenset[str] = frozenset({"UISETP", "UFSETP", "UPLOP3"})
+_GDESC_UR_RE = re.compile(r"\bgdesc\[(UR\d+)\]", re.IGNORECASE)
+_TMEM_UR_RE = re.compile(r"\btmem\[(UR\d+)\]", re.IGNORECASE)
+_GUARD_UP_RE = re.compile(r"^@!?(UP\d+)\b", re.IGNORECASE)
+_UP_OP_RE = re.compile(r"(?<![A-Za-z0-9_])!?(UP\d+)\b", re.IGNORECASE)
 
 # Silicon-measured fixed-latency ALU/FMA/VIADD/FSEL/uniform producer whitelist on sm_103a
 SAFE_PRODS: frozenset[str] = frozenset({
@@ -545,6 +578,76 @@ def check_sm103a_ffma2_antipair_budget(frozen_text: str) -> dict[str, int]:
     }
 
 
+def _parse_uniform_defs_mode_a(op_text: str) -> tuple[str, set[str], set[str]]:
+    """Return `(base_op, dst_urs, dst_ups)` for a frozen SASS instruction body."""
+    toks = op_text.split()
+    if not toks:
+        return "", set(), set()
+    if toks[0].startswith("@"):
+        toks = toks[1:]
+    if not toks:
+        return "", set(), set()
+    mnem = toks[0].upper()
+    parts = mnem.split(".")
+    base = parts[0]
+    mods = set(parts[1:])
+    rest = " ".join(toks[1:])
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    dst_urs: set[str] = set()
+    dst_ups: set[str] = set()
+    if base in _UPRED_PRODS:
+        for tok in ops[:2]:
+            t = tok.lstrip("!").upper()
+            if re.fullmatch(r"UP\d+", t):
+                dst_ups.add(t)
+        return base, dst_urs, dst_ups
+    if base in ("UMOV", "R2UR", "S2UR", "CS2UR", "LDCU", "ULDC") or base in _UDP_ALU_PRODS:
+        for idx_tok, tok in enumerate(ops[:2]):
+            t = tok.lstrip("!").upper()
+            if re.fullmatch(r"UR\d+", t):
+                u = int(t[2:])
+                width = 4 if bool(mods & {"128", "U128", "B128"}) else (2 if bool(mods & {"64", "U64", "B64"}) else 1)
+                for off in range(width):
+                    dst_urs.add(f"UR{u + off}")
+                break
+            if idx_tok == 0 and re.fullmatch(r"UP\d+", t):
+                dst_ups.add(t)
+        if len(ops) >= 2 and base in _UDP_ALU_PRODS:
+            t1 = ops[1].lstrip("!").upper()
+            if re.fullmatch(r"UP\d+", t1):
+                dst_ups.add(t1)
+    return base, dst_urs, dst_ups
+
+
+def _tcgen05_ur_up_reqs_mode_a(op_text: str) -> list[tuple[str, str]]:
+    """Collect `(reg_key, tier)` from BOTH `@UPx` pred guard and operands on a `UTC*` op."""
+    tier_prio = {"guard": 4, "acc": 3, "gdesc": 2, "tmem": 1}
+    reqs: dict[str, str] = {}
+
+    def _add(reg: str, tier: str) -> None:
+        prev = reqs.get(reg)
+        if prev is None or tier_prio[tier] > tier_prio[prev]:
+            reqs[reg] = tier
+
+    s = op_text.strip()
+    gm = _GUARD_UP_RE.match(s)
+    if gm:
+        _add(gm.group(1).upper(), "guard")
+        s = s[gm.end():].strip()
+    toks = s.split(None, 1)
+    rest = toks[1] if len(toks) > 1 else ""
+    for um in _UP_OP_RE.finditer(rest):
+        _add(um.group(1).upper(), "acc")
+    for dm in _GDESC_UR_RE.finditer(rest):
+        u = int(dm.group(1)[2:])
+        _add(f"UR{u}", "gdesc")
+        _add(f"UR{u + 1}", "gdesc")
+    for tm in _TMEM_UR_RE.finditer(rest):
+        u = int(tm.group(1)[2:])
+        _add(f"UR{u}", "tmem")
+    return list(reqs.items())
+
+
 def verify_mode_a_frozen_sass(
     frozen_text: str,
     *,
@@ -554,11 +657,17 @@ def verify_mode_a_frozen_sass(
 
     Checks:
       1. Zero `__raw__` opaque words.
-      2. Zero yield flags (`Y`) on instructions with `stall >= 12` (`S12..S15` yield hazard).
+      2. Zero yield flags (`Y`) on instructions with `stall >= 12` (`RD9_B300_Y1_STALL_GE12`:
+         `S12/S13` execute as `<= 1c` and `S14/S15` collapse to `2..7c` at `W=32`).
       3. Zero `FENCE.VIEW.ASYNC.*` write barriers left unwaited before a subsequent `UTC*` op.
       4. Zero adjacent `R2UR -> {UTCHMMA, UTCQMMA, UTCBAR, UTCCP, UTCATOMSWS, LDTM}` Stage-0
          edges with total stall distance `< 13` cycles.
-      5. Optional (`reject_ffma2_antipair=True`): zero `d=1` arithmetic `FFMA2/FMUL2/FADD2 x
+      5. RD9 5-tier stratified `tcgen05` `UR/UP` latency floor (`RD9_B300_TCGEN05_UR_UP_LATENCY`)
+         checking BOTH operands AND `@UPx` predicate guard (expanding `gdesc[UR_k]` to `{k, k+1}`):
+         `UMOV->tmem = 1c`, `UMOV->gdesc = 2c` (`[Y=1, S01]` rejected),
+         `UIADD3/ULOP3/ULEA/UIMAD/USHF/USEL/UPRMT->gdesc/tmem = 8c`,
+         `UISETP/UFSETP/UPLOP3->acc UPx = 9c`, `UISETP/UFSETP/UPLOP3->@UPx guard = 10c`.
+      6. Optional (`reject_ffma2_antipair=True`): zero `d=1` arithmetic `FFMA2/FMUL2/FADD2 x
          {IMAD, HFMA2, HMUL2, HADD2}` anti-pairing serialization collisions.
     """
     lines, insns, _in_loop = parse_frozen_sass(frozen_text)
@@ -568,9 +677,21 @@ def verify_mode_a_frozen_sass(
     for idx, it in enumerate(insns):
         _li, st, y_flag, _wb, rb, _bw, op = it
         if st >= 12 and y_flag == "Y":
-            return False, f"post_emit_yield_hazard_at_{idx}: S{st:02d}:Y on {op}"
+            return False, f"post_emit_yield_hazard_at_{idx} (RD9_B300_Y1_STALL_GE12): S{st:02d}:Y on {op}"
         if base_opcode(op) == "LDTM" and rb != "-":
             return False, f"post_emit_ldtm_read_bar_at_{idx}: R{rb} on {op}"
+
+    # Assign basic-block ids so backward dataflow walks stay strictly intra-block
+    n = len(insns)
+    bb_id = [0] * n
+    cur_bb = 0
+    for idx, it in enumerate(insns):
+        li = it[0]
+        if idx > 0 and 0 <= li < len(lines) and _INLINE_LBL_RE.match(lines[li].strip()):
+            cur_bb += 1
+        bb_id[idx] = cur_bb
+        if base_opcode(it[6]) in ("BRA", "BRX", "EXIT", "RET", "BSYNC"):
+            cur_bb += 1
 
     # Check FENCE.VIEW.ASYNC.* -> UTC* barrier wait ordering
     for i, it in enumerate(insns):
@@ -617,6 +738,54 @@ def verify_mode_a_frozen_sass(
                 dist = sum(insns[k][1] for k in range(i, j))
                 if dist < 13:
                     return False, f"r2ur_stage0_under_floor_at_{i}_to_{j}: {ur}->{jb} dist={dist}<13"
+                break
+
+    # Check RD9 5-tier stratified tcgen05 UR/UP latency floor (operands AND @UPx guard)
+    for j, it in enumerate(insns):
+        jop = it[6]
+        jb = base_opcode(jop)
+        if jb not in _TCGEN05_LAT_CONSUMERS:
+            continue
+        for reg_key, tier in _tcgen05_ur_up_reqs_mode_a(jop):
+            need_pred = tier in ("guard", "acc")
+            for i in range(j - 1, -1, -1):
+                if bb_id[i] != bb_id[j]:
+                    break
+                p_base, p_urs, p_ups = _parse_uniform_defs_mode_a(insns[i][6])
+                if p_base in ("BAR", "BSYNC"):
+                    break
+                hit = (reg_key in p_ups) if need_pred else (reg_key in p_urs)
+                if not hit:
+                    continue
+                dist = sum(max(1, insns[k][1]) for k in range(i, j))
+                p_y = insns[i][2] == "Y"
+                if p_base == "UMOV" and tier == "tmem":
+                    if dist < 1:
+                        return False, f"rd9_tcgen05_ur_up_under_floor_at_{i}_to_{j}: UMOV->{jb} tmem {reg_key} dist={dist}<1"
+                elif p_base == "UMOV" and tier == "gdesc":
+                    if dist < 1 or (dist == 1 and p_y):
+                        return False, (
+                            f"rd9_tcgen05_ur_up_under_floor_at_{i}_to_{j}: UMOV->{jb} gdesc {reg_key} "
+                            f"dist={dist} Y={int(p_y)} (<2c floor; S01:Y fails 444/444)"
+                        )
+                elif p_base in _UDP_ALU_PRODS and tier in ("gdesc", "tmem"):
+                    if dist < 8:
+                        return False, (
+                            f"rd9_tcgen05_ur_up_under_floor_at_{i}_to_{j}: {p_base}->{jb} {tier} "
+                            f"{reg_key} dist={dist}<8"
+                        )
+                elif p_base in _UPRED_PRODS and tier == "acc":
+                    if dist < 9:
+                        return False, (
+                            f"rd9_tcgen05_ur_up_under_floor_at_{i}_to_{j}: {p_base}->{jb} acc "
+                            f"{reg_key} dist={dist}<9"
+                        )
+                elif p_base in _UPRED_PRODS and tier == "guard":
+                    if dist < 10:
+                        return False, (
+                            f"rd9_tcgen05_ur_up_under_floor_at_{i}_to_{j}: {p_base}->{jb} guard "
+                            f"@{reg_key} dist={dist}<10"
+                        )
                 break
 
     if reject_ffma2_antipair:
