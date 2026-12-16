@@ -27,7 +27,7 @@ RUN mkdir -p /opt/vllm-moet/k31_sm103_q3mx \
  && rm -rf /opt/vllm-moet/src_k31_vram_p2_cu
 
 COPY d1_dense_runtime.py persistent_experts_hook.py q3mx_vllm_runtime.py \
-     p0_activity_middleware.py q3_mx_quantize.py \
+     p0_activity_middleware.py q3_mx_quantize.py quantize_k31_tiered_checkpoint.py \
      patch_vllm_k31_vram_p2.py test_k31_vram_p2_cpu.py \
      /opt/vllm-moet/src_k31_vram_p2/
 
