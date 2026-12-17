@@ -66,8 +66,13 @@ NVL_PREEMPT_LOWER="${NVL_PREEMPT_LOWER:-0}"
 NVL_QUEUE_TIMEOUT_SEC="${NVL_QUEUE_TIMEOUT_SEC:-7200}"
 NVL_P0_ACTIVITY_SHM="${NVL_P0_ACTIVITY_SHM:-/run/nvl-os/p0_activity.shm}"
 NVL_P0_TARGET_ITL_US="${NVL_P0_TARGET_ITL_US:-15000}"
+NVL_P0_MIDDLEWARE_HOST_PATH="${NVL_P0_MIDDLEWARE_HOST_PATH:-/root/work/vLLM-Moet-exl3-sm103/tools/k31_sm103_q3mx/p0_activity_middleware.py}"
 
-PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128}"
+# `max_split_size_mb:128` stays compatible with `SimpleCPUOffloadConnector`, while
+# `roundup_power2_divisions:[128:0,256:2,512:2,1024:2,>:2]` keeps `<= 128 MiB` weights/activations
+# exact (0% overhead) and snaps `> 128 MiB` non-splittable prefill buffers to 2 buckets per power of 2
+# (~3-4 GiB bounded cache ceiling vs unbounded +98 GiB/GPU segment hoarding & 49k/h dmem.max OOMs).
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128,roundup_power2_divisions:[128:0,256:2,512:2,1024:2,>:2]}"
 VLLM_K31_VRAM_S1="${VLLM_K31_VRAM_S1:-1}"
 VLLM_K31_SHARD_LATENT_MOE="${VLLM_K31_SHARD_LATENT_MOE:-1}"
 VLLM_K31_SCALE_LUT4="${VLLM_K31_SCALE_LUT4:-1}"
@@ -140,6 +145,9 @@ CONTAINER_Q3MX_DIR=""
 if [[ -n "$VLLM_K31_Q3MX_DIR" ]]; then
   MOUNTS+=(-v "$VLLM_K31_Q3MX_DIR:/q3mx:ro")
   CONTAINER_Q3MX_DIR="/q3mx"
+fi
+if [[ -n "$NVL_P0_MIDDLEWARE_HOST_PATH" && -f "$NVL_P0_MIDDLEWARE_HOST_PATH" ]]; then
+  MOUNTS+=(-v "$NVL_P0_MIDDLEWARE_HOST_PATH:/opt/vllm-moet/k31_sm103_q3mx/p0_activity_middleware.py:ro")
 fi
 
 ENVS=(

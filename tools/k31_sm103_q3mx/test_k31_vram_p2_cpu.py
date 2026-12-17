@@ -132,6 +132,56 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
             assert mw.writer is not None
             mw.writer.close()
 
+    def test_p0_activity_asgi_middleware_sse_decode_phase_and_p99_itl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shm = Path(td) / "p0_activity.shm"
+            phases: list[int] = []
+            forwarded: list[dict] = []
+
+            async def sse_app(scope, receive, send):
+                phases.append(struct.unpack_from("<I", shm.read_bytes(), 0x0C)[0])
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                for idx in range(10):
+                    if idx > 0:
+                        await asyncio.sleep(0.002)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": f"data: {{\"tok\": {idx}}}\n\n".encode("utf-8"),
+                            "more_body": True,
+                        }
+                    )
+                    if idx == 0:
+                        phases.append(struct.unpack_from("<I", shm.read_bytes(), 0x0C)[0])
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+            async def sink_send(msg):
+                forwarded.append(msg)
+
+            mw = p0.P0ActivityAsgiMiddleware(sse_app, shm_path=shm, target_itl_us=15_000)
+            # Pre-seed Layer-2 fields (last_gpu_launch_ns + launch_seq) to ensure Layer-1 preserves them.
+            raw = bytearray(shm.read_bytes())
+            struct.pack_into("<Q", raw, 0x10, 777_666_555)
+            struct.pack_into("<Q", raw, 0x30, 1234)
+            shm.write_bytes(raw)
+
+            asyncio.run(mw({"type": "http", "path": "/v1/chat/completions"}, None, sink_send))
+
+            snap = struct.unpack_from("<IIIIQQQQQQ", shm.read_bytes(), 0)
+            _, _, end_inflight, end_phase, last_gpu, p99_us, target_us, updated_ns, seq, pad = snap
+            phases.append(end_phase)
+            self.assertEqual(phases, [p0.PHASE_PREFILL, p0.PHASE_DECODE, p0.PHASE_IDLE])
+            self.assertEqual(end_inflight, 0)
+            self.assertGreater(p99_us, 0)
+            self.assertEqual(target_us, 15_000)
+            self.assertGreater(updated_ns, 0)
+            self.assertEqual(pad, p0.ITL_SOURCE_LAYER1)
+            self.assertEqual(last_gpu, 777_666_555)
+            self.assertEqual(seq, 1234)
+            self.assertEqual(len(forwarded), 12)
+            assert mw.writer is not None
+            mw.writer.close()
+
     def test_d1_env_toggle_parsing(self) -> None:
         old = os.environ.get("VLLM_K31_D1_DENSE")
         try:
