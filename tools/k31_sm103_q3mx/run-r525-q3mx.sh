@@ -57,10 +57,10 @@ NVL_SPATIAL_MODE="${NVL_SPATIAL_MODE:-trusted_spatial_mps}"
 # reflects steady-state resident working set (dynamic MemoryPressureController frees the surplus post-load).
 if [[ -n "$VLLM_K31_Q3MX_DIR" ]]; then
   NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-168}"
-  NVL_VRAM_GIB="${NVL_VRAM_GIB:-224}"
+  NVL_VRAM_GIB="${NVL_VRAM_GIB:-232}"
 else
   NVL_VRAM_MIN_GIB="${NVL_VRAM_MIN_GIB:-176}"
-  NVL_VRAM_GIB="${NVL_VRAM_GIB:-224}"
+  NVL_VRAM_GIB="${NVL_VRAM_GIB:-232}"
 fi
 NVL_PREEMPT_LOWER="${NVL_PREEMPT_LOWER:-0}"
 NVL_QUEUE_TIMEOUT_SEC="${NVL_QUEUE_TIMEOUT_SEC:-7200}"
@@ -69,10 +69,11 @@ NVL_P0_TARGET_ITL_US="${NVL_P0_TARGET_ITL_US:-15000}"
 NVL_P0_MIDDLEWARE_HOST_PATH="${NVL_P0_MIDDLEWARE_HOST_PATH:-/root/work/vLLM-Moet-exl3-sm103/tools/k31_sm103_q3mx/p0_activity_middleware.py}"
 
 # `max_split_size_mb:128` stays compatible with `SimpleCPUOffloadConnector`, while
-# `roundup_power2_divisions:[128:0,256:2,512:2,1024:2,>:2]` keeps `<= 128 MiB` weights/activations
-# exact (0% overhead) and snaps `> 128 MiB` non-splittable prefill buffers to 2 buckets per power of 2
-# (~3-4 GiB bounded cache ceiling vs unbounded +98 GiB/GPU segment hoarding & 49k/h dmem.max OOMs).
-PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128,roundup_power2_divisions:[128:0,256:2,512:2,1024:2,>:2]}"
+# `roundup_power2_divisions:[128:0,256:4,512:4,1024:16,>:0]` keeps `<= 128 MiB` and `> 1024 MiB`
+# (including raw 1176 MiB `w13_weight` during `create_weights`) exact (0% overhead), adds only
+# +1.8 GiB across all 91 588 MiB `w2_weight` tensors at load time, and bounds serving prefill
+# segments in `(128..1024 MiB]` to at most 24 buckets (~4-14 GiB ceiling vs +98 GiB/GPU & 49k/h OOMs).
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-max_split_size_mb:128,roundup_power2_divisions:[128:0,256:8,512:8,1024:16,>:0]}"
 VLLM_K31_VRAM_S1="${VLLM_K31_VRAM_S1:-1}"
 VLLM_K31_SHARD_LATENT_MOE="${VLLM_K31_SHARD_LATENT_MOE:-1}"
 VLLM_K31_SCALE_LUT4="${VLLM_K31_SCALE_LUT4:-1}"
