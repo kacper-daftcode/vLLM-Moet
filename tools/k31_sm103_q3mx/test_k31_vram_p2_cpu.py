@@ -182,6 +182,46 @@ class TestK31VramPhase2Cpu(unittest.TestCase):
             assert mw.writer is not None
             mw.writer.close()
 
+    def test_p0_activity_asgi_middleware_filters_non_decode_stalls_and_control_frames(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            shm = Path(td) / "p0_activity.shm"
+
+            async def sse_with_stalls(scope, receive, send):
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                # Keepalive before first token must not flip phase or skew timing
+                await send({"type": "http.response.body", "body": b": ping\n\n", "more_body": True})
+                await send({"type": "http.response.body", "body": b'data: {"tok": 0}\n\n', "more_body": True})
+                for idx in range(1, 10):
+                    if idx == 5:
+                        # Simulate a 60 ms chunked-prefill / disk-KV stall above max_itl_us=40 ms
+                        await asyncio.sleep(0.060)
+                    else:
+                        await asyncio.sleep(0.002)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": f'data: {{"tok": {idx}}}\n\n'.encode("utf-8"),
+                            "more_body": True,
+                        }
+                    )
+                await asyncio.sleep(0.060)
+                await send({"type": "http.response.body", "body": b"data: [DONE]\n\n", "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+            mw = p0.P0ActivityAsgiMiddleware(
+                sse_with_stalls,
+                shm_path=shm,
+                target_itl_us=15_000,
+                min_itl_us=500,
+                max_itl_us=40_000,
+            )
+            asyncio.run(mw({"type": "http", "path": "/v1/chat/completions"}, None, None))
+            p99_us = struct.unpack_from("<Q", shm.read_bytes(), 0x18)[0]
+            self.assertGreater(p99_us, 0)
+            self.assertLessEqual(p99_us, 40_000)
+            assert mw.writer is not None
+            mw.writer.close()
+
     def test_d1_env_toggle_parsing(self) -> None:
         old = os.environ.get("VLLM_K31_D1_DENSE")
         try:

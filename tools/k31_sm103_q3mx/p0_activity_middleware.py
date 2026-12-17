@@ -129,12 +129,38 @@ class P0ActivityShmWriter:
                 self._closed = True
 
 
+DEFAULT_MIN_ITL_US = 500
+DEFAULT_MAX_ITL_US = 250_000
+
+
+def _is_decode_sse_body(body: Any) -> bool:
+    if not body:
+        return False
+    raw = bytes(body) if not isinstance(body, (bytes, bytearray)) else body
+    stripped = raw.lstrip()
+    if not stripped or stripped.startswith(b":"):
+        return False
+    if b"data: [DONE]" in stripped or b"data:[DONE]" in stripped:
+        return False
+    return True
+
+
 class P0ActivityAsgiMiddleware:
     TRACKED_PREFIXES = ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/generate")
 
-    def __init__(self, app: Callable[..., Any], shm_path: str | Path, target_itl_us: int = 15_000) -> None:
+    def __init__(
+        self,
+        app: Callable[..., Any],
+        shm_path: str | Path,
+        target_itl_us: int = 15_000,
+        *,
+        min_itl_us: int = DEFAULT_MIN_ITL_US,
+        max_itl_us: int = DEFAULT_MAX_ITL_US,
+    ) -> None:
         self.app = app
         self.writer: Optional[P0ActivityShmWriter] = None
+        self._min_itl_us = max(1, int(min_itl_us))
+        self._max_itl_us = max(self._min_itl_us, int(max_itl_us))
         self._itl_lock = threading.Lock()
         self._itl_samples: deque[int] = deque(maxlen=128)
         self._itl_sample_count: int = 0
@@ -161,7 +187,7 @@ class P0ActivityAsgiMiddleware:
             if (
                 isinstance(message, dict)
                 and message.get("type") == "http.response.body"
-                and message.get("body")
+                and _is_decode_sse_body(message.get("body"))
             ):
                 now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
                 if prev_chunk_ns is None:
@@ -170,7 +196,7 @@ class P0ActivityAsgiMiddleware:
                 else:
                     dt_us = (now - prev_chunk_ns) // 1000
                     prev_chunk_ns = now
-                    if 0 < dt_us < 10_000_000:
+                    if self._min_itl_us <= dt_us <= self._max_itl_us:
                         samples_copy: Optional[list[int]] = None
                         with self._itl_lock:
                             self._itl_samples.append(dt_us)
