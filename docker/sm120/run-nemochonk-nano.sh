@@ -11,7 +11,7 @@
 set -euo pipefail
 
 : "${MODEL_DIR:=/srv/models/NemoChonk-Nano-95B-A7B-Preview}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-nano-r4}"
+IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-nano-r5}"
 NAME="${NAME:-nemochonk-nano}"
 GPUS="${GPUS:-0,1,2,3}"
 TP="${TP:-4}"

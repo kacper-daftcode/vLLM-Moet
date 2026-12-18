@@ -14,7 +14,7 @@ set -euo pipefail
 : "${EXL3_DIR:=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6}"
 
 PROFILE="${PROFILE:-fp8}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-nano-1gpu-s2}"
+IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-nano-r5}"
 NAME="${NAME:-nemochonk-nano-2gpu-turbo}"
 GPUS="${GPUS:-0,1}"
 PORT="${PORT:-8022}"

@@ -527,10 +527,10 @@
       "reference_doc": "docs/nemochonk-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-5090-2026-12-18.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r4",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
         "ghcr_published": false,
-        "local_tag": "vllm-moet-sm120:nemochonk-nano-r4",
-        "dockerfile": "Dockerfile.sm120-nemochonk",
+        "local_tag": "vllm-moet-sm120:nemochonk-nano-r5",
+        "dockerfile": "Dockerfile.sm120-nemochonk-1gpu",
         "launcher": "docker/sm120/run-nemochonk-nano.sh"
       },
       "hf_models": [
@@ -558,7 +558,7 @@
         "quality_gate": "GSM8K 98–99/100, 3/3 NIAH to 262K, Tools + Pixtral Vision PASS, 0 Xids",
         "short_summary": "**415–531** C=1 (`208–227` steps/s) · **1,392** C=16 · **19.8K** PF · **1M ctx** + vision"
       },
-      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 4× RTX 5090 using `recipes/nemochonk-nano-4x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 4 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r4`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh` with the 100% BF16 trunk + 1M context defaults, and pass `tools/moet_verify.py`."
+      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 4× RTX 5090 using `recipes/nemochonk-nano-4x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 4 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r5`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh` with the 100% BF16 trunk + 1M context defaults, and pass `tools/moet_verify.py`."
     },
     {
       "id": "nemochonk-nano-2x5090",
@@ -572,10 +572,10 @@
       "reference_doc": "docs/nemochonk-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-5090-2026-12-18.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r4",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
         "ghcr_published": false,
-        "local_tag": "vllm-moet-sm120:nemochonk-nano-r4",
-        "dockerfile": "Dockerfile.sm120-nemochonk",
+        "local_tag": "vllm-moet-sm120:nemochonk-nano-r5",
+        "dockerfile": "Dockerfile.sm120-nemochonk-1gpu",
         "launcher": "docker/sm120/run-nemochonk-nano.sh"
       },
       "hf_models": [
@@ -603,7 +603,7 @@
         "quality_gate": "GSM8K 99/100 (99.0%), 2/2 NIAH to 49K, Tool Calling PASS, 0 Xids",
         "short_summary": "**393** math / **310** code C=1 (`153.8` steps/s) · **99%** GSM8K · full MTP in 64 GB VRAM"
       },
-      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r4`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh` with the TP=2 preset (`--language-model-only`, explicit `--kv-cache-memory`), and pass verification."
+      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r5`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh` with the TP=2 preset (`--language-model-only`, explicit `--kv-cache-memory`), and pass verification."
     },
     {
       "id": "nemochonk-nano-1x5090",
@@ -617,9 +617,9 @@
       "reference_doc": "docs/nemochonk-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md",
       "docker": {
-        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-1gpu-s2",
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
         "ghcr_published": false,
-        "local_tag": "vllm-moet-sm120:nemochonk-nano-1gpu-s2",
+        "local_tag": "vllm-moet-sm120:nemochonk-nano-r5",
         "dockerfile": "Dockerfile.sm120-nemochonk-1gpu",
         "launcher": "docker/sm120/run-nemochonk-nano-1gpu.sh"
       },
@@ -628,6 +628,11 @@
           "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
           "role": "official",
           "size_gb": 64
+        },
+        {
+          "repo": "thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6",
+          "role": "sidecar",
+          "size_gb": 5
         }
       ],
       "host_requirements": {
@@ -648,7 +653,7 @@
         "quality_gate": "GSM8K 99/100 (99.0%), KL 0.00706/0.00837, 4/4 VRAM NIAH to 490K + 1M UVA NIAH PASS, Vision + Tools PASS, 0 Xids",
         "short_summary": "**332** (600W) / **305** (400W) C=1 · **530K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× 5090**"
       },
-      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my single RTX 5090 (32 GB, >=64 GB RAM, AVX-512) using `recipes/nemochonk-nano-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Build `Dockerfile.sm120-nemochonk-1gpu` as `vllm-moet-sm120:nemochonk-nano-1gpu-s2`, launch `docker/sm120/run-nemochonk-nano-1gpu.sh` with `PROFILE=vram512k` (or `speed` / `1m`), and verify."
+      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my single RTX 5090 (32 GB, >=64 GB RAM, AVX-512) using `recipes/nemochonk-nano-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Build `Dockerfile.sm120-nemochonk-1gpu` as `vllm-moet-sm120:nemochonk-nano-r5`, launch `docker/sm120/run-nemochonk-nano-1gpu.sh` with `PROFILE=vram512k` (or `speed` / `1m`), and verify."
     }
   ],
   "archived": [

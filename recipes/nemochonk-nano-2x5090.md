@@ -2,9 +2,9 @@
 id: nemochonk-nano-2x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 2x RTX 5090 (32 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r4
-local_tag: vllm-moet-sm120:nemochonk-nano-r4
-dockerfile: Dockerfile.sm120-nemochonk
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+local_tag: vllm-moet-sm120:nemochonk-nano-r5
+dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano.sh
 hf_models:
   - mistralai/NemoChonk-Nano-95B-A7B-Preview
@@ -48,8 +48,9 @@ free -g && df -h /srv
 ## 2. Build the Image
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-r4
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t "$IMAGE" .
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-nano-r4 .
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```
 
 ## 3. Download the Model
@@ -91,7 +92,7 @@ GPUS=0,1 TP=2 PORT=8012 BIND="" SERVED=1 SPEC_TOKENS=3 LANGUAGE_MODEL_ONLY=1 \
 
 ### Preset C — Turbo EXL3 7/6-bpw + `cubit` SASS + Pixtral Vision + `406K / 709K / 1.38M` KV (`540.6 tok/s`!)
 
-Uses `Dockerfile.sm120-nemochonk-1gpu` (`vllm-moet-sm120:nemochonk-nano-1gpu-s2`, `25.94 GiB/card`,
+Uses the same unified `nemochonk-nano-r5` image (`vllm-moet-sm120:nemochonk-nano-r5`, `25.94 GiB/card`,
 100% GPU-resident 512/512 native MXFP4 experts + EXL3 7/6-bpw trunk with `cubit` SM120 direct SASS
 `L2::evict_first` + zero-VRAM UVA `tok_embeddings`, **WITH Pixtral Vision**):
 

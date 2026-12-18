@@ -2,12 +2,13 @@
 id: nemochonk-nano-1x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 1x RTX 5090 (32 GB, sm_120, >=64 GB RAM, AVX-512)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-1gpu-s2
-local_tag: vllm-moet-sm120:nemochonk-nano-1gpu-s2
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+local_tag: vllm-moet-sm120:nemochonk-nano-r5
 dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano-1gpu.sh
 hf_models:
   - mistralai/NemoChonk-Nano-95B-A7B-Preview
+  - thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6
 blog_url: https://thepiratelab.com/recipes/nemochonk-nano-1x5090
 ---
 
@@ -50,7 +51,7 @@ Requires `vllm-moet-sm120:nemochonk-nano-r4` (built from `Dockerfile.sm120-nemoc
 prebuilt SM120 EXL3 artifacts from `ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r2`:
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-1gpu-s2
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```
 
@@ -61,10 +62,12 @@ export MODEL_DIR=/srv/models/NemoChonk-Nano-95B-A7B-Preview
 export EXL3_DIR=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6
 export STORE_DIR=/srv/nemochonk-nano-1gpu/store
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir "$MODEL_DIR"
+hf download thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6 --local-dir "$EXL3_DIR"
+python3 tools/nemochonk_sm120/nano_1gpu/build_nano_store.py --model-dir "$MODEL_DIR" --store-dir "$STORE_DIR"
 ```
 
-- `EXL3_DIR` holds the `4.39 GiB` Hessian-calibrated EXL3 MUL1 `K=7` trunk + `K=6` Vision/`lm_head`/MTP pack.
-- `STORE_DIR` holds `layer00.bin..layer28.bin` (`46.22 GiB` contiguous native MXFP4 expert records, built once in ~14 s).
+- `EXL3_DIR` holds the `4.39 GiB` Hessian-calibrated EXL3 MUL1 `K=7` trunk + `K=6` Vision/`lm_head`/MTP sidecar pack (shared identically between `1× 5090` Hybrid and `2× 5090` Turbo).
+- `STORE_DIR` holds `layer00.bin..layer28.bin` (`46.22 GiB` contiguous native MXFP4 expert records, built locally in ~14 s from the official safetensors).
 
 ## 4. Launch
 
