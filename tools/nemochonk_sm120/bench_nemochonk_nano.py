@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Comprehensive SM120 speed + quality benchmark suite for NemoChonk-Nano-95B-A7B-Preview.
 
-Mirrors the Plate XI (NemoChonk-Flash) methodology:
+Mirrors the NemoChonk-Flash benchmark methodology (docs/benchmarks/nemochonk-sm120-2026-12-18.md):
   - C=1 decode: math_step, prime_check, code_fib, fraser_greedy, fraser_sampled (t=1.0, min_p=0.005)
     with Prometheus /metrics step-rate and MTP acceptance tracking
   - C=4 & C=8 concurrent aggregate decode
