@@ -560,7 +560,7 @@
     },
     {
       "id": "nemochonk-nano-2x5090",
-      "name": "NemoChonk-Nano-95B-A7B (Mistral 5)",
+      "name": "NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)",
       "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
       "hardware": "2× RTX 5090 (32 GB)",
       "arch": "sm_120",
@@ -568,18 +568,23 @@
       "blog_url": "https://thepiratelab.com/recipes/nemochonk-nano-2x5090",
       "recipe_doc": "recipes/nemochonk-nano-2x5090.md",
       "reference_doc": "docs/nemochonk-sm120.md",
-      "latest_benchmark": "docs/benchmarks/nemochonk-nano-5090-2026-12-18.md",
+      "latest_benchmark": "docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md",
       "docker": {
         "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
         "local_tag": "vllm-moet-sm120:nemochonk-nano-r5",
         "dockerfile": "Dockerfile.sm120-nemochonk-1gpu",
-        "launcher": "docker/sm120/run-nemochonk-nano.sh"
+        "launcher": "docker/sm120/run-nemochonk-nano-2gpu-turbo.sh"
       },
       "hf_models": [
         {
           "repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
           "role": "official",
           "size_gb": 64
+        },
+        {
+          "repo": "thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6",
+          "role": "sidecar",
+          "size_gb": 5
         }
       ],
       "host_requirements": {
@@ -593,14 +598,14 @@
         "driver_min": "590.x (610.57.04 tested)"
       },
       "headline": {
-        "decode_c1": "392.9 tok/s math / 299–310 code (153.8 steps/s, k=2) · 340.7 (k=3) · 275.6 pk sampled",
-        "decode_multi": "534 @ C=4 · 843 tok/s GSM8K @ C=8 (99/100)",
-        "prefill": "13.4K @ 47K (BF16 trunk) · 12.8K @ 47K (MXFP8 trunk)",
-        "kv_context": "57K GPU KV (BF16 trunk, 49K ctx) or 93K GPU KV (MXFP8 trunk, 65K ctx) · full MTP in 64 GB VRAM",
-        "quality_gate": "GSM8K 99/100 (99.0%), 2/2 NIAH to 49K, Tool Calling PASS, 0 Xids",
-        "short_summary": "**393** math / **310** code C=1 (`153.8` steps/s) · **99%** GSM8K · full MTP in 64 GB VRAM"
+        "decode_c1": "492.9 tok/s math / 426.9 code @ 400W stock · 540.6 / 468.4 @ 600W OC (PROFILE=fp8, k=2) · 354–405 sampled",
+        "decode_multi": "798 @ C=4 · 1,057 @ C=8 (PROFILE=fp8, 600W OC) · 738 / 997 (vram512k)",
+        "prefill": "14.7K @ 31K (FP8 KV) · 14.0K @ 31K (trellis-kv), 600W OC",
+        "kv_context": "262K ctx / 406K GPU KV (FP8) · 524K ctx / 709K GPU KV (trellis-kv) · 1M ctx / 1.38M Cold-RAM UVA · Pixtral Vision",
+        "quality_gate": "262K NIAH PASS, Pixtral OCR PASS; EXL3 pack KL 0.00706/0.00837 vs BF16 & GSM8K 99/100 (on 1× 5090), 0 Xids",
+        "short_summary": "**493** (400W) / **541** (600W OC) C=1 · **1,057** C=8 · **262K–1M ctx** · Pixtral Vision on **2× 5090**"
       },
-      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh` with the TP=2 preset (`--language-model-only`, explicit `--kv-cache-memory`), and pass verification."
+      "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview` + `thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`, launch `docker/sm120/run-nemochonk-nano-2gpu-turbo.sh` with `PROFILE=fp8` (or `vram512k` / `1m`), and pass verification."
     },
     {
       "id": "nemochonk-nano-1x5090",
