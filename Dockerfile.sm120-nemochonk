@@ -39,10 +39,10 @@ RUN nvcc -O3 -std=c++17 -gencode=arch=compute_120a,code=sm_120a -shared -Xcompil
 ENV VLLM_MOET_ZPLANE_SO=/opt/vllm-moet/sm120_zplane/libzplane_bf16_sm120.so
 ENV VLLM_MOET_VMM_COMPRESS_SO=/opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so
 
-# 2. Pre-compile Wave-2 PDL PCIe P2P all-reduce for BOTH H=5632 (trunk) and H=1536 (latent MoE).
+# 2. Pre-compile Wave-2 PDL PCIe P2P all-reduce for Flash (H=5632, 1536) and Nano (H=3072, 768).
 COPY tools/dsv41_sm120/p2p_ar/ /opt/vllm-moet/dsv41_sm120/p2p_ar/
 COPY tools/nemochonk_sm120/p2p_ar_multi.py /opt/vllm-moet/nemochonk_sm120/p2p_ar_multi.py
-RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120'); import p2p_ar_multi as m; m.build_for_width(5632); m.build_for_width(1536); print('p2p_ar_multi built for H=5632 and H=1536')" \
+RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120'); import p2p_ar_multi as m; [m.build_for_width(w) for w in (5632, 3072, 1536, 768)]; print('p2p_ar_multi built for H=5632, 3072, 1536, 768')" \
     && ls -lh /opt/vllm-moet/torch_extensions/vllm_moet_p2p_ar_sm120_h*/*.so
 
 # 3. Pre-compile native SM120 W4A8 MXFP4xMXFP8 routed MoE V2 extension (64-col FC1 decode + MT_LOOPS prefill).
@@ -52,12 +52,12 @@ RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/m
 
 # 4. Pre-compile native SM120 Fused Rank-3 Householder GDP decode + small-N BF16/FP32 GEMV + cublasGemmEx BF16->FP32.
 COPY tools/nemochonk_sm120/gdp/ /opt/vllm-moet/nemochonk_sm120/gdp/
-RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/gdp'); import nemochonk_gdp_sm120 as m; e = m._ext(); assert hasattr(e, 'gdp_decode_fp32') and hasattr(e, 'bf16_small_n_gemv') and hasattr(e, 'fp32_gate_gemv') and hasattr(e, 'bf16_to_fp32_gemm'); print('nemochonk_gdp_sm120 built')" \
+RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/gdp'); import nemochonk_gdp_sm120 as m; e = m._ext(); assert hasattr(e, 'gdp_decode_fp32') and hasattr(e, 'bf16_small_n_gemv') and hasattr(e, 'fp32_gate_gemv') and hasattr(e, 'bf16_gate_gemv_f32out') and hasattr(e, 'bf16_to_fp32_gemm'); print('nemochonk_gdp_sm120 built')" \
     && ls -lh /opt/vllm-moet/torch_extensions/vllm_moet_nemochonk_gdp_sm120/*.so
 
-# 5. Pre-compile Fused P2P All-Reduce + Wide-Residual Write+Read+RMSNorm extension.
+# 5. Pre-compile Fused P2P All-Reduce + Wide-Residual Write+Read+RMSNorm (TP4 & TP2, H=5632 & H=3072) extension.
 COPY tools/nemochonk_sm120/p2p_ar_wide/ /opt/vllm-moet/nemochonk_sm120/p2p_ar_wide/
-RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide'); import p2p_ar_wide_sm120 as m; e = m._ext(); assert hasattr(e, 'wait_reduce_wide_bf16') and hasattr(e, 'allgather_small_f32') and hasattr(e, 'allgather_bf16'); print('p2p_ar_wide_sm120 built')" \
+RUN python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide'); import p2p_ar_wide_sm120 as m; e = m._ext(); assert hasattr(e, 'wait_reduce_wide_bf16') and hasattr(e, 'push_tp2') and hasattr(e, 'wait_reduce_tp2') and hasattr(e, 'wait_reduce_wide_bf16_tp2') and hasattr(e, 'allgather_small_f32') and hasattr(e, 'allgather_bf16'); print('p2p_ar_wide_sm120 built (TP4+TP2, H=5632+3072)')" \
     && ls -lh /opt/vllm-moet/torch_extensions/vllm_moet_nemochonk_p2p_ar_wide_sm120/*.so
 
 # 6. Pre-compile Zero-SM Asymmetric Copy-Engine All-Reduce (CE-ALT) extension.

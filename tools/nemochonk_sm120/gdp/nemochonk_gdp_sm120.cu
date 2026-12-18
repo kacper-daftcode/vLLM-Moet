@@ -436,6 +436,81 @@ torch::Tensor fp32_gate_gemv(torch::Tensor x, torch::Tensor w) {
   return out;
 }
 
+// Fast SM120 BF16->FP32 Router Gate GEMV (`moe.gate` when gate.weight is exact BF16: 2x less HBM than FP32!)
+template <int MAX_M>
+__global__ void __launch_bounds__(256)
+    bf16_gate_gemv_f32out_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                 float* __restrict__ out, int M, int N, int K) {
+  const int n = blockIdx.x;
+  if (n >= N) return;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int k8 = K >> 3;
+
+  float acc[MAX_M];
+#pragma unroll
+  for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+  const uint4* w_row = reinterpret_cast<const uint4*>(w + (int64_t)n * K);
+  for (int i = tid; i < k8; i += 256) {
+    const uint4 wv = __ldg(w_row + i);
+    const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+    float wf[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      wf[2 * j] = __uint_as_float((ww[j] & 0xFFFFu) << 16);
+      wf[2 * j + 1] = __uint_as_float(ww[j] & 0xFFFF0000u);
+    }
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+      if (m < M) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K) + i);
+        const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          acc[m] = fmaf(wf[2 * j], __uint_as_float((xw[j] & 0xFFFFu) << 16), acc[m]);
+          acc[m] = fmaf(wf[2 * j + 1], __uint_as_float(xw[j] & 0xFFFF0000u), acc[m]);
+        }
+      }
+    }
+  }
+
+  __shared__ float s_red[8][MAX_M];
+#pragma unroll
+  for (int m = 0; m < MAX_M; ++m) {
+    if (m < M) {
+      float v = nemochonk_gdp::warp_sum(acc[m]);
+      if (lane == 0) s_red[warp][m] = v;
+    }
+  }
+  __syncthreads();
+  if (warp == 0 && lane < M) {
+    float s = 0.0f;
+#pragma unroll
+    for (int wp = 0; wp < 8; ++wp) s += s_red[wp][lane];
+    out[(int64_t)lane * N + n] = s;
+  }
+}
+
+torch::Tensor bf16_gate_gemv_f32out(torch::Tensor x, torch::Tensor w_bf16) {
+  TORCH_CHECK(x.is_cuda() && w_bf16.is_cuda() && x.is_contiguous() && w_bf16.is_contiguous());
+  TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && w_bf16.scalar_type() == torch::kBFloat16);
+  const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w_bf16.size(0);
+  TORCH_CHECK(w_bf16.size(1) == K && (K % 8) == 0 && M >= 1 && M <= 16);
+  auto out = torch::empty({M, N}, x.options().dtype(torch::kFloat32));
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  auto* wp = reinterpret_cast<const __nv_bfloat16*>(w_bf16.data_ptr());
+  auto* op = out.data_ptr<float>();
+  if (M <= 1) bf16_gate_gemv_f32out_kernel<1><<<N, 256, 0, stream>>>(xp, wp, op, M, N, K);
+  else if (M <= 4) bf16_gate_gemv_f32out_kernel<4><<<N, 256, 0, stream>>>(xp, wp, op, M, N, K);
+  else if (M <= 8) bf16_gate_gemv_f32out_kernel<8><<<N, 256, 0, stream>>>(xp, wp, op, M, N, K);
+  else bf16_gate_gemv_f32out_kernel<16><<<N, 256, 0, stream>>>(xp, wp, op, M, N, K);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+  return out;
+}
+
 // Exact BF16 x BF16 -> FP32 Tensor Core GEMM via cublasGemmEx (CUBLAS_COMPUTE_32F).
 // Used for prefill `moe.gate` (M > 8, 512 x 5632) when `gate.weight` is exact BF16:
 // eliminates Ampere `cutlass_80_simt_sgemm` (895 us -> ~100 us, ~9x faster, exact FP32 accumulation!).
@@ -468,5 +543,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gdp_decode_fp32", &gdp_decode_fp32);
   m.def("bf16_small_n_gemv", &bf16_small_n_gemv);
   m.def("fp32_gate_gemv", &fp32_gate_gemv);
+  m.def("bf16_gate_gemv_f32out", &bf16_gate_gemv_f32out);
   m.def("bf16_to_fp32_gemm", &bf16_to_fp32_gemm);
 }

@@ -3,9 +3,10 @@
 Silicon measurement records for every line in vLLM-Moet, grouped by line with the latest record
 first. Existing file paths are kept stable so external links never break.
 
-## NemoChonk-Flash-422B-A24B (Mistral 5 Flash, 4× RTX PRO 6000, `sm_120`)
+## NemoChonk-Flash-422B-A24B & NemoChonk-Nano-95B-A7B (Mistral 5, `sm_120`)
 
-- **Latest (`-r8`, 2026-12-18):** [`nemochonk-sm120-2026-12-18.md`](nemochonk-sm120-2026-12-18.md) — native SM120 W4A8 MoE + GDP + P2P-Wide + 0-SM `CE-ALT` + Zero-Plane 12+4 + lossless `nvfp4` draft `lm_head` + `sasskit` 5-SO patch (`95.4 steps/s`, `251–307 tok/s` C=1, `656 tok/s` C=8, `8.58K` PF, `1M ctx` / `1.79M` GPU KV, **GSM8K `99/100`**, 3/3 NIAH to `250K`, `0` Xids)
+- **Nano (`-r4`, 2026-12-18, 4× & 2× RTX 5090):** [`nemochonk-nano-5090-2026-12-18.md`](nemochonk-nano-5090-2026-12-18.md) — native SM120 100% BF16 trunk + multi-width `H=3072/768` TP=4 & TP=2 PDL P2P AR + fused Wide-Residual + `bf16_gate_gemv_f32out` + `indexer.wk_weights_proj` GEMV + FP32 P2P All-Gather + zero-VRAM MTP placeholders (**4×5090:** `207.7–226.6 steps/s`, `415–531 tok/s` C=1, `1,392` C=16, `19.8K` PF, `1M ctx` / `1.09M` KV + vision; **2×5090:** `153.8 steps/s`, `392.9 tok/s` C=1, **GSM8K `99/100`**, `0` Xids)
+- **Flash (`-r8`, 2026-12-18, 4× RTX PRO 6000):** [`nemochonk-sm120-2026-12-18.md`](nemochonk-sm120-2026-12-18.md) — native SM120 W4A8 MoE + GDP + P2P-Wide + 0-SM `CE-ALT` + Zero-Plane 12+4 + lossless `nvfp4` draft `lm_head` + `sasskit` 5-SO patch (`95.4 steps/s`, `251–307 tok/s` C=1, `656 tok/s` C=8, `8.58K` PF, `1M ctx` / `1.79M` GPU KV, **GSM8K `99/100`**, 3/3 NIAH to `250K`, `0` Xids)
 
 ## DeepSeek-V4.1-Flash Native (4× RTX PRO 6000, `sm_120`)
 

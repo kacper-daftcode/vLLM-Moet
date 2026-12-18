@@ -66,6 +66,10 @@ def sm120_fp32_gate_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return _ext().fp32_gate_gemv(x.contiguous(), w.contiguous())
 
 
+def sm120_bf16_gate_gemv_f32out(x: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
+    return _ext().bf16_gate_gemv_f32out(x.contiguous(), w_bf16.contiguous())
+
+
 def sm120_bf16_to_fp32_gemm(x: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
     return _ext().bf16_to_fp32_gemm(x.contiguous(), w_bf16.contiguous())
 

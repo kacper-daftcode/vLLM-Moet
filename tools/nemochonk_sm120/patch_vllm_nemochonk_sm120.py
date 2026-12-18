@@ -51,6 +51,7 @@ MARKER_MTP_TOP = "[vllm-moet] nemochonk sm_120 mtp get_top_tokens"
 MARKER_DRAFT_LMHEAD = "[vllm-moet] nemochonk sm_120 draft_lm_head_quantization"
 MARKER_OVL = "[vllm-moet] nemochonk sm_120 routed_moe_overlap"
 MARKER_MODEL_CE = "[vllm-moet] nemochonk sm_120 model async ce_ar overlap"
+MARKER_INDEXER = "[vllm-moet] nemochonk sm_120 indexer wk_weights_proj gemv"
 
 
 def _replace_once(src: str, old: str, new: str, label: str) -> str:
@@ -152,7 +153,7 @@ def patch_wide_ar(src: str) -> str:
         "    if cap_major < 10:\n"
         "        return False\n"
         "    if cap_major == 12:\n"
-        "        return _moet_wide_ar_enabled() and hidden_size == 5632 and (tp_size is None or tp_size == 4)\n"
+        "        return _moet_wide_ar_enabled() and hidden_size in (5632, 3072) and (tp_size is None or tp_size in (2, 4))\n"
     )
     src = _replace_once(src, old_cap, new_cap, "all_reduce_wide_residual.py:capability")
 
@@ -166,7 +167,7 @@ def patch_wide_ar(src: str) -> str:
     )
     new_warm = (
         old_warm
-        + f"    if _moet_wide_ar_enabled() and hidden_size == 5632 and num_streams == 3:  # {MARKER_AR}\n"
+        + f"    if _moet_wide_ar_enabled() and hidden_size in (5632, 3072) and num_streams == 3:  # {MARKER_AR}\n"
         + "        _wm = _moet_wide_ar_mod()\n"
         + "        return bool(_wm and _wm.warmup())\n"
     )
@@ -177,7 +178,7 @@ def patch_wide_ar(src: str) -> str:
         "        _get_or_create_workspace(hidden_size, num_streams)\n"
     )
     new_op = (
-        f"    if _moet_wide_ar_enabled() and num_streams == 3 and hidden_size == 5632:  # {MARKER_AR}\n"
+        f"    if _moet_wide_ar_enabled() and num_streams == 3 and hidden_size in (5632, 3072):  # {MARKER_AR}\n"
         "        _wm = _moet_wide_ar_mod()\n"
         "        if _wm:\n"
         "            _fused_res = _wm.try_fused_ar_wide_bf16(\n"
@@ -440,7 +441,7 @@ def _moet_nc_ce_ar_mod():
 
 
 def _moet_nc_try_p2p_ag(group, x: torch.Tensor, dim: int):
-    if group.world_size != 4 or group is not _TP:
+    if group.world_size not in (2, 4) or group is not _TP:
         return None
     if not (x.is_cuda and x.ndim == 2 and (dim == -1 or dim == 1) and 1 <= x.shape[0] <= 8):
         return None
@@ -452,9 +453,13 @@ def _moet_nc_try_p2p_ag(group, x: torch.Tensor, dim: int):
             sys.path.insert(0, d)
     try:
         import p2p_ar_wide_sm120 as _wm
+        max_ag_bytes = (2 * 1024 * 1024) if group.world_size == 2 else (1024 * 1024)
         if x.dtype == torch.float32 and x.shape[1] <= 4:
             return _wm.try_allgather_small_f32(x, dim)
-        if x.dtype == torch.bfloat16 and (x.shape[1] % 8) == 0 and x.numel() * 2 <= 1024 * 1024:
+        if x.dtype == torch.float32 and (x.shape[1] % 4) == 0 and x.numel() * 4 <= max_ag_bytes:
+            res_u16 = _wm.try_allgather_bf16(x.contiguous().view(torch.bfloat16), dim)
+            return res_u16.view(torch.float32) if res_u16 is not None else None
+        if x.dtype == torch.bfloat16 and (x.shape[1] % 8) == 0 and x.numel() * 2 <= max_ag_bytes:
             return _wm.try_allgather_bf16(x, dim)
     except Exception:
         return None
@@ -462,7 +467,7 @@ def _moet_nc_try_p2p_ag(group, x: torch.Tensor, dim: int):
 
 
 def _moet_nc_try_p2p_ar(group, x: torch.Tensor):
-    if group.world_size != 4 or group is not _TP:
+    if group.world_size not in (2, 4) or group is not _TP:
         return None
     m = _moet_nc_p2p_mod()
     if m:
@@ -673,9 +678,7 @@ def _moet_try_fp32_gate(gate: nn.Module, x: torch.Tensor) -> torch.Tensor | None
                 _MOET_GATE_MOD = False
     if not _MOET_GATE_MOD:
         return None
-    if x.shape[0] <= 8:
-        return _MOET_GATE_MOD.sm120_fp32_gate_gemv(x, w)
-    # Prefill (M > 8): exact BF16xBF16->FP32 Tensor Core GEMM (6.0x faster than cutlass_80_simt_sgemm!)
+    # Cache exact BF16 copy of gate.weight once outside capture (2x less HBM for decode + 6x Tensor Core for prefill!)
     w_bf16 = getattr(gate, "_moet_w_bf16", None)
     if w_bf16 is None and not torch.cuda.is_current_stream_capturing():
         cand = w.to(torch.bfloat16).contiguous()
@@ -685,6 +688,10 @@ def _moet_try_fp32_gate(gate: nn.Module, x: torch.Tensor) -> torch.Tensor | None
         else:
             gate._moet_w_bf16 = False
             w_bf16 = False
+    if x.shape[0] <= 8:
+        if isinstance(w_bf16, torch.Tensor) and (x.shape[1] % 8) == 0:
+            return _MOET_GATE_MOD.sm120_bf16_gate_gemv_f32out(x, w_bf16)
+        return _MOET_GATE_MOD.sm120_fp32_gate_gemv(x, w)
     if isinstance(w_bf16, torch.Tensor):
         return _MOET_GATE_MOD.sm120_bf16_to_fp32_gemm(x, w_bf16)
     return None
@@ -716,23 +723,58 @@ def _moet_try_fp32_gate(gate: nn.Module, x: torch.Tensor) -> torch.Tensor | None
 
 
 def patch_mtp(src: str) -> str:
-    if MARKER_MTP_TOP in src:
-        return src
-    old = (
-        "    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:\n"
-        "        return self.logits_processor(self.lm_head, hidden_states)\n"
-    )
-    new = (
-        old
-        + "\n"
-        + f"    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:  # {MARKER_MTP_TOP}\n"
-        + "        from vllm.model_executor.layers.linear import UnquantizedLinearMethod\n"
-        + "        from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod\n"
-        + "        if not isinstance(self.lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):\n"
-        + "            self.logits_processor.head_dtype = None\n"
-        + "        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)\n"
-    )
-    return _replace_once(src, old, new, "mtp.py:get_top_tokens")
+    if MARKER_MTP_TOP not in src:
+        old = (
+            "    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:\n"
+            "        return self.logits_processor(self.lm_head, hidden_states)\n"
+        )
+        new = (
+            old
+            + "\n"
+            + f"    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:  # {MARKER_MTP_TOP}\n"
+            + "        from vllm.model_executor.layers.linear import UnquantizedLinearMethod\n"
+            + "        from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod\n"
+            + "        if not isinstance(self.lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)):\n"
+            + "            self.logits_processor.head_dtype = None\n"
+            + "        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)\n"
+        )
+        src = _replace_once(src, old, new, "mtp.py:get_top_tokens")
+
+    marker_no_ph = "[vllm-moet] nemochonk sm_120 mtp zero-vram placeholders"
+    if marker_no_ph not in src:
+        old_emb = (
+            "        # Placeholder replaced by `load_eagle_model` with the target's embeddings.\n"
+            "        self.embed_tokens = VocabParallelEmbedding(\n"
+            "            config.vocab_size,\n"
+            "            hidden_size,\n"
+            "            prefix=maybe_prefix(prefix, \"embed_tokens\"),\n"
+            "        )\n"
+        )
+        new_emb = (
+            f"        # Avoid allocating 768 MiB placeholder before `load_eagle_model` aliases target.  # {marker_no_ph}\n"
+            "        self.embed_tokens = None\n"
+        )
+        src = _replace_once(src, old_emb, new_emb, "mtp.py:no_embed_placeholder")
+
+        old_head = (
+            "        # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.\n"
+            "        self.lm_head = ParallelLMHead(\n"
+            "            draft_hf_config.vocab_size,\n"
+            "            draft_hf_config.hidden_size,\n"
+            "            quant_config=None,\n"
+            "            prefix=maybe_prefix(prefix, \"lm_head\"),\n"
+            "        )\n"
+        )
+        new_head = (
+            f"        # Avoid allocating 768 MiB placeholder before `load_eagle_model` aliases target.  # {marker_no_ph}\n"
+            "        self.lm_head = None\n"
+        )
+        src = _replace_once(src, old_head, new_head, "mtp.py:no_lm_head_placeholder")
+
+        old_ret = '        return loaded | {"model.embed_tokens.weight", "lm_head.weight"}\n'
+        new_ret = f"        return loaded  # {marker_no_ph}\n"
+        src = _replace_once(src, old_ret, new_ret, "mtp.py:return_loaded")
+    return src
 
 
 def patch_eagle_config(src: str) -> str:
@@ -937,6 +979,59 @@ def patch_model_ce_overlap(src: str) -> str:
     return _replace_once(src, old_full, new_full, "model.py:async_ce_overlap")
 
 
+INDEXER_HELPERS = f'''# {MARKER_INDEXER}
+_MOET_IDX_GDP_MOD = None
+
+
+def _moet_idx_gemv_mod():
+    global _MOET_IDX_GDP_MOD
+    if _MOET_IDX_GDP_MOD is None:
+        import os, sys
+        from vllm.platforms import current_platform
+        _MOET_IDX_GDP_MOD = False
+        if (
+            os.environ.get("VLLM_MOET_GDP_SM120", "0") == "1"
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+        ):
+            for d in (
+                os.environ.get("VLLM_MOET_NEMOCHONK_GDP_DIR", ""),
+                "/opt/vllm-moet/nemochonk_sm120/gdp",
+                "/workspace/vllm-moet/tools/nemochonk_sm120/gdp",
+            ):
+                if d and os.path.isdir(d) and d not in sys.path:
+                    sys.path.insert(0, d)
+            try:
+                import nemochonk_gdp_sm120 as _m
+                _MOET_IDX_GDP_MOD = _m
+            except Exception:
+                _MOET_IDX_GDP_MOD = False
+    return _MOET_IDX_GDP_MOD
+
+
+'''
+
+
+def patch_indexer(src: str) -> str:
+    if MARKER_INDEXER in src:
+        return src
+    src = _replace_once(
+        src,
+        "class MistralLarge5Indexer(nn.Module):\n",
+        INDEXER_HELPERS + "class MistralLarge5Indexer(nn.Module):\n",
+        "indexer.py:class",
+    )
+    old_fwd = "        kw, _ = self.wk_weights_proj(hidden_states)\n"
+    new_fwd = (
+        f"        _gm = _moet_idx_gemv_mod()  # {MARKER_INDEXER}\n"
+        "        if _gm and hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2 and 1 <= hidden_states.shape[0] <= 16 and isinstance(self.wk_weights_proj.weight, torch.Tensor) and self.wk_weights_proj.weight.dtype == torch.bfloat16:\n"
+        "            kw = _gm.sm120_bf16_small_n_gemv(hidden_states, self.wk_weights_proj.weight)\n"
+        "        else:\n"
+        "            kw, _ = self.wk_weights_proj(hidden_states)\n"
+    )
+    return _replace_once(src, old_fwd, new_fwd, "indexer.py:wk_weights_proj")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, required=True, help="Installed vllm package directory")
@@ -948,6 +1043,7 @@ def main() -> int:
         (args.root / "models/mistral/mistral_large5/nvidia/all_reduce_wide_residual.py", patch_wide_ar),
         (args.root / "models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py", patch_mxfp4_routed_experts),
         (args.root / "models/mistral/mistral_large5/nvidia/gdp.py", patch_gdp),
+        (args.root / "models/mistral/mistral_large5/nvidia/indexer.py", patch_indexer),
         (args.root / "models/mistral/mistral_large5/nvidia/moe.py", patch_moe_gate),
         (args.root / "models/mistral/mistral_large5/nvidia/mtp.py", patch_mtp),
         (args.root / "v1/worker/gpu/spec_decode/eagle/config.py", patch_eagle_config),
