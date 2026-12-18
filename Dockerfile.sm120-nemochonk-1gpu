@@ -1,0 +1,53 @@
+# vLLM-Moet: Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) 1x RTX 5090 stack
+# Layers prebuilt EXL3 + SM120 HMMA.16816 dense + UVA CPU embed + TP=1 N=4096 SM120 W4A8 MoE
+# + MoET Hybrid GPU+CPU AVX-512 VNNI MXFP4 tier cleanly on top of vllm-moet-sm120:nemochonk-nano-r4.
+
+ARG BASE_IMAGE=vllm-moet-sm120:nemochonk-nano-r4
+ARG QWEN4_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r2
+
+FROM ${QWEN4_IMAGE} AS qwen4_artifacts
+FROM ${BASE_IMAGE}
+
+ENV TORCH_CUDA_ARCH_LIST=12.0 \
+    CPATH=/usr/local/lib/python3.14/dist-packages/nvidia/cu13/include \
+    VLLM_MOET_EXL3_REPO=/opt/exllamav3 \
+    VLLM_MOET_QWEN4_EXL3_SO=/opt/vllm-moet/qwen4_sm120/exl3_vllm/build/vllm_moet_qwen4_exl3_sm120.so \
+    VLLM_MOET_NANO_1GPU_DIR=/opt/vllm-moet/nemochonk_sm120 \
+    VLLM_MOET_NANO_1GPU_BUILD_DIR=/opt/vllm-moet/nemochonk_sm120/nano_1gpu/build \
+    VLLM_MOET_NANO_TIER_SO=/opt/vllm-moet/nemochonk_sm120/nano_1gpu/build/libnano_tier.so
+
+# Reuse prebuilt SM120 Python 3.14 + Torch 2.14 + CUDA 13.2 extensions from qwen4-exl3-tkv-r2
+COPY --from=qwen4_artifacts /opt/exllamav3 /opt/exllamav3
+COPY --from=qwen4_artifacts /opt/vllm-moet/qwen4_sm120/exl3_vllm/build/vllm_moet_qwen4_exl3_sm120.so \
+     /opt/vllm-moet/qwen4_sm120/exl3_vllm/build/vllm_moet_qwen4_exl3_sm120.so
+COPY --from=qwen4_artifacts /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so \
+     /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so
+
+# Rebuild SM120 W4A8 MoE extension with TP=1 N=4096 support (kDecF2RowScales=128, kPfRowScales=128)
+COPY tools/nemochonk_sm120/moe_w4a8/ /opt/vllm-moet/nemochonk_sm120/moe_w4a8/
+RUN rm -rf /opt/vllm-moet/torch_extensions/vllm_moet_nemochonk_moe_w4a8_sm120 \
+    && python3 -c "import sys; sys.path.insert(0, '/opt/vllm-moet/nemochonk_sm120/moe_w4a8'); import nemochonk_moe_w4a8_sm120 as m; e = m._ext(); assert hasattr(e, 'moe_fused_decode') and hasattr(e, 'moe_prefill'); print('nemochonk_moe_w4a8_sm120 TP1-N4096 built OK')"
+
+# Pre-compile Nano 1x5090 CUDA + AVX-512 VNNI CPU extensions (cache-friendly across Python edits)
+COPY tools/nemochonk_sm120/nano_1gpu/nano_hybrid_abi.h \
+     tools/nemochonk_sm120/nano_1gpu/nano_uva_embed.cu \
+     tools/nemochonk_sm120/nano_1gpu/nano_hybrid_cuda.cu \
+     tools/nemochonk_sm120/nano_1gpu/trellis_kv_smqa.cu \
+     tools/nemochonk_sm120/nano_1gpu/lloyd_kv12a.f32 \
+     tools/nemochonk_sm120/nano_1gpu/nano_tier.cpp \
+     /opt/vllm-moet/nemochonk_sm120/nano_1gpu/
+RUN mkdir -p /opt/vllm-moet/nemochonk_sm120/nano_1gpu/build \
+    && g++ -O3 -march=znver4 -mavx512f -mavx512bw -mavx512vl -mavx512vnni -std=c++20 -shared -fPIC \
+       /opt/vllm-moet/nemochonk_sm120/nano_1gpu/nano_tier.cpp \
+       -o /opt/vllm-moet/nemochonk_sm120/nano_1gpu/build/libnano_tier.so -lpthread \
+    && python3 -c "from torch.utils.cpp_extension import load; \
+m1 = load(name='vllm_moet_nano_uva_embed', sources=['/opt/vllm-moet/nemochonk_sm120/nano_1gpu/nano_uva_embed.cu'], build_directory='/opt/vllm-moet/nemochonk_sm120/nano_1gpu/build', extra_cuda_cflags=['-O3', '-lineinfo']); \
+m2 = load(name='vllm_moet_nano_hybrid_cuda', sources=['/opt/vllm-moet/nemochonk_sm120/nano_1gpu/nano_hybrid_cuda.cu'], build_directory='/opt/vllm-moet/nemochonk_sm120/nano_1gpu/build', extra_cuda_cflags=['-O3', '-std=c++20', '-gencode=arch=compute_120a,code=sm_120a', '-lineinfo']); \
+m3 = load(name='vllm_moet_nano_trellis_kv_smqa', sources=['/opt/vllm-moet/nemochonk_sm120/nano_1gpu/trellis_kv_smqa.cu'], build_directory='/opt/vllm-moet/nemochonk_sm120/nano_1gpu/build', extra_cuda_cflags=['-O3', '-std=c++20', '-gencode=arch=compute_120a,code=sm_120a', '-lineinfo']); \
+print('Nano 1GPU CUDA exts OK:', hasattr(m1, 'embed_tokens_uva_bf16'), hasattr(m2, 'publish_nano_hybrid'), hasattr(m3, 'smqa_trellis_fwd'))"
+
+# Copy Python runtime + placement JSON and apply anchored idempotent patcher
+COPY tools/nemochonk_sm120/nano_1gpu/ /opt/vllm-moet/nemochonk_sm120/nano_1gpu/
+RUN VLLM_ROOT=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__))") \
+    && python3 /opt/vllm-moet/nemochonk_sm120/nano_1gpu/patch_nano_1gpu.py --root "$VLLM_ROOT" \
+    && python3 /opt/vllm-moet/nemochonk_sm120/nano_1gpu/patch_nano_1gpu.py --root "$VLLM_ROOT" --check
