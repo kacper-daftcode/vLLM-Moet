@@ -611,7 +611,7 @@
       "id": "nemochonk-nano-1x5090",
       "name": "NemoChonk-Nano-95B-A7B (MoET Hybrid + EXL3 + trellis-kv)",
       "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-      "hardware": "1× RTX 5090 (32 GB, >=64 GB RAM)",
+      "hardware": "1× RTX 5090 (32 GB, ≥64 GB RAM)",
       "arch": "sm_120",
       "status": "active",
       "blog_url": "https://thepiratelab.com/recipes/nemochonk-nano-1x5090",
