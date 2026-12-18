@@ -66,3 +66,21 @@ Measured on a 4-GPU PCIe Gen5 node with asymmetric link topology (`1× x8 + 3× 
 - **Needle-in-a-Haystack (long context):** **3/3 PASS** at `31,334` tokens (`5.02 s`), `97,770` tokens (`14.37 s`), and `250,247` tokens (`37.34 s`).
 - **Tool Calling & Vision:** Structured `mistral` tool calling PASS (`0.69 s`); Pixtral multimodal image understanding PASS (`0.40 s`).
 - **Cubit + `sasskit` + `physopt` SM120 Binary Audit:** `47/47` kernel sections, `25,544 / 25,544` complete 128-bit Blackwell SM120 instructions PASS `cubit roundtrip-strict`; `5/5` patched `.so` binaries `verified=True`, `0` rollbacks, `0` bit diffs across GPU 4/5/6 cold-L2 certification; `0` NVRM Xids.
+
+## Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on 4× and 2× RTX 5090
+
+The same `Dockerfile.sm120-nemochonk` image (`nemochonk-nano-r4`) also supports **NemoChonk-Nano-95B-A7B-Preview** (`H=3072`, `H_latent=768`, 32 GDP + 8 DSA + 28 MXFP4 MoE + 4 Dense, `58.94 GiB`) across **4× RTX 5090 (TP=4, 1M ctx + Pixtral vision)** and **2× RTX 5090 (TP=2, full MTP in 64 GB VRAM)** via `docker/sm120/run-nemochonk-nano.sh`:
+
+- **Nano-specific SM120 additions (`nemochonk-nano-r4`):** multi-width P2P AR extended to `H=3072/768` + native single-peer full-duplex **TP=2 PDL P2P AR / Fused Wide-Residual / P2P All-Gather** (`64/64` bit-exact vs NCCL), in-register MXFP8 dynamic quant + swizzled UE8M0 scale + hardware `launch_pdl` in `p2p_ar_wide_sm120`, exact `bf16_gate_gemv_f32out` (`2×` less HBM for `moe.gate`), `sm120_bf16_small_n_gemv` wired to `indexer.wk_weights_proj` (`27.5 → 2.3 µs`), FP32 P2P All-Gather for target-verify logits, and zero-VRAM MTP `embed_tokens`/`lm_head` placeholders (`−1.50 GiB` startup spike, unlocking MTP on 2× 32 GB).
+- **100% BF16 trunk (`--quantization mistral_bf16_mxfp4_mxfp8_routed_experts`):** eliminates `1.77 ms/step` of slow small-M `FlashInferCutlassMxfp8LinearKernel` calls (`15.6 µs` vs `4.8 µs` cuBLAS BF16) while serving exact checkpoint BF16 weights.
+
+| Hardware / Preset (400 W cap) | GPU KV | C=1 steps/s | `math_step` | `prime` / `fib` | Fraser greedy / sampled | C=4 / C=8 / C=16 agg | Cold PF `47K` | GSM8K-100 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **4× 5090** Stock (`SERVED=0`, `k=3`) | `1.22M` (`1M`) | `102.1` | `246.0` | `225.3 / 243.8` | `190.1 / 187.6` | `583.6 / 860.0 / —` | `18.9K` | — |
+| **4× 5090** `r4` BF16 trunk (`k=3`) | **`1.09M` (`1M`)** | **`207.7`** (`+103%`) | `523.9` | **`463.4 / 461.2`** | **`414.6 / 375.2`** | `827.2 / 1,114.8 / —` | `19.3K` | **`98–99/100`** |
+| **4× 5090** `r4` BF16 trunk (`k=2`) | **`1.09M` (`1M`)** | **`226.6`** (`+122%`) | **`530.8`** | `434.6 / 453.1` | `410.7 / 372.1` | **`848.4 / 1,146.3 / 1,391.9`** | — | **`98/100`** (`1,528 tok/s`) |
+| **2× 5090** Stock (`SERVED=0`, `k=3`) | `57K` (`49K`) | `81.7` | `206.7` | `172.3 / 173.0` | `146.0 / 151.1` | `430.1 / — / —` | `12.3K` | — |
+| **2× 5090** `r4` MXFP8 trunk (`k=3`) | **`93.1K` (`65K`)** | `126.8` (`+55%`) | `323.3` | `265.1 / 267.2` | `229.9 / 228.1` | `517.7 / — / —` | `12.8K` | **`99/100`** (`770 tok/s`) |
+| **2× 5090** `r4` BF16 trunk (`k=3` / `k=2`) | `57.3K` (`49K`) | **`135.5` / `153.8`** | **`340.7` / `392.9`** | **`286.4` / `310.1`** | **`258.5` / `275.6`** | **`502.9` / `534.0`** | **`13.4K`** | **`99/100`** (`843 tok/s`) |
+
+Full recipes & measurement records: [`recipes/nemochonk-nano-4x5090.md`](../recipes/nemochonk-nano-4x5090.md), [`recipes/nemochonk-nano-2x5090.md`](../recipes/nemochonk-nano-2x5090.md), [`docs/benchmarks/nemochonk-nano-5090-2026-12-18.md`](benchmarks/nemochonk-nano-5090-2026-12-18.md).

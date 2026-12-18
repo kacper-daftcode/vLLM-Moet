@@ -4,6 +4,13 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
+## NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on 4× & 2× RTX 5090
+
+### 2026-12-18 — `nemochonk-nano-r4` (multi-width `H=3072/768` TP=4 & TP=2 PDL P2P stack + 100% BF16 trunk + zero-VRAM MTP)
+- Extended `Dockerfile.sm120-nemochonk` and `tools/nemochonk_sm120/` to serve `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`58.94 GiB`) natively on **4× RTX 5090 (TP=4, 1M ctx / `1.09M` GPU KV + Pixtral vision)** and **2× RTX 5090 (TP=2, full MTP in 64 GB VRAM)** via `docker/sm120/run-nemochonk-nano.sh`.
+- Added `H=3072/768` to `p2p_ar_multi.py`, native single-peer full-duplex TP=2 PDL P2P AR + Fused 3-Stream Wide-Residual (+ optional in-register MXFP8 quant & swizzled UE8M0 scales + hardware `launch_pdl`) + TP=2/TP=4 FP32 target-verify P2P All-Gather, `bf16_gate_gemv_f32out` (`2×` less HBM on `moe.gate`), `indexer.wk_weights_proj` SM120 GEMV (`27.5 → 2.3 µs`), and zero-VRAM MTP placeholders (`−1.50 GiB` startup spike, unlocking MTP on 2× 32 GB).
+- Results (400 W cap, 100% BF16 trunk, `0` Xids; [`docs/benchmarks/nemochonk-nano-5090-2026-12-18.md`](docs/benchmarks/nemochonk-nano-5090-2026-12-18.md)): **4×5090** `207.7–226.6 steps/s` (`+103%–122%` vs stock), **`415–531 tok/s`** C=1 (`375` sampled), **`1,146`** C=8, **`1,392`** C=16 (`1,528` GSM8K), `19.3–19.8K` cold PF, GSM8K `98–99/100`, 3/3 NIAH to `262K`, Tools + Vision PASS; **2×5090** `135.5–153.8 steps/s` (`+66%–88%`), **`341–393 tok/s`** C=1, `534` C=4, `13.4K` PF, **GSM8K `99/100` (`843 tok/s`)**, 2/2 NIAH PASS.
+
 ## NemoChonk-Flash-422B-A24B (Mistral 5 Flash) on 4× RTX PRO 6000
 
 ### 2026-12-18 — `nemochonk-r8` (full native `sm_120` stack + lossless `nvfp4` draft `lm_head` + `sasskit` 5-SO patch)

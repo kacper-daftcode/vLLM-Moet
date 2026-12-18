@@ -1,22 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-width SM120 Wave-2 PDL PCIe P2P all-reduce wrapper for NemoChonk-Flash (H=5632 & H=1536).
+"""Multi-width SM120 Wave-2 PDL PCIe P2P all-reduce wrapper for NemoChonk Flash & Nano (TP=4 & TP=2).
 
-Compiles `tools/dsv41_sm120/p2p_ar/p2p_allreduce_sm120.cu` independently for each row width H
-(5632 = ML5 hidden_size, 1536 = ML5 latent routed MoE hidden_size) with C++20 for PyTorch 2.14,
-and shares a single cudaMalloc IPC buffer pool sized to max(SUPPORTED_WIDTHS) = 5632 across widths
-to prevent duplicate `cudaIpcOpenMemHandle` (`cudaErrorAlreadyMapped`) and minimize VRAM footprint.
+- TP=4: compiles `tools/dsv41_sm120/p2p_ar/p2p_allreduce_sm120.cu` independently for each row width H
+  (5632 / 1536 = Flash, 3072 / 768 = Nano) and shares ONE cudaMalloc IPC pool across widths.
+- TP=2: uses the single-peer full-duplex PCIe Gen5 P2P kernels in `p2p_ar_wide_sm120` (generic H%16==0,
+  100% commutative bit-exact vs NCCL for M=1..64, zero phasing, ~3-4 us at decode).
 """
 from __future__ import annotations
 
 import logging
 import os
+import sys
 from typing import Any
 
 import torch
 
 logger = logging.getLogger("vllm.moet.nemochonk.p2p_ar_multi")
 
-SUPPORTED_WIDTHS = (5632, 1536)
+SUPPORTED_WIDTHS = (5632, 3072, 1536, 768)
 MAX_WIDTH = max(SUPPORTED_WIDTHS)
 NSLOTS = 4
 
@@ -39,6 +40,19 @@ def _p2p_cu_path() -> str:
         if p and os.path.isfile(p):
             return p
     raise FileNotFoundError("p2p_allreduce_sm120.cu not found")
+
+
+def _wide_ext():
+    for d in (
+        os.environ.get("VLLM_MOET_P2P_AR_WIDE_DIR", ""),
+        "/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide",
+        "/workspace/vllm-moet/tools/nemochonk_sm120/p2p_ar_wide",
+    ):
+        if d and os.path.isdir(d) and d not in sys.path:
+            sys.path.insert(0, d)
+    import p2p_ar_wide_sm120 as wm
+
+    return wm._ext()
 
 
 def enabled() -> bool:
@@ -131,7 +145,7 @@ def _nccl_order_tables(nccl_all_reduce, rank: int, device, H: int, sizes) -> dic
     return tables
 
 
-def _run_internal(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, how: str) -> torch.Tensor:
+def _run_internal_tp4(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, how: str) -> torch.Tensor:
     ext = st["ext"]
     out = torch.empty_like(x)
     w2 = twoshot_w2_enabled()
@@ -194,11 +208,45 @@ def _run_internal(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, how:
     return out
 
 
+def _run_internal_tp2(st: dict[str, Any], x: torch.Tensor) -> torch.Tensor:
+    wext = st["wide_ext"]
+    out = torch.empty_like(x)
+    pdl = pdl_enabled()
+    wext.push_tp2(
+        x,
+        st["m_max_oneshot"],
+        st["pool_H"],
+        st["rank"],
+        st["peers_data"][0],
+        st["peers_flags"][0],
+        st["ctrl"],
+        push_ctas(),
+        pdl,
+    )
+    wext.wait_reduce_tp2(
+        x,
+        st["m_max_oneshot"],
+        st["pool_H"],
+        st["rank"],
+        st["data"],
+        st["flags"],
+        st["ctrl"],
+        out,
+        st["timeout"],
+        pdl,
+    )
+    return out
+
+
 def _mode_for(st: dict[str, Any], x: torch.Tensor) -> str:
     if not (x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2 and x.shape[1] == st["H"]):
         return "nccl"
     m = x.shape[0]
-    if m <= 0 or m not in st["orders"]:
+    if m <= 0:
+        return "nccl"
+    if st["ws"] == 2:
+        return "tp2" if m <= min(max_rows(), st["m_max_oneshot"]) else "nccl"
+    if m not in st["orders"]:
         return "nccl"
     if m <= oneshot_max_rows() and m <= st["m_max_oneshot"]:
         return "oneshot"
@@ -208,59 +256,102 @@ def _mode_for(st: dict[str, Any], x: torch.Tensor) -> str:
 
 
 def _ensure_shared_pool(tp) -> dict[str, Any]:
-    """Allocate ONE shared cudaMalloc IPC buffer pool sized for MAX_WIDTH (5632).
-
-    Both H=5632 and H=1536 reuse the exact same peer-mapped buffers and sequence counters
-    (all-reduces run sequentially on the main compute stream, so slots never collide!).
-    """
+    """Allocate ONE shared cudaMalloc IPC buffer pool sized for MAX_WIDTH (5632)."""
     global _POOL
     if _POOL is not None:
         return _POOL
     import torch.distributed as dist
 
     ws, rank = tp.world_size, tp.rank_in_group
-    ext = build_for_width(MAX_WIDTH)
     dev = torch.cuda.current_device()
     mm = m_max()
-    mm1 = min(mm, max(oneshot_max_rows(), 16))
     peers = [r for r in range(ws) if r != rank]
 
-    data = ext.alloc_shared(NSLOTS * 4 * mm1 * MAX_WIDTH * 2)
-    flags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
-    handles: list = [None] * ws
-    dist.all_gather_object(handles, (ext.ipc_handle(data), ext.ipc_handle(flags)), group=tp.cpu_group)
-    peers_data = [ext.ipc_open(handles[r][0]) for r in peers]
-    peers_flags = [ext.ipc_open(handles[r][1]) for r in peers]
-    ctrl = torch.zeros(8, dtype=torch.int32, device=dev)
-    timeout = torch.zeros(1, dtype=torch.int32, device=dev)
+    if ws == 4:
+        ext = build_for_width(MAX_WIDTH)
+        mm1 = min(mm, max(oneshot_max_rows(), 16))
+        data = ext.alloc_shared(NSLOTS * 4 * mm1 * MAX_WIDTH * 2)
+        flags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
+        handles: list = [None] * ws
+        dist.all_gather_object(handles, (ext.ipc_handle(data), ext.ipc_handle(flags)), group=tp.cpu_group)
+        peers_data = [ext.ipc_open(handles[r][0]) for r in peers]
+        peers_flags = [ext.ipc_open(handles[r][1]) for r in peers]
+        ctrl = torch.zeros(8, dtype=torch.int32, device=dev)
+        timeout = torch.zeros(1, dtype=torch.int32, device=dev)
 
-    data2 = ext.alloc_shared(NSLOTS * 4 * mm * MAX_WIDTH * 2)
-    flags2 = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
-    h2: list = [None] * ws
-    dist.all_gather_object(h2, (ext.ipc_handle(data2), ext.ipc_handle(flags2)), group=tp.cpu_group)
-    peers_data2 = [ext.ipc_open(h2[r][0]) for r in peers]
-    peers_flags2 = [ext.ipc_open(h2[r][1]) for r in peers]
-    ctrl2 = torch.zeros(8, dtype=torch.int32, device=dev)
+        data2 = ext.alloc_shared(NSLOTS * 4 * mm * MAX_WIDTH * 2)
+        flags2 = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
+        h2: list = [None] * ws
+        dist.all_gather_object(h2, (ext.ipc_handle(data2), ext.ipc_handle(flags2)), group=tp.cpu_group)
+        peers_data2 = [ext.ipc_open(h2[r][0]) for r in peers]
+        peers_flags2 = [ext.ipc_open(h2[r][1]) for r in peers]
+        ctrl2 = torch.zeros(8, dtype=torch.int32, device=dev)
 
-    _POOL = dict(
-        rank=rank,
-        m_max=mm,
-        m_max_oneshot=mm1,
-        data=data,
-        flags=flags,
-        peers_data=peers_data,
-        peers_flags=peers_flags,
-        ctrl=ctrl,
-        timeout=timeout,
-        handles=handles,
-        data2=data2,
-        flags2=flags2,
-        peers_data2=peers_data2,
-        peers_flags2=peers_flags2,
-        ctrl2=ctrl2,
-        h2=h2,
-    )
+        _POOL = dict(
+            ws=4,
+            rank=rank,
+            pool_H=MAX_WIDTH,
+            m_max=mm,
+            m_max_oneshot=mm1,
+            data=data,
+            flags=flags,
+            peers_data=peers_data,
+            peers_flags=peers_flags,
+            ctrl=ctrl,
+            timeout=timeout,
+            handles=handles,
+            data2=data2,
+            flags2=flags2,
+            peers_data2=peers_data2,
+            peers_flags2=peers_flags2,
+            ctrl2=ctrl2,
+            h2=h2,
+        )
+    else:
+        # TP=2: single 1-shot pool handles M=1..mm cleanly (at H=3072, mm=64 -> 4*2*64*5632*2 = 5.76 MiB!)
+        wext = _wide_ext()
+        mm1 = mm
+        data = wext.alloc_shared_raw(NSLOTS * 2 * mm1 * MAX_WIDTH * 2)
+        flags = wext.alloc_shared_raw(NSLOTS * 2 * 32 * 4)
+        handles = [None] * ws
+        dist.all_gather_object(handles, (wext.tensor_ipc_handle(data), wext.tensor_ipc_handle(flags)), group=tp.cpu_group)
+        peers_data = [wext.raw_open_ipc(handles[r][0]) for r in peers]
+        peers_flags = [wext.raw_open_ipc(handles[r][1]) for r in peers]
+        ctrl = torch.zeros(8, dtype=torch.int32, device=dev)
+        timeout = torch.zeros(1, dtype=torch.int32, device=dev)
+
+        _POOL = dict(
+            ws=2,
+            rank=rank,
+            pool_H=MAX_WIDTH,
+            m_max=mm,
+            m_max_oneshot=mm1,
+            data=data,
+            flags=flags,
+            peers_data=peers_data,
+            peers_flags=peers_flags,
+            ctrl=ctrl,
+            timeout=timeout,
+            handles=handles,
+            wide_ext=wext,
+        )
     return _POOL
+
+
+def get_or_init_shared_pool() -> dict[str, Any] | None:
+    if _POOL is not None:
+        return _POOL
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp = get_tp_group()
+        if tp.world_size not in (2, 4):
+            return None
+        return _ensure_shared_pool(tp)
+    except Exception:
+        return None
 
 
 def _init_width(H: int) -> dict[str, Any] | None:
@@ -276,7 +367,7 @@ def _init_width(H: int) -> dict[str, Any] | None:
 
         tp = get_tp_group()
         ws, rank = tp.world_size, tp.rank_in_group
-        if ws != 4:
+        if ws not in (2, 4):
             _DISABLED.add(H)
             return None
         comm = getattr(tp.device_communicator, "pynccl_comm", None)
@@ -285,11 +376,37 @@ def _init_width(H: int) -> dict[str, Any] | None:
             return None
 
         pool = _ensure_shared_pool(tp)
-        ext = build_for_width(H)
         dev = torch.cuda.current_device()
-        st = dict(pool, H=H, ext=ext, orders={})
 
-        # Measure NCCL summation order and bit-exact verify every M in 1..max_rows()!
+        if ws == 2:
+            st = dict(pool, H=H, orders={})
+            cap = min(max(oneshot_max_rows(), max_rows()), st["m_max_oneshot"])
+            ok_cnt = 0
+            for m in range(1, cap + 1):
+                g = torch.Generator(device=torch.device("cuda", dev)).manual_seed(1009 * m + rank)
+                x = torch.randn((m, H), dtype=torch.bfloat16, device=dev, generator=g)
+                ref = comm.all_reduce(x).view(torch.int16)
+                got = _run_internal_tp2(st, x).view(torch.int16)
+                if torch.equal(got, ref):
+                    ok_cnt += 1
+            every: list = [None] * ws
+            dist.all_gather_object(every, ok_cnt == cap, group=tp.cpu_group)
+            if not all(every):
+                raise RuntimeError(f"TP2 P2P AR H={H} parity failed ({ok_cnt}/{cap})")
+            _STATES[H] = st
+            if rank == 0:
+                logger.info(
+                    "vllm-moet sm_120 TP2 P2P AR H=%d ready: %d/%d sizes bit-exact vs NCCL (max<=%d, pdl=%d)",
+                    H,
+                    ok_cnt,
+                    cap,
+                    cap,
+                    int(pdl_enabled()),
+                )
+            return st
+
+        ext = build_for_width(H)
+        st = dict(pool, H=H, ext=ext, orders={})
         cap = min(max(oneshot_max_rows(), max_rows()), st["m_max"])
         sizes = list(range(1, cap + 1))
         raw_orders = _nccl_order_tables(comm.all_reduce, rank, dev, H, sizes)
@@ -299,9 +416,9 @@ def _init_width(H: int) -> dict[str, Any] | None:
             x = torch.randn((m, H), dtype=torch.bfloat16, device=dev, generator=g)
             ref = comm.all_reduce(x).view(torch.int16)
             hows = ("oneshot", "twoshot") if m <= st["m_max_oneshot"] else ("twoshot",)
-            if all(torch.equal(_run_internal(st, x, ord_t, how).view(torch.int16), ref) for how in hows):
+            if all(torch.equal(_run_internal_tp4(st, x, ord_t, how).view(torch.int16), ref) for how in hows):
                 good.append(m)
-        every: list = [None] * ws
+        every = [None] * ws
         dist.all_gather_object(every, good, group=tp.cpu_group)
         keep = set(good).intersection(*map(set, every))
         st["orders"] = {m: raw_orders[m] for m in sorted(keep)}
@@ -337,4 +454,6 @@ def try_all_reduce(x: torch.Tensor) -> torch.Tensor | None:
     how = _mode_for(st, x)
     if how == "nccl":
         return None
-    return _run_internal(st, x.contiguous(), st["orders"][x.shape[0]], how)
+    if how == "tp2":
+        return _run_internal_tp2(st, x.contiguous())
+    return _run_internal_tp4(st, x.contiguous(), st["orders"][x.shape[0]], how)
