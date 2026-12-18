@@ -82,7 +82,9 @@ EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
 
 # Auto-detect physical CPU pool (reserve CPU 0 for OS/vLLM, CPU 1 for lock-free dispatcher, rest for AVX-512 VNNI workers)
 if [[ -z "${POOL_CPUS:-}" ]]; then
-  N_PHYS=$(nproc --all)
+  # Physical cores, not logical CPUs: with SMT a 16-core host reports 32 CPUs (nproc is the fallback)
+  N_PHYS=$(lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l || true)
+  [[ "${N_PHYS:-0}" -ge 1 ]] || N_PHYS=$(nproc --all)
   # Use up to 30 worker threads on 32c TR PRO (CPUs 2..31) or 14 threads on 16c Ryzen 9950X (CPUs 2..15)
   MAX_W=$(( N_PHYS >= 32 ? 31 : (N_PHYS >= 16 ? 15 : N_PHYS - 1) ))
   POOL_CPUS=$(seq -s, 2 "$MAX_W")
