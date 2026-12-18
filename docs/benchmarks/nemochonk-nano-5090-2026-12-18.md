@@ -3,7 +3,7 @@
 - **Date:** 2026-12-18
 - **Model:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`58.94 GiB` checkpoint: `44.62 GiB` MXFP4 routed experts + `1.59 GiB` MTP experts + `12.57 GiB` BF16 trunk/embed/`lm_head`/vision + `0.15 GiB` FP32 block scales; 72 sublayers = 32 rank-3 Householder GDP + 8 DSA sparse-MQA + 28 latent MoE (`H_latent=768`, `E=512`, top-10, `N=4096`) + 4 dense FFNs, 3-stream Wide Residual `H=3072`, Pixtral vision, 3-token MTP)
 - **Hardware:** 4× / 2× NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB GDDR7, `1.79 TB/s`/card, driver `610.57.04`, symmetric `4× x16` PCIe Gen5 with full P2P matrix via `rtx-p2p`, `400 W` power cap, TR PRO 9975WX, 246 GiB host RAM, RAID0 NVMe)
-- **Image lineage:** `vllm-moet-sm120:nemochonk-nano-r1` → `r4` (`Dockerfile.sm120-nemochonk`, base `vllm/vllm-openai:nightly-5443de9e975463966b139b7d0432f074b3f0cfc2` + Mistral 5 fork `16916ca` + `mistral_common>=2.0.0rc1`)
+- **Image lineage:** `vllm-moet-sm120:nemochonk-nano-r1` → `r4` (`Dockerfile.sm120-nemochonk`) → `r5` (`ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`, adding `Dockerfile.sm120-nemochonk-1gpu` with `kDecF2RowScales`/`kPfRowScales=128`; base `vllm/vllm-openai:nightly-5443de9e975463966b139b7d0432f074b3f0cfc2` + Mistral 5 fork `16916ca` + `mistral_common>=2.0.0rc1`)
 - **Harness:** `tools/nemochonk_sm120/bench_nemochonk_nano.py` (`max_tokens=512`, `repeats=2..3`, Prometheus `/metrics` step-rate & MTP acceptance, cold prefill with unique random nonce to defeat prefix cache, `openai/gsm8k` test split `N=100`, NIAH passkey retrieval, structured Mistral tool call, 128×128 PNG Pixtral vision)
 
 ## 1. 4× RTX 5090 Progression (`TP=4`, 1M Context, Pixtral Vision, 400 W)
@@ -17,15 +17,21 @@
 | `r2` + **100% BF16 trunk** (`ZPLANE_BF16=0`, `k=3`) | `1.09M` (`1.04×`) | `195.4` (`5.12 ms`) | `490.4` | `447.2` | `444.4` | `356.7` | `339.6 / 346.5` | `815.6` | `1,131.8` | — | `19,238` | `13,728` |
 | **`r3/r4` Maxed (`bf16_gate` + `wk_weights` + FP32 AG, `k=3`)** | **`1.09M` (`1.04×`)** | **`207.7`** (`4.81 ms`) | `523.9` | **`463.4`** | **`461.2`** | **`414.6`** | **`371.0 / 375.2`** | `827.2` | `1,114.8` | — | `19,342` | `13,685` |
 | **`r3/r4` Peak (`k=2`, `MAX_NUM_SEQS=16`)** | **`1.09M` (`1.04×`)** | **`226.6`** (`4.41 ms`) | **`530.8`** | `434.6` | `453.1` | `410.7` | `370.5 / 372.1` | **`848.4`** | **`1,146.3`** | **`1,391.9`** | — | — |
+| `r5` (`nemochonk-nano-r5`, BF16 trunk, `k=3`) | `1.05M` (`1.00×`) | `207.1` (`4.83 ms`) | `503.9` | `442.9` | `440.1` | `372.3` | `374.1 / 401.9` | `824.6` | `1,108.3` | — | — | — |
+| `r5` (`nemochonk-nano-r5`, BF16 trunk, `k=2`) | `1.07M` (`1.02×`) | **`226.6`** (`4.41 ms`) | `512.4` | `446.9` | **`457.0`** | `393.1` | `368.7 / 372.1` | `837.5` | **`1,147.8`** | — | — | — |
 
 ## 2. 2× RTX 5090 Progression (`TP=2`, `--language-model-only`, Full MTP on 64 GB VRAM, 400 W)
 
-| Stage / Configuration | Weights / GPU | GPU KV (`max_len`) | C=1 steps/s | `math_step` | `prime_check` | `code_fib` | Fraser greedy | Fraser sampled (`t=1, min_p=0.005`) | C=4 agg | Cold PF `47K` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Stock SM120 (`SERVED=0`, MXFP8 trunk, `k=3`) | `27.9 GiB` | `57K` (`49K`) | `81.7` (`12.24 ms`) | `206.7` | `172.3` | `173.0` | `146.0` | `142.2 / 151.1` | `430.1` | `12,340` |
-| `r4` `SERVED=1` (MXFP8 trunk + `nvfp4` draft, `k=3`) | `28.09 GiB` | **`93.1K`** (`65K`) | `126.8` (`7.89 ms`) | `323.3` | `265.1` | `267.2` | `229.9` | `227.3 / 228.1` | `517.7` | `12,831` |
-| **`r4` `SERVED=1` (100% BF16 trunk, `k=3`)** | `28.39 GiB` | `57.3K` (`49K`) | `135.5` (`7.38 ms`) | `340.7` | `286.4` | `281.5` | **`258.5`** | `238.8 / 274.4` | `502.9` | **`13,447`** |
-| **`r4` `SERVED=1` Peak (100% BF16 trunk, `k=2`)** | `28.39 GiB` | `57.3K` (`49K`) | **`153.8`** (`6.50 ms`) | **`392.9`** | **`310.1`** | **`299.2`** | `254.4` | **`271.7 / 275.6`** | **`534.0`** | — |
+| Stage / Configuration | Weights / GPU | GPU KV (`max_len`) | C=1 steps/s | `math_step` | `prime_check` | `code_fib` | Fraser greedy | Fraser sampled (`t=1, min_p=0.005`) | C=4 agg | C=8 agg | Cold PF `47K` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stock SM120 (`SERVED=0`, MXFP8 trunk, `k=3`) | `27.9 GiB` | `57K` (`49K`) | `81.7` (`12.24 ms`) | `206.7` | `172.3` | `173.0` | `146.0` | `142.2 / 151.1` | `430.1` | — | `12,340` |
+| `r4` `SERVED=1` (MXFP8 trunk + `nvfp4` draft, `k=3`) | `28.09 GiB` | **`93.1K`** (`65K`) | `126.8` (`7.89 ms`) | `323.3` | `265.1` | `267.2` | `229.9` | `227.3 / 228.1` | `517.7` | — | `12,831` |
+| **`r4` `SERVED=1` (100% BF16 trunk, `k=3`)** | `28.39 GiB` | `57.3K` (`49K`) | `135.5` (`7.38 ms`) | `340.7` | `286.4` | `281.5` | `258.5` | `238.8 / 274.4` | `502.9` | — | **`13,447`** |
+| **`r4` `SERVED=1` Peak (100% BF16 trunk, `k=2`)** | `28.39 GiB` | `57.3K` (`49K`) | **`153.8`** (`6.50 ms`) | **`392.9`** | **`310.1`** | `299.2` | `254.4` | **`271.7 / 275.6`** | `534.0` | — | — |
+| `r5` (`nemochonk-nano-r5`, 100% BF16 trunk, `k=3`) | `28.39 GiB` | `57.3K` (`49K`) | `135.2` (`7.40 ms`) | `348.9` | `285.1` | `294.5` | `247.9` | `222.6 / 222.6` | **`547.8`** | `417.4`\* | — |
+| `r5` (`nemochonk-nano-r5`, 100% BF16 trunk, `k=2`) | `28.39 GiB` | `60.0K` (`49K`) | `153.4` (`6.52 ms`) | `346.9`† | `294.1` | **`304.6`** | **`287.7`** | `265.8 / 275.6` | `527.6` | `458.5`\* | — |
+
+*\*On 2× BF16 Preset A (`MAX_CUDAGRAPH_CAPTURE_SIZE=16`), `C=8` runs `8×(k+1) = 24/32 > 16` tokens in eager mode (while `C=4` stays CUDA-graphed). †Step rate on `r5` matches `r4` within `0.0–0.3%` across all four BF16 presets (`207.1 / 226.6 / 153.4 / 135.2 steps/s`, `0` Xids; `test_moe_w4a8_sm120.py` 7/7 PASS bit-exact `decode == prefill`, `res=3 / res=2` unchanged); `math_step` vs `fraser_greedy` tok/s deltas reflect per-run MTP acceptance variance (`2.26` vs `2.55 tok/step` on `math_step`, `1.88` vs `1.65` on `fraser_greedy`), not kernel slowdown. For `r5` EXL3 + `cubit` SASS + `trellis-kv` 1× and 2× Turbo numbers, see [`nemochonk-nano-95b-1x5090-2026-12-18.md`](nemochonk-nano-95b-1x5090-2026-12-18.md).*
 
 ## 3. Why `r3/r4` Gained +103%–122% Over Stock SM120 (`torch.profiler` Breakdown)
 

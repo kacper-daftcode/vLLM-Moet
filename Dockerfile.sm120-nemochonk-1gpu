@@ -51,3 +51,10 @@ COPY tools/nemochonk_sm120/nano_1gpu/ /opt/vllm-moet/nemochonk_sm120/nano_1gpu/
 RUN VLLM_ROOT=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__))") \
     && python3 /opt/vllm-moet/nemochonk_sm120/nano_1gpu/patch_nano_1gpu.py --root "$VLLM_ROOT" \
     && python3 /opt/vllm-moet/nemochonk_sm120/nano_1gpu/patch_nano_1gpu.py --root "$VLLM_ROOT" --check
+
+LABEL org.opencontainers.image.title="vLLM-Moet NemoChonk-Nano SM120" \
+      org.opencontainers.image.description="Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on sm_120 (1x/2x/4x RTX 5090: BF16 TP4/TP2 + MoET Hybrid + EXL3 7/6-bpw + cubit SASS K=7 + 4-bit trellis-kv)" \
+      com.vllm-moet.nemochonk.moe-w4a8="2-tp1" \
+      com.vllm-moet.nemochonk.nano-1gpu="1" \
+      com.vllm-moet.nemochonk.trellis-kv="1" \
+      com.vllm-moet.nemochonk.sass-k7="1"

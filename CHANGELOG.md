@@ -4,7 +4,15 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
-## NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on 4× & 2× RTX 5090
+## NemoChonk-Nano-95B-A7B (Mistral 5 Nano) on 1×, 2× & 4× RTX 5090
+
+### 2026-12-18 — `nemochonk-nano-r5` (unified 1×/2×/4× RTX 5090 image: MoET Hybrid + EXL3 7/6-bpw + `cubit` SASS `K=7` + 4-bit `trellis-kv`)
+- Layered `Dockerfile.sm120-nemochonk-1gpu` cleanly on `nemochonk-nano-r4` (`+300 MB`, all new paths opt-in via `VLLM_MOET_NANO_*` env vars so 4× and 2× BF16 presets remain drop-in identical to `r4` within `0.0–0.3%` `steps/s`, verified by `test_moe_w4a8_sm120.py` 7/7 PASS bit-exact decode==prefill and `bench_nemochonk_nano.py` on both 4× and 2× BF16 presets):
+  - Raised `kDecF2RowScales` and `kPfRowScales` `64 → 128` in `nemochonk_moe_w4a8_sm120.cu` for native `TP=1` (`N=4096`) while preserving `res=3` decode / `res=2` prefill occupancy.
+  - Added `tools/nemochonk_sm120/nano_1gpu/`: MoET Hybrid AVX-512 VNNI (`vpdpwssd`, `WAVES=8`) MXFP4 CPU tier + `shortcut_moe` async overlap (`gpu_wait_us = 5–24 µs`), Rule-R2 static DMA promotions (`SLOTS=232/246`), zero-VRAM `uint4` Host-RAM UVA `tok_embeddings` (`−1.50 GiB`), EXL3 `7/6-bpw` trunk + pure-BF16 Pixtral Vision/OCR path + 8 `CUBIT_VERIFY=1` + `CUBIT_VERIFY_FLOW=1` SM120 direct SASS `L2::evict_first` `K=7` cubins (`regcount=64`, 4 CTA/SM, `k1536/k2048/k3072/k4096`, `1.38×–1.55×` cold-L2), and 4-bit L=12 `trellis-kv` (`264 B/tok`, bitwise-exact 36 KB SMEM Viterbi, zero-barrier warp-reg FWHT Split-K `41.3 µs/layer`, 2-stage dedup `uint64` Cold-RAM UVA burst-gather `55.6 / 103.6 µs/layer`), plus `indexer.py` workspace reclaim (`−1.0–1.93 GiB`).
+  - Added launchers `docker/sm120/run-nemochonk-nano-1gpu.sh`, `docker/sm120/run-nemochonk-nano-2gpu-turbo.sh`, `build_nano_store.py`, and recipe `recipes/nemochonk-nano-1x5090.md` (with HuggingFace sidecar `thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`, `4.39 GiB`).
+- Results ([`docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md), `0` Xids): **1×5090** `304.7` (`400 W`) / **`331.9 tok/s`** (`600 W OC`, `SLOTS=246`) C=1, `294.9 tok/s` 14-thread Ryzen 9950X sim, **`530K` VRAM** (4/4 NIAH to `490K`) & **`1.09M` Cold-RAM UVA** (**`1M` NIAH PASS**), **GSM8K `99/100`**, `KL = 0.00706 / 0.00837`, Pixtral Vision + Tools PASS; **2×5090 Turbo** **`492.9` (`400 W`) / `540.6 tok/s` (`600 W OC`)** C=1, **`1,056.6`** C=8, `14.7K` PF, `406K` FP8 / `709K` VRAM / `1.38M` UVA + Pixtral Vision.
+- Published `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5` (index `sha256:64624ac964c9327359fdd1829958d769460c920188c0d3784be88d5b43d8847f`, `9.56 GiB` compressed).
 
 ### 2026-12-18 — `nemochonk-nano-r4` (multi-width `H=3072/768` TP=4 & TP=2 PDL P2P stack + 100% BF16 trunk + zero-VRAM MTP)
 - Extended `Dockerfile.sm120-nemochonk` and `tools/nemochonk_sm120/` to serve `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`58.94 GiB`) natively on **4× RTX 5090 (TP=4, 1M ctx / `1.09M` GPU KV + Pixtral vision)** and **2× RTX 5090 (TP=2, full MTP in 64 GB VRAM)** via `docker/sm120/run-nemochonk-nano.sh`.

@@ -532,7 +532,7 @@ recipes:
       Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 4× RTX 5090 using
       `recipes/nemochonk-nano-4x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
       Check 4 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p),
-      build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r5`,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`,
       download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh`
       with the 100% BF16 trunk + 1M context defaults, and pass `tools/moet_verify.py`.
 
@@ -575,7 +575,7 @@ recipes:
       Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using
       `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
       Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p),
-      build `Dockerfile.sm120-nemochonk` locally as `vllm-moet-sm120:nemochonk-nano-r5`,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`,
       download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh`
       with the TP=2 preset (`--language-model-only`, explicit `--kv-cache-memory`), and pass verification.
 
@@ -620,7 +620,9 @@ recipes:
     agent_prompt: >-
       Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my single RTX 5090 (32 GB, >=64 GB RAM, AVX-512)
       using `recipes/nemochonk-nano-1x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
-      Build `Dockerfile.sm120-nemochonk-1gpu` as `vllm-moet-sm120:nemochonk-nano-r5`, launch
+      Pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`, download
+      `mistralai/NemoChonk-Nano-95B-A7B-Preview` + `thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`,
+      build the MXFP4 store via `tools/nemochonk_sm120/nano_1gpu/build_nano_store.py`, launch
       `docker/sm120/run-nemochonk-nano-1gpu.sh` with `PROFILE=vram512k` (or `speed` / `1m`), and verify.
 
 archived:
