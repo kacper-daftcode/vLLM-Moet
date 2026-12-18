@@ -33,6 +33,8 @@ for arg in "$@"; do
 done
 
 # Format: "<ghcr-tag>|<local-image-tag>|<dockerfile-or-note>"
+# A recipe that is build-only (`ghcr_published: false` in recipes/CATALOG.yaml, e.g. kimi-k31-8xb300)
+# has no entry here.
 IMAGES=(
   "dsv41-r43|vllm-moet-sm120:dsv41-nightly-df3bd094-r43|Dockerfile.sm120-dsv41-nightly"
   "dsv41-hybrid-znver4-r39|vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram|Dockerfile.sm120-dsv41-nightly (CPU_TIER+ENGRAM_V2)"
@@ -43,7 +45,7 @@ IMAGES=(
   "qwen38-20073-r2|vllm-moet-sm120:qwen38-20073-r2|Dockerfile.sm120-qwen38"
   "ripple-r7|vllm-moet-sm120:ripple-nightly-a2bcb565-r7|Dockerfile.sm120-ripple"
   "inkling2-r13|vllm-moet-sm120:inkling2-b974b306-r13|Dockerfile.sm120-inkling2"
-  "k31-b300-r3a|vllm-moet-b300:k31-266e88c0-r3a|Dockerfile.b300-k31"
+  "nemochonk-r8|vllm-moet-sm120:nemochonk-r8|Dockerfile.sm120-nemochonk + the post-compile SASS patch of docs/nemochonk-sm120.md"
 )
 
 matches_filter() {

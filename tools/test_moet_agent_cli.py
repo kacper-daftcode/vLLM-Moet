@@ -104,6 +104,11 @@ class TestMoetAgentCli(unittest.TestCase):
         self.assertIn("rtx-p2p", by_name["pcie_p2p"]["detail"])
         self.assertEqual(by_name["cpu_avx512"]["status"], "FAIL")
 
+    def test_preflight_names_the_image_to_run(self):
+        docker = {"ghcr_image": "ghcr.io/o/r:t1", "local_tag": "r-local:t1", "dockerfile": "Dockerfile.r", "launcher": "run.sh"}
+        self.assertEqual(moet_preflight.recipe_image({"docker": docker}), ("ghcr.io/o/r:t1", True))
+        self.assertEqual(moet_preflight.recipe_image({"docker": {**docker, "ghcr_published": False}}), ("r-local:t1", False))
+
     def test_verify_against_mock_openai_server(self):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
         port = srv.server_address[1]

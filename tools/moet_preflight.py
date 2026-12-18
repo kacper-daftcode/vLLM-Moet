@@ -32,6 +32,14 @@ def load_catalog() -> dict[str, Any]:
         return yaml.safe_load(fh)
 
 
+def recipe_image(rec: dict[str, Any]) -> tuple[str, bool]:
+    """(image to run, pre-built): the GHCR image of a recipe, or - for a recipe without a pre-built
+    image (`ghcr_published: false`) - the local tag its Dockerfile is built as."""
+    docker = rec["docker"]
+    prebuilt = docker.get("ghcr_published", True)
+    return (docker["ghcr_image"] if prebuilt else docker["local_tag"]), prebuilt
+
+
 def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -243,12 +251,16 @@ def evaluate_recipe(
     overall = "FAIL" if any(c["status"] == "FAIL" for c in checks) else (
         "WARN" if any(c["status"] == "WARN" for c in checks) else "PASS"
     )
+    image, prebuilt = recipe_image(rec)
     return {
         "recipe_id": rec["id"],
         "status": overall,
         "recommended_gpus": ",".join(rec_gpus),
         "driver": gpu_info.get("driver", ""),
         "ghcr_image": rec["docker"]["ghcr_image"],
+        "image": image,
+        "image_prebuilt": prebuilt,
+        "dockerfile": rec["docker"]["dockerfile"],
         "launcher": rec["docker"]["launcher"],
         "hf_models": [m["repo"] for m in rec["hf_models"]],
         "checks": checks,
@@ -268,7 +280,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list or not args.recipe_id:
         for r in catalog["recipes"]:
-            print(f"{r['id']:28s}  {r['hardware']:38s}  {r['docker']['ghcr_image']}")
+            image, prebuilt = recipe_image(r)
+            note = "" if prebuilt else f"  (no pre-built image: build {r['docker']['dockerfile']})"
+            print(f"{r['id']:28s}  {r['hardware']:38s}  {image}{note}")
         return 0
 
     if args.recipe_id not in recipes:
@@ -284,7 +298,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [{c['status']:4s}] {c['name']:12s}  {c['detail']}")
         if res["recommended_gpus"]:
             print(f"  -> GPUS={res['recommended_gpus']}")
-        print(f"  -> IMAGE={res['ghcr_image']}")
+        note = "" if res["image_prebuilt"] else f"  (no pre-built image: build {res['dockerfile']})"
+        print(f"  -> IMAGE={res['image']}{note}")
         print(f"  -> HF={', '.join(res['hf_models'])}")
         print(f"  -> LAUNCHER={res['launcher']}")
     return 1 if res["status"] == "FAIL" else 0

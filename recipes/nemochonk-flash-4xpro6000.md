@@ -40,10 +40,19 @@ nvidia-smi topo -p2p r
 free -g && df -h /srv
 ```
 
-## 2. Build the Image
+## 2. Get the Image
 
-Local source build (~3–5 min after base image pull; AOT-compiles all five SM120 CUDA extensions
-and applies anchored `--check`-verified patchers):
+Primary (pre-built GHCR image — the benchmarked `-r8` build, with the post-compile SASS patch of
+[`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md) baked in):
+
+```bash
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8
+docker pull "$IMAGE"
+```
+
+Fallback (build locally from source, ~3–5 min after base image pull; AOT-compiles all five SM120
+CUDA extensions and applies anchored `--check`-verified patchers, without the post-compile SASS
+patch):
 
 ```bash
 export IMAGE=vllm-moet-sm120:nemochonk-r8

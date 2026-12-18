@@ -39,22 +39,14 @@ systemctl is-active nvidia-fabricmanager || true
 free -g && df -h /data
 ```
 
-## 2. Get the Image
+## 2. Build the Image
 
-Build locally from `Dockerfile.b300-k31` (~2–5 min after pulling `vllm/vllm-openai:kimi-k31`;
-pre-built GHCR image `ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a` / `-r4` is pending upload
-from the B300 host):
+The recipe is build-only: it has no pre-built image. Build locally from `Dockerfile.b300-k31`
+(~2–5 min after pulling `vllm/vllm-openai:kimi-k31`):
 
 ```bash
 export IMAGE=vllm-moet-b300:k31-266e88c0-r3a
 DOCKER_BUILDKIT=0 docker build -f Dockerfile.b300-k31 -t "$IMAGE" .
-```
-
-Once published to GHCR:
-
-```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:k31-b300-r3a
-docker pull "$IMAGE"
 ```
 
 ## 3. Download the Model & DSpark Drafter
