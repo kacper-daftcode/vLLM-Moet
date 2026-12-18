@@ -2,9 +2,9 @@
 id: nemochonk-nano-4x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 4x RTX 5090 (32 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r4
-local_tag: vllm-moet-sm120:nemochonk-nano-r4
-dockerfile: Dockerfile.sm120-nemochonk
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+local_tag: vllm-moet-sm120:nemochonk-nano-r5
+dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano.sh
 hf_models:
   - mistralai/NemoChonk-Nano-95B-A7B-Preview
@@ -45,14 +45,21 @@ nvidia-smi topo -p2p r
 free -g && df -h /srv
 ```
 
-## 2. Build the Image
+## 2. Get the Image
 
-Local source build (~3–5 min after base image pull; AOT-compiles all SM120 CUDA extensions for both
-Flash `H=5632/1536` and Nano `H=3072/768` across TP=4 and TP=2):
+Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090`):
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-r4
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t "$IMAGE" .
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+docker pull "$IMAGE"
+```
+
+Fallback (local source build, ~3–5 min after base image pull):
+
+```bash
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-nano-r4 .
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```
 
 ## 3. Download the Model

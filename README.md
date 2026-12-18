@@ -55,6 +55,7 @@ or leaves 2× performance and half the context on the table.
 | **NemoChonk-Flash-422B-A24B (Mistral 5)** | 4× RTX PRO 6000 (96 GB) | **251–307** C=1 (`95.4` steps/s) · **656** C=8 · **8.6K** PF · **1M ctx** · **99%** GSM8K | [recipe](recipes/nemochonk-flash-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000) · [doc](docs/nemochonk-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (Mistral 5)** | 4× RTX 5090 (32 GB) | **415–531** C=1 (`208–227` steps/s) · **1,392** C=16 · **19.8K** PF · **1M ctx** + vision | [recipe](recipes/nemochonk-nano-4x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-4x5090) · [doc](docs/nemochonk-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (Mistral 5)** | 2× RTX 5090 (32 GB) | **393** math / **310** code C=1 (`153.8` steps/s) · **99%** GSM8K · full MTP in 64 GB VRAM | [recipe](recipes/nemochonk-nano-2x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-2x5090) · [doc](docs/nemochonk-sm120.md) |
+| **NemoChonk-Nano-95B-A7B (MoET Hybrid + EXL3 + trellis-kv)** | 1× RTX 5090 (32 GB, >=64 GB RAM) | **332** (600W) / **305** (400W) C=1 · **530K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× 5090** | [recipe](recipes/nemochonk-nano-1x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-1x5090) · [doc](docs/nemochonk-sm120.md) |
 <!-- END RECIPES TABLE -->
 
 Full silicon methodology, latency breakdowns, and historical sweeps:

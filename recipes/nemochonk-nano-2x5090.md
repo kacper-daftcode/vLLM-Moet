@@ -2,9 +2,9 @@
 id: nemochonk-nano-2x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 2x RTX 5090 (32 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r4
-local_tag: vllm-moet-sm120:nemochonk-nano-r4
-dockerfile: Dockerfile.sm120-nemochonk
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+local_tag: vllm-moet-sm120:nemochonk-nano-r5
+dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano.sh
 hf_models:
   - mistralai/NemoChonk-Nano-95B-A7B-Preview
@@ -45,11 +45,21 @@ nvidia-smi topo -p2p r
 free -g && df -h /srv
 ```
 
-## 2. Build the Image
+## 2. Get the Image
+
+Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090`):
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-r4
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t "$IMAGE" .
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+docker pull "$IMAGE"
+```
+
+Fallback (build locally from source):
+
+```bash
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-nano-r4 .
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```
 
 ## 3. Download the Model
@@ -87,6 +97,22 @@ GPUS=0,1 TP=2 PORT=8012 BIND="" SERVED=1 SPEC_TOKENS=3 LANGUAGE_MODEL_ONLY=1 \
   EXTRA_ARGS="--kv-cache-memory 680000000" \
   IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" \
   docker/sm120/run-nemochonk-nano.sh
+```
+
+### Preset C — Turbo EXL3 7/6-bpw + `cubit` SASS + Pixtral Vision + `406K / 709K / 1.38M` KV (`540.6 tok/s`!)
+
+Uses the same unified `nemochonk-nano-r5` image (`vllm-moet-sm120:nemochonk-nano-r5`, `25.94 GiB/card`,
+100% GPU-resident 512/512 native MXFP4 experts + EXL3 7/6-bpw trunk with `cubit` SM120 direct SASS
+`L2::evict_first` + zero-VRAM UVA `tok_embeddings`, **WITH Pixtral Vision**):
+
+- **`PROFILE=fp8` (`406,493` GPU KV):** **`492.9 tok/s`** (`400 W` stock) / **`540.6 tok/s`** (`600 W OC`),
+  **`460.2`** Fraser greedy (`+81%`), **`798.3`** C=4, **`1,056.6`** C=8, **`14.7K tok/s`** 31K PF, Vision OCR PASS.
+- **`PROFILE=vram512k` (`709,089` GPU KV 100% in VRAM):** **`470.3 tok/s`** (`600 W OC`), **`996.9`** C=8, **262K NIAH PASS** (`24.4 s`, `10.7K tok/s`).
+- **`PROFILE=1m` (`1,380,470` KV Cold-RAM UVA, `1.32× 1M`):** **`432.4 tok/s`** (`400 W` stock), `3.25 GiB` RAM/rank.
+
+```bash
+GPUS=0,1 PROFILE=fp8 MODEL_DIR="$MODEL_DIR" EXL3_DIR=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6 \
+  docker/sm120/run-nemochonk-nano-2gpu-turbo.sh
 ```
 
 ## 5. Post-Deploy Verification Gate

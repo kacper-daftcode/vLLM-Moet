@@ -329,7 +329,7 @@ constexpr int kDecF2A = kDecMaxRows * 64;             // 512 B
 constexpr int kDecF2B = 2 * 2 * 32 * 16;              // 2048 B
 constexpr int kDecF2Sfb = 64 * 4;                     // 256 B
 constexpr int kDecF2Stage = kDecF2A + kDecF2B + kDecF2Sfb;  // 2816 B
-constexpr int kDecF2RowScales = 64;                   // >= N/32 bytes (N=1792 -> 56 B)
+constexpr int kDecF2RowScales = 128;                  // >= N/32 bytes (TP1 N=4096 -> 128 B)
 constexpr int kDecF2Smem = kDecF2Stages * kDecF2Stage + kDecMaxRows * kDecF2RowScales;  // 17,408 B
 
 constexpr int kDecSmem = (kDecF1Smem > kDecF2Smem ? kDecF1Smem : kDecF2Smem) + 4 * 64 * 4;  // ~18.4 KB -> 3-4 CTAs/SM!
@@ -813,7 +813,7 @@ constexpr int kPfA = kPfM * 64;    // 4096 B
 constexpr int kPfB = 2 * 4 * 32 * 16;  // 4096 B
 constexpr int kPfSfb = 128 * 4;    // 512 B
 constexpr int kPfStage = kPfA + kPfB + kPfSfb;  // 8704 B
-constexpr int kPfRowScales = 64;   // >= max(H,N)/32 bytes (56 B)
+constexpr int kPfRowScales = 128;  // >= max(H,N)/32 bytes (TP1 N=4096 -> 128 B)
 constexpr int kPfSmem = kPfStages * kPfStage + kPfM * kPfRowScales + 8 * 64 * 4;  // 34816 + 4096 + 2048 = 40,960 B (2 CTAs/SM!)
 
 // Routing step 1: count valid pairs per expert
