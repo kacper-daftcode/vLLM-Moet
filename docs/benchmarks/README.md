@@ -3,6 +3,10 @@
 Silicon measurement records for every line in vLLM-Moet, grouped by line with the latest record
 first. Existing file paths are kept stable so external links never break.
 
+## NemoChonk-Flash-422B-A24B (Mistral 5 Flash, 4× RTX PRO 6000, `sm_120`)
+
+- **Latest (`-r8`, 2026-12-18):** [`nemochonk-sm120-2026-12-18.md`](nemochonk-sm120-2026-12-18.md) — native SM120 W4A8 MoE + GDP + P2P-Wide + 0-SM `CE-ALT` + Zero-Plane 12+4 + lossless `nvfp4` draft `lm_head` + `sasskit` 5-SO patch (`95.4 steps/s`, `251–307 tok/s` C=1, `656 tok/s` C=8, `8.58K` PF, `1M ctx` / `1.79M` GPU KV, **GSM8K `99/100`**, 3/3 NIAH to `250K`, `0` Xids)
+
 ## DeepSeek-V4.1-Flash Native (4× RTX PRO 6000, `sm_120`)
 
 - **Latest / Served GHCR (`-r43` + `DeepSeek-V4.1-Flash-1214`, 2026-12-14):** [`brrr-dsv41-2026-12-14.md`](brrr-dsv41-2026-12-14.md) — unmodified BRRR on `-1214` (`895 p1 / 859 p50` C=1 [`907/901` isolated], **`2,184 / 2,160 / 2,078`** C=8, `36.3K` 65K×8 PP) & [`dsv41-sm120-r43-1214-2026-12-14.md`](dsv41-sm120-r43-1214-2026-12-14.md) — repaired 0-`CCTL.IVALL` `fc2` `.text`s, GSM8K-200 **`198/200` (`99.0%`)**, 6/6 needle to 400K, `C=8` `1,196.8 tok/s` (`+10.0%`), `0.05212 steps/s/MHz` (`+2.18%/MHz`)

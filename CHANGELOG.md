@@ -4,6 +4,13 @@ Released images and what changed between them. Image tags are `vllm-moet-sm120:<
 commit an image was built from stands in its entry's heading where it is on record — as a commit, or as
 the release tag that points at it.
 
+## NemoChonk-Flash-422B-A24B (Mistral 5 Flash) on 4× RTX PRO 6000
+
+### 2026-12-18 — `nemochonk-r8` (full native `sm_120` stack + lossless `nvfp4` draft `lm_head` + `sasskit` 5-SO patch)
+- Ported `mistralai/NemoChonk-Flash-422B-A24B-Preview` (40 GDP + 12 DSA + 36 MXFP4 latent MoE + 4 Dense + 3-stream Wide Residual + Pixtral vision + MTP, 100% BF16 trunk) to 4× RTX PRO 6000 (`sm_120`, TP=4, 1M context with `1.79M` GPU KV tokens = `1.70×` full 1M context in VRAM).
+- Shipped five native SM120 CUDA extensions + anchored patchers (`tools/nemochonk_sm120/`, `Dockerfile.sm120-nemochonk`, `docker/sm120/run-nemochonk.sh`): W4A8 MXFP4×MXFP8 routed MoE V2 (`mma.sync kind::mxf8f6f4`, fused `clamped_relu2`+MXFP8 quant, VMM scale compression), fused rank-3 Householder FP32 GDP decode (`3.8×`) + `w_decay_beta` (`11.5×`) & `moe.gate` (`6.0×` prefill `cublasGemmEx`), multi-width (`H=5632/1536`) Wave-2 PDL P2P AR + fused P2P AR+Wide-Residual (`2.21×`, bit-exact `M=1,4`) + single-CTA `4.6 µs` P2P local-argmax All-Gather, 0-SM asymmetric Copy-Engine All-Reduce (`CE-ALT`, `1.21×` standalone) with async `start()/finish()` + `late_fork` Shortcut MoE overlap, Zero-Plane 12+4 BF16 on trunk & target `lm_head`, and lossless `draft_lm_head_quantization="nvfp4"` (`124.9 µs`, `2.70×` vs ZPlane).
+- Audited all 47 kernel sections (`25,544/25,544` instructions PASS `cubit roundtrip-strict`) and applied surgical `sasskit`/`physopt` rewrites (`473` sites across 5 `.so` binaries, `0` rollbacks, `0` bit diffs): **`95.4 steps/s` (`10.48 ms/step`, `+48.8%` vs stock SM120)**, **`251–291 tok/s`** C=1 (`306.5 tok/s` peak at `k=4`), **`656 tok/s`** C=8, **`8.58K tok/s`** prefill, **GSM8K `99/100` (`99.0%`)**, **3/3 NIAH to `250K`**, Tools & Vision PASS, `0` Xids.
+
 ## GLM-5.3 (EXL3 3.08 / 3.24 bpw) on 4× or 8× RTX PRO 6000
 
 ### 2026-12-13 — `glm53-exl3-r2` (zero-spill `libexl3_x4c_fast.so`, UDP `FastDiv`, `CUDA_DEVICE_MAX_CONNECTIONS=32`)

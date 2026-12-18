@@ -52,6 +52,7 @@ or leaves 2× performance and half the context on the table.
 | **Ripple-65B Preview (+ DFlash2)** | 4× RTX PRO 6000 (96 GB) | **740** C=1 · **3,350** C=8 · **5,800** C=32 (630/5,100 NVFP4) · **512K** ctx | [recipe](recipes/ripple-65b-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/ripple-65b-4xpro6000) · [doc](docs/ripple-sm120.md) |
 | **Inkling-2-Small (594B MoE)** | 4× RTX PRO 6000 (96 GB) | **490** C=1 · **1,840** C=8 · **4,200** C=32 · day-0 `sm_100` → `sm_120` port | [recipe](recipes/inkling2-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/inkling2-4xpro6000) · [doc](docs/inkling2-sm120.md) |
 | **Kimi-K3.1-Pro (+ DSpark)** | 8× B300 HGX (275 GiB HBM3e) | **252** C=1 (+77% vs stock) · **1,964** C=32 · **15.1M** GPU KV (`sm_103a` 148-SM unlock) | [recipe](recipes/kimi-k31-8xb300.md) · [blog](https://thepiratelab.com/recipes/kimi-k31-8xb300) · [doc](tools/k3_b300/README.md) |
+| **NemoChonk-Flash-422B-A24B (Mistral 5)** | 4× RTX PRO 6000 (96 GB) | **251–307** C=1 (`95.4` steps/s) · **656** C=8 · **8.6K** PF · **1M ctx** · **99%** GSM8K | [recipe](recipes/nemochonk-flash-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000) · [doc](docs/nemochonk-sm120.md) |
 <!-- END RECIPES TABLE -->
 
 Full silicon methodology, latency breakdowns, and historical sweeps:
@@ -78,7 +79,7 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 
 ## Deep-dive documentation
 
-- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md)
+- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md) · [NemoChonk-Flash-422B](docs/nemochonk-sm120.md)
 - **Hardware & kernels:** [`kernels/MANIFEST.md`](kernels/MANIFEST.md) · [`docs/sm120-alu-subunits.md`](docs/sm120-alu-subunits.md) · [`docs/sm103a-microarch.md`](docs/sm103a-microarch.md) · [`tools/sm120_perf/`](tools/sm120_perf/README.md)
 - **Releases & rules:** [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md)
 

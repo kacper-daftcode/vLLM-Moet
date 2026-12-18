@@ -30,6 +30,7 @@ configuration and one blog hero-box prompt.
 | `ripple-65b-4xpro6000` | Ripple-65B Preview (+ DFlash2) | 4× RTX PRO 6000 | [ripple-65b-4xpro6000.md](ripple-65b-4xpro6000.md) |
 | `inkling2-4xpro6000` | Inkling-2-Small (594B, MXFP6 L40–47) | 4× RTX PRO 6000 | [inkling2-4xpro6000.md](inkling2-4xpro6000.md) |
 | `kimi-k31-8xb300` | Kimi-K3.1-Pro (+ DSpark) | 8× B300 HGX (`sm_103a`) | [kimi-k31-8xb300.md](kimi-k31-8xb300.md) |
+| `nemochonk-flash-4xpro6000` | NemoChonk-Flash-422B-A24B (Mistral 5) | 4× RTX PRO 6000 | [nemochonk-flash-4xpro6000.md](nemochonk-flash-4xpro6000.md) |
 
 ## Updating Recipes
 
