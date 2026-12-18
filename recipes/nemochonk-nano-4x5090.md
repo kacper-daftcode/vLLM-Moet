@@ -31,7 +31,7 @@ host-RAM n-gram table.
     C=8, **`1,391.9 tok/s`** C=16 (**`1,527.9 tok/s`** GSM8K-100 C=16 in `23.6 s`).
   - Quality: **GSM8K `98–99/100` (`98–99%`)**, **3/3 NIAH to `262K`**, Tool Calling & Pixtral
     Vision PASS, `0` NVRM Xids.
-- **Deep dive:** [`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md),
+- **Deep dive:** [`docs/nemochonk-nano-sm120.md`](../docs/nemochonk-nano-sm120.md),
   [`docs/benchmarks/nemochonk-nano-5090-2026-12-18.md`](../docs/benchmarks/nemochonk-nano-5090-2026-12-18.md).
 
 ## 1. Pre-Flight Check

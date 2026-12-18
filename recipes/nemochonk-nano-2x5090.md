@@ -23,20 +23,21 @@ full-duplex PCIe Gen5 **TP=2 PDL P2P All-Reduce**. The KV cache is FP8 (`406K` t
 `trellis-kv` (`709K` tokens in VRAM, or `1.38M` in Cold-RAM UVA for a native 1M context).
 
 - **Measured record (TP=2, MTP `k=2`, Vision ON, `0` Xids):**
-  - **`PROFILE=fp8` (default, `262K` ctx, `406,493` GPU KV):** **`492.9 tok/s`** `math_step`,
-    **`426.9 / 409.5`** `code_fib` / `prime_check`, **`419.6` / `354.4`** Fraser greedy / sampled at
-    the `400 W` stock cap; **`540.6`**, **`468.4 / 449.1`**, **`460.2` / `405.3`** at `600 W OC`
-    (`+300` SM / `+6000` GDDR7), where C=4 reaches **`798.3 tok/s`**, C=8 **`1,056.6 tok/s`** and
-    cold prefill @ 31K **`14.7K tok/s`**; Vision OCR PASS.
-  - **`PROFILE=vram512k` (`524K` ctx, `709,089` GPU KV 100% in VRAM):** **`437.3 tok/s`** `math_step`
-    (`400 W` stock) / **`470.3`** (`600 W OC`), **`738.4` / `996.9 tok/s`** C=4 / C=8 (`600 W OC`),
+  - **`PROFILE=fp8` (default, `262K` ctx, `406,493` GPU KV):** **`540.6 tok/s`** `math_step`,
+    **`468.4 / 449.1`** `code_fib` / `prime_check`, **`460.2` / `405.3`** Fraser greedy / sampled at
+    `600 W` (clock offsets `+300` SM / `+6000` GDDR7), where C=4 reaches **`798.3 tok/s`**, C=8
+    **`1,056.6 tok/s`** and cold prefill @ 31K **`14.7K tok/s`**; **`492.9`**, **`426.9 / 409.5`**,
+    **`419.6` / `354.4`** with the power capped at `400 W`; Vision OCR PASS.
+  - **`PROFILE=vram512k` (`524K` ctx, `709,089` GPU KV 100% in VRAM):** **`470.3 tok/s`** `math_step`
+    (`600 W`) / **`437.3`** (`400 W` cap), **`738.4` / `996.9 tok/s`** C=4 / C=8 (`600 W`),
     **262K NIAH PASS** (`24.4 s`, `10.7K tok/s`).
-  - **`PROFILE=1m` (`1M` ctx, `1,380,470` KV in Cold-RAM UVA, `3.25 GiB` RAM/rank):** **`432.4 tok/s`**
-    `math_step` (`400 W` stock).
+  - **`PROFILE=1m` (native `1M` ctx, `1,380,470` KV in Cold-RAM UVA, `3.25 GiB` RAM/rank):**
+    **`432.4 tok/s`** `math_step`, **`364.3 / 375.3`** `code_fib` / `prime_check`, **`330.5` / `314.5`**
+    Fraser greedy / sampled (`400 W` cap).
   - **EXL3 trunk pack (the pack of the `1× RTX 5090` recipe, measured there):** `KL = 0.00706`
     (FP8 KV) / `0.00837` (`trellis-kv`) vs the official BF16 model, GSM8K-100 `99/100`.
 - **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](../docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md)
-  (section 7), [`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md).
+  (section 7), [`docs/nemochonk-nano-sm120.md`](../docs/nemochonk-nano-sm120.md).
 
 ## 1. Pre-Flight Check
 

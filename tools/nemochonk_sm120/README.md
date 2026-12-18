@@ -12,6 +12,7 @@ SM120 (Blackwell `sm_120a`) CUDA extensions, multi-width PCIe P2P collectives (T
 - `p2p_ar_wide/` — fused 1-shot P2P AR + 3-stream wide-residual write+read+RMSNorm (+ optional in-register MXFP8 dynamic quant & swizzled UE8M0 scales) with hardware PDL for TP=4 and TP=2, plus single-CTA P2P all-gather for small FP32 local-argmax pairs and BF16/FP32 verify logits.
 - `ce_ar/` — topology-aware 0-SM asymmetric Copy-Engine All-Reduce (`CE-ALT`) with async `all_reduce_start()` / `all_reduce_finish()`.
 - `sparse_mqa/` — experimental SM120 Sparse-MQA prefill prototype (kept disabled by default).
+- `nano_1gpu/` — the Nano stack for 32 GiB cards (`Dockerfile.sm120-nemochonk-1gpu`): EXL3 trunk with `cubit` SASS `K=7` cubins, token embeddings in host RAM, 4-bit `trellis-kv` for sparse-MQA, and the MoET Hybrid GPU + AVX-512 CPU routed experts of the 1× RTX 5090 configuration, wired by `patch_nano_1gpu.py`.
 - `bench_nemochonk_nano.py` — unified C=1/C=4/C=8/C=16, cold-prefill, GSM8K, NIAH, tool-calling, and Pixtral vision benchmark harness.
 
-See [`docs/nemochonk-sm120.md`](../../docs/nemochonk-sm120.md) for the full switch table, build command, and benchmark results.
+See [`docs/nemochonk-sm120.md`](../../docs/nemochonk-sm120.md) for the full switch table, build command, and benchmark results of the Flash stack, and [`docs/nemochonk-nano-sm120.md`](../../docs/nemochonk-nano-sm120.md) for the Nano on 1×, 2× and 4× RTX 5090.

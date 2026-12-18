@@ -277,7 +277,7 @@
         "driver_min": "590.x (610.43.02 tested)"
       },
       "headline": {
-        "decode_c1": "392 med (404 peak) @ 600W OC · 368 @ 400W stock",
+        "decode_c1": "392 med (404 peak) @ 600W · 368 @ 400W cap",
         "decode_multi": "958 @ C=4 · 1,308 avg (1,321 peak) @ C=8",
         "prefill": "3.85K @ 208K (VRAM) · 2.73K @ 1M Cold-RAM (258 tok/s cached dec)",
         "kv_context": "262K VRAM (324K pool) or 1M Cold-RAM UVA (1.17M–3.93M pool)",
@@ -523,7 +523,7 @@
       "status": "active",
       "blog_url": "https://thepiratelab.com/recipes/nemochonk-nano-4x5090",
       "recipe_doc": "recipes/nemochonk-nano-4x5090.md",
-      "reference_doc": "docs/nemochonk-sm120.md",
+      "reference_doc": "docs/nemochonk-nano-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-5090-2026-12-18.md",
       "docker": {
         "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
@@ -567,7 +567,7 @@
       "status": "active",
       "blog_url": "https://thepiratelab.com/recipes/nemochonk-nano-2x5090",
       "recipe_doc": "recipes/nemochonk-nano-2x5090.md",
-      "reference_doc": "docs/nemochonk-sm120.md",
+      "reference_doc": "docs/nemochonk-nano-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md",
       "docker": {
         "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
@@ -598,12 +598,12 @@
         "driver_min": "590.x (610.57.04 tested)"
       },
       "headline": {
-        "decode_c1": "492.9 tok/s math / 426.9 code @ 400W stock · 540.6 / 468.4 @ 600W OC (PROFILE=fp8, k=2) · 354–405 sampled",
-        "decode_multi": "798 @ C=4 · 1,057 @ C=8 (PROFILE=fp8, 600W OC) · 738 / 997 (vram512k)",
-        "prefill": "14.7K @ 31K (FP8 KV) · 14.0K @ 31K (trellis-kv), 600W OC",
-        "kv_context": "262K ctx / 406K GPU KV (FP8) · 524K ctx / 709K GPU KV (trellis-kv) · 1M ctx / 1.38M Cold-RAM UVA · Pixtral Vision",
+        "decode_c1": "540.6 tok/s math / 468.4 code @ 600W · 492.9 / 426.9 @ 400W cap (PROFILE=fp8, k=2) · 354–405 sampled",
+        "decode_multi": "798 @ C=4 · 1,057 @ C=8 (PROFILE=fp8, 600W) · 738 / 997 (vram512k)",
+        "prefill": "14.7K @ 31K (FP8 KV) · 14.0K @ 31K (trellis-kv), 600W",
+        "kv_context": "1M ctx / 1.38M Cold-RAM UVA (PROFILE=1m, 432 tok/s @ 400W cap) · 524K ctx / 709K GPU KV (trellis-kv) · 262K ctx / 406K GPU KV (FP8, default) · Pixtral Vision",
         "quality_gate": "262K NIAH PASS, Pixtral OCR PASS; EXL3 pack KL 0.00706/0.00837 vs BF16 & GSM8K 99/100 (on 1× 5090), 0 Xids",
-        "short_summary": "**493** (400W) / **541** (600W OC) C=1 · **1,057** C=8 · **262K–1M ctx** · Pixtral Vision on **2× 5090**"
+        "short_summary": "**541** (600W) / **493** (400W) C=1 · **1,057** C=8 · **1M ctx** at **432** (400W) · Pixtral Vision on **2× 5090**"
       },
       "agent_prompt": "Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 2× RTX 5090 using `recipes/nemochonk-nano-2x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet. Check 2 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p), pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`, download `mistralai/NemoChonk-Nano-95B-A7B-Preview` + `thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`, launch `docker/sm120/run-nemochonk-nano-2gpu-turbo.sh` with `PROFILE=fp8` (or `vram512k` / `1m`), and pass verification."
     },
@@ -616,7 +616,7 @@
       "status": "active",
       "blog_url": "https://thepiratelab.com/recipes/nemochonk-nano-1x5090",
       "recipe_doc": "recipes/nemochonk-nano-1x5090.md",
-      "reference_doc": "docs/nemochonk-sm120.md",
+      "reference_doc": "docs/nemochonk-nano-sm120.md",
       "latest_benchmark": "docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md",
       "docker": {
         "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5",
@@ -647,7 +647,7 @@
         "driver_min": "590.x (610.57.04 tested)"
       },
       "headline": {
-        "decode_c1": "331.9 tok/s math / 271.5 code @ 600W OC · 304.7 @ 400W stock · 294.9 (14t Ryzen 9950X sim)",
+        "decode_c1": "331.9 tok/s math / 271.5 code @ 600W · 304.7 @ 400W cap · 294.9 (14t Ryzen 9950X sim)",
         "decode_multi": "255.7 agg tok/s GSM8K-100 @ C=2 (99/100)",
         "prefill": "6.59K @ 31K (FP8) · 4.66K @ 31K (trellis-kv) · 3.75K @ 490K · 2.27K @ 1M Cold-RAM UVA",
         "kv_context": "530K GPU VRAM (trellis-kv) or 1.09M native 1M Cold-RAM UVA (1.40 GiB VRAM + 2.71 GiB RAM) + Pixtral Vision",

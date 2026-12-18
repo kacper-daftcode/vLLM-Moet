@@ -25,13 +25,13 @@ supporting **`530K` context 100% in VRAM** or **native `1M` (`1,088,032` tok) in
 - **Measured record (`1× RTX 5090`, WITH Pixtral Vision + `MTP k=2`, `0` Xids):**
   - **Speed champion (`PROFILE=speed`, `SLOTS=246`, FP8 `208K` KV):** **`331.9 tok/s`** `math_step`
     (`317.3` med), **`271.5`** `code_fib`, **`270.5`** `prime_check`, **`260.7`** Fraser greedy,
-    **`237.2`** Fraser sampled at `600 W OC (+300/+6000)`; **`304.7 tok/s`** at `400 W` stock;
-    **`294.9 tok/s`** on 14-thread consumer Ryzen 9 9950X simulation (`400 W` stock).
+    **`237.2`** Fraser sampled at `600 W` (clock offsets `+300/+6000`); **`304.7 tok/s`** at the `400 W` cap;
+    **`294.9 tok/s`** on 14-thread consumer Ryzen 9 9950X simulation (`400 W` cap).
   - **512K in-VRAM champion (`PROFILE=vram512k`, `SLOTS=232`, `530,650` GPU KV):** **`307.4 tok/s`**
-    (`600 W OC`) / `274.4` (`400 W` stock), **4/4 NIAH PASS** (`32K / 131K / 262K / 490K` @ `3.7–4.5K tok/s`),
+    (`600 W`) / `274.4` (`400 W` cap), **4/4 NIAH PASS** (`32K / 131K / 262K / 490K` @ `3.7–4.5K tok/s`),
     **GSM8K-100 `99/100` (`99.0%`)**, `KL = 0.00837` vs official BF16, Vision OCR PASS, Tools PASS.
   - **1M Cold-RAM UVA champion (`PROFILE=1m`, `SLOTS=232`, `1,088,032` KV, `1.40 GiB` VRAM + `2.71 GiB` RAM):**
-    **`301.1 tok/s`** (`600 W OC`), **2/2 NIAH PASS (`500K` & `999,913` ~1M tok @ `2,268 tok/s`)**.
+    **`301.1 tok/s`** (`600 W`), **2/2 NIAH PASS (`500K` & `999,913` ~1M tok @ `2,268 tok/s`)**.
 - **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](../docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md).
 
 ## 1. Pre-Flight Check
@@ -85,7 +85,7 @@ Choose one of the 3 certified profiles (`vram512k`, `speed`, or `1m`):
 GPU=0 PROFILE=vram512k MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" STORE_DIR="$STORE_DIR" \
   docker/sm120/run-nemochonk-nano-1gpu.sh
 
-# Profile B — Peak Decode Speed (SLOTS=246, 208K FP8 VRAM KV, 305 tok/s @ 400W / 332 tok/s @ 600W OC):
+# Profile B — Peak Decode Speed (SLOTS=246, 208K FP8 VRAM KV, 332 tok/s @ 600W / 305 tok/s @ 400W cap):
 GPU=0 PROFILE=speed MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" STORE_DIR="$STORE_DIR" \
   docker/sm120/run-nemochonk-nano-1gpu.sh
 
@@ -95,7 +95,7 @@ GPU=0 PROFILE=1m MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" STORE_DIR="$STORE_D
 ```
 
 On 16-core consumer CPUs (e.g. Ryzen 9 9950X), the launcher automatically pins `DISPATCHER_CPU=1`
-and `POOL_CPUS=2..15` (14 AVX-512 VNNI workers, certified at `294.9 tok/s` @ 400 W stock).
+and `POOL_CPUS=2..15` (14 AVX-512 VNNI workers, certified at `294.9 tok/s` @ the 400 W cap).
 
 ## 5. Post-Deploy Verification Gate
 

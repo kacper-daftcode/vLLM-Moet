@@ -5,9 +5,9 @@
 # + zero-VRAM UVA tok_embeddings + TP=2 PDL P2P AR + optional 4-bit L=12 trellis-kv (25.94 GiB/card).
 #
 # Certified profiles (select via PROFILE=...):
-#   PROFILE=fp8 (default) : 406K GPU VRAM FP8 KV (262K ctx), 493 tok/s @ 400W / 540.6 tok/s @ 600W OC, C=8 1,057 tok/s
-#   PROFILE=vram512k      : 709K GPU VRAM trellis-kv (524K ctx 100% in VRAM!), 470 tok/s @ 600W OC, 262K NIAH PASS @ 10.7K tok/s
-#   PROFILE=1m            : 1.38M Cold-RAM UVA trellis-kv (1M ctx, 3.25 GiB RAM/rank), 432 tok/s @ 400W stock
+#   PROFILE=fp8 (default) : 406K GPU VRAM FP8 KV (262K ctx), 540.6 tok/s @ 600W / 493 tok/s @ 400W cap, C=8 1,057 tok/s
+#   PROFILE=vram512k      : 709K GPU VRAM trellis-kv (524K ctx 100% in VRAM!), 470 tok/s @ 600W, 262K NIAH PASS @ 10.7K tok/s
+#   PROFILE=1m            : 1.38M Cold-RAM UVA trellis-kv (1M ctx, 3.25 GiB RAM/rank), 432 tok/s @ 400W cap
 set -euo pipefail
 
 : "${MODEL_DIR:=/srv/models/NemoChonk-Nano-95B-A7B-Preview}"
