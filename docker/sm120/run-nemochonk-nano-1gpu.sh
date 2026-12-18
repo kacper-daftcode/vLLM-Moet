@@ -25,7 +25,7 @@ set -euo pipefail
 : "${STORE_DIR:=/srv/nemochonk-nano-1gpu/store}"
 
 PROFILE="${PROFILE:-vram512k}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-nano-r5}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5}"
 NAME="${NAME:-nemochonk-nano-1gpu}"
 GPU="${GPU:-0}"
 PORT="${PORT:-8022}"

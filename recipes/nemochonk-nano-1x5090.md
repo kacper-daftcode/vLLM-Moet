@@ -45,10 +45,17 @@ grep -m1 -o 'avx512vnni' /proc/cpuinfo
 free -g && df -h /srv
 ```
 
-## 2. Build the Image
+## 2. Get the Image
 
-Requires `vllm-moet-sm120:nemochonk-nano-r4` (built from `Dockerfile.sm120-nemochonk`) and pulls
-prebuilt SM120 EXL3 artifacts from `ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r2`:
+Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090` — includes all
+SM120 CUDA extensions, `trellis_kv_smqa`, `libnano_tier.so`, and all 8 `cubit` SASS cubins):
+
+```bash
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+docker pull "$IMAGE"
+```
+
+Fallback (build locally from source; requires `vllm-moet-sm120:nemochonk-nano-r4` base):
 
 ```bash
 export IMAGE=vllm-moet-sm120:nemochonk-nano-r5

@@ -45,7 +45,16 @@ nvidia-smi topo -p2p r
 free -g && df -h /srv
 ```
 
-## 2. Build the Image
+## 2. Get the Image
+
+Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090`):
+
+```bash
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+docker pull "$IMAGE"
+```
+
+Fallback (build locally from source):
 
 ```bash
 export IMAGE=vllm-moet-sm120:nemochonk-nano-r5

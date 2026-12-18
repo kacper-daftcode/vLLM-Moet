@@ -505,7 +505,6 @@ recipes:
     latest_benchmark: docs/benchmarks/nemochonk-nano-5090-2026-12-18.md
     docker:
       ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-      ghcr_published: false
       local_tag: vllm-moet-sm120:nemochonk-nano-r5
       dockerfile: Dockerfile.sm120-nemochonk-1gpu
       launcher: docker/sm120/run-nemochonk-nano.sh
@@ -549,7 +548,6 @@ recipes:
     latest_benchmark: docs/benchmarks/nemochonk-nano-5090-2026-12-18.md
     docker:
       ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-      ghcr_published: false
       local_tag: vllm-moet-sm120:nemochonk-nano-r5
       dockerfile: Dockerfile.sm120-nemochonk-1gpu
       launcher: docker/sm120/run-nemochonk-nano.sh
@@ -593,7 +591,6 @@ recipes:
     latest_benchmark: docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md
     docker:
       ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-      ghcr_published: false
       local_tag: vllm-moet-sm120:nemochonk-nano-r5
       dockerfile: Dockerfile.sm120-nemochonk-1gpu
       launcher: docker/sm120/run-nemochonk-nano-1gpu.sh
