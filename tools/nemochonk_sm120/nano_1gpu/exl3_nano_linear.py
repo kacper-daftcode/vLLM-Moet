@@ -363,7 +363,7 @@ def build_exl3_nano_linear_method(ckpt: Exl3NanoCheckpoint, prefix: str, shard_k
                     if (
                         _SM120_SASS_K7
                         and K0 == 7
-                        and in_f in (1536, 3072, 4096)
+                        and in_f in (1536, 2048, 3072, 4096)
                         and 2048 <= tot_out <= 24576
                         and hasattr(self._sm120, "qwen4_dense_k7_init")
                     ):
@@ -395,7 +395,7 @@ def build_exl3_nano_linear_method(ckpt: Exl3NanoCheckpoint, prefix: str, shard_k
                                         )
                                     g_off += n_groups
                                 descs[m_pad] = torch.frombuffer(blobs, dtype=torch.uint8).to(dev).contiguous()
-                            min_m_sass = 2 if tot_out >= 8192 else (5 if in_f == 4096 else 9)
+                            min_m_sass = 2 if tot_out >= 6144 else (5 if in_f in (2048, 4096) else 9)
                             self._sass_k7_meta = (
                                 descs[8], descs[16], a_had, c_buf,
                                 suh_ptrs, svh_ptrs, out_w, tot_out, cub_dir, min_m_sass,

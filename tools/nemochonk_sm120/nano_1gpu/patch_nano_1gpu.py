@@ -264,7 +264,7 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
                 "    assert factor is not None\n"
                 "    rows = vllm_config.model_config.max_model_len * factor\n"
                 "    import os as _tkv_os\n"
-                "    if _tkv_os.environ.get('VLLM_MOET_NANO_TRELLIS_KV', '0') == '1' or _tkv_os.environ.get('VLLM_MOET_NANO_HYBRID', '0') == '1':\n"
+                "    if _tkv_os.environ.get('VLLM_MOET_NANO_TRELLIS_KV', '0') == '1' or _tkv_os.environ.get('VLLM_MOET_NANO_HYBRID', '0') == '1' or _tkv_os.environ.get('VLLM_MOET_NANO_EXL3_CKPT', '').strip():\n"
                 "        cap = int(_tkv_os.environ.get('VLLM_MOET_NANO_PREFILL_WS_ROWS', '65536'))\n"
                 "        return min(rows, cap)\n"
                 "    return rows\n",
@@ -391,7 +391,7 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
                 "        return max_model_len * (576 * 2 // 132) * factor\n",
                 f'    if getattr(hf_text_config, "kv_lora_rank", None) is None:  {MARKER}\n'
                 "        import os as _idx_os\n"
-                "        if _idx_os.environ.get('VLLM_MOET_NANO_TRELLIS_KV', '0') == '1' or _idx_os.environ.get('VLLM_MOET_NANO_HYBRID', '0') == '1':\n"
+                "        if _idx_os.environ.get('VLLM_MOET_NANO_TRELLIS_KV', '0') == '1' or _idx_os.environ.get('VLLM_MOET_NANO_HYBRID', '0') == '1' or _idx_os.environ.get('VLLM_MOET_NANO_EXL3_CKPT', '').strip():\n"
                 "            _m = int(_idx_os.environ.get('VLLM_MOET_NANO_INDEXER_WS_MULT', '1'))\n"
                 "            return max_model_len * max(1, _m)\n"
                 "        return max_model_len * (576 * 2 // 132) * factor\n",
