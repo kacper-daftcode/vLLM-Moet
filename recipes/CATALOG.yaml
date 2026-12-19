@@ -493,49 +493,6 @@ recipes:
       that `IMAGE` and `SERVED=1` (native SM120 W4A8 MoE + GDP + P2P-Wide + CE-ALT + Zero-Plane
       12+4 + lossless `nvfp4` draft `lm_head`), and pass the verification gate.
 
-  - id: nemochonk-nano-4x5090
-    name: NemoChonk-Nano-95B-A7B (Mistral 5)
-    model: mistralai/NemoChonk-Nano-95B-A7B-Preview
-    hardware: 4× RTX 5090 (32 GB)
-    arch: sm_120
-    status: active
-    blog_url: https://thepiratelab.com/recipes/nemochonk-nano-4x5090
-    recipe_doc: recipes/nemochonk-nano-4x5090.md
-    reference_doc: docs/nemochonk-nano-sm120.md
-    latest_benchmark: docs/benchmarks/nemochonk-nano-5090-2026-12-18.md
-    docker:
-      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-      local_tag: vllm-moet-sm120:nemochonk-nano-r5
-      dockerfile: Dockerfile.sm120-nemochonk-1gpu
-      launcher: docker/sm120/run-nemochonk-nano.sh
-    hf_models:
-      - repo: mistralai/NemoChonk-Nano-95B-A7B-Preview
-        role: official
-        size_gb: 64
-    host_requirements:
-      gpus: 4
-      vram_gb_per_gpu: 32
-      min_ram_gb: 64
-      recommended_ram_gb: 128
-      disk_gb: 100
-      p2p_required: true
-      rtx_p2p_note: "Consumer RTX 5090 needs https://github.com/kacper-daftcode/rtx-p2p for PCIe P2P"
-      driver_min: "590.x (610.57.04 tested)"
-    headline:
-      decode_c1: "415–524 tok/s C=1 (207.7 steps/s, k=3) · 530.8 peak (226.6 steps/s, k=2) · 375 sampled"
-      decode_multi: "848 @ C=4 · 1,146 @ C=8 · 1,392 @ C=16 (1,528 tok/s GSM8K)"
-      prefill: "19.3–19.8K @ 47K · 13.7–14.1K @ 187K"
-      kv_context: "1M ctx · 1.09M GPU KV (1.04× concurrency + Pixtral Vision in VRAM)"
-      quality_gate: "GSM8K 98–99/100, 3/3 NIAH to 262K, Tools + Pixtral Vision PASS, 0 Xids"
-      short_summary: "**415–531** C=1 (`208–227` steps/s) · **1,392** C=16 · **19.8K** PF · **1M ctx** + vision"
-    agent_prompt: >-
-      Deploy Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on my 4× RTX 5090 using
-      `recipes/nemochonk-nano-4x5090.md` from https://github.com/kacper-daftcode/vLLM-Moet.
-      Check 4 free 32 GB GPUs and PCIe P2P (via https://github.com/kacper-daftcode/rtx-p2p),
-      pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5`,
-      download `mistralai/NemoChonk-Nano-95B-A7B-Preview`, launch `docker/sm120/run-nemochonk-nano.sh`
-      with the 100% BF16 trunk + 1M context defaults, and pass `tools/moet_verify.py`.
-
   - id: nemochonk-nano-2x5090
     name: NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)
     model: mistralai/NemoChonk-Nano-95B-A7B-Preview

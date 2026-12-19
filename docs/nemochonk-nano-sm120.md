@@ -1,26 +1,25 @@
-# Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on SM120 (1×, 2× and 4× RTX 5090)
+# Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on SM120 (1× and 2× RTX 5090)
 
-Reference guide for running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` parameters, `6.7B` active, `58.94 GiB` checkpoint) on one, two or four `sm_120` RTX 5090s (32 GiB GDDR7) from one image, `nemochonk-nano-r5`. The stack is the Flash stack of [`nemochonk-sm120.md`](nemochonk-sm120.md) at the Nano's widths (`H=3072`, `H_latent=768`), plus what 32 GiB cards need: an EXL3 trunk, token embeddings in host RAM, a 4-bit KV cache and, on a single card, a CPU tier for the routed experts. Pixtral vision and autoregressive MTP drafting are on in all three configurations, and the routed experts are the checkpoint's own MXFP4 in all three.
+Reference guide for running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` parameters, `6.7B` active, `58.94 GiB` checkpoint) on one or two `sm_120` RTX 5090s (32 GiB GDDR7) from one image, `nemochonk-nano-r5`. The stack is the Flash stack of [`nemochonk-sm120.md`](nemochonk-sm120.md) at the Nano's widths (`H=3072`, `H_latent=768`), plus what one or two 32 GiB cards need to hold the model: an EXL3 trunk, token embeddings in host RAM, a 4-bit KV cache and, on a single card, a CPU tier for the routed experts. Pixtral vision and autoregressive MTP drafting are on in both configurations, and the routed experts are the checkpoint's own MXFP4 in both.
 
 ## Configurations
 
-| | 4× RTX 5090 | 2× RTX 5090 (Turbo) | 1× RTX 5090 (MoET Hybrid) |
-|---|---|---|---|
-| Recipe | [`nemochonk-nano-4x5090`](../recipes/nemochonk-nano-4x5090.md) | [`nemochonk-nano-2x5090`](../recipes/nemochonk-nano-2x5090.md) | [`nemochonk-nano-1x5090`](../recipes/nemochonk-nano-1x5090.md) |
-| Launcher | `docker/sm120/run-nemochonk-nano.sh` | `docker/sm120/run-nemochonk-nano-2gpu-turbo.sh` | `docker/sm120/run-nemochonk-nano-1gpu.sh` |
-| Tensor parallelism | TP=4 | TP=2 | TP=1 |
-| Dense trunk | checkpoint BF16 | EXL3 `7/6 bpw` | EXL3 `7/6 bpw` |
-| Routed experts (MXFP4) | all on the GPUs | all on the GPUs | GPU pool + AVX-512 CPU tier |
-| Token embeddings | VRAM | host RAM (UVA) | host RAM (UVA) |
-| KV cache | FP8 | FP8, or 4-bit `trellis-kv` in VRAM or host RAM | 4-bit `trellis-kv` in VRAM or host RAM, or FP8 |
-| Context | `1M` | up to `1M` (`PROFILE=1m`; `262K` by default) | up to `1M` (`PROFILE=1m`; `524K` by default) |
-| MTP draft tokens | `k=3` | `k=2` | `k=2` |
-| Host | PCIe P2P ([`rtx-p2p`](https://github.com/kacper-daftcode/rtx-p2p)) | PCIe P2P ([`rtx-p2p`](https://github.com/kacper-daftcode/rtx-p2p)) | AVX-512 VNNI CPU, `>= 64 GiB` RAM |
+| | 2× RTX 5090 (Turbo) | 1× RTX 5090 (MoET Hybrid) |
+|---|---|---|
+| Recipe | [`nemochonk-nano-2x5090`](../recipes/nemochonk-nano-2x5090.md) | [`nemochonk-nano-1x5090`](../recipes/nemochonk-nano-1x5090.md) |
+| Launcher | `docker/sm120/run-nemochonk-nano-2gpu-turbo.sh` | `docker/sm120/run-nemochonk-nano-1gpu.sh` |
+| Tensor parallelism | TP=2 | TP=1 |
+| Routed experts (MXFP4) | all on the GPUs | GPU pool + AVX-512 CPU tier |
+| KV cache | FP8, or 4-bit `trellis-kv` in VRAM or host RAM | 4-bit `trellis-kv` in VRAM or host RAM, or FP8 |
+| Context | up to `1M` (`PROFILE=1m`; `262K` by default) | up to `1M` (`PROFILE=1m`; `524K` by default) |
+| Host | PCIe P2P ([`rtx-p2p`](https://github.com/kacper-daftcode/rtx-p2p)) | AVX-512 VNNI CPU, `>= 64 GiB` RAM |
+
+Both run the EXL3 `7/6 bpw` trunk with the token embeddings in host RAM, and draft `k=2` tokens. The checkpoint's BF16 trunk, which takes four cards to serve the model with vision, runs from the same image with `docker/sm120/run-nemochonk-nano.sh`, without a recipe ([BF16 trunk with tensor parallelism](#bf16-trunk-with-tensor-parallelism)).
 
 ## Build & Run
 
 ```bash
-# Pre-built image, shared by the three configurations
+# Pre-built image, shared by the two configurations
 docker pull ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
 
 # Or build it: the 1-GPU Dockerfile layers on the image of Dockerfile.sm120-nemochonk
@@ -29,9 +28,6 @@ DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t vllm-moet-s
 
 export MODEL_DIR=/srv/models/NemoChonk-Nano-95B-A7B-Preview
 export EXL3_DIR=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6
-
-# 4x RTX 5090: BF16 trunk, 1M context
-docker/sm120/run-nemochonk-nano.sh
 
 # 2x RTX 5090 Turbo: EXL3 trunk, every expert on the GPUs; PROFILE=1m serves the 1M context
 PROFILE=1m docker/sm120/run-nemochonk-nano-2gpu-turbo.sh
@@ -42,7 +38,7 @@ python3 tools/nemochonk_sm120/nano_1gpu/build_nano_store.py --model-dir "$MODEL_
 PROFILE=1m docker/sm120/run-nemochonk-nano-1gpu.sh
 ```
 
-The EXL3 pack is [`thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`](https://huggingface.co/thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6) (`4.39 GiB`); the 2× and 1× configurations read it next to the official checkpoint. The launchers bind `127.0.0.1` by default (`BIND=""` exposes the port). The 2× and 1× launchers serve on port `8022` without prefix caching (`--no-enable-prefix-caching`); without `PROFILE` they start their default [profile](#launcher-profiles).
+The EXL3 pack is [`thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6`](https://huggingface.co/thepiratelab/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6) (`4.39 GiB`); both configurations read it next to the official checkpoint. The launchers bind `127.0.0.1:8022` by default (`BIND=""` exposes the port) and serve without prefix caching (`--no-enable-prefix-caching`); without `PROFILE` they start their default [profile](#launcher-profiles).
 
 ## What has to fit
 
@@ -52,15 +48,13 @@ The checkpoint holds `44.62 GiB` of MXFP4 routed experts (28 latent-MoE layers o
 - **Two cards** hold the BF16 trunk only without the vision tower and with a `57K`-token KV pool (`28.39 GiB` per card). With the EXL3 trunk and the embeddings in host RAM the weights take `25.94 GiB` per card, which leaves room for vision and a `406K`-token FP8 pool or `709K` tokens of `trellis-kv`; with the cache in host RAM the pool is `1.38M` tokens.
 - **One card** cannot hold the routed experts at all (`46.22 GiB` with the MTP layer). It keeps part of every layer's experts in a resident pool (`20.94–22.18 GiB`) and computes the rest on the host CPU from a store in host RAM.
 
-## BF16 trunk with tensor parallelism (4× RTX 5090)
+## BF16 trunk with tensor parallelism
 
-`docker/sm120/run-nemochonk-nano.sh` serves the checkpoint's BF16 trunk (`--quantization mistral_bf16_mxfp4_mxfp8_routed_experts`) at TP=4 with the `SERVED=1` switches of the Flash stack ([switch matrix](nemochonk-sm120.md#opt-in-switch-matrix-served1)). On the Nano it keeps `VLLM_MOET_ZPLANE_LMHEAD=1` and leaves `VLLM_MOET_ZPLANE_BF16` and `VLLM_MOET_CE_AR` off.
+`docker/sm120/run-nemochonk-nano.sh` serves the checkpoint's BF16 trunk (`--quantization mistral_bf16_mxfp4_mxfp8_routed_experts`) with the `SERVED=1` switches of the Flash stack ([switch matrix](nemochonk-sm120.md#opt-in-switch-matrix-served1)): at TP=4 on four cards, with vision and a 1M context, or at TP=2 on two without the vision tower (`TP=2 LANGUAGE_MODEL_ONLY=1`; a `49K` context, `65K` with the MXFP8 trunk). It has no recipe: the 2× Turbo configuration builds on its tensor-parallel path, and its measurements are the BF16 baseline of the EXL3 configurations. On the Nano it keeps `VLLM_MOET_ZPLANE_LMHEAD=1` and leaves `VLLM_MOET_ZPLANE_BF16` and `VLLM_MOET_CE_AR` off.
 
 - **Nano-specific SM120 additions (`nemochonk-nano-r4`):** multi-width P2P AR extended to `H=3072/768` + native single-peer full-duplex **TP=2 PDL P2P AR / Fused Wide-Residual / P2P All-Gather** (`64/64` bit-exact vs NCCL), in-register MXFP8 dynamic quant + swizzled UE8M0 scale + hardware `launch_pdl` in `p2p_ar_wide_sm120`, exact `bf16_gate_gemv_f32out` (`2×` less HBM for `moe.gate`), `sm120_bf16_small_n_gemv` wired to `indexer.wk_weights_proj` (`27.5 → 2.3 µs`), FP32 P2P All-Gather for target-verify logits, and zero-VRAM MTP `embed_tokens`/`lm_head` placeholders (`−1.50 GiB` startup spike, unlocking MTP on 2× 32 GB).
 - **100% BF16 trunk:** eliminates `1.77 ms/step` of slow small-M `FlashInferCutlassMxfp8LinearKernel` calls (`15.6 µs` vs `4.8 µs` cuBLAS BF16) while serving exact checkpoint BF16 weights.
 - **`ZPLANE_BF16` off:** the Nano's `[2304, 3072]` trunk shards sit below the bandwidth crossover where Zero-Plane 12+4 beats SM120 cuBLAS; leaving it off speeds up decode and frees about `1 GiB` per card for the KV pool.
-
-The same launcher runs the BF16 and MXFP8 trunks at TP=2 (`TP=2 LANGUAGE_MODEL_ONLY=1`, `49K`–`65K` context, no vision). They are measured below; the 2× recipe serves the Turbo configuration instead.
 
 | Hardware / Preset (400 W cap) | GPU KV | C=1 steps/s | `math_step` | `prime` / `fib` | Fraser greedy / sampled | C=4 / C=8 / C=16 agg | Cold PF `47K` | GSM8K-100 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -150,7 +144,7 @@ The CPU tier needs AVX-512 VNNI and is compiled with `-march=znver4`. The dispat
 
 ## Switches
 
-Nothing below is active unless a launcher sets `VLLM_MOET_NANO_EXL3_CKPT`, `_CPU_EMBED`, `_TRELLIS_KV` or `_HYBRID`; `run-nemochonk-nano.sh` (4×) sets none of them.
+Nothing below is active unless a launcher sets `VLLM_MOET_NANO_EXL3_CKPT`, `_CPU_EMBED`, `_TRELLIS_KV` or `_HYBRID`; `run-nemochonk-nano.sh` sets none of them.
 
 | Switch | Default | 2× Turbo | 1× Hybrid | Mechanism |
 |---|---|---|---|---|

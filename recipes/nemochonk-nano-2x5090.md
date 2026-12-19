@@ -52,7 +52,7 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090`):
+Primary (pre-built GHCR image, shared with the `1× RTX 5090` recipe):
 
 ```bash
 export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5

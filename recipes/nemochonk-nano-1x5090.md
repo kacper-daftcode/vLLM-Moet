@@ -47,7 +47,7 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (unified pre-built GHCR image shared across `1×`, `2×`, and `4× RTX 5090` — includes all
+Primary (pre-built GHCR image, shared with the `2× RTX 5090` recipe — includes all
 SM120 CUDA extensions, `trellis_kv_smqa`, `libnano_tier.so`, and all 8 `cubit` SASS cubins):
 
 ```bash

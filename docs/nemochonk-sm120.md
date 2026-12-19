@@ -69,4 +69,4 @@ Measured on a 4-GPU PCIe Gen5 node with asymmetric link topology (`1× x8 + 3× 
 
 ## Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on RTX 5090
 
-The same stack at the Nano's widths (`H=3072`, `H_latent=768`) serves **NemoChonk-Nano-95B-A7B-Preview** on four, two or one RTX 5090 from the `nemochonk-nano-r5` image, which adds an EXL3 trunk, a 4-bit `trellis-kv` cache and a CPU tier for the routed experts for the 32 GiB cards. Its switches, launcher profiles and measurements are in [`nemochonk-nano-sm120.md`](nemochonk-nano-sm120.md).
+The same stack at the Nano's widths (`H=3072`, `H_latent=768`) serves **NemoChonk-Nano-95B-A7B-Preview** on two RTX 5090s or one from the `nemochonk-nano-r5` image, which adds an EXL3 trunk, a 4-bit `trellis-kv` cache and a CPU tier for the routed experts so that the model fits 32 GiB cards. Its switches, launcher profiles and measurements are in [`nemochonk-nano-sm120.md`](nemochonk-nano-sm120.md).

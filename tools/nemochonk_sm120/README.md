@@ -15,4 +15,4 @@ SM120 (Blackwell `sm_120a`) CUDA extensions, multi-width PCIe P2P collectives (T
 - `nano_1gpu/` — the Nano stack for 32 GiB cards (`Dockerfile.sm120-nemochonk-1gpu`): EXL3 trunk with `cubit` SASS `K=7` cubins, token embeddings in host RAM, 4-bit `trellis-kv` for sparse-MQA, and the MoET Hybrid GPU + AVX-512 CPU routed experts of the 1× RTX 5090 configuration, wired by `patch_nano_1gpu.py`.
 - `bench_nemochonk_nano.py` — unified C=1/C=4/C=8/C=16, cold-prefill, GSM8K, NIAH, tool-calling, and Pixtral vision benchmark harness.
 
-See [`docs/nemochonk-sm120.md`](../../docs/nemochonk-sm120.md) for the full switch table, build command, and benchmark results of the Flash stack, and [`docs/nemochonk-nano-sm120.md`](../../docs/nemochonk-nano-sm120.md) for the Nano on 1×, 2× and 4× RTX 5090.
+See [`docs/nemochonk-sm120.md`](../../docs/nemochonk-sm120.md) for the full switch table, build command, and benchmark results of the Flash stack, and [`docs/nemochonk-nano-sm120.md`](../../docs/nemochonk-nano-sm120.md) for the Nano on 1× and 2× RTX 5090.
