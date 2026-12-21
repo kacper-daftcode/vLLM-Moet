@@ -15,10 +15,13 @@ or leaves 2× performance and half the context on the table.
   the 277 EXL3 dense, Split-K and fused-epilogue kernels of NemoChonk-Flash), every cubin verified
   by `cubit` before it ships.
 - **Post-compile binary rewriting (`sasskit`)** — compiled kernel libraries are rewritten at the
-  SASS level (ALU port balancing `LOP3 → SGXT`, register-reuse hints, `L2::evict_first` load
-  policies), and a rewrite ships only when `cubit` verifies the binary and a cold-L2 AB/BA run on
+  SASS level (ALU port balancing `LOP3 → SGXT`, register-reuse hints, selective `L2::evict_first`
+  load policies, barrier-preserving MMA interlocks, and `sasskit.physics` TDP/DVFS triage), and a
+  rewrite ships only when `cubit` verifies the binary and a cold-L2 dual-process AB/BA run on
   silicon is faster with 0 bit diffs: 473 sites in five NemoChonk-Flash binaries on `nemochonk-r8`,
-  ten kernels in five binaries on `nemochonk-flash-r13`.
+  ten kernels in five binaries on `nemochonk-flash-r13`, and 8 `bf16_replica_gemm_sm120`
+  `chain`/`chain_ring` kernels via `tools/dsv41_sm120/patch_dsv41_so_sasskit.py` (`+7.5%..+15.1%`
+  on served `weights_proj` `5120→32`, up to `+23.2%` / `1.303×` at `N=16384`, `15/15`, 0 bit diffs).
 - **EXL3 trunks under native MXFP4 experts (NemoChonk Turbo)** — a Hessian-calibrated EXL3
   `7/6-bpw` dense trunk next to the checkpoint's own MXFP4 routed experts (`KL 0.00295` against
   BF16, `99/100` GSM8K) frees the VRAM for a `3.61M`-token FP8 KV pool and, with fused one-launch
@@ -93,8 +96,9 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 ## Ecosystem
 
 - **[thepiratelab.com](https://thepiratelab.com)** — recipe cards, benchmark writeups, and copy-paste agent prompts
-- **[blackwellsmatter.com](https://blackwellsmatter.com)** — empirical Blackwell silicon laws, port maps & ISA field notes
-- **[cubit](https://github.com/kacper-daftcode/cubit)** · **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** — open-source SM120/SM103a SASS assembler, scheduler & ISA tables
+- **[blackwellsmatter.com](https://blackwellsmatter.com)** — empirical Blackwell silicon laws (#001–#032), port maps & ISA field notes
+- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** · **[cubit](https://github.com/kacper-daftcode/cubit)** — canonical 128-bit Blackwell ISA databases (`166,117` variants) and open-source Rust SASS assembler, symbolic RA, and RD8/RD9-guarded scheduler
+- **[sasskit](https://github.com/kacper-daftcode/sasskit)** — post-compilation SASS auditor (38 RD1–RD9 rules), 14-pass rewriter, pure-stdlib `sasskit.physics` TDP/DVFS predictor, and dual-process `.so` AB/BA certifier
 - **[trellis-kv](https://github.com/kacper-daftcode/trellis-kv)** — standalone 4-bit trellis-coded KV cache specification, codebooks & benchmarks
 - **[rtx-p2p](https://github.com/kacper-daftcode/rtx-p2p)** — zero-patch PCIe P2P unlock for consumer RTX 5090 via GSP registry keys
 - **[mercury](https://github.com/kacper-daftcode/mercury)** — `LD_PRELOAD` exposing all 949 internal `ptxas` scheduling knobs
