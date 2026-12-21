@@ -3,7 +3,7 @@
 """1-GPU A/B benchmark harness for Experiments T4 & T5 (SM120 / RTX PRO 6000 Blackwell):
 ptxas (TX=2 twin) vs cubit-spliced .text candidates (TX=1 twin) for fc1_mt / fc2_mt / fc1 / fc2.
 
-Implements the SM120 measuring protocol from cubit-internal docs/IDEA_OCCUPANCY_AWARE_SCHEDULER.md:
+Implements the SM120 measuring protocol from the cubit / blackwellsmatter.com occupancy-aware scheduler study:
   - Non-destructively splices any candidate .text (or .cubin) over the TX=1 twin of a temporary
     copy of vllm_moet_b12x_moe_prefill_fast_sm120.so (never modifies the container's .so).
   - Runs at both 1024 and 4096 rows (configurable via --rows).

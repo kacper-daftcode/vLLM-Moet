@@ -3,8 +3,8 @@
 """Experiment T3 (SM120 / RTX PRO 6000 Blackwell): QMMA x graded-issue-density integer
 quadrant-sharing probe harness.
 
-Implements the exact pair protocol from cubit-internal docs/B300_UNIT_SHARING.md and
-docs/IDEA_OCCUPANCY_AWARE_SCHEDULER.md (Experiment T3):
+Implements the exact pair protocol from the cubit / blackwellsmatter.com unit-sharing and
+occupancy-aware scheduler studies (Experiment T3):
   - CTA geometry: 160 threads (5 warps: 0..4), 1 SM (--grid 1) or all SMs (--grid all)
   - Stream A: QMMA.16832.F32.E4M3.E4M3 (e4m3) and/or QMMA.SF.16832.F32.E4M3.E2M1.E8 (sf_e4m3_e2m1)
   - Stream B (graded issue density):

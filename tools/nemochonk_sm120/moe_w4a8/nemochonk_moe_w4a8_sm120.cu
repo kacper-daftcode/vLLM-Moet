@@ -10,7 +10,7 @@
 //     - Single-instance unified FC2 codegen -> -39% smaller SASS (2,865 vs 4,683 insns), fewer I-cache misses!
 //     - TRUE ZERO `CCTL.IVALL` (`CCTL = 0` in SASS!): `atom.release.gpu` finish tree + zero per-tile fc2_col_done!
 //     - Deadlock-proof last-CTA `pdl_trigger()` -> parallel M-CTA `topk_sum_v5_kernel` (5+5 parallel-MLP)!
-//     - Compiled with `-Xfatbin=--compress-mode=none` for Gate 0+1+3 `sasskit` + `physopt` binary certification!
+//     - Compiled with `-Xfatbin=--compress-mode=none` for Gate 0+1+3 `sasskit` + `sasskit.physics` binary certification!
 //   PREFILL:
 //     - Zero `@!PT LDS RZ, [RZ]` dummies, adaptive L2::evict_first, PfM=32/64, parallel-MLP topk_sum,
 //       and Gate 0+1+3 `sasskit` certified!

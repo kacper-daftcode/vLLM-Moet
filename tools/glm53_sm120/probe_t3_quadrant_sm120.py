@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""t3_quadrant_sm120 — SM120 Quadrant / Sub-Partition Interference Probe (Experiment T3 of
-cubit-internal/docs/IDEA_OCCUPANCY_AWARE_SCHEDULER.md, specialized for GLM-5.3 EXL3).
+"""t3_quadrant_sm120 — SM120 Quadrant / Sub-Partition Interference Probe (Experiment T3 of the
+cubit / blackwellsmatter.com occupancy-aware scheduler study, specialized for GLM-5.3 EXL3).
 
 Measures per-warp SR_CLOCKLO cycles on RTX PRO 6000 Blackwell (sm_120) when:
   - Role A (HMMA warps): continuous HMMA.16816.F32.F16 on independent accumulator quads

@@ -8,7 +8,7 @@ or leaves 2× performance and half the context on the table.
 
 ## What's under the hood
 
-- **Hand-scheduled Blackwell SASS (`cubit`)** — 485 SM120 cubins assembled directly without
+- **Hand-scheduled Blackwell SASS (`cubit`)** — 612 SM120 cubins assembled directly without
   `ptxas` compromises (`sparse_mla_prefill_v46` hiding KV gathers in `HMMA` shadows,
   warp-specialized 8+8 EXL3 prefill with `HMMA Y=1`, `L2::evict_first` MoE & EXL3 decode, L3
   zero-MOV spliced `fc1`/`fc2`, Kimi-K3.1 EXL3 K=6 & 3-level Hypercube PCIe IPC collectives, and
@@ -28,13 +28,14 @@ or leaves 2× performance and half the context on the table.
   kernels, takes the 422B NemoChonk-Flash to `153.7 steps/s` on 4× RTX PRO 6000 (`348–488 tok/s` on
   one stream; the untouched official BF16 checkpoint on the same image reaches `116.2 steps/s`,
   `242–355 tok/s` C=1, `772` C=8); the same design serves NemoChonk-Nano with vision and a 1M
-  context from two RTX 5090s at `449–541 tok/s`.
+  context from two RTX 5090s at `698–748 tok/s`.
 - **Bit-exact GPU+CPU MoE inside CUDA graphs** — AVX-512 MXFP4 CPU experts + `io_uring` NVMe
   Engram streaming run DeepSeek-V4.1-Flash at full precision on 1–4× RTX 5090 (`147 tok/s`, 0 bit
   mismatches vs all-GPU). A CPU tier of the same kind serves the 422B NemoChonk-Flash from two RTX
   PRO 6000s (`384/512` experts per layer resident, `99.6%` of expert calls on the GPUs,
-  `172–237 tok/s` C=1, `379` C=8, `99/100` GSM8K) or from one (`55–88 tok/s` at 524K VRAM, up to
-  `92` FP8, `99/100` GSM8K), and the 95B NemoChonk-Nano from a single RTX 5090 (`261–332 tok/s`).
+  `172–237 tok/s` C=1, `379` C=8, `99/100` GSM8K), from one RTX PRO 6000 (`55–88 tok/s` at 524K
+  VRAM, up to `92` FP8, `99/100` GSM8K), or from four RTX 5090s (`r14`, `180–212 tok/s`, `99/100`
+  GSM8K, `524K VRAM / 1M UVA`), and the 95B NemoChonk-Nano from a single RTX 5090 (`349–367 tok/s`).
 - **Sub-byte KV formats & Cold-RAM UVA (`trellis-kv` + NVFP4)** — 4-bit L=12 `trellis-kv` in two
   live engines: Qwen4 QSA (`132 B/vec`, 36 KB fused-SMEM Viterbi encoder, 2.22× lower KL than
   Qwen4's own QAT NVFP4 KV) + **Cold-RAM NUMA-local UVA** with 2-stage block-dedup & `uint4`
@@ -105,7 +106,7 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 
 ## Deep-dive documentation
 
-- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md) · [NemoChonk-Flash-422B on 1–4× RTX PRO 6000](docs/nemochonk-flash-pro6000-sm120.md) ([BF16 stack](docs/nemochonk-sm120.md)) · [NemoChonk-Nano-95B on RTX 5090](docs/nemochonk-nano-sm120.md)
+- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md) · [NemoChonk-Flash-422B on 1–4× RTX PRO 6000 & 4× RTX 5090](docs/nemochonk-flash-pro6000-sm120.md) ([BF16 stack](docs/nemochonk-sm120.md)) · [NemoChonk-Nano-95B on RTX 5090](docs/nemochonk-nano-sm120.md)
 - **Hardware & kernels:** [`kernels/MANIFEST.md`](kernels/MANIFEST.md) · [`docs/sm120-alu-subunits.md`](docs/sm120-alu-subunits.md) · [`docs/sm103a-microarch.md`](docs/sm103a-microarch.md) · [`tools/sm120_perf/`](tools/sm120_perf/README.md)
 - **Releases & rules:** [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md)
 

@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL = "moonshotai/Kimi-K3.1-Pro"
 SEQ_PATH = Path("/data/cache/k31-routes/sequences.jsonl")
 TARGET_CFG_PATH = Path("/data/models/Kimi-K3.1-Pro/config.json")
@@ -30,14 +32,14 @@ EXTRA_FILES = [
     "/opt/trellis-kv/trellis_kv/baselines.py",
     "/opt/moet/k31_sm120_fast/k31_trellis_kv_sm120.cu",
     "/opt/moet/k31_sm120_fast/patch_vllm_k31_512k_sm120.py",
-    "/opt/vLLM-Moet/README.md",
-    "/opt/vLLM-Moet/CHANGELOG.md",
-    "/opt/vLLM-Moet/tools/k31_sm120/cpu_tier/cpu_tier.cpp",
-    "/opt/vLLM-Moet/tools/k31_sm120/cpu_tier/vllm_moet_k31_cpu_tier.py",
+    str(REPO_ROOT / "README.md"),
+    str(REPO_ROOT / "CHANGELOG.md"),
+    str(REPO_ROOT / "docs/k31-hybrid-sm120.md"),
+    str(REPO_ROOT / "tools/k31_sm120/cpu_tier/cpu_tier.cpp"),
+    str(REPO_ROOT / "tools/k31_sm120/cpu_tier/vllm_moet_k31_cpu_tier.py"),
     "/opt/cubit/README.md",
     "/opt/cubit/CHANGELOG.md",
-    "/opt/barracuda/PROJECT.md",
-]
+] + [p for p in os.environ.get("VLLM_MOET_CAL_EXTRA_FILES", "").split(":") if p]
 
 
 def expected_keys(tier: str) -> dict[str, int]:

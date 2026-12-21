@@ -37,7 +37,7 @@ All optimizations are opt-in and default to OFF (`0`) unless `SERVED=1` is set o
 | `VLLM_MOET_CE_AR` | `1` | `tools/nemochonk_sm120/ce_ar/` | Topology-aware 0-SM asymmetric Copy-Engine All-Reduce (`CE-ALT`, `P=12`, high-priority `ce_s`/`red_s`, `1.16×–1.21×` standalone vs NCCL) + async `start()/finish()` overlap with `shared_experts` and `routed_epilogue` |
 | `VLLM_MOET_ZPLANE_LMHEAD` | `1` | `tools/sm120_zplane/` | Zero-Plane 12+4 bit-exact hardware-compressed BF16 on target `lm_head` (`z128B=98.0%`, `385->316 us`) |
 | `VLLM_MOET_ZPLANE_BF16` | `1` | `tools/sm120_zplane/` | Zero-Plane 12+4 BF16 on `wqkv_gate,routed_expert_up_proj,routed_expert_down_proj,o_proj` (`z128B=97.5%–98.1%`, `MAX_M=4`); Muon FFN weights auto-skipped |
-| `sasskit` / `physopt` SASS patch | baked (`r8`) | 5 SM120 `.so` binaries | Gate 0+1 verified (`0` rollbacks, `0` bit diffs) post-compile SASS rewrites (`473` sites): `L2::evict_first` on streaming `moe_w4a8_fused_decode_kernel` (prefill `pf_fc1`/`pf_fc2` kept L2-reusing), `.reuse+Y=1`, and `LOP3->SGXT.U32` Port-B offload (`260` sites in `libzplane_bf16_sm120.so`) |
+| `sasskit` / `sasskit.physics` SASS patch | baked (`r8`) | 5 SM120 `.so` binaries | Gate 0+1 verified (`0` rollbacks, `0` bit diffs) post-compile SASS rewrites (`473` sites): `L2::evict_first` on streaming `moe_w4a8_fused_decode_kernel` (prefill `pf_fc1`/`pf_fc2` kept L2-reusing), `.reuse+Y=1`, and `LOP3->SGXT.U32` Port-B offload (`260` sites in `libzplane_bf16_sm120.so`) |
 
 ## Measured Benchmarks (4× RTX PRO 6000 Blackwell, TP=4, 1M ctx)
 
@@ -61,7 +61,7 @@ Measured on a 4-GPU PCIe Gen5 node with asymmetric link topology (`1× x8 + 3× 
 - **GSM8K (`openai/gsm8k` test split, N=100, C=8):** **`99 / 100` (`99.0%`)** on both `r6` (BF16 draft) and `r8` (`nvfp4` draft + `sasskit` 5-binary patch, identical single miss `idx=12`, confirming mathematically lossless target verification).
 - **Needle-in-a-Haystack (long context):** **3/3 PASS** at `31,334` tokens (`5.02 s`), `97,770` tokens (`14.37 s`), and `250,247` tokens (`37.34 s`).
 - **Tool Calling & Vision:** Structured `mistral` tool calling PASS (`0.69 s`); Pixtral multimodal image understanding PASS (`0.40 s`).
-- **Cubit + `sasskit` + `physopt` SM120 Binary Audit:** `47/47` kernel sections, `25,544 / 25,544` complete 128-bit Blackwell SM120 instructions PASS `cubit roundtrip-strict`; `5/5` patched `.so` binaries `verified=True`, `0` rollbacks, `0` bit diffs across GPU 4/5/6 cold-L2 certification; `0` NVRM Xids.
+- **Cubit + `sasskit` + `sasskit.physics` SM120 Binary Audit:** `47/47` kernel sections, `25,544 / 25,544` complete 128-bit Blackwell SM120 instructions PASS `cubit roundtrip-strict`; `5/5` patched `.so` binaries `verified=True`, `0` rollbacks, `0` bit diffs across GPU 4/5/6 cold-L2 certification; `0` NVRM Xids.
 
 ## Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on RTX 5090
 

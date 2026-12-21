@@ -30,12 +30,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 MODEL = "moonshotai/Kimi-K3.1-Pro"
 SEQ_PATH = Path("/data/cache/k31-routes/sequences.jsonl")
 NUM_MOE_LAYERS = 92
@@ -46,18 +48,18 @@ EXTRA_CORPUS_FILES = [
     "/opt/trellis-kv/README.md",
     "/opt/trellis-kv/trellis_kv/reference.py",
     "/opt/trellis-kv/trellis_kv/baselines.py",
-    "/opt/vLLM-Moet/README.md",
-    "/opt/vLLM-Moet/CHANGELOG.md",
-    "/opt/vLLM-Moet/tools/k31_sm120/cpu_tier/cpu_tier.cpp",
-    "/opt/vLLM-Moet/tools/k31_sm120/cpu_tier/vllm_moet_k31_cpu_tier.py",
-    "/opt/vLLM-Moet/tools/k31_sm120/fast_sm120/k31_trellis_kv_sm120.cu",
-    "/opt/vLLM-Moet/tools/k31_sm120/fast_sm120/patch_vllm_k31_fast_sm120.py",
+    str(REPO_ROOT / "README.md"),
+    str(REPO_ROOT / "CHANGELOG.md"),
+    str(REPO_ROOT / "docs/k31-hybrid-sm120.md"),
+    str(REPO_ROOT / "tools/k31_sm120/cpu_tier/cpu_tier.cpp"),
+    str(REPO_ROOT / "tools/k31_sm120/cpu_tier/vllm_moet_k31_cpu_tier.py"),
+    str(REPO_ROOT / "tools/k31_sm120/fast_sm120/k31_trellis_kv_sm120.cu"),
+    str(REPO_ROOT / "tools/k31_sm120/fast_sm120/patch_vllm_k31_fast_sm120.py"),
     "/opt/cubit/README.md",
     "/opt/cubit/CHANGELOG.md",
-    "/opt/barracuda/PROJECT.md",
     "/opt/exllamav3/README.md",
     "/opt/exllamav3/exllamav3/modules/quant/exl3_lib/quantize.py",
-]
+] + [p for p in os.environ.get("VLLM_MOET_CAL_EXTRA_FILES", "").split(":") if p]
 
 
 def build_prompts(
