@@ -288,7 +288,7 @@ class Sm120Mxfp4W4A8Experts(mk.FusedMoEExpertsModular):
             num_experts=self.moe_config.num_local_experts,
             decode_max_m=dec_max_m,
             pf_depth=pf_depth,
-            use_ef=0,
+            use_ef=1,
         )
 
 

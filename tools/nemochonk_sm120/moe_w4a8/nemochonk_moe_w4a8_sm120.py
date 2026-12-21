@@ -11,6 +11,7 @@ import torch
 _HERE = Path(__file__).resolve().parent
 _EXT: Any = None
 _WORKSPACES: dict[int, dict[str, Any]] = {}
+_PENDING_PREQUANT: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _ext():
@@ -25,6 +26,7 @@ def _ext():
                 "-O3",
                 "-std=c++20",
                 "-gencode=arch=compute_120a,code=sm_120a",
+                "-Xfatbin=--compress-mode=none",
                 "-lineinfo",
             ],
             verbose=False,
@@ -102,6 +104,40 @@ def _get_ws(device: torch.device, max_m: int, topk: int, H: int, N: int, num_exp
     return ws
 
 
+def alloc_prequant_mxfp8_buffers(
+    device: torch.device,
+    M: int,
+    *,
+    H: int = 1536,
+    topk: int = 10,
+    N: int = 1792,
+    num_experts: int = 512,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return static CUDA-graph-safe `(a_q[:M], a_sf[:M])` views from moe_w4a8 workspace."""
+    ws = _get_ws(device, M, topk, H, N, num_experts)
+    return ws["a_q"][:M], ws["a_sf"][:M]
+
+
+def register_prequant_mxfp8(
+    token_tensor: torch.Tensor,
+    a_q: torch.Tensor,
+    a_sf: torch.Tensor,
+) -> None:
+    """Bind pre-quantized `(a_q, a_sf)` from fused `down_proj -> MXFP8` to `token_tensor`."""
+    dev_idx = token_tensor.device.index if token_tensor.device.index is not None else torch.cuda.current_device()
+    _PENDING_PREQUANT[(int(dev_idx), int(token_tensor.data_ptr()))] = (a_q, a_sf)
+
+
+def pop_prequant_mxfp8(
+    token_tensor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Pop pending pre-quantized `(a_q, a_sf)` if `token_tensor` came from fused `down_proj -> MXFP8`."""
+    if not _PENDING_PREQUANT or not token_tensor.is_cuda:
+        return None
+    dev_idx = token_tensor.device.index if token_tensor.device.index is not None else torch.cuda.current_device()
+    return _PENDING_PREQUANT.pop((int(dev_idx), int(token_tensor.data_ptr())), None)
+
+
 def run_moe_w4a8_sm120(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -119,6 +155,7 @@ def run_moe_w4a8_sm120(
     decode_max_m: int = 64,
     pf_depth: int = 4,
     use_ef: int = 1,
+    prequant_a: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     M = hidden_states.shape[0]
     if M == 0:
@@ -126,18 +163,24 @@ def run_moe_w4a8_sm120(
     topk = topk_ids.shape[1]
     ws = _get_ws(hidden_states.device, M, topk, H, N, num_experts)
     ext = _ext()
-    a_q = ws["a_q"][:M]
-    a_sf = ws["a_sf"][:M]
-    ext.quant_bf16_mxfp8(hidden_states.contiguous(), a_q, a_sf)
-
     num_pairs = M * topk
+    is_dec = (M <= decode_max_m and num_pairs <= 640 and num_experts <= 512)
+    if prequant_a is None:
+        prequant_a = pop_prequant_mxfp8(hidden_states)
+    if prequant_a is not None:
+        a_q, a_sf = prequant_a
+    else:
+        a_q = ws["a_q"][:M]
+        a_sf = ws["a_sf"][:M]
+        ext.quant_bf16_mxfp8_ex(hidden_states.contiguous(), a_q, a_sf, is_dec)
+
     inter_q = ws["inter_q"][:num_pairs]
     inter_sf = ws["inter_sf"][:num_pairs]
     route_out = ws["route_out"][:num_pairs]
     ids_c = topk_ids.to(torch.int32).contiguous()
     w_c = topk_weights.to(torch.float32).contiguous()
 
-    if M <= decode_max_m and num_pairs <= 640 and num_experts <= 512:
+    if is_dec:
         ext.moe_fused_decode(
             a_q, a_sf, w1, w1_sf, inter_q, inter_sf, w2, w2_sf,
             ids_c, w_c, route_out, output, ws["ctrl"],

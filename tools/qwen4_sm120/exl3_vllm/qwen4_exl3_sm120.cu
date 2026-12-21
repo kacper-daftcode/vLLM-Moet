@@ -538,7 +538,7 @@ DenseK7Cubin* get_dk7_cubin(int dev, int m_pad, int k_dim, const std::string& cu
     std::string sym = "exl3_" + tag;
     if (drv().load(&c.mod, fn_path.c_str()) != CUDA_SUCCESS) return nullptr;
     if (drv().getfn(&c.fn, c.mod, sym.c_str()) != CUDA_SUCCESS) return nullptr;
-    c.block = (k_dim == 4096) ? 512u : 256u;
+    c.block = (k_dim >= 3584) ? 512u : 256u;
     c.ok = true;
     return &c;
 }

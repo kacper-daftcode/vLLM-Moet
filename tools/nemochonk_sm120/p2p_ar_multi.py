@@ -1,22 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Multi-width SM120 Wave-2 PDL PCIe P2P all-reduce wrapper for NemoChonk Flash & Nano (TP=4 & TP=2).
+"""Multi-width SM120 Wave-5 V5 PDL PCIe P2P all-reduce wrapper for NemoChonk Flash & Nano (TP=4 & TP=2).
 
-- TP=4: compiles `tools/dsv41_sm120/p2p_ar/p2p_allreduce_sm120.cu` independently for each row width H
-  (5632 / 1536 = Flash, 3072 / 768 = Nano) and shares ONE cudaMalloc IPC pool across widths.
-- TP=2: uses the single-peer full-duplex PCIe Gen5 P2P kernels in `p2p_ar_wide_sm120` (generic H%16==0,
-  100% commutative bit-exact vs NCCL for M=1..64, zero phasing, ~3-4 us at decode).
+- TP=4: compiles `p2p_allreduce_sm120_v5.cu` independently for each row width H (5632 / 1536 = Flash,
+  3072 / 768 = Nano), shares ONE cudaMalloc IPC pool across widths (m_max_oneshot=32 -> 5.76 MiB!),
+  uses 0-phase per-row oneshot (`M<=16` for H=1536, `M<=8` for H=5632) and 0-phase per-CTA fused
+  twoshot (`ts_mode=2`, carveout-fixed for instant co-residency with `moe_w4a8_v5`!).
+- TP=2: uses native single-peer full-duplex PCIe Gen5 P2P kernels in `p2p_ar_wide_sm120`.
 """
 from __future__ import annotations
 
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import torch
 
 logger = logging.getLogger("vllm.moet.nemochonk.p2p_ar_multi")
 
+_HERE = Path(__file__).resolve().parent
 SUPPORTED_WIDTHS = (5632, 3072, 1536, 768)
 MAX_WIDTH = max(SUPPORTED_WIDTHS)
 NSLOTS = 4
@@ -34,25 +37,34 @@ _HIGH = (0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3)
 def _p2p_cu_path() -> str:
     for p in (
         os.environ.get("VLLM_MOET_P2P_AR_CU", ""),
-        "/opt/vllm-moet/dsv41_sm120/p2p_ar/p2p_allreduce_sm120.cu",
-        "/workspace/vllm-moet/tools/dsv41_sm120/p2p_ar/p2p_allreduce_sm120.cu",
+        str(_HERE / "p2p_allreduce_sm120_v5.cu"),
+        "/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v5.cu",
+        "/workspace/vllm-moet/tools/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v5.cu",
+        "/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v4.cu",
+        "/workspace/vllm-moet/tools/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v4.cu",
+        "/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v3.cu",
+        "/workspace/vllm-moet/tools/nemochonk_sm120/p2p_ar_wide/p2p_allreduce_sm120_v3.cu",
     ):
         if p and os.path.isfile(p):
             return p
-    raise FileNotFoundError("p2p_allreduce_sm120.cu not found")
+    raise FileNotFoundError("p2p_allreduce_sm120_v5.cu not found")
 
 
 def _wide_ext():
     for d in (
         os.environ.get("VLLM_MOET_P2P_AR_WIDE_DIR", ""),
+        str(_HERE),
         "/opt/vllm-moet/nemochonk_sm120/p2p_ar_wide",
         "/workspace/vllm-moet/tools/nemochonk_sm120/p2p_ar_wide",
     ):
         if d and os.path.isdir(d) and d not in sys.path:
             sys.path.insert(0, d)
-    import p2p_ar_wide_sm120 as wm
-
-    return wm._ext()
+    try:
+        import p2p_ar_wide_sm120 as wm
+        return wm._ext()
+    except ImportError:
+        import p2p_ar_wide_sm120_v5 as wm
+        return wm._ext()
 
 
 def enabled() -> bool:
@@ -67,8 +79,17 @@ def max_rows() -> int:
     return min(int(os.environ.get("VLLM_MOET_P2P_AR_MAX_ROWS", "64")), m_max())
 
 
-def oneshot_max_rows() -> int:
-    return int(os.environ.get("VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS", "8"))
+def oneshot_max_rows(H: int | None = None) -> int:
+    force_env = os.environ.get("VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS_FORCE")
+    if force_env is not None:
+        return int(force_env)
+    # Real 4-GPU PCIe Gen5 certified: H=1536 M=16 (48 KB/rank) oneshot_m6_cap8 beats twoshot by -21.4% (16/16)!
+    if H is not None and H <= 1536:
+        return 16
+    env_override = os.environ.get("VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS")
+    if env_override is not None:
+        return int(env_override)
+    return 8
 
 
 def xor_enabled() -> int:
@@ -151,28 +172,68 @@ def _run_internal_tp4(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, 
     w2 = twoshot_w2_enabled()
     pdl = pdl_enabled()
     ux = xor_enabled()
+    H = st["H"]
+    M = int(x.shape[0])
     if how == "oneshot":
         m_max_os = st["m_max_oneshot"]
-        ext.push(x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), ux, pdl)
-        ext.wait_reduce(
-            x,
-            st["rank"],
-            m_max_os,
-            st["data"],
-            st["flags"],
-            st["ctrl"],
-            order,
-            out,
-            None,
-            None,
-            None,
-            0.0,
-            st["timeout"],
-            w2 and pdl,
-        )
+        os_env = os.environ.get("VLLM_MOET_P2P_AR_ONESHOT_MODE")
+        if hasattr(ext, "oneshot_ar_fused_v5"):
+            if os_env is not None:
+                v5_mode = int(os_env)
+            elif H == 1536:
+                # Real 4-GPU PCIe Gen5 winners: M<=8 -> m2_perrow_0ph; M=9..16 -> m6_cap8 (-21.4%, 16/16!)
+                v5_mode = 6 if M > 8 else 2
+            elif H == 5632:
+                # Real 4-GPU PCIe Gen5 winners: M==1 -> m3_1cta; M=2..8 -> m2_perrow_0ph (-2.0%)
+                v5_mode = 3 if M == 1 else 2
+            else:
+                v5_mode = 2
+            ext.oneshot_ar_fused_v5(
+                x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"],
+                st["data"], st["flags"], st["ctrl"], order, out, st["timeout"],
+                v5_mode, pdl,
+            )
+        elif hasattr(ext, "oneshot_ar_fused_v4"):
+            if H == 1536:
+                v4_mode = 2 if M <= 4 else 1
+            elif H == 5632:
+                v4_mode = 3 if M == 1 else 2
+            else:
+                v4_mode = 2
+            ext.oneshot_ar_fused_v4(
+                x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"],
+                st["data"], st["flags"], st["ctrl"], order, out, st["timeout"],
+                v4_mode, pdl,
+            )
+        elif hasattr(ext, "oneshot_ar_fused_v3"):
+            ext.oneshot_ar_fused_v3(
+                x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"],
+                st["data"], st["flags"], st["ctrl"], order, out, st["timeout"],
+                ux, True, pdl,
+            )
+        else:
+            ext.push(x, m_max_os, st["rank"], st["peers_data"], st["peers_flags"], st["ctrl"], push_ctas(), ux, pdl)
+            ext.wait_reduce(
+                x, st["rank"], m_max_os, st["data"], st["flags"], st["ctrl"], order, out,
+                None, None, None, 0.0, st["timeout"], w2 and pdl,
+            )
         return out
-    if w2:
-        ext.all_reduce_twoshot(
+
+    if w2 and hasattr(ext, "all_reduce_twoshot_v5"):
+        ts_env = os.environ.get("VLLM_MOET_P2P_TWOSHOT_MODE")
+        # Real 4-GPU PCIe Gen5 certified winners (bench_results_4gpu_v5.json):
+        # H=5632 M<=16: ts_mode=3 cap=16 (-14.1%, 16/16, t=+44.5!); M>16: ts_mode=1 phased (28.7 us, 0 incast!)
+        # H=1536 M<=32: ts_mode=2 cap=16 (-14.3%, 16/16, t=+10.7!); M>32: ts_mode=0
+        if ts_env is not None:
+            ts_mode = int(ts_env)
+        elif H == 5632:
+            ts_mode = 3 if M <= 16 else 1
+        elif H == 1536:
+            ts_mode = 2 if M <= 32 else 0
+        else:
+            ts_mode = 2 if M <= 16 else 0
+        ts_cap = twoshot_ctas() or (16 if M <= 32 else 0)
+        ext.all_reduce_twoshot_v5(
             x,
             out,
             st["m_max"],
@@ -184,12 +245,17 @@ def _run_internal_tp4(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, 
             st["ctrl2"],
             order,
             st["timeout"],
-            twoshot_ctas(),
+            ts_cap,
             ux,
             pdl,
+            ts_mode,
         )
-    else:
-        ext.all_reduce_twoshot(
+        return out
+
+    if w2 and hasattr(ext, "all_reduce_twoshot_v4"):
+        ts_fused = (H == 5632 and M <= 16)
+        ts_cap = twoshot_ctas() or (16 if ((H == 5632 and M <= 16) or (H == 1536 and M <= 32)) else 0)
+        ext.all_reduce_twoshot_v4(
             x,
             out,
             st["m_max"],
@@ -201,9 +267,24 @@ def _run_internal_tp4(st: dict[str, Any], x: torch.Tensor, order: torch.Tensor, 
             st["ctrl2"],
             order,
             st["timeout"],
-            64,
-            0,
-            False,
+            ts_cap,
+            ux,
+            pdl,
+            ts_fused,
+        )
+        return out
+    ts_fn = getattr(ext, "all_reduce_twoshot_v3", None) or ext.all_reduce_twoshot
+    if w2:
+        ts_fn(
+            x, out, st["m_max"], st["rank"], st["data2"], st["flags2"],
+            st["peers_data2"], st["peers_flags2"], st["ctrl2"], order, st["timeout"],
+            twoshot_ctas(), ux, pdl,
+        )
+    else:
+        ts_fn(
+            x, out, st["m_max"], st["rank"], st["data2"], st["flags2"],
+            st["peers_data2"], st["peers_flags2"], st["ctrl2"], order, st["timeout"],
+            64, 0, False,
         )
     return out
 
@@ -248,7 +329,7 @@ def _mode_for(st: dict[str, Any], x: torch.Tensor) -> str:
         return "tp2" if m <= min(max_rows(), st["m_max_oneshot"]) else "nccl"
     if m not in st["orders"]:
         return "nccl"
-    if m <= oneshot_max_rows() and m <= st["m_max_oneshot"]:
+    if m <= oneshot_max_rows(st["H"]) and m <= st["m_max_oneshot"]:
         return "oneshot"
     if m <= max_rows() and m <= st["m_max"]:
         return "twoshot"
@@ -256,7 +337,7 @@ def _mode_for(st: dict[str, Any], x: torch.Tensor) -> str:
 
 
 def _ensure_shared_pool(tp) -> dict[str, Any]:
-    """Allocate ONE shared cudaMalloc IPC buffer pool sized for MAX_WIDTH (5632)."""
+    """Allocate ONE shared cudaMalloc IPC buffer pool sized for MAX_WIDTH (5632), m_max_oneshot >= 32 (5.76 MiB!)."""
     global _POOL
     if _POOL is not None:
         return _POOL
@@ -269,7 +350,8 @@ def _ensure_shared_pool(tp) -> dict[str, Any]:
 
     if ws == 4:
         ext = build_for_width(MAX_WIDTH)
-        mm1 = min(mm, max(oneshot_max_rows(), 16))
+        # Bump m_max_oneshot to 32 (4 * 4 * 32 * 5632 * 2 = 5.76 MiB total!) so M=1..32 0-phase Oneshot-Wide fits!
+        mm1 = min(mm, max(oneshot_max_rows(), 32))
         data = ext.alloc_shared(NSLOTS * 4 * mm1 * MAX_WIDTH * 2)
         flags = ext.alloc_shared(NSLOTS * 4 * 32 * 4)
         handles: list = [None] * ws
@@ -308,7 +390,6 @@ def _ensure_shared_pool(tp) -> dict[str, Any]:
             h2=h2,
         )
     else:
-        # TP=2: single 1-shot pool handles M=1..mm cleanly (at H=3072, mm=64 -> 4*2*64*5632*2 = 5.76 MiB!)
         wext = _wide_ext()
         mm1 = mm
         data = wext.alloc_shared_raw(NSLOTS * 2 * mm1 * MAX_WIDTH * 2)
@@ -380,7 +461,7 @@ def _init_width(H: int) -> dict[str, Any] | None:
 
         if ws == 2:
             st = dict(pool, H=H, orders={})
-            cap = min(max(oneshot_max_rows(), max_rows()), st["m_max_oneshot"])
+            cap = min(max(oneshot_max_rows(H), max_rows()), st["m_max_oneshot"])
             ok_cnt = 0
             for m in range(1, cap + 1):
                 g = torch.Generator(device=torch.device("cuda", dev)).manual_seed(1009 * m + rank)
@@ -397,17 +478,13 @@ def _init_width(H: int) -> dict[str, Any] | None:
             if rank == 0:
                 logger.info(
                     "vllm-moet sm_120 TP2 P2P AR H=%d ready: %d/%d sizes bit-exact vs NCCL (max<=%d, pdl=%d)",
-                    H,
-                    ok_cnt,
-                    cap,
-                    cap,
-                    int(pdl_enabled()),
+                    H, ok_cnt, cap, cap, int(pdl_enabled()),
                 )
             return st
 
         ext = build_for_width(H)
         st = dict(pool, H=H, ext=ext, orders={})
-        cap = min(max(oneshot_max_rows(), max_rows()), st["m_max"])
+        cap = min(max(oneshot_max_rows(H), max_rows()), st["m_max"])
         sizes = list(range(1, cap + 1))
         raw_orders = _nccl_order_tables(comm.all_reduce, rank, dev, H, sizes)
         good = []
@@ -425,11 +502,12 @@ def _init_width(H: int) -> dict[str, Any] | None:
         _STATES[H] = st
         if rank == 0:
             logger.info(
-                "vllm-moet sm_120 P2P AR H=%d ready: %d/%d sizes bit-exact vs NCCL (oneshot<=%d, max<=%d, w2=%d, pdl=%d, xor=%d)",
+                "vllm-moet sm_120 P2P AR V5 H=%d ready: %d/%d sizes bit-exact vs NCCL (oneshot<=%d, pool_os<=%d, max<=%d, w2=%d, pdl=%d, xor=%d)",
                 H,
                 len(st["orders"]),
                 len(sizes),
-                oneshot_max_rows(),
+                oneshot_max_rows(H),
+                st["m_max_oneshot"],
                 max_rows(),
                 int(twoshot_w2_enabled()),
                 int(pdl_enabled()),

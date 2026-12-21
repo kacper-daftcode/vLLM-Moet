@@ -41,6 +41,14 @@ struct Peers3 {
   unsigned* flags[NPEER];
 };
 
+__device__ __forceinline__ __nv_bfloat16* peer_data_ptr(const Peers3& peers, int pidx) {
+  return (pidx == 0) ? peers.data[0] : ((pidx == 1) ? peers.data[1] : peers.data[2]);
+}
+__device__ __forceinline__ unsigned* peer_flag_ptr(const Peers3& peers, int pidx) {
+  return (pidx == 0) ? peers.flags[0] : ((pidx == 1) ? peers.flags[1] : peers.flags[2]);
+}
+
+
 __device__ __forceinline__ void st_release_sys_u32(unsigned* p, unsigned v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
@@ -110,7 +118,7 @@ __global__ void push_phased_kernel(__nv_bfloat16* x, int M, int M_MAX, int rank,
   }
   const int chunks = M * (H / 8);
   uint4* src = reinterpret_cast<uint4*>(x);
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8);
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8);
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) dst[i] = src[i];
   __threadfence();  // gpu scope: this thread's P2P stores are ordered before the phase counter
   __syncthreads();
@@ -118,7 +126,7 @@ __global__ void push_phased_kernel(__nv_bfloat16* x, int M, int M_MAX, int rank,
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {  // last CTA of this destination
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) {  // every CTA of every phase has passed its spin by now: reset for the next all-reduce
         phase[0] = 0u; phase[1] = 0u; phase[2] = 0u;
       }
@@ -155,7 +163,7 @@ __global__ void topksum_push_xor_kernel(
   }
   constexpr int H8 = H / 8;
   const int chunks = M * H8;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * H8;
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) + (size_t)(slot * NSRC + rank) * M_MAX * H8;
   if (p == 0) {
     uint4* r_u4 = reinterpret_cast<uint4*>(route_output);
     uint4* s_u4 = reinterpret_cast<uint4*>(shared);
@@ -204,7 +212,7 @@ __global__ void topksum_push_xor_kernel(
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) {
         phase[0] = 0u; phase[1] = 0u; phase[2] = 0u;
       }
@@ -318,7 +326,7 @@ __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, in
     __syncthreads();
   }
   const int chunks = M * row_chunks;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX_G * CH_MAX;
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) + (size_t)(slot * NSRC + rank) * M_MAX_G * CH_MAX;
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
     const int m = i / row_chunks, c = i - m * row_chunks;
     dst[(size_t)m * CH_MAX + c] = x[i];
@@ -329,7 +337,7 @@ __global__ void push_phased_gather_kernel(const uint4* __restrict__ x, int M, in
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) { phase[0] = 0u; phase[1] = 0u; phase[2] = 0u; }
     }
   }
@@ -411,7 +419,7 @@ __global__ void push_twoshot_kernel(const uint4* __restrict__ src_rows, int M, i
   }
   const int slice = (MODE == 0) ? d : rank;
   const int chunks = M * SLICE_CH;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8) + slice * SLICE_CH;
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) + (size_t)(slot * NSRC + rank) * M_MAX * (H / 8) + slice * SLICE_CH;
   for (int i = b * blockDim.x + threadIdx.x; i < chunks; i += ctas_per_dest * blockDim.x) {
     const int m = i / SLICE_CH, c = i - m * SLICE_CH;
     dst[(size_t)m * (H / 8) + c] = src_rows[(size_t)m * (H / 8) + slice * SLICE_CH + c];
@@ -422,7 +430,7 @@ __global__ void push_twoshot_kernel(const uint4* __restrict__ src_rows, int M, i
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if (p == NPEER - 1) { phase[0] = 0u; phase[1] = 0u; phase[2] = 0u; }
     }
   }
@@ -516,7 +524,7 @@ __global__ void push_twoshot_contig_kernel(uint4* src_rows, int M, int M_MAX, in
   }
   const int slice = (MODE == 0) ? d : rank;
   const int chunks = M * SLICE_CH;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) +
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) +
                ((size_t)(slot * NSRC + rank) * NSRC + slice) * M_MAX * SLICE_CH;
   constexpr int H8 = H / 8;
   const int stride = ctas_per_dest * blockDim.x;
@@ -542,7 +550,7 @@ __global__ void push_twoshot_contig_kernel(uint4* src_rows, int M, int M_MAX, in
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1u) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (size_t)(slot * NSRC + rank) * FLAG_STRIDE, seq);
       if constexpr (STRICT_BAR) {
         if (p < NPEER - 1) atomicAdd(phase + p, 1u);
       }
@@ -605,7 +613,7 @@ __global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16*
   constexpr int H8 = H / 8;
   const int chunks = M * SLICE_CH;
   const int stride = ctas_per_dest * blockDim.x;
-  uint4* dst = reinterpret_cast<uint4*>(peers.data[pidx]) +
+  uint4* dst = reinterpret_cast<uint4*>(peer_data_ptr(peers, pidx)) +
                ((slot_base + rank) * NSRC + rank) * M_MAX * SLICE_CH;
 
   if (p == 0) {
@@ -677,7 +685,7 @@ __global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16*
     const unsigned done = atomicAdd(phase + p, 1u);
     if (done == (unsigned)ctas_per_dest - 1u) {
       __threadfence_system();
-      st_release_sys_u32(peers.flags[pidx] + (slot_base + rank) * FLAG_STRIDE, seq_ag);
+      st_release_sys_u32(peer_flag_ptr(peers, pidx) + (slot_base + rank) * FLAG_STRIDE, seq_ag);
       if (p == NPEER - 1) { phase[0] = 0u; phase[1] = 0u; phase[2] = 0u; }
     }
   }
