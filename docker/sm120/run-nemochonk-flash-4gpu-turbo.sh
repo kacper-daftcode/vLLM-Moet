@@ -13,7 +13,7 @@ set -euo pipefail
 : "${EXL3_DIR:=/srv/models/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6}"
 
 PROFILE="${PROFILE:-fp8}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-flash-r13}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13}"
 NAME="${NAME:-nemochonk-flash-4gpu-turbo}"
 GPUS="${GPUS:-0,1,2,3}"
 PORT="${PORT:-8024}"

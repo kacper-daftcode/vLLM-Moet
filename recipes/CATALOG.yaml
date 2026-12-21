@@ -450,19 +450,66 @@ recipes:
       `docker/b300/run-k3.sh` with `DECODE_BACKEND=latency_specialized`, and run the verification gate.
 
   - id: nemochonk-flash-4xpro6000
-    name: NemoChonk-Flash-422B-A24B (Mistral 5)
+    name: NemoChonk-Flash-422B-A24B (Turbo EXL3 + cubit SASS)
     model: mistralai/NemoChonk-Flash-422B-A24B-Preview
     hardware: 4× RTX PRO 6000 (96 GB)
     arch: sm_120
     status: active
     blog_url: https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000
     recipe_doc: recipes/nemochonk-flash-4xpro6000.md
+    reference_doc: docs/nemochonk-flash-pro6000-sm120.md
+    latest_benchmark: docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+      local_tag: vllm-moet-sm120:nemochonk-flash-r13
+      dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
+      launcher: docker/sm120/run-nemochonk-flash-4gpu-turbo.sh
+    hf_models:
+      - repo: mistralai/NemoChonk-Flash-422B-A24B-Preview
+        role: official
+        size_gb: 241
+      - repo: thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
+        role: sidecar
+        size_gb: 15
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 128
+      recommended_ram_gb: 256
+      disk_gb: 320
+      p2p_required: true
+      rebar_recommended: "128 GiB BAR1"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "348–488 tok/s C=1 best (153.7 steps/s, k=3, 400W cap) · 304 sampled"
+      decode_multi: "687 @ C=4 · 770 @ C=8 (886 GSM8K)"
+      prefill: "8.49K @ 47K · 7.51K @ 187K · 6.75K @ 7K"
+      kv_context: "1M ctx · 3.61M GPU KV (FP8, 3.44× concurrency in VRAM) · Pixtral Vision"
+      quality_gate: "GSM8K 99/100 (99.0%), KL 0.00295 vs BF16, 3/3 NIAH (32K/134K/269K), Pixtral Vision + Tools PASS, 0 Xids"
+      short_summary: "**348–488** C=1 (`154` steps/s) · **770** C=8 · **8.5K** PF · **1M ctx** (`3.61M` KV) · **99%** GSM8K"
+    agent_prompt: >-
+      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on my 4× RTX PRO 6000 using
+      `recipes/nemochonk-flash-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
+      Verify 4 free 96 GB GPUs with PCIe P2P and >=320 GB disk, pull
+      `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13`, download
+      `mistralai/NemoChonk-Flash-422B-A24B-Preview` + `thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6`,
+      launch `docker/sm120/run-nemochonk-flash-4gpu-turbo.sh` with that `IMAGE` and `PROFILE=fp8`
+      (EXL3 7/6-bpw trunk, native MXFP4 experts, 1M context), and pass `tools/moet_verify.py`.
+
+  - id: nemochonk-flash-bf16-4xpro6000
+    name: NemoChonk-Flash-422B-A24B (Official BF16 checkpoint)
+    model: mistralai/NemoChonk-Flash-422B-A24B-Preview
+    hardware: 4× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/nemochonk-flash-bf16-4xpro6000
+    recipe_doc: recipes/nemochonk-flash-bf16-4xpro6000.md
     reference_doc: docs/nemochonk-sm120.md
     latest_benchmark: docs/benchmarks/nemochonk-sm120-2026-12-18.md
     docker:
-      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8
-      local_tag: vllm-moet-sm120:nemochonk-r8
-      dockerfile: Dockerfile.sm120-nemochonk
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+      local_tag: vllm-moet-sm120:nemochonk-flash-r13
+      dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
       launcher: docker/sm120/run-nemochonk.sh
     hf_models:
       - repo: mistralai/NemoChonk-Flash-422B-A24B-Preview
@@ -478,20 +525,115 @@ recipes:
       rebar_recommended: "128 GiB BAR1"
       driver_min: "590.x (610.43.02 tested)"
     headline:
-      decode_c1: "251–291 tok/s C=1 (95.4 steps/s, k=3) · 306.5 peak (k=4) · 192–201 sampled"
-      decode_multi: "481–496 @ C=4 · 656 @ C=8 (699 tok/s GSM8K)"
-      prefill: "8.58K @ 45K · 6.38K @ 5.7K · 7.62K @ 153K (0-SM CE-ALT on x8+3×x16)"
-      kv_context: "1M ctx · 1.79M GPU KV (1.70× concurrency in VRAM)"
-      quality_gate: "GSM8K 99/100 (99.0%), 3/3 NIAH to 250K, Tools + Pixtral Vision PASS, 0 Xids"
-      short_summary: "**251–307** C=1 (`95.4` steps/s) · **656** C=8 · **8.6K** PF · **1M ctx** · **99%** GSM8K"
+      decode_c1: "242–355 tok/s C=1 best (116.2 steps/s, k=3, 400W cap) · 244 sampled"
+      decode_multi: "571 @ C=4 · 772 @ C=8 (825 GSM8K)"
+      prefill: "8.62K @ 47K · 7.41K @ 187K"
+      kv_context: "1M ctx · 1.75M GPU KV (FP8, 1.67× concurrency in VRAM) · Pixtral Vision"
+      quality_gate: "100% official BF16 trunk + MXFP4 experts, GSM8K 99/100 (99.0%), 3/3 NIAH (32K/134K/269K), Vision + Tools PASS, 0 Xids"
+      short_summary: "**242–355** C=1 (`116` steps/s) · **772** C=8 · **8.6K** PF · **1M ctx** · **99%** GSM8K (official BF16)"
     agent_prompt: >-
-      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on my 4× RTX PRO 6000 using
-      `recipes/nemochonk-flash-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet.
-      Verify 4 free 96 GB GPUs with PCIe P2P and >=300 GB disk, pull
-      `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8`, download
+      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview (official untouched BF16 checkpoint,
+      no EXL3 sidecar) on my 4× RTX PRO 6000 using `recipes/nemochonk-flash-bf16-4xpro6000.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Verify 4 free 96 GB GPUs with PCIe P2P and
+      >=300 GB disk, pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13`, download
       `mistralai/NemoChonk-Flash-422B-A24B-Preview`, launch `docker/sm120/run-nemochonk.sh` with
-      that `IMAGE` and `SERVED=1` (native SM120 W4A8 MoE + GDP + P2P-Wide + CE-ALT + Zero-Plane
-      12+4 + lossless `nvfp4` draft `lm_head`), and pass the verification gate.
+      `SERVED=1` and that `IMAGE`, and pass `tools/moet_verify.py`.
+
+  - id: nemochonk-flash-2xpro6000
+    name: NemoChonk-Flash-422B-A24B (Hybrid-Turbo EXL3 + CPU spillover)
+    model: mistralai/NemoChonk-Flash-422B-A24B-Preview
+    hardware: 2× RTX PRO 6000 (96 GB, ≥256 GB RAM)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/nemochonk-flash-2xpro6000
+    recipe_doc: recipes/nemochonk-flash-2xpro6000.md
+    reference_doc: docs/nemochonk-flash-pro6000-sm120.md
+    latest_benchmark: docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+      local_tag: vllm-moet-sm120:nemochonk-flash-r13
+      dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
+      launcher: docker/sm120/run-nemochonk-flash-2gpu-turbo.sh
+    hf_models:
+      - repo: mistralai/NemoChonk-Flash-422B-A24B-Preview
+        role: official
+        size_gb: 241
+      - repo: thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
+        role: sidecar
+        size_gb: 15
+    host_requirements:
+      gpus: 2
+      vram_gb_per_gpu: 96
+      min_ram_gb: 256
+      recommended_ram_gb: 384
+      disk_gb: 540
+      p2p_required: true
+      extra: "AVX-512 VNNI CPU (Zen 4/5 EPYC / Threadripper PRO or Intel SPR/EMR), 206.4 GiB MXFP4 expert store"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "172–237 tok/s C=1 best (up to 81.3 steps/s, k=3, 400W cap) · 169 sampled"
+      decode_multi: "315 @ C=4 · 379 @ C=8 (291 @ C=4 at 1M ctx)"
+      prefill: "2.11K @ 187K · 1.95K @ 47K · 1.37K @ 7K"
+      kv_context: "393K ctx / 503K GPU KV (FP8) · 1M ctx / 1.36M Cold-RAM UVA (trellis-kv, 157–239 tok/s) · Pixtral Vision"
+      quality_gate: "GSM8K 99/100 (99.0%), KL 0.00311 vs BF16 (0.00331 at 1M), 99.6% GPU hit rate, NIAH to 134K (269K at 1M), Vision + Tools PASS, 0 Xids"
+      short_summary: "**172–237** C=1 · **379** C=8 · **1M ctx** at **157–239** · **99.6%** GPU hits · **99%** GSM8K on **2× PRO 6000**"
+    agent_prompt: >-
+      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on my 2× RTX PRO 6000 (>=256 GB RAM,
+      AVX-512 VNNI) using `recipes/nemochonk-flash-2xpro6000.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Verify 2 free 96 GB GPUs with PCIe P2P, pull
+      `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13`, download
+      `mistralai/NemoChonk-Flash-422B-A24B-Preview` + `thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6`,
+      build the MXFP4 expert store via `tools/nemochonk_sm120/flash_pro6000/build_flash_store.py`,
+      launch `docker/sm120/run-nemochonk-flash-2gpu-turbo.sh` with `PROFILE=fp8` (or `vram512k` / `1m`),
+      and pass `tools/moet_verify.py`.
+
+  - id: nemochonk-flash-1xpro6000
+    name: NemoChonk-Flash-422B-A24B (MoET Hybrid EXL3 + CPU tier)
+    model: mistralai/NemoChonk-Flash-422B-A24B-Preview
+    hardware: 1× RTX PRO 6000 (96 GB, ≥256 GB RAM)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/nemochonk-flash-1xpro6000
+    recipe_doc: recipes/nemochonk-flash-1xpro6000.md
+    reference_doc: docs/nemochonk-flash-pro6000-sm120.md
+    latest_benchmark: docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+      local_tag: vllm-moet-sm120:nemochonk-flash-r13
+      dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
+      launcher: docker/sm120/run-nemochonk-flash-1gpu.sh
+    hf_models:
+      - repo: mistralai/NemoChonk-Flash-422B-A24B-Preview
+        role: official
+        size_gb: 241
+      - repo: thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
+        role: sidecar
+        size_gb: 15
+    host_requirements:
+      gpus: 1
+      vram_gb_per_gpu: 96
+      min_ram_gb: 256
+      recommended_ram_gb: 384
+      disk_gb: 540
+      p2p_required: false
+      extra: "AVX-512 VNNI CPU (Zen 4/5 EPYC / Threadripper PRO or Intel SPR/EMR), 206.4 GiB MXFP4 expert store"
+      driver_min: "590.x (610.43.02 tested)"
+    headline:
+      decode_c1: "55–88 tok/s C=1 best vram512k (92.3 speed, 89.5 1m; k=2, 400W cap) · 59 sampled"
+      decode_multi: "59.1 @ C=2 (vram512k) · 55.1 @ C=2 (speed) · 52.6 @ C=2 (1m & GSM8K)"
+      prefill: "737 @ 47K (speed) · 710 @ 47K (vram512k)"
+      kv_context: "524K ctx / 574K GPU KV (trellis-kv VRAM) · 1M ctx / 1.22M Cold-RAM UVA (55–90 tok/s) · Pixtral Vision"
+      quality_gate: "GSM8K 99/100 (99.0%), KL 0.00440 (0.00341 FP8 / 0.00401 1M), 91.6% GPU hit rate, NIAH 32K/134K PASS, Vision + Tools PASS, 0 Xids"
+      short_summary: "**55–88** C=1 (92 speed) · **59** C=2 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× PRO 6000**"
+    agent_prompt: >-
+      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on my single RTX PRO 6000
+      (96 GB, >=256 GB RAM, AVX-512 VNNI) using `recipes/nemochonk-flash-1xpro6000.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Run `tools/moet_preflight.py nemochonk-flash-1xpro6000`,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13`, download
+      `mistralai/NemoChonk-Flash-422B-A24B-Preview` + `thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6`,
+      build the MXFP4 expert store via `tools/nemochonk_sm120/flash_pro6000/build_flash_store.py`,
+      launch `docker/sm120/run-nemochonk-flash-1gpu.sh` with `PROFILE=vram512k` (or `speed` / `1m`),
+      and pass `tools/moet_verify.py`.
 
   - id: nemochonk-nano-2x5090
     name: NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)

@@ -48,6 +48,7 @@ IMAGES=(
   "nemochonk-r8|vllm-moet-sm120:nemochonk-r8|Dockerfile.sm120-nemochonk + the post-compile SASS patch of docs/nemochonk-sm120.md"
   "nemochonk-nano-r5|vllm-moet-sm120:nemochonk-nano-r5|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu"
   "nemochonk-nano-r6|vllm-moet-sm120:nemochonk-nano-r6|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu (Waves 1-5)"
+  "nemochonk-flash-r13|vllm-moet-sm120:nemochonk-flash-r13|Dockerfile.sm120-nemochonk-flash-pro6000 + the post-compile sasskit patch of docs/nemochonk-flash-pro6000-sm120.md"
 )
 
 matches_filter() {
