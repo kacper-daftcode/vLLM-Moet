@@ -104,6 +104,30 @@ class TestMoetAgentCli(unittest.TestCase):
         self.assertIn("rtx-p2p", by_name["pcie_p2p"]["detail"])
         self.assertEqual(by_name["cpu_avx512"]["status"], "FAIL")
 
+    def test_preflight_reads_avx512_flags_as_cpuinfo_spells_them(self):
+        cat = moet_preflight.load_catalog()
+        rec = next(r for r in cat["recipes"] if r["id"] == "deepseek-v41-hybrid-5090")
+        gpus = {
+            "ok": True,
+            "driver": "610.43.02",
+            "gpus": [
+                {"index": str(i), "name": "RTX 5090", "total_mib": 32607, "used_mib": 4, "free": True}
+                for i in range(4)
+            ],
+        }
+        res = moet_preflight.evaluate_recipe(
+            rec,
+            disk_path="/srv",
+            gpu_info=gpus,
+            p2p_info={"checked": True, "ok": True, "detail": "all target pairs OK"},
+            ram_gib=512,
+            disk_gb=1200,
+            cpu_flags={"avx512f", "avx512_bf16", "avx512vbmi", "avx512_vnni"},  # a Zen 4/5 or SPR line
+            tools_info={"docker": True, "hf": True},
+        )
+        by_name = {c["name"]: c for c in res["checks"]}
+        self.assertEqual(by_name["cpu_avx512"]["status"], "PASS")
+
     def test_preflight_names_the_image_to_run(self):
         docker = {"ghcr_image": "ghcr.io/o/r:t1", "local_tag": "r-local:t1", "dockerfile": "Dockerfile.r", "launcher": "run.sh"}
         self.assertEqual(moet_preflight.recipe_image({"docker": docker}), ("ghcr.io/o/r:t1", True))

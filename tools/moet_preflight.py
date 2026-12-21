@@ -236,7 +236,8 @@ def evaluate_recipe(
     extra = str(req.get("extra", ""))
     if "AVX-512" in extra:
         needed_flags = {"avx512bf16", "avx512vnni", "avx512vbmi"}
-        missing = sorted(needed_flags - cpu_flags)
+        # /proc/cpuinfo spells some of them with an underscore (avx512_bf16, avx512_vnni)
+        missing = sorted(needed_flags - {flag.replace("_", "") for flag in cpu_flags})
         if not missing:
             checks.append({"name": "cpu_avx512", "status": "PASS", "detail": "avx512bf16 + avx512vnni + avx512vbmi present"})
         else:
