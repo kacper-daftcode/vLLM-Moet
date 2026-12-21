@@ -2,106 +2,114 @@
 id: nemochonk-flash-4xpro6000
 model: mistralai/NemoChonk-Flash-422B-A24B-Preview
 hardware: 4x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8
-local_tag: vllm-moet-sm120:nemochonk-r8
-dockerfile: Dockerfile.sm120-nemochonk
-launcher: docker/sm120/run-nemochonk.sh
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+local_tag: vllm-moet-sm120:nemochonk-flash-r13
+dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
+launcher: docker/sm120/run-nemochonk-flash-4gpu-turbo.sh
 hf_models:
   - mistralai/NemoChonk-Flash-422B-A24B-Preview
+  - thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
 blog_url: https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000
 ---
 
-# Recipe: NemoChonk-Flash-422B-A24B (Mistral 5 Flash) on 4× RTX PRO 6000
+# Recipe: NemoChonk-Flash-422B-A24B (Mistral 5 Flash) Turbo on 4× RTX PRO 6000
 
-Mistral's 422B-A24B hybrid architecture (40 rank-3 Householder GDP linear-attention layers, 12 DSA
-sparse-MQA layers with top-2048 Lightning Indexer, 36 MXFP4 routed latent MoE layers with 512
-experts top-10, 4 dense BF16 FFNs, 3-stream Wide Residual, Pixtral vision, and MTP drafting)
-ships day-0 targeting `sm_100` FlashInfer CuTe-DSL experts and MNNVL multicast. vLLM-Moet builds a
-complete native `sm_120` stack achieving **95% of achievable GDDR7 memory bandwidth** on its BF16
-trunk + MXFP4 routed experts, with **1M context (`1.70×` concurrency in GPU VRAM)** and 100%
-mathematically lossless target verification.
+Serves the full `422B-A24B` Mistral 5 Flash model **resident on four RTX PRO 6000s (`sm_120`, TP=4,
+`56.78 GiB/card`) with Pixtral Vision, MTP `k=3` and a 1M context**. All 37 layers of routed experts
+stay in the checkpoint's native MXFP4 on the GPUs (`51.6 GiB/card`). The dense trunk runs from a
+Hessian-calibrated EXL3 `7/6-bpw` pack (`12.83 GiB`) through 277 `cubit`-assembled SM120 SASS cubins,
+the MTP drafter reads an EXL3 `K=4` `lm_head`, and `tok_embeddings` sit in pinned host RAM. That
+leaves an FP8 KV pool of `3.61M` tokens (`3.44×` concurrency at 1M context), twice the pool of the
+BF16 stack, at `1.6×` its decode step rate.
 
-- **Measured record (425 W, asymmetric `1× x8 + 3× x16` PCIe Gen5):** `95.4 steps/s` (`10.48 ms/step`,
-  `+48.8%` vs stock SM120), **`251–291 tok/s`** C=1 (`306.5 tok/s` peak with `SPEC_TOKENS=4`),
-  **`192–201 tok/s`** sampled (`t=1.0, min_p=0.005`), **`481–496 tok/s`** C=4, **`656 tok/s`** C=8,
-  **`8.58K tok/s`** cold prefill; **GSM8K `99/100` (`99.0%`)**, **3/3 NIAH to `250K`**, Tool
-  Calling & Pixtral Vision PASS, `0` NVRM Xids.
-- **Deep dive:** [`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md),
-  [`docs/benchmarks/nemochonk-sm120-2026-12-18.md`](../docs/benchmarks/nemochonk-sm120-2026-12-18.md).
+- **Measured record (`nemochonk-flash-r13`, `400 W` cap, GDDR7 `+5000` clock offset, MTP `k=3`, Vision ON, `0` Xids):**
+  - **C=1 decode:** **`153.1–153.4 steps/s`** (`6.52 ms/step`; the BF16 stack: `95.4`), median
+    **`446.5 tok/s`** `math_step` (best `481–488`), **`380.3`** `code_fib`, **`388.1`** `prime_check`,
+    **`323.6` / `294.0`** Fraser greedy / sampled.
+  - **Concurrent & prefill:** **`686.7 tok/s`** C=4 (`245.8` per request), **`769.5 tok/s`** C=8
+    (`145.7` per request), **`8.45K tok/s`** cold prefill of a 47K-token prompt (`6.75K` at 7K tokens).
+  - **Quality:** **`KL = 0.00322–0.00388`** vs the official BF16 model (`top1 = 97.1–98.1%`),
+    NIAH 32K and Tool Calling PASS. The first image of this stack (`r9`) also passed GSM8K-100
+    `98/100`, 3/3 NIAH (`32K / 131K / 262K`) and Pixtral Vision.
+- **Deep dive:** [`docs/nemochonk-flash-pro6000-sm120.md`](../docs/nemochonk-flash-pro6000-sm120.md),
+  [`docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md`](../docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md).
 
 ## 1. Pre-Flight Check
 
 ```bash
 python3 tools/moet_preflight.py nemochonk-flash-4xpro6000 --disk-path /srv
-# 4 FREE 96 GB cards required (load puts ~68 GiB weights + ~14.4 GiB GPU KV = ~89.8 GiB/card)
+# 4 FREE 96 GB cards required (56.78 GiB weights per card + the FP8 KV pool)
 nvidia-smi --query-gpu=index,name,memory.total,memory.used --format=csv
 nvidia-smi topo -p2p r
-# Disk >= 300 GB (checkpoint is 241 GiB), host RAM >= 128 GB
+# Disk >= 320 GB (checkpoint 241 GiB + EXL3 pack 15 GB + image), host RAM >= 128 GB
 free -g && df -h /srv
 ```
 
 ## 2. Get the Image
 
-Primary (pre-built GHCR image — the benchmarked `-r8` build, with the post-compile SASS patch of
-[`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md) baked in):
+Primary (pre-built GHCR image, shared with the `2×` and `1× RTX PRO 6000` recipes; it carries the
+post-compile `sasskit` patch of five kernel libraries):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
 docker pull "$IMAGE"
 ```
 
-Fallback (build locally from source, ~3–5 min after base image pull; AOT-compiles all five SM120
-CUDA extensions and applies anchored `--check`-verified patchers, without the post-compile SASS
-patch):
+Fallback (build locally from source, without the post-compile `sasskit` patch):
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-r8
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t "$IMAGE" .
+export IMAGE=vllm-moet-sm120:nemochonk-flash-r13
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-flash-pro6000 \
+  --build-arg BASE_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-r8 \
+  --build-arg EXL3_IMAGE=ghcr.io/kacper-daftcode/vllm-moet:qwen4-exl3-tkv-r1 \
+  -t "$IMAGE" .
 ```
 
-## 3. Download the Model
+## 3. Download the Model & EXL3 Pack
 
 ```bash
 export MODEL_DIR=/srv/models/NemoChonk-Flash-422B-A24B-Preview
+export EXL3_DIR=/srv/models/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview --local-dir "$MODEL_DIR"
+hf download thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6 --local-dir "$EXL3_DIR"
 ```
 
-Keep `LOAD_FORMAT=mistral` (launcher default): it loads all 77,432 tensors cleanly in ~22–24 s on
-96 GiB cards, avoiding `runai_streamer`'s temporary ~52 GiB multi-shard GPU buffering spike.
+`EXL3_DIR` holds the EXL3 MUL1 pack (`K=7` trunk, `K=6` Vision / `lm_head` / MTP dense layers) and
+the EXL3 draft `lm_head` files of the MTP drafter (`draft_lm_head_k4.safetensors` is the default).
+The routed experts load from the official checkpoint.
 
 ## 4. Launch
 
-Maxed-out SM120 stack (`SERVED=1`, default `SPEC_TOKENS=3`, lossless `DRAFT_LMHEAD_QUANT=nvfp4`):
-
 ```bash
-GPUS=0,1,2,3 PORT=8002 BIND="" SERVED=1 IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" \
-  docker/sm120/run-nemochonk.sh
+# Default: 1M context, FP8 KV in VRAM (3.61M tokens, 3.44x concurrency at 1M):
+GPUS=0,1,2,3 PROFILE=fp8 IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" \
+  docker/sm120/run-nemochonk-flash-4gpu-turbo.sh
+
+# 1M context with the 4-bit trellis-kv cache in VRAM (a larger pool for more concurrent long contexts):
+GPUS=0,1,2,3 PROFILE=trellis1m IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" \
+  docker/sm120/run-nemochonk-flash-4gpu-turbo.sh
 ```
 
-For peak high-acceptance C=1 math/code (`up to 306.5 tok/s` greedy / `200.8 tok/s` sampled), pass
-`SPEC_TOKENS=4 EXTRA_DOCKER_ARGS="-e VLLM_MOET_ZPLANE_MAX_M=8"`. Set `CPUSET` to match the NUMA
-node of `GPUS`.
+The launcher binds `127.0.0.1:8024` by default; pass `BIND=""` to expose `0.0.0.0:8024`. Set
+`CPUSET` to the CPUs of the NUMA node of `GPUS`.
 
 ## 5. Post-Deploy Verification Gate
 
 ```bash
-curl -sf http://127.0.0.1:8002/v1/models
-curl -sf http://127.0.0.1:8002/v1/chat/completions -H "Content-Type: application/json" -d '{
-  "model": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
-  "messages": [{"role": "user", "content": "What is 36 + 186.3? Give the exact number."}],
-  "max_tokens": 256, "temperature": 0
-}' | python3 -c "import sys,json; r=json.load(sys.stdin); print(r['usage'], r['choices'][0]['message'].get('content'))"
+python3 tools/moet_verify.py nemochonk-flash-4xpro6000 --url http://127.0.0.1:8024 --container nemochonk-flash-4gpu-turbo
+docker logs nemochonk-flash-4gpu-turbo 2>&1 | grep -E "Model loading|GPU KV cache size|P2P AR" | tail -n 10
 ```
 
-Expected: `1,787,345` GPU KV tokens (`1.70×` concurrency at `1,048,576` max context), `Quantized a
-nvfp4 copy of the lm_head`, `P2P AR H=5632` & `H=1536` `64/64` bit-exact, `CE-ALT` ready, exact
-answer `222.3`.
+Expected: `Model loading took 56.78 GiB`, `GPU KV cache size: 3,606,127 tokens` (`3.44x` at
+`1,048,576` tokens per request), `P2P AR V5 H=5632` and `H=1536` `64/64 sizes bit-exact vs NCCL`,
+`0` fatal/Xid lines.
 
 ## 6. Known Gotchas
 
-- `mistral_common[image]>=2.0.0rc1` (Tekken v15) is required and pre-installed by the Dockerfile.
-- Do not enable `VLLM_MOET_ZPLANE_BF16_SITES=all` — Muon-trained FFN weights (`shared_experts.w1/w2`,
-  `dense.w1/w2`) have wide exponent spread (`0–80%` zero lines) and are automatically skipped by the
-  calibrator; keep the curated `wqkv_gate,routed_expert_up_proj,routed_expert_down_proj,o_proj` list.
-- On `run-nemochonk.sh`, default `BIND=127.0.0.1:` binds loopback only; pass `BIND=""` to expose
-  on `0.0.0.0:<PORT>`.
+- **The measured figures are at a `400 W` power cap with a GDDR7 clock offset of `+5000`**
+  (`16,501 MHz`). Both are host settings, not part of the image or the launcher.
+- **The launcher sets `--ulimit memlock=-1:-1`** so the pinned host-RAM UVA `tok_embeddings`
+  (`2.75 GiB`) can be registered; keep it when wrapping the launcher.
+- **The trunk is EXL3, not the checkpoint's BF16.** The BF16 stack this one builds on
+  ([`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md), image `nemochonk-r8`,
+  `docker/sm120/run-nemochonk.sh`) serves the official weights unchanged at `95.4 steps/s`.

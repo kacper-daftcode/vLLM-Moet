@@ -73,5 +73,5 @@ Image: **`vllm-moet-sm120:nemochonk-flash-r13`** (`277` `cubit`-verified SM120 d
 
 | Configuration | `r9` C=1 `math_step` | **`r13` C=1 `math_step`** | Other `r13` Metrics | `r13` KL vs BF16 (`485 tok`) |
 |---|---:|---:|---|---|
-| **2× PRO 6000 Hybrid-Turbo (`fp8`, `SLOTS=384`, `k=3`)** | `208.3 tok/s` | **best `237.3 tok/s` (`+13.9%`)** | `fraser_sampled` `76.3` st/s, **C=4 `agg = 233.8 tok/s`**, Tools PASS | `KL = 0.00349`, `top1 = 97.11%` (`code 99.36%`) |
-| **1× PRO 6000 Hybrid (`vram512k`, `SLOTS=180`, `k=2`)** | `80.0 tok/s` | **`86.0` (best `88.4 tok/s`, `+10.5%`, `33.0` st/s)** | `fraser` `54.0 / 54.6 tok/s`, Tools PASS | `KL = 0.00486`, `top1 = 97.73%` (`code 100.00%`) |
+| **2× PRO 6000 Hybrid-Turbo (`fp8`, `SLOTS=384`, `k=3`)** | `208.3 tok/s` | **median `173.4`, best `237.3 tok/s`** | `code_fib` `175.2`, `prime_check` `144.9`, `fraser` `146.3 / 146.8 tok/s` (`56–76` st/s across the workloads), **C=4 `agg = 233.8 tok/s`**, Tools PASS | `KL = 0.00349`, `top1 = 97.11%` (`code 99.36%`) |
+| **1× PRO 6000 Hybrid (`vram512k`, `SLOTS=180`, `k=2`)** | `80.0 tok/s` | **`86.0` (`+7.5%`; best `88.4 tok/s`, `33.0` st/s)** | `fraser` `54.0 / 54.6 tok/s`, Tools PASS | `KL = 0.00486`, `top1 = 97.73%` (`code 100.00%`) |

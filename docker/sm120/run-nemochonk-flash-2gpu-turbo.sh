@@ -17,7 +17,7 @@ set -euo pipefail
 : "${STORE_DIR:=/srv/nemochonk-flash-hybrid/store}"
 
 PROFILE="${PROFILE:-fp8}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-flash-r13}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13}"
 NAME="${NAME:-nemochonk-flash-2gpu-turbo}"
 GPUS="${GPUS:-0,1}"
 PORT="${PORT:-8025}"

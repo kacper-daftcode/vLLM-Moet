@@ -1,6 +1,6 @@
 # Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on SM120 (4× RTX PRO 6000)
 
-Reference guide for running `mistralai/NemoChonk-Flash-422B-A24B-Preview` on four `sm_120` (RTX PRO 6000 Blackwell, 96 GiB GDDR7) GPUs with TP=4, 1M context (`1,048,576` tokens, `1.70×` concurrency in GPU VRAM), and autoregressive MTP speculative decoding.
+Reference guide for running `mistralai/NemoChonk-Flash-422B-A24B-Preview` on four `sm_120` (RTX PRO 6000 Blackwell, 96 GiB GDDR7) GPUs with TP=4, 1M context (`1,048,576` tokens, `1.70×` concurrency in GPU VRAM), and autoregressive MTP speculative decoding. This is the BF16 stack (`nemochonk-r8`): it serves the checkpoint's weights unchanged and is the base image and the quality reference of the EXL3-trunk stack for 1×, 2× and 4× RTX PRO 6000 that the recipes serve ([`nemochonk-flash-pro6000-sm120.md`](nemochonk-flash-pro6000-sm120.md)).
 
 ## Build & Run
 

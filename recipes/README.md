@@ -30,7 +30,8 @@ configuration and one blog hero-box prompt.
 | `ripple-65b-4xpro6000` | Ripple-65B Preview (+ DFlash2) | 4× RTX PRO 6000 | [ripple-65b-4xpro6000.md](ripple-65b-4xpro6000.md) |
 | `inkling2-4xpro6000` | Inkling-2-Small (594B, MXFP6 L40–47) | 4× RTX PRO 6000 | [inkling2-4xpro6000.md](inkling2-4xpro6000.md) |
 | `kimi-k31-8xb300` | Kimi-K3.1-Pro (+ DSpark) | 8× B300 HGX (`sm_103a`) | [kimi-k31-8xb300.md](kimi-k31-8xb300.md) |
-| `nemochonk-flash-4xpro6000` | NemoChonk-Flash-422B-A24B (Mistral 5) | 4× RTX PRO 6000 | [nemochonk-flash-4xpro6000.md](nemochonk-flash-4xpro6000.md) |
+| `nemochonk-flash-4xpro6000` | NemoChonk-Flash-422B-A24B (Turbo EXL3 + `cubit` SASS) | 4× RTX PRO 6000 | [nemochonk-flash-4xpro6000.md](nemochonk-flash-4xpro6000.md) |
+| `nemochonk-flash-2xpro6000` | NemoChonk-Flash-422B-A24B (Hybrid-Turbo EXL3 + CPU spillover) | 2× RTX PRO 6000 (≥256 GB RAM, AVX-512) | [nemochonk-flash-2xpro6000.md](nemochonk-flash-2xpro6000.md) |
 | `nemochonk-nano-2x5090` | NemoChonk-Nano-95B-A7B (Turbo EXL3 + `trellis-kv`) | 2× RTX 5090 | [nemochonk-nano-2x5090.md](nemochonk-nano-2x5090.md) |
 | `nemochonk-nano-1x5090` | NemoChonk-Nano-95B-A7B (MoET Hybrid + EXL3 + `trellis-kv`) | 1× RTX 5090 (≥64 GB RAM, AVX-512) | [nemochonk-nano-1x5090.md](nemochonk-nano-1x5090.md) |
 
