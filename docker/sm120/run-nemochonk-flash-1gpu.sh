@@ -59,6 +59,11 @@ EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
 [[ -f "$STORE_DIR/layer00.bin" ]] || { echo "Missing MXFP4 store in STORE_DIR=$STORE_DIR (layer00.bin..layer36.bin)" >&2; exit 1; }
 mkdir -p "$CACHE_DIR/dot-cache" "$CACHE_DIR/deep_gemm"
 
+DEV_FLAGS=()
+if [[ "$GPU" =~ ^[0-9]+$ ]]; then
+  DEV_FLAGS=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device /dev/nvidia-uvm-tools --device "/dev/nvidia${GPU}")
+fi
+
 CPU_FLAGS=()
 if [[ -n "$CPUSET" ]]; then
   CPU_FLAGS+=(--cpuset-cpus "$CPUSET")
@@ -82,10 +87,7 @@ $DOCKER rm -f "$NAME" >/dev/null 2>&1 || true
 # shellcheck disable=SC2086
 $DOCKER run -d --name "$NAME" --restart no \
   --gpus "\"device=${GPU}\"" \
-  --device /dev/nvidiactl \
-  --device /dev/nvidia-uvm \
-  --device /dev/nvidia-uvm-tools \
-  --device "/dev/nvidia${GPU}" \
+  "${DEV_FLAGS[@]}" \
   "${CPU_FLAGS[@]}" \
   --ipc host --shm-size 32g \
   -p "${BIND}${PORT}:${PORT}" \

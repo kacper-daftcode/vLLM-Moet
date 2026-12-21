@@ -57,11 +57,18 @@ EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
 [[ -f "$STORE_DIR/layer00.bin" ]] || { echo "Missing MXFP4 store in STORE_DIR=$STORE_DIR (layer00.bin..layer36.bin)" >&2; exit 1; }
 mkdir -p "$CACHE_DIR/dot-cache" "$CACHE_DIR/deep_gemm"
 
-DEV_FLAGS=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device /dev/nvidia-uvm-tools)
+DEV_FLAGS=()
 IFS=',' read -ra GPU_ARR <<< "$GPUS"
+ALL_NUMERIC=1
 for g in "${GPU_ARR[@]}"; do
-  DEV_FLAGS+=(--device "/dev/nvidia${g}")
+  [[ "$g" =~ ^[0-9]+$ ]] || { ALL_NUMERIC=0; break; }
 done
+if [[ "$ALL_NUMERIC" == "1" ]]; then
+  DEV_FLAGS=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device /dev/nvidia-uvm-tools)
+  for g in "${GPU_ARR[@]}"; do
+    DEV_FLAGS+=(--device "/dev/nvidia${g}")
+  done
+fi
 
 CPU_FLAGS=()
 if [[ -n "$CPUSET" ]]; then

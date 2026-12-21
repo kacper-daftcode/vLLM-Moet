@@ -49,11 +49,18 @@ EXTRA_DOCKER_ARGS="${EXTRA_DOCKER_ARGS:-}"
 [[ -d "$EXL3_DIR" ]] || { echo "Missing EXL3_DIR=$EXL3_DIR" >&2; exit 1; }
 mkdir -p "$CACHE_DIR/dot-cache" "$CACHE_DIR/deep_gemm"
 
-DEV_FLAGS=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device /dev/nvidia-uvm-tools)
+DEV_FLAGS=()
 IFS=',' read -ra GPU_ARR <<< "$GPUS"
+ALL_NUMERIC=1
 for g in "${GPU_ARR[@]}"; do
-  DEV_FLAGS+=(--device "/dev/nvidia${g}")
+  [[ "$g" =~ ^[0-9]+$ ]] || { ALL_NUMERIC=0; break; }
 done
+if [[ "$ALL_NUMERIC" == "1" ]]; then
+  DEV_FLAGS=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device /dev/nvidia-uvm-tools)
+  for g in "${GPU_ARR[@]}"; do
+    DEV_FLAGS+=(--device "/dev/nvidia${g}")
+  done
+fi
 
 CPU_FLAGS=()
 if [[ -n "$CPUSET" ]]; then
@@ -83,7 +90,7 @@ $DOCKER run -d --name "$NAME" --restart no \
   -v "${EXL3_DIR}:/exl3:ro" \
   -v "${CACHE_DIR}/dot-cache:/root/.cache" \
   -v "${CACHE_DIR}/deep_gemm:/root/.deep_gemm" \
-  -e VLLM_ENGINE_READY_TIMEOUT_S=1800 \
+  -e VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}" \
   -e CUDA_DEVICE_MAX_CONNECTIONS=32 \
   -e NCCL_P2P_DISABLE=0 -e NCCL_P2P_LEVEL=SYS \
   -e VLLM_MOET_VMM_COMPRESS=1 \
