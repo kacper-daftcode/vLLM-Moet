@@ -9,9 +9,9 @@
 #   - 4-bit L=12 trellis-kv (264 B/tok = 2.00x smaller than FP8) with VRAM (530K) & Cold-RAM UVA (1.09M = 1M ctx!)
 #
 # Certified profiles (select via PROFILE=...):
-#   PROFILE=vram512k (default) : SLOTS=232, 530K GPU VRAM trellis-kv, MTP k=2, Pixtral Vision
-#   PROFILE=speed              : SLOTS=246, 208K GPU VRAM FP8 KV,     MTP k=2, Pixtral Vision (305-332 tok/s!)
-#   PROFILE=1m                 : SLOTS=232, 1.09M Cold-RAM UVA KV,    MTP k=2, Pixtral Vision (1M NIAH PASS!)
+#   PROFILE=vram512k (default) : SLOTS=220, 530K GPU VRAM trellis-kv V2, MTP k=2, Pixtral Vision (306-336 tok/s)
+#   PROFILE=speed              : SLOTS=240, 156K GPU VRAM FP8 KV,        MTP k=2, Pixtral Vision (349-374 tok/s!)
+#   PROFILE=1m                 : SLOTS=220, 1.09M Cold-RAM UVA KV,       MTP k=2, Pixtral Vision (1M NIAH PASS!)
 #
 # Example:
 #   MODEL_DIR=/srv/models/NemoChonk-Nano-95B-A7B-Preview \
@@ -25,7 +25,7 @@ set -euo pipefail
 : "${STORE_DIR:=/srv/nemochonk-nano-1gpu/store}"
 
 PROFILE="${PROFILE:-vram512k}"
-IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6}"
 NAME="${NAME:-nemochonk-nano-1gpu}"
 GPU="${GPU:-0}"
 PORT="${PORT:-8022}"
@@ -37,7 +37,7 @@ DOCKER="${DOCKER:-docker}"
 # Profile defaults (all overridable via env vars)
 case "$PROFILE" in
   vram512k)
-    DEFAULT_SLOTS=232
+    DEFAULT_SLOTS=220
     DEFAULT_TRELLIS_KV=1
     DEFAULT_COLD_RAM=0
     DEFAULT_MAX_LEN=524288
@@ -45,15 +45,15 @@ case "$PROFILE" in
     DEFAULT_BATCH_TOKENS=2048
     ;;
   speed)
-    DEFAULT_SLOTS=246
+    DEFAULT_SLOTS=240
     DEFAULT_TRELLIS_KV=0
     DEFAULT_COLD_RAM=0
     DEFAULT_MAX_LEN=131072
-    DEFAULT_KV_MEM=1400000000
+    DEFAULT_KV_MEM=1050000000
     DEFAULT_BATCH_TOKENS=2048
     ;;
   1m)
-    DEFAULT_SLOTS=232
+    DEFAULT_SLOTS=220
     DEFAULT_TRELLIS_KV=1
     DEFAULT_COLD_RAM=1
     DEFAULT_MAX_LEN=1048576
@@ -75,6 +75,15 @@ MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-$DEFAULT_BATCH_TOKENS}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-2}"
 SPEC_TOKENS="${SPEC_TOKENS:-2}"
 SASS_K7="${SASS_K7:-1}"
+FAST_OPS="${FAST_OPS:-1}"
+DRAFT_LMHEAD_EXL3="${DRAFT_LMHEAD_EXL3:-}"
+if [[ -z "$DRAFT_LMHEAD_EXL3" ]]; then
+  if [[ -f "$EXL3_DIR/draft_lm_head_k3.safetensors" ]]; then
+    DRAFT_LMHEAD_EXL3="/exl3/draft_lm_head_k3.safetensors"
+  elif [[ -f "$EXL3_DIR/draft_lm_head_k4.safetensors" ]]; then
+    DRAFT_LMHEAD_EXL3="/exl3/draft_lm_head_k4.safetensors"
+  fi
+fi
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 DISPATCHER_CPU="${DISPATCHER_CPU:-1}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
@@ -161,13 +170,15 @@ $DOCKER run -d --name "$NAME" --restart no \
   -e VLLM_MOET_NANO_MODEL_DIR=/model \
   -e VLLM_MOET_NANO_CPU_EMBED=1 \
   -e VLLM_MOET_NANO_SASS_K7="${SASS_K7}" \
+  -e VLLM_MOET_NANO_FAST_OPS="${FAST_OPS}" \
+  -e VLLM_MOET_NANO_DRAFT_LMHEAD_EXL3="${DRAFT_LMHEAD_EXL3}" \
   -e VLLM_MOET_NANO_HYBRID=1 \
   -e VLLM_MOET_NANO_STORE=/store \
   -e VLLM_MOET_NANO_SLOTS="${SLOTS}" \
   -e VLLM_MOET_NANO_SCRATCH=64 \
   -e VLLM_MOET_NANO_PREFILL_OVERLAP=1 \
-  -e VLLM_MOET_NANO_PROMOTE_WINDOW=12 \
-  -e VLLM_MOET_NANO_PROMOTE_CAP=4 \
+  -e VLLM_MOET_NANO_PROMOTE_WINDOW="${PROMOTE_WINDOW:-6}" \
+  -e VLLM_MOET_NANO_PROMOTE_CAP="${PROMOTE_CAP:-2}" \
   -e VLLM_MOET_NANO_DISPATCHER_CPU="${DISPATCHER_CPU}" \
   -e VLLM_MOET_NANO_POOL_CPUS="${POOL_CPUS}" \
   -e VLLM_MOET_NANO_TRELLIS_KV="${TRELLIS_KV}" \

@@ -474,9 +474,9 @@ __device__ __forceinline__ uint16_t f32_to_bf16_u16(float x) {
   return r;
 }
 
-template <int M_CTA>
-__global__ void __launch_bounds__(352, (M_CTA <= 2) ? 4 : 2)
-gdp_pre_smalln_fused_352t_kernel(
+template <int M_CTA, int K_DIM = 5632, int THREADS = 352>
+__global__ void __launch_bounds__(THREADS, (M_CTA <= 2) ? 4 : 2)
+gdp_pre_smalln_fused_kernel(
     const __nv_bfloat16* __restrict__ db_X,
     const __nv_bfloat16* __restrict__ db_W,
     __nv_bfloat16* __restrict__ db_Y,
@@ -488,17 +488,18 @@ gdp_pre_smalln_fused_352t_kernel(
     int64_t sx_tok, int64_t so_tok, int64_t scs_seq, int64_t scs_tok,
     int64_t si_sb, int64_t si_sw,
     int dim, int pre_ctas_per_b, int num_cache_lines, int B, int W, int64_t null_id, int64_t pad_id) {
+  constexpr int kWarps = THREADS / 32;
   const int bid = blockIdx.x;
-  const int tid = threadIdx.x;  // 0..351
-  const int warp = tid >> 5;    // 0..10
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
   const int lane = tid & 31;
 
   if (bid < db_ctas) {
-    // --- Branch 1: `w_decay_beta` SINGLE-RTT PARALLEL-BURST 352t ---
+    // --- Branch 1: `w_decay_beta` SINGLE-RTT PARALLEL-BURST ---
     const int n = bid % N_db;
     const int m0 = (bid / N_db) * M_CTA;
     const int byte_off = tid << 5;
-    const char* w_row = reinterpret_cast<const char*>(db_W + (int64_t)n * kK);
+    const char* w_row = reinterpret_cast<const char*>(db_W + (int64_t)n * K_DIM);
     const char* x_base = reinterpret_cast<const char*>(db_X) + byte_off;
 
     uint32_t wv[8];
@@ -508,10 +509,10 @@ gdp_pre_smalln_fused_352t_kernel(
     uint32_t xv[M_CTA][8];
 #pragma unroll
     for (int dm = 0; dm < M_CTA; ++dm) {
-      if (m0 + dm < M) ld_v8_ca(x_base + (int64_t)(m0 + dm) * (kK * 2), xv[dm]);
+      if (m0 + dm < M) ld_v8_ca(x_base + (int64_t)(m0 + dm) * (K_DIM * 2), xv[dm]);
     }
 
-    __shared__ float s_red[M_CTA][11];
+    __shared__ float s_red[M_CTA][kWarps];
 #pragma unroll
     for (int dm = 0; dm < M_CTA; ++dm) {
       if (m0 + dm < M) {
@@ -523,7 +524,7 @@ gdp_pre_smalln_fused_352t_kernel(
     if (warp < M_CTA) {
       const int m = m0 + warp;
       if (m < M) {
-        float v = (lane < 11) ? s_red[warp][lane] : 0.0f;
+        float v = (lane < kWarps) ? s_red[warp][lane] : 0.0f;
         v = warp_sum(v);
         if (lane == 0) db_Y[(int64_t)m * N_db + n] = f32_to_bf16(v);
       }
@@ -531,7 +532,7 @@ gdp_pre_smalln_fused_352t_kernel(
     return;
   }
 
-  // --- Branch 2: `gdp_pre` SINGLE-RTT 352t VEC1 (20 CTAs/batch for dim=7040, ZERO __syncthreads!) ---
+  // --- Branch 2: `gdp_pre` SINGLE-RTT VEC1 (ZERO __syncthreads!) ---
   const int p_id = bid - db_ctas;
   const int b = p_id / pre_ctas_per_b;
   const int by = p_id % pre_ctas_per_b;
@@ -551,7 +552,7 @@ gdp_pre_smalln_fused_352t_kernel(
     }
   }
 
-  const int c = by * 352 + tid;
+  const int c = by * THREADS + tid;
   if (c >= dim) return;
   const int64_t slot = (int64_t)state_indices[(int64_t)b * si_sb];
   if (slot == null_id || slot == pad_id || slot < 0 || slot >= num_cache_lines) return;
@@ -859,16 +860,16 @@ torch::Tensor gdp_pre_smalln_fused_sm120(
   const int num_cache_lines = (int)conv_state.size(0);
   const int B = (int)state_indices.size(0);
   const int W = (int)state_indices.size(1);
-  TORCH_CHECK(db_x.size(1) == kK && db_w.size(1) == kK && (dim % 8) == 0);
+  const int K_in = (int)db_x.size(1);
+  TORCH_CHECK((K_in == 5632 || K_in == 3072) && db_w.size(1) == K_in && (dim % 8) == 0);
   auto db_out = torch::empty({M, N_db}, db_x.options());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
 
-  const int pre_ctas_per_b = (dim + 351) / 352;
-  const int pre_ctas = B * pre_ctas_per_b;
-
-  auto launch = [&]<int M_CTA>() {
+  auto launch = [&]<int M_CTA, int K_DIM, int THREADS>() {
+    const int pre_ctas_per_b = (dim + THREADS - 1) / THREADS;
+    const int pre_ctas = B * pre_ctas_per_b;
     const int db_ctas = N_db * ((M + M_CTA - 1) / M_CTA);
-    gdp_pre_smalln_fused_352t_kernel<M_CTA><<<db_ctas + pre_ctas, 352, 0, stream>>>(
+    gdp_pre_smalln_fused_kernel<M_CTA, K_DIM, THREADS><<<db_ctas + pre_ctas, THREADS, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(db_x.data_ptr()),
         reinterpret_cast<const __nv_bfloat16*>(db_w.data_ptr()),
         reinterpret_cast<__nv_bfloat16*>(db_out.data_ptr()),
@@ -889,9 +890,15 @@ torch::Tensor gdp_pre_smalln_fused_sm120(
   };
   int mc = (int)m_cta_opt;
   if (mc <= 0) mc = (M <= 4) ? 2 : ((M <= 8) ? 4 : 2);
-  if (mc == 1)      launch.template operator()<1>();
-  else if (mc == 2) launch.template operator()<2>();
-  else              launch.template operator()<4>();
+  if (K_in == 3072) {
+    if (mc == 1)      launch.template operator()<1, 3072, 192>();
+    else if (mc == 2) launch.template operator()<2, 3072, 192>();
+    else              launch.template operator()<4, 3072, 192>();
+  } else {
+    if (mc == 1)      launch.template operator()<1, 5632, 352>();
+    else if (mc == 2) launch.template operator()<2, 5632, 352>();
+    else              launch.template operator()<4, 5632, 352>();
+  }
 
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
   return db_out;

@@ -57,7 +57,7 @@ __device__ __forceinline__ float4 ld_f4_relaxed_gpu(const void* ptr) {
 
 __device__ __forceinline__ uint32_t atom_add_release_gpu(uint32_t* p, uint32_t v) {
   uint32_t prev;
-  asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(p), "r"(v) : "memory");
+  asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(prev) : "l"(p), "r"(v) : "memory");
   return prev;
 }
 
@@ -190,8 +190,8 @@ __device__ __forceinline__ float dot8_wf_xu4(const float (&wf)[8], uint4 xv, flo
 // =============================================================================
 // KERNEL 1: M == 1 1-Launch Zero-PDL 256-bit SIMT (G=512, R=1) + Last-CTA 4w In-Lane Bitonic!
 // =============================================================================
-template <bool BIAS_ON_LOGITS, bool HAS_PADDING>
-__global__ void __launch_bounds__(352, 2)
+template <bool BIAS_ON_LOGITS, bool HAS_PADDING, int THREADS = 352>
+__global__ void __launch_bounds__(THREADS, 2)
 gate_m1_simt256_1launch_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ w,
@@ -203,8 +203,7 @@ gate_m1_simt256_1launch_kernel(
     int32_t* __restrict__ topk_ids,
     float routed_scale,
     int K) {
-  constexpr int THREADS = 352;
-  constexpr int WARPS = 11;
+  constexpr int WARPS = THREADS / 32;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -581,8 +580,13 @@ std::tuple<torch::Tensor, torch::Tensor> moe_gate_topk_fused_sm120(
   const float rs = (float)routed_scale;
 
   auto launch_m1 = [&]<bool BOL, bool HPAD>() {
-    gate_m1_simt256_1launch_kernel<BOL, HPAD><<<512, 352, 0, stream>>>(
-        xp, wp, bp, pp, ws.logits, ws.done_cnt, twp, tip, rs, K);
+    if (K == 3072) {
+      gate_m1_simt256_1launch_kernel<BOL, HPAD, 192><<<512, 192, 0, stream>>>(
+          xp, wp, bp, pp, ws.logits, ws.done_cnt, twp, tip, rs, K);
+    } else {
+      gate_m1_simt256_1launch_kernel<BOL, HPAD, 352><<<512, 352, 0, stream>>>(
+          xp, wp, bp, pp, ws.logits, ws.done_cnt, twp, tip, rs, K);
+    }
   };
 
   if (M == 1) {
@@ -599,6 +603,9 @@ std::tuple<torch::Tensor, torch::Tensor> moe_gate_topk_fused_sm120(
     if (K == 5632) {
       gate_hmma256_direct_v5_kernel<4, 11, 1, 2, true><<<dim3(32, 11, 1), 128, 0, stream>>>(
           xp, wp, ws.partials, ws.logits, ws.tile_cnt, M, K);
+    } else if (K == 3072) {
+      gate_hmma256_direct_v5_kernel<4, 6, 1, 2, true><<<dim3(32, 6, 1), 128, 0, stream>>>(
+          xp, wp, ws.partials, ws.logits, ws.tile_cnt, M, K);
     } else {
       gate_hmma256_direct_v5_kernel<4, 11, 1, 0, true><<<dim3(32, 11, 1), 128, 0, stream>>>(
           xp, wp, ws.partials, ws.logits, ws.tile_cnt, M, K);
@@ -606,6 +613,9 @@ std::tuple<torch::Tensor, torch::Tensor> moe_gate_topk_fused_sm120(
   } else {
     if (K == 5632) {
       gate_hmma256_direct_v5_kernel<11, 4, 2, 2, true><<<dim3(32, 4, 1), 352, 0, stream>>>(
+          xp, wp, ws.partials, ws.logits, ws.tile_cnt, M, K);
+    } else if (K == 3072) {
+      gate_hmma256_direct_v5_kernel<6, 4, 2, 2, true><<<dim3(32, 4, 1), 192, 0, stream>>>(
           xp, wp, ws.partials, ws.logits, ws.tile_cnt, M, K);
     } else {
       gate_hmma256_direct_v5_kernel<4, 8, 2, 0, true><<<dim3(32, 8, 1), 128, 0, stream>>>(
@@ -645,11 +655,13 @@ torch::Tensor bf16_gate_hmma256_f32out(torch::Tensor x, torch::Tensor w_bf16) {
   const auto* wp = reinterpret_cast<const __nv_bfloat16*>(w_bf16.data_ptr());
   float* op = out.data_ptr<float>();
   if (M <= 8) {
-    if (K == 5632) gate_hmma256_direct_v5_kernel<4, 11, 1, 2, false><<<dim3(32, 11, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
-    else           gate_hmma256_direct_v5_kernel<4, 11, 1, 0, false><<<dim3(32, 11, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    if (K == 5632)      gate_hmma256_direct_v5_kernel<4, 11, 1, 2, false><<<dim3(32, 11, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    else if (K == 3072) gate_hmma256_direct_v5_kernel<4,  6, 1, 2, false><<<dim3(32,  6, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    else                gate_hmma256_direct_v5_kernel<4, 11, 1, 0, false><<<dim3(32, 11, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
   } else {
-    if (K == 5632) gate_hmma256_direct_v5_kernel<11, 4, 2, 2, false><<<dim3(32, 4, 1), 352, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
-    else           gate_hmma256_direct_v5_kernel<4,  8, 2, 0, false><<<dim3(32, 8, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    if (K == 5632)      gate_hmma256_direct_v5_kernel<11, 4, 2, 2, false><<<dim3(32, 4, 1), 352, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    else if (K == 3072) gate_hmma256_direct_v5_kernel< 6, 4, 2, 2, false><<<dim3(32, 4, 1), 192, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
+    else                gate_hmma256_direct_v5_kernel< 4, 8, 2, 0, false><<<dim3(32, 8, 1), 128, 0, stream>>>(xp, wp, ws.partials, op, ws.tile_cnt, M, K);
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
   return out;

@@ -1,6 +1,6 @@
 # Mistral 5 Nano / NemoChonk-Nano-95B-A7B-Preview on SM120 (1× and 2× RTX 5090)
 
-Reference guide for running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` parameters, `6.7B` active, `58.94 GiB` checkpoint) on one or two `sm_120` RTX 5090s (32 GiB GDDR7) from one image, `nemochonk-nano-r5`. The stack is the Flash stack of [`nemochonk-sm120.md`](nemochonk-sm120.md) at the Nano's widths (`H=3072`, `H_latent=768`), plus what one or two 32 GiB cards need to hold the model: an EXL3 trunk, token embeddings in host RAM, a 4-bit KV cache and, on a single card, a CPU tier for the routed experts. Pixtral vision and autoregressive MTP drafting are on in both configurations, and the routed experts are the checkpoint's own MXFP4 in both.
+Reference guide for running `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`95.2B` parameters, `6.7B` active, `58.94 GiB` checkpoint) on one or two `sm_120` RTX 5090s (32 GiB GDDR7) from one image, `nemochonk-nano-r6`. The stack is the Flash stack of [`nemochonk-sm120.md`](nemochonk-sm120.md) at the Nano's widths (`H=3072`, `H_latent=768`), plus what one or two 32 GiB cards need to hold the model: an EXL3 trunk, token embeddings in host RAM, a 4-bit KV cache and, on a single card, a CPU tier for the routed experts. Pixtral vision and autoregressive MTP drafting are on in both configurations, and the routed experts are the checkpoint's own MXFP4 in both.
 
 ## Configurations
 
@@ -20,11 +20,11 @@ Both run the EXL3 `7/6 bpw` trunk with the token embeddings in host RAM, and dra
 
 ```bash
 # Pre-built image, shared by the two configurations
-docker pull ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+docker pull ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6
 
 # Or build it: the 1-GPU Dockerfile layers on the image of Dockerfile.sm120-nemochonk
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-nano-r4 .
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t vllm-moet-sm120:nemochonk-nano-r5 .
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t vllm-moet-sm120:nemochonk-nano-r6 .
 
 export MODEL_DIR=/srv/models/NemoChonk-Nano-95B-A7B-Preview
 export EXL3_DIR=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6
@@ -65,7 +65,7 @@ The checkpoint holds `44.62 GiB` of MXFP4 routed experts (28 latent-MoE layers o
 | **2× 5090** `r4` MXFP8 trunk (`k=3`) | **`93.1K` (`65K`)** | `126.8` (`+55%`) | `323.3` | `265.1 / 267.2` | `229.9 / 228.1` | `517.7 / — / —` | `12.8K` | **`99/100`** (`770 tok/s`) |
 | **2× 5090** `r4` BF16 trunk (`k=3` / `k=2`) | `57.3K` (`49K`) | **`135.5` / `153.8`** | **`340.7` / `392.9`** | **`286.4` / `310.1`** | **`258.5` / `275.6`** | **`502.9` / `534.0`** | **`13.4K`** | **`99/100`** (`843 tok/s`) |
 
-`nemochonk-nano-r5` holds the step rate of these presets within `0.3%` (`207.1` / `226.6 steps/s` on four cards, `135.2` / `153.4` on two) with a KV pool of `1.05–1.07M` tokens on four cards. Record: [`benchmarks/nemochonk-nano-5090-2026-12-18.md`](benchmarks/nemochonk-nano-5090-2026-12-18.md).
+`nemochonk-nano-r6` accelerates the 4× BF16 `k=2` preset to **`246.5 steps/s` (`+8.8%`) / `590.2 tok/s` (`+11.2%`)** (`1.11M` GPU KV, `VLLM_MOET_NANO_FAST_OPS=0`) via the shared `moe_w4a8` V5.4, `gdp` V2, and `p2p_ar` V5 upgrades. Records: [`benchmarks/nemochonk-nano-5090-2026-12-18.md`](benchmarks/nemochonk-nano-5090-2026-12-18.md), [`benchmarks/nemochonk-nano-95b-r6-2026-12-21.md`](benchmarks/nemochonk-nano-95b-r6-2026-12-21.md).
 
 ## EXL3 trunk (`VLLM_MOET_NANO_EXL3_CKPT`)
 
@@ -149,18 +149,22 @@ Nothing below is active unless a launcher sets `VLLM_MOET_NANO_EXL3_CKPT`, `_CPU
 | Switch | Default | 2× Turbo | 1× Hybrid | Mechanism |
 |---|---|---|---|---|
 | `VLLM_MOET_NANO_EXL3_CKPT` | unset | `/exl3` | `/exl3` | EXL3 trunk, vision and `lm_head` from the pack in this directory |
-| `VLLM_MOET_NANO_SASS_K7` | `1` | `1` | `1` | `cubit` SASS cubins for `K=7` linears of the EXL3 trunk |
+| `VLLM_MOET_NANO_FAST_OPS` | `0` | `1` | `1` | SM120 co-resident Fast-Ops (latent HMMA `down_proj->MXFP8`/`up_proj`/`wide_residual`, Indexer Mega V3, HMMA256 gate+topk, GDP pre/post, Sparse-MQA v3, Norms v2, Sampling v2, split-4 UVA embed) |
+| `VLLM_MOET_NANO_DRAFT_LMHEAD_EXL3` | unset | auto (`k3`/`k4`) | auto (`k3`/`k4`) | Real-Hessian 3/4-bpw EXL3 MTP draft `lm_head` (`fe2_k3`/`fe2_k4` direct SASS, zero target KL impact) |
+| `VLLM_MOET_NANO_INDEXER_V3` | `1` | `1` | `1` | SM120 Indexer Mega V3 (`n_heads=4`, skips DeepGEMM `get_paged_mqa_logits_metadata`) |
+| `VLLM_MOET_NANO_LATENT_FUSED` | `1` | `1` | `1` | Zero-SMEM 256-bit Direct-HMMA `routed_expert_down_proj` (BF16 / fused MXFP8) and `up_proj` |
+| `VLLM_MOET_NANO_SASS_K7` | `1` | `1` | `1` | 135 `cubit` SASS cubins (`fe2r48`, `fe2`, `ol1_k6`, `k7_splitk`, `k7_v2_pdl`, `k6_pdl`, `k4_pdl`, `k3_pdl`) |
 | `VLLM_MOET_NANO_SM120_DENSE` | `1` | `1` | `1` | fused SM120 kernel for small row counts; `0` leaves only the reconstruction path, without the cubins |
 | `VLLM_MOET_NANO_CPU_EMBED` | `0` | `1` | `1` | token embeddings in pinned host RAM |
-| `VLLM_MOET_NANO_TRELLIS_KV` | `0` | by profile | by profile | 4-bit `trellis-kv` for sparse-MQA |
+| `VLLM_MOET_NANO_TRELLIS_KV` | `0` | by profile | by profile | 4-bit `trellis-kv` V2 for sparse-MQA |
 | `VLLM_MOET_NANO_TRELLIS_CPU_RAM` | `0` | by profile | by profile | `trellis-kv` rows in host RAM |
 | `VLLM_MOET_NANO_HYBRID` | `0` | `0` | `1` | routed experts from a GPU pool and the CPU tier |
 | `VLLM_MOET_NANO_STORE` | `/store` | — | `/store` | directory of the expert store |
-| `VLLM_MOET_NANO_SLOTS` | `216` | — | by profile | resident-pool allocation: `180`, `200`, `216`, `232` or `246` of the placement file, or another number as a uniform count per layer |
+| `VLLM_MOET_NANO_SLOTS` | `216` | — | by profile | resident-pool allocation (`220` `vram512k`/`1m`, `240` `speed`, or custom per-layer count) |
 | `VLLM_MOET_NANO_SCRATCH` | `64` | — | `64` | scratch slots per prefill round |
 | `VLLM_MOET_NANO_PREFILL_OVERLAP` | `1` | — | `1` | two scratch banks; `0` keeps one |
 | `VLLM_MOET_NANO_PROMOTIONS` | `1` | — | `1` | promotions into the pool |
-| `VLLM_MOET_NANO_PROMOTE_WINDOW` / `_CAP` | `12` / `4` | — | `12` / `4` | admission window in steps; promotions per layer and step |
+| `VLLM_MOET_NANO_PROMOTE_WINDOW` / `_CAP` | `6` / `2` | — | `6` / `2` | admission window in steps; promotions per layer and step |
 | `VLLM_MOET_NANO_DISPATCHER_CPU` / `_POOL_CPUS` | `1` / by CPU count | — | `1` / by CPU count | CPU of the dispatcher; CPUs of the worker pool |
 | `VLLM_MOET_NANO_WAVES` / `_SPIN_US` | `8` / `5000` | — | defaults | experts per wave; worker spin before sleeping |
 | `VLLM_MOET_NANO_TIMEOUT_MS` | `2000` | — | default | wait for the CPU tier before the error flag |
@@ -173,41 +177,37 @@ Of the Flash stack's switches the 2× Turbo launcher keeps `VLLM_MOET_GDP_SM120`
 
 | 2× Turbo `PROFILE` | KV cache | `--max-model-len` | KV pool |
 |---|---|---:|---:|
-| `fp8` (default) | FP8 in VRAM | `262,144` | `406,493` tokens |
-| `vram512k` | `trellis-kv` in VRAM | `524,288` | `709,089` tokens |
-| `1m` | `trellis-kv` in host RAM (`3.25 GiB` per rank) | `1,048,576` | `1,380,470` tokens |
+| `fp8` (default) | FP8 in VRAM | `262,144` | `292,784` tokens |
+| `vram512k` | `trellis-kv` V2 in VRAM | `524,288` | `545,505` tokens |
+| `1m` | `trellis-kv` V2 in host RAM (`3.25 GiB` per rank) | `1,048,576` | `1,380,470` tokens |
 
 | 1× Hybrid `PROFILE` | `SLOTS` | KV cache | `--max-model-len` | KV pool |
 |---|---:|---|---:|---:|
-| `vram512k` (default) | `232` | `trellis-kv` in VRAM (`1.86 GiB`) | `524,288` | `530,650` tokens |
-| `speed` | `246` | FP8 in VRAM | `131,072` | `208,523` tokens |
-| `1m` | `232` | `trellis-kv` in host RAM (`1.40 GiB` VRAM + `2.71 GiB` RAM) | `1,048,576` | `1,088,032` tokens |
+| `vram512k` (default) | `220` | `trellis-kv` V2 in VRAM (`1.86 GiB`) | `524,288` | `530,650` tokens |
+| `speed` | `240` | FP8 in VRAM | `131,072` | `156,094` tokens |
+| `1m` | `220` | `trellis-kv` V2 in host RAM (`1.40 GiB` VRAM + `2.71 GiB` RAM) | `1,048,576` | `1,088,032` tokens |
 
 Both launchers run MTP with `k=2` and Pixtral vision. The 1× launcher serves two sequences (`MAX_NUM_SEQS=2`), because the CPU's work grows with the number of distinct cold experts in a step. Host memory in use on one card is about `48–52 GiB`.
 
-## Measured
+## Measured (`nemochonk-nano-r6`)
 
-Single-stream decode in tok/s, with MTP `k=2` and vision on. The greedy range spans `math_step`, `code_fib`, `prime_check` and Fraser greedy; Fraser sampled is listed apart. The `600 W` runs use NVML clock offsets of `+300` (SM) and `+6000` (GDDR7), `3,240 / 16,801 MHz`; the `400 W` runs cap the power at default clocks, `2,962 / 13,801 MHz`.
+Single-stream decode in tok/s, with MTP `k=2` and vision on. The greedy range spans `math_step`, `code_fib`, `prime_check` and Fraser greedy; Fraser sampled is listed apart. The `600 W` runs use NVML clock offsets of `+300` (SM) and `+6000` (GDDR7); the `400 W` runs cap the power at default clocks.
 
-| Configuration | Context | Greedy, `600 W` | Greedy, `400 W` cap | Sampled, `600 W` / `400 W` | Concurrent | Cold prefill, 31K |
+| Configuration | Context | Greedy, `600 W` | Greedy, `400 W` cap | Sampled, `600 W` / `400 W` | Concurrent | Cold prefill, 48K |
 |---|---:|---:|---:|---:|---:|---:|
-| 2× Turbo, `fp8` | `262K` | `449–541` | `410–493` | `405` / `354` | `798` at C=4, `1,057` at C=8 (`600 W`) | `14.7K tok/s` |
-| 2× Turbo, `vram512k` | `524K` | `361–470` | `330–437` | `358` / `325` | `738` at C=4, `997` at C=8 (`600 W`) | `14.0K tok/s` |
-| 2× Turbo, `1m` | `1M` | — | `331–432` | — / `315` | — | — |
-| 1× Hybrid, `speed` | `131K` | `261–332` | `235–305` | `237` / `208` | — | `6.59K tok/s` |
-| 1× Hybrid, `vram512k` | `524K` | `233–307` | `219–274` | `235` / `226` | `256` at C=2 (GSM8K-100) | `4.66K tok/s` |
-| 1× Hybrid, `1m` | `1M` | `240–301` | — | `222` / — | — | — |
+| 2× Turbo, `fp8` | `262K` | `554–748` | `518–698` | `512` / `464` | `947` at C=4, `1,253` at C=8 (`600 W`) | `17.5K` (`600 W`) / `14.4K` (`400 W`) |
+| 2× Turbo, `vram512k` | `524K` | `452–586` | `418–542` | `423` / `389` | `873` at C=4, `1,195` at C=8 (`600 W`) | — |
+| 1× Hybrid, `speed` (`SLOTS=240`) | `131K` | `278–367` | `258–349` (`374` peak) | `278` / `251` | — | `6.59K` (`31K`) |
+| 1× Hybrid, `vram512k` (`SLOTS=220`) | `524K` | `259–336` | `246–306` (`315` peak) | `256` / `234` | — | `4.66K` (`31K`) |
 
-The 1× `speed` row at the `400 W` cap ran with `SLOTS=232` (a `222K`-token pool); held to 14 worker threads, as on a 16-core Ryzen 9 9950X, the same run measures `213–295 tok/s`. The 1× FP8 prefill ran with `--max-num-batched-tokens 4096`, the `trellis-kv` one with the launcher's `2048`. Record: [`benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md).
+Records: [`benchmarks/nemochonk-nano-95b-r6-2026-12-21.md`](benchmarks/nemochonk-nano-95b-r6-2026-12-21.md) (`r6`), [`benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md) (`r5`).
 
-## Quality & Verification
+## Quality & Verification (`nemochonk-nano-r6`)
 
-- **GSM8K-100 (1× Hybrid, `vram512k`, C=2):** `99/100`, the same single miss as the BF16 trunk on four cards.
-- **KL against the official BF16 model:** `0.00706` (FP8 KV), `0.00837` (`trellis-kv`).
-- **Needle-in-a-haystack:** 4/4 on 1× with `trellis-kv` in VRAM (`32K`, `131K`, `262K`, `490K`); 2/2 on 1× with the cache in host RAM (`500K`, and `999,913` tokens at `2,268 tok/s`); `262K` on 2× Turbo `vram512k`.
-- **Pixtral vision and tool calling:** pass on 1× (colour and OCR card; `mistral` tool parser); vision OCR passes on 2× Turbo.
-- **Kernels:** `trellis-kv` encoder bitwise equal to the reference; the `k1536`, `k3072` and `k4096` cubins at `cos > 0.9999` against the CUDA reference; `moe_w4a8` decode equal to prefill bit for bit.
-- **Soak:** more than `6,000` decode steps (`8.7M` routed expert calls) on 1× at `39–45 °C` without a driver error.
+- **GSM8K-100 (2× Turbo, `fp8`, C=8):** `98/100` (`98.0%`) in `26.1 s` (`1,329 agg tok/s`).
+- **KL against the official BF16 model (`4,782` tokens):** `0.00670` (1× FP8, Top-1 `97.53%`), `0.00679` (2× FP8, Top-1 `97.22%`), `0.00808` (2× `trellis-kv` V2, Top-1 `97.16%`).
+- **Needle-in-a-haystack:** 3/3 PASS on 2× `fp8` (`33.6K`, `134.4K`, `252.0K`), PASS on 2× `vram512k` (`268.7K`), PASS on 1× `vram512k` (`268.7K`).
+- **Pixtral vision and tool calling:** pass on both 2× Turbo and 1× Hybrid (`'Red'`, `'MODEL: NANO-95B / SCORE: 35.7'`, `mistral` tool parser), `0` Xids.
 
 ## Files
 
@@ -216,7 +216,8 @@ The 1× `speed` row at the `400 W` cap ran with `SLOTS=232` (a `222K`-token pool
 | `Dockerfile.sm120-nemochonk-1gpu` | layers the Qwen4 line's EXL3 extension, the rebuilt `moe_w4a8`, the `nano_1gpu` extensions and the patcher on `nemochonk-nano-r4` |
 | `tools/nemochonk_sm120/nano_1gpu/patch_nano_1gpu.py` | anchored, idempotent patcher with `--check`: quantization dispatch, embeddings, `lm_head`, vision, the hybrid hooks, `trellis-kv`, workspaces |
 | `tools/nemochonk_sm120/nano_1gpu/exl3_nano_ckpt.py`, `exl3_nano_linear.py` | pack loader with tensor-parallel slicing; the EXL3 linear and UVA embedding methods |
-| `tools/nemochonk_sm120/nano_1gpu/sass/` | the `K=7` cubins and their checksums |
+| `tools/nemochonk_sm120/nano_1gpu/sass/` | 135 `cubit`-verified SM120 direct SASS cubins (`fe2r48`, `fe2`, `ol1_k6`, `k7_splitk`, `k7_v2_pdl`, `k6_pdl`, `k4_pdl`, `k3_pdl`), builders and checksums |
+| `tools/nemochonk_sm120/nano_1gpu/sm120_nano_latent_proj.cu`, `sm120_nano_latent_ops.py` | zero-SMEM 256-bit Direct-HMMA `down_proj -> MXFP8`, `down_proj_bf16`, `up_proj_bf16` and 192-thread `wide_residual_h3072` |
 | `tools/nemochonk_sm120/nano_1gpu/nano_uva_embed.cu` | embedding lookup from host RAM |
 | `tools/nemochonk_sm120/nano_1gpu/trellis_kv_smqa.cu`, `trellis_kv_smqa.py`, `lloyd_kv12a.f32` | `trellis-kv` kernels, runtime and codebook |
 | `tools/nemochonk_sm120/nano_1gpu/nano_hybrid_moe.py`, `nano_hybrid_cuda.cu`, `nano_hybrid_abi.h` | hybrid runtime, its in-graph kernels and the mailbox layout |

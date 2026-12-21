@@ -293,6 +293,26 @@ def _run_internal_tp2(st: dict[str, Any], x: torch.Tensor) -> torch.Tensor:
     wext = st["wide_ext"]
     out = torch.empty_like(x)
     pdl = pdl_enabled()
+    if (
+        int(x.shape[0]) <= 32
+        and hasattr(wext, "push_wait_reduce_tp2_v5")
+        and os.environ.get("VLLM_MOET_P2P_TP2_FUSED", "1") != "0"
+    ):
+        wext.push_wait_reduce_tp2_v5(
+            x,
+            st["m_max_oneshot"],
+            st["pool_H"],
+            st["rank"],
+            st["peers_data"][0],
+            st["peers_flags"][0],
+            st["data"],
+            st["flags"],
+            st["ctrl"],
+            out,
+            st["timeout"],
+            pdl,
+        )
+        return out
     wext.push_tp2(
         x,
         st["m_max_oneshot"],

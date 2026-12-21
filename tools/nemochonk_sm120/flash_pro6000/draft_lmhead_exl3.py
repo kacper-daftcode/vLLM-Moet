@@ -18,7 +18,10 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
-from .exl3_flash_linear import load_exl3_ext, load_narrow_sass_ext
+try:
+    from .exl3_flash_linear import load_exl3_ext, load_narrow_sass_ext
+except ImportError:
+    from nano_1gpu.exl3_nano_linear import load_exl3_ext, load_narrow_sass_ext
 
 _DRAFT_WS: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -61,33 +64,42 @@ def _make_fused_desc(tr: torch.Tensor, svh: torch.Tensor, a_ptr: int, in_f: int,
     return torch.frombuffer(blobs, dtype=torch.uint8).to(tr.device).contiguous()
 
 
-def _select_draft_fused_cubin(fused_dir: Path, bits: int, m_pad: int, n_out: int) -> tuple[str, str, int] | None:
+def _select_draft_fused_cubin(fused_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632) -> tuple[str, str, int] | None:
     if bits == 4:
-        wk = 4 if m_pad == 8 else 8
-        sym = f"fe2_k4_m{m_pad}_k5632_sk1_wk{wk}_r2_pdl1"
+        wk = 8 if in_f == 3072 else (4 if m_pad == 8 else 8)
+        sym = f"fe2_k4_m{m_pad}_k{in_f}_sk1_wk{wk}_r2_pdl1"
     elif bits == 3:
-        wk = (16 if n_out <= 65536 else 8) if m_pad == 8 else 8
-        sym = f"fe2_k3_m{m_pad}_k5632_sk1_wk{wk}_r2_pdl1"
+        wk = 8 if in_f == 3072 else ((16 if n_out <= 65536 else 8) if m_pad == 8 else 8)
+        sym = f"fe2_k3_m{m_pad}_k{in_f}_sk1_wk{wk}_r2_pdl1"
     else:
         return None
-    cand = fused_dir / f"{sym}.cubin"
-    if cand.is_file():
-        return str(cand), sym, 2 * wk  # wn=2 for K=3/4
+    search_dirs = [fused_dir]
+    nano_fused = Path(__file__).resolve().parent.parent / "nano_1gpu" / "sass" / "fused"
+    if nano_fused.is_dir() and nano_fused not in search_dirs:
+        search_dirs.insert(0, nano_fused)
+    for sd in search_dirs:
+        cand = sd / f"{sym}.cubin"
+        if cand.is_file():
+            return str(cand), sym, 2 * wk  # wn=2 for K=3/4
     return None
 
 
-def _select_draft_cubin(cubin_dir: Path, bits: int, m_pad: int, n_out: int) -> tuple[str, str, int, int]:
+def _select_draft_cubin(cubin_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632) -> tuple[str, str, int, int]:
     suite = f"k{bits}_pdl"
-    entry = f"exl3_dense_k{bits}_m{m_pad}_k5632"
+    entry = f"exl3_dense_k{bits}_m{m_pad}_k{in_f}"
     use_wk8 = (n_out >= 131072) or (m_pad == 16)
     wk = 8 if use_wk8 else 16
     suffix = "_wk8" if use_wk8 else "_wk16"
-    cand = cubin_dir / suite / f"dense_k{bits}_m{m_pad}_k5632{suffix}.cubin"
-    if not cand.is_file():
-        alt = cubin_dir / suite / f"dense_k{bits}_m{m_pad}_k5632.cubin"
-        assert alt.is_file(), f"Missing draft EXL3 SASS cubin: {cand}"
-        cand = alt
-    return str(cand), entry, wk, 64  # WNT=4 -> 64 cols/CTA
+    search_dirs = [cubin_dir]
+    nano_sass = Path(__file__).resolve().parent.parent / "nano_1gpu" / "sass"
+    if nano_sass.is_dir() and nano_sass not in search_dirs:
+        search_dirs.append(nano_sass)
+    for sd in search_dirs:
+        for fn in (f"dense_k{bits}_m{m_pad}_k{in_f}{suffix}.cubin", f"dense_k{bits}_m{m_pad}_k{in_f}.cubin"):
+            cand = sd / suite / fn
+            if cand.is_file():
+                return str(cand), entry, wk, 64  # WNT=4 -> 64 cols/CTA
+    raise AssertionError(f"Missing draft EXL3 SASS cubin for k{bits} m{m_pad} k{in_f} in {search_dirs}")
 
 
 class DraftExl3LMHeadMethod:
@@ -96,7 +108,12 @@ class DraftExl3LMHeadMethod:
     def __init__(self, safetensors_path: str, cubin_dir: str | None = None, use_pdl: bool | None = None):
         self.safetensors_path = os.path.abspath(safetensors_path)
         default_dir = str(Path(__file__).resolve().parent / "sass")
-        self.cubin_dir = Path(cubin_dir or os.environ.get("VLLM_MOET_FLASH_SASS_DIR", default_dir))
+        env_dir = (
+            os.environ.get("VLLM_MOET_NANO_SASS_DIR", "").strip()
+            or os.environ.get("VLLM_MOET_FLASH_SASS_DIR", "").strip()
+            or default_dir
+        )
+        self.cubin_dir = Path(cubin_dir or env_dir)
         self.use_pdl = (os.environ.get("VLLM_MOET_FLASH_DRAFT_PDL", "1") != "0") if use_pdl is None else bool(use_pdl)
 
         self.bits: int = 0
@@ -162,14 +179,14 @@ class DraftExl3LMHeadMethod:
         self._a_had, self._c_buf = _get_draft_workspace(dev, self.out_features, self.in_features)
         self._desc8 = _make_dense_desc(self.trellis, self._a_had.data_ptr(), self._c_buf.data_ptr(), self.out_features, bits, wnt=4)
         self._desc16 = _make_dense_desc(self.trellis, self._a_had.data_ptr(), self._c_buf.data_ptr(), self.out_features, bits, wnt=4)
-        self._cub8 = _select_draft_cubin(self.cubin_dir, bits, 8, self.out_features)
-        self._cub16 = _select_draft_cubin(self.cubin_dir, bits, 16, self.out_features)
+        self._cub8 = _select_draft_cubin(self.cubin_dir, bits, 8, self.out_features, self.in_features)
+        self._cub16 = _select_draft_cubin(self.cubin_dir, bits, 16, self.out_features, self.in_features)
         self._narrow_ext = load_narrow_sass_ext()
         self._exl3_ext = load_exl3_ext()
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
         fused_dir = Path(os.environ.get("VLLM_MOET_FLASH_FUSED_DIR", str(Path(__file__).resolve().parent / "sass_fused")))
-        f8 = _select_draft_fused_cubin(fused_dir, bits, 8, self.out_features)
-        f16 = _select_draft_fused_cubin(fused_dir, bits, 16, self.out_features)
+        f8 = _select_draft_fused_cubin(fused_dir, bits, 8, self.out_features, self.in_features)
+        f16 = _select_draft_fused_cubin(fused_dir, bits, 16, self.out_features, self.in_features)
         if f8 is not None and f16 is not None and hasattr(self._narrow_ext, "exl3_dense_sass_fused_bf16"):
             if (
                 self._narrow_ext.exl3_splitk_preload(int(dev_idx), f8[0], f8[1]) == 0
@@ -197,7 +214,7 @@ class DraftExl3LMHeadMethod:
         M = int(x2d.shape[0])
         xc = x2d if (orig_dtype == torch.bfloat16 and x2d.is_contiguous()) else x2d.to(torch.bfloat16).contiguous()
 
-        if 0 < M <= 16 and self.in_features == 5632:
+        if 0 < M <= 16 and self.in_features in (3072, 5632):
             m_pad = 8 if M <= 8 else 16
             y2d = torch.empty((M, self.out_features), dtype=torch.bfloat16, device=xc.device)
             sv, swpc = (2, 4) if M == 1 else (1, 1)

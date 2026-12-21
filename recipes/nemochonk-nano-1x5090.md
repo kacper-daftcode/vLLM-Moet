@@ -2,8 +2,8 @@
 id: nemochonk-nano-1x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 1x RTX 5090 (32 GB, sm_120, >=64 GB RAM, AVX-512)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-local_tag: vllm-moet-sm120:nemochonk-nano-r5
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6
+local_tag: vllm-moet-sm120:nemochonk-nano-r6
 dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano-1gpu.sh
 hf_models:
@@ -22,17 +22,16 @@ routing, `shortcut_moe` async CPU/GPU overlap (`~85–93%` of CPU latency hidden
 (`regcount=64`, 4 CTA/SM), zero-VRAM UVA `tok_embeddings`, and 4-bit L=12 `trellis-kv` (`264 B/tok`)
 supporting **`530K` context 100% in VRAM** or **native `1M` (`1,088,032` tok) in Cold-RAM UVA**.
 
-- **Measured record (`1× RTX 5090`, WITH Pixtral Vision + `MTP k=2`, `0` Xids):**
-  - **Speed champion (`PROFILE=speed`, `SLOTS=246`, FP8 `208K` KV):** **`331.9 tok/s`** `math_step`
-    (`317.3` med), **`271.5`** `code_fib`, **`270.5`** `prime_check`, **`260.7`** Fraser greedy,
-    **`237.2`** Fraser sampled at `600 W` (clock offsets `+300/+6000`); **`304.7 tok/s`** at the `400 W` cap;
-    **`294.9 tok/s`** on 14-thread consumer Ryzen 9 9950X simulation (`400 W` cap).
-  - **512K in-VRAM champion (`PROFILE=vram512k`, `SLOTS=232`, `530,650` GPU KV):** **`307.4 tok/s`**
-    (`600 W`) / `274.4` (`400 W` cap), **4/4 NIAH PASS** (`32K / 131K / 262K / 490K` @ `3.7–4.5K tok/s`),
-    **GSM8K-100 `99/100` (`99.0%`)**, `KL = 0.00837` vs official BF16, Vision OCR PASS, Tools PASS.
-  - **1M Cold-RAM UVA champion (`PROFILE=1m`, `SLOTS=232`, `1,088,032` KV, `1.40 GiB` VRAM + `2.71 GiB` RAM):**
-    **`301.1 tok/s`** (`600 W`), **2/2 NIAH PASS (`500K` & `999,913` ~1M tok @ `2,268 tok/s`)**.
-- **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](../docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md).
+- **Measured record (`nemochonk-nano-r6`, `1× RTX 5090`, WITH Pixtral Vision + `MTP k=2`, `0` Xids):**
+  - **Speed champion (`PROFILE=speed`, `SLOTS=240`, FP8 `156K` KV):** **`366.9 tok/s`** `math_step` (`166.6 st/s`),
+    **`311.0`** `code_fib`, **`290.6`** `prime_check`, **`278.1`** Fraser greedy,
+    **`277.6`** Fraser sampled at `600 W` (clock offsets `+300/+6000`); **`348.5 tok/s`** (`best 374.3`, `156.2 st/s`)
+    at the `400 W` cap; **`KL = 0.00670` (`97.53%` Top-1)**, Tools + Vision PASS.
+  - **512K in-VRAM champion (`PROFILE=vram512k`, `SLOTS=220`, `530,650` GPU KV, `trellis-kv` V2):** **`336.3 tok/s`**
+    (`600 W`) / **`305.5`** (`best 314.9`, `400 W` cap), **268K NIAH PASS** (`77.6 s`), `KL = 0.00808`.
+  - **1M Cold-RAM UVA champion (`PROFILE=1m`, `SLOTS=220`, `1,088,032` KV, `1.40 GiB` VRAM + `2.71 GiB` RAM):**
+    native `1M` context in Cold-RAM UVA.
+- **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-r6-2026-12-21.md`](../docs/benchmarks/nemochonk-nano-95b-r6-2026-12-21.md).
 
 ## 1. Pre-Flight Check
 
@@ -51,14 +50,14 @@ Primary (pre-built GHCR image, shared with the `2× RTX 5090` recipe — include
 SM120 CUDA extensions, `trellis_kv_smqa`, `libnano_tier.so`, and all 8 `cubit` SASS cubins):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source; requires `vllm-moet-sm120:nemochonk-nano-r4` base):
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r6
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```
 

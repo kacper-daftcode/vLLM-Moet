@@ -2,8 +2,8 @@
 id: nemochonk-nano-2x5090
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 hardware: 2x RTX 5090 (32 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
-local_tag: vllm-moet-sm120:nemochonk-nano-r5
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6
+local_tag: vllm-moet-sm120:nemochonk-nano-r6
 dockerfile: Dockerfile.sm120-nemochonk-1gpu
 launcher: docker/sm120/run-nemochonk-nano-2gpu-turbo.sh
 hf_models:
@@ -22,22 +22,19 @@ in pinned host RAM (UVA, zero VRAM); and the tensor-parallel traffic uses the na
 full-duplex PCIe Gen5 **TP=2 PDL P2P All-Reduce**. The KV cache is FP8 (`406K` tokens) or 4-bit L=12
 `trellis-kv` (`709K` tokens in VRAM, or `1.38M` in Cold-RAM UVA for a native 1M context).
 
-- **Measured record (TP=2, MTP `k=2`, Vision ON, `0` Xids):**
-  - **`PROFILE=fp8` (default, `262K` ctx, `406,493` GPU KV):** **`540.6 tok/s`** `math_step`,
-    **`468.4 / 449.1`** `code_fib` / `prime_check`, **`460.2` / `405.3`** Fraser greedy / sampled at
-    `600 W` (clock offsets `+300` SM / `+6000` GDDR7), where C=4 reaches **`798.3 tok/s`**, C=8
-    **`1,056.6 tok/s`** and cold prefill @ 31K **`14.7K tok/s`**; **`492.9`**, **`426.9 / 409.5`**,
-    **`419.6` / `354.4`** with the power capped at `400 W`; Vision OCR PASS.
-  - **`PROFILE=vram512k` (`524K` ctx, `709,089` GPU KV 100% in VRAM):** **`470.3 tok/s`** `math_step`
-    (`600 W`) / **`437.3`** (`400 W` cap), **`738.4` / `996.9 tok/s`** C=4 / C=8 (`600 W`),
-    **262K NIAH PASS** (`24.4 s`, `10.7K tok/s`).
-  - **`PROFILE=1m` (native `1M` ctx, `1,380,470` KV in Cold-RAM UVA, `3.25 GiB` RAM/rank):**
-    **`432.4 tok/s`** `math_step`, **`364.3 / 375.3`** `code_fib` / `prime_check`, **`330.5` / `314.5`**
-    Fraser greedy / sampled (`400 W` cap).
-  - **EXL3 trunk pack (the pack of the `1× RTX 5090` recipe, measured there):** `KL = 0.00706`
-    (FP8 KV) / `0.00837` (`trellis-kv`) vs the official BF16 model, GSM8K-100 `99/100`.
-- **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md`](../docs/benchmarks/nemochonk-nano-95b-1x5090-2026-12-18.md)
-  (section 7), [`docs/nemochonk-nano-sm120.md`](../docs/nemochonk-nano-sm120.md).
+- **Measured record (`nemochonk-nano-r6`, TP=2, MTP `k=2`, Vision ON, `0` Xids):**
+  - **`PROFILE=fp8` (default, `262K` ctx, `292,784` GPU KV):** **`747.9 tok/s`** `math_step` (`299.4 steps/s`),
+    **`595.4 / 600.9`** `code_fib` / `prime_check`, **`554.4` / `512.4`** Fraser greedy / sampled at
+    `600 W` (clock offsets `+300` SM / `+6000` GDDR7), where C=4 reaches **`947.1 tok/s`**, C=8
+    **`1,253.2 tok/s`** and cold prefill @ 48K **`17.5K tok/s`**; **`698.2`**, **`555.8 / 561.2`**,
+    **`518.4` / `464.1`** (`1,189.9` C=8, `14.4K` PF) with the power capped at `400 W`; **GSM8K-100 `98/100`**
+    (`1,329 tok/s`), **3/3 NIAH to `252K` PASS**, `KL = 0.00679` (`97.22%` Top-1), Vision OCR + Tools PASS.
+  - **`PROFILE=vram512k` (`524K` ctx, `545,505` GPU KV 100% in VRAM, `trellis-kv` V2):** **`585.5 tok/s`** `math_step`
+    (`600 W`) / **`542.2`** (`400 W` cap), **`873.3` / `1,194.7 tok/s`** C=4 / C=8 (`600 W`),
+    **268K NIAH PASS** (`27.9 s`), `KL = 0.00808` (`97.16%` Top-1).
+  - **`PROFILE=1m` (native `1M` ctx, `1,380,470` KV in Cold-RAM UVA, `3.25 GiB` RAM/rank).**
+- **Deep dive:** [`docs/benchmarks/nemochonk-nano-95b-r6-2026-12-21.md`](../docs/benchmarks/nemochonk-nano-95b-r6-2026-12-21.md),
+  [`docs/nemochonk-nano-sm120.md`](../docs/nemochonk-nano-sm120.md).
 
 ## 1. Pre-Flight Check
 
@@ -55,14 +52,14 @@ free -g && df -h /srv
 Primary (pre-built GHCR image, shared with the `1× RTX 5090` recipe):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source):
 
 ```bash
-export IMAGE=vllm-moet-sm120:nemochonk-nano-r5
+export IMAGE=vllm-moet-sm120:nemochonk-nano-r6
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-nano-r4 .
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk-1gpu -t "$IMAGE" .
 ```

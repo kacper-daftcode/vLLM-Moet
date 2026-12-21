@@ -897,6 +897,315 @@ __global__ void __launch_bounds__(kH / 16)
   complete_consumer_seq(ctrl, tid);
 }
 
+__device__ __forceinline__ uint4 sum8_pair_reg(uint4 a, uint4 b) {
+  auto add2 = [](uint32_t x, uint32_t y) -> uint32_t {
+    __nv_bfloat162 r = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&x),
+                               *reinterpret_cast<const __nv_bfloat162*>(&y));
+    return *reinterpret_cast<const uint32_t*>(&r);
+  };
+  return make_uint4(add2(a.x, b.x), add2(a.y, b.y), add2(a.z, b.z), add2(a.w, b.w));
+}
+
+// =============================================================================
+// Wave-3D Nano TP=2 1-Launch Per-Row Fused Push + Wait + Reduce (M <= 32, 0 cross-CTA atomics!)
+// =============================================================================
+template <bool PDL>
+__global__ void push_wait_reduce_tp2_v5_kernel(
+    const __nv_bfloat16* __restrict__ x_local, int H, int M_MAX, int pool_H,
+    int rank, uint64_t peer_data, uint64_t peer_flag,
+    const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
+    unsigned* __restrict__ ctrl, __nv_bfloat16* __restrict__ out,
+    unsigned* __restrict__ timeout_flag) {
+  const int tid = threadIdx.x;
+  const int m = blockIdx.x;
+  const int peer = rank ^ 1;
+  const int c = tid * 16;
+  const size_t e0 = (size_t)m * (size_t)H + (size_t)c;
+
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+  const unsigned seq = ld_relaxed_gpu_u32(ctrl) + 1u;
+  const int slot = seq & (kNSlots - 1);
+
+  const uint4 lx0 = ld128_global(reinterpret_cast<const uint4*>(x_local + e0));
+  const uint4 lx1 = ld128_global(reinterpret_cast<const uint4*>(x_local + e0 + 8));
+  __nv_bfloat16* p_dst = reinterpret_cast<__nv_bfloat16*>(peer_data) + (size_t)(slot * 2 + rank) * (size_t)M_MAX * (size_t)pool_H;
+  st128_global(reinterpret_cast<uint4*>(p_dst + e0), lx0);
+  st128_global(reinterpret_cast<uint4*>(p_dst + e0 + 8), lx1);
+  fence_release_gpu();
+  __syncthreads();
+
+  if (tid == 0) {
+    __threadfence_system();
+    st_release_sys_u32(reinterpret_cast<unsigned*>(peer_flag) + (size_t)(slot * 2 + rank) * kFlagStride + m, seq);
+    const unsigned* f = flags + (size_t)(slot * 2 + peer) * kFlagStride + m;
+    unsigned spins = 0;
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
+      if (++spins > (1u << 27)) {
+        red_relaxed_gpu_or_u32(timeout_flag, 1u << peer);
+        break;
+      }
+    }
+    fence_acquire_sys();
+  }
+  __syncthreads();
+
+  const __nv_bfloat16* p_base = rbuf + (size_t)(slot * 2 + peer) * (size_t)M_MAX * (size_t)pool_H;
+  const uint4 px0 = ld128_global(reinterpret_cast<const uint4*>(p_base + e0));
+  const uint4 px1 = ld128_global(reinterpret_cast<const uint4*>(p_base + e0 + 8));
+  const uint4 s0 = sum8_pair_reg(lx0, px0);
+  const uint4 s1 = sum8_pair_reg(lx1, px1);
+  reinterpret_cast<uint4*>(out + e0)[0] = s0;
+  reinterpret_cast<uint4*>(out + e0)[1] = s1;
+
+  __syncthreads();
+  complete_consumer_seq(ctrl, tid);
+  __syncthreads();
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+}
+
+template <int kH, bool HAS_EXTRA, bool READ2, bool PDL>
+__global__ void __launch_bounds__(kH / 16)
+    p2p_push_wait_reduce_wide_bf16_tp2_v5_kernel(
+        const __nv_bfloat16* __restrict__ x_local, int rank, int M, int M_MAX, int pool_H,
+        uint64_t peer_data, uint64_t peer_flag,
+        const __nv_bfloat16* __restrict__ rbuf, const unsigned* __restrict__ flags,
+        unsigned* __restrict__ ctrl, const __nv_bfloat16* __restrict__ extra_update,
+        const __nv_bfloat16* __restrict__ streams, __nv_bfloat16* __restrict__ new_streams,
+        const float* __restrict__ write_logit, const float* __restrict__ retention_logit, float max_forget,
+        const float* __restrict__ read_logit1, const __nv_bfloat16* __restrict__ weight1, float eps1,
+        int flags_mask,
+        __nv_bfloat16* __restrict__ out1, uint8_t* __restrict__ q1, uint8_t* __restrict__ sf1,
+        const float* __restrict__ read_logit2, const __nv_bfloat16* __restrict__ weight2, float eps2,
+        __nv_bfloat16* __restrict__ out2, uint8_t* __restrict__ q2, uint8_t* __restrict__ sf2,
+        unsigned* __restrict__ timeout_flag) {
+  constexpr int kWarps = (kH / 16) / 32;
+  __shared__ float s_red1[kWarps];
+  __shared__ float s_red2[kWarps];
+  __shared__ float s_wr[3], s_ret[3], s_f1[3], s_f2[3];
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int m = blockIdx.x;
+  const int peer = rank ^ 1;
+  const int c = tid * 16;
+  const size_t e0 = (size_t)m * kH + c;
+  const size_t base_soff = (size_t)m * (3 * kH) + c;
+
+  if (tid < 3) {
+    s_wr[tid] = sigmoid_f32(ld_weak_f32(write_logit + tid)) * 2.0f;
+    s_ret[tid] = fmaf(sigmoid_f32(-ld_weak_f32(retention_logit + tid)), -max_forget, 1.0f);
+    s_f1[tid] = bf16_round_f32(sigmoid_f32(ld_weak_f32(read_logit1 + tid)));
+    if constexpr (READ2) {
+      s_f2[tid] = bf16_round_f32(sigmoid_f32(ld_weak_f32(read_logit2 + tid)));
+    }
+  }
+
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+  }
+
+  const unsigned seq = ld_relaxed_gpu_u32(ctrl) + 1u;
+  const int slot = seq & (kNSlots - 1);
+
+  const uint4 lx0 = ld128_global(reinterpret_cast<const uint4*>(x_local + e0));
+  const uint4 lx1 = ld128_global(reinterpret_cast<const uint4*>(x_local + e0 + 8));
+  __nv_bfloat16* p_dst = reinterpret_cast<__nv_bfloat16*>(peer_data) + (size_t)(slot * 2 + rank) * (size_t)M_MAX * (size_t)pool_H;
+  st128_global(reinterpret_cast<uint4*>(p_dst + e0), lx0);
+  st128_global(reinterpret_cast<uint4*>(p_dst + e0 + 8), lx1);
+  fence_release_gpu();
+  __syncthreads();
+
+  if (tid == 0) {
+    __threadfence_system();
+    st_release_sys_u32(reinterpret_cast<unsigned*>(peer_flag) + (size_t)(slot * 2 + rank) * kFlagStride + m, seq);
+    const unsigned* f = flags + (size_t)(slot * 2 + peer) * kFlagStride + m;
+    unsigned spins = 0;
+    while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
+      if (++spins > (1u << 27)) {
+        red_relaxed_gpu_or_u32(timeout_flag, 1u << peer);
+        break;
+      }
+    }
+    fence_acquire_sys();
+  }
+  __syncthreads();
+
+  const __nv_bfloat16* p_base = rbuf + (size_t)(slot * 2 + peer) * (size_t)M_MAX * (size_t)pool_H;
+  float upd[16];
+  {
+    const uint4 px0 = ld128_global(reinterpret_cast<const uint4*>(p_base + e0));
+    const uint4 px1 = ld128_global(reinterpret_cast<const uint4*>(p_base + e0 + 8));
+    const uint4 s0 = sum8_pair_reg(lx0, px0);
+    const uint4 s1 = sum8_pair_reg(lx1, px1);
+    float t0[8], t1[8];
+    unpack_u4_bf16(s0, t0);
+    unpack_u4_bf16(s1, t1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      upd[i] = t0[i];
+      upd[8 + i] = t1[i];
+    }
+  }
+
+  if constexpr (HAS_EXTRA) {
+    const uint4 ex0 = *reinterpret_cast<const uint4*>(extra_update + e0);
+    const uint4 ex1 = *reinterpret_cast<const uint4*>(extra_update + e0 + 8);
+    float t0[8], t1[8];
+    unpack_u4_bf16(ex0, t0);
+    unpack_u4_bf16(ex1, t1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      upd[i] += t0[i];
+      upd[8 + i] += t1[i];
+    }
+  }
+
+  float mix1[16];
+  float mix2[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    mix1[i] = 0.0f;
+    if constexpr (READ2) mix2[i] = 0.0f;
+  }
+
+  const uint4 s0v0 = *reinterpret_cast<const uint4*>(streams + base_soff);
+  const uint4 s0v1 = *reinterpret_cast<const uint4*>(streams + base_soff + 8);
+  const uint4 s1v0 = *reinterpret_cast<const uint4*>(streams + base_soff + kH);
+  const uint4 s1v1 = *reinterpret_cast<const uint4*>(streams + base_soff + kH + 8);
+  const uint4 s2v0 = *reinterpret_cast<const uint4*>(streams + base_soff + 2 * kH);
+  const uint4 s2v1 = *reinterpret_cast<const uint4*>(streams + base_soff + 2 * kH + 8);
+  const uint4 sv0_arr[3] = {s0v0, s1v0, s2v0};
+  const uint4 sv1_arr[3] = {s0v1, s1v1, s2v1};
+
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    const float wr = s_wr[s];
+    const float rt = s_ret[s];
+    const float f1 = s_f1[s];
+    const float f2 = READ2 ? s_f2[s] : 0.0f;
+    const size_t soff = base_soff + (size_t)s * kH;
+    float x0[8], x1[8];
+    unpack_u4_bf16(sv0_arr[s], x0);
+    unpack_u4_bf16(sv1_arr[s], x1);
+    uint4 ns0, ns1;
+    uint32_t* w0 = reinterpret_cast<uint32_t*>(&ns0);
+    uint32_t* w1 = reinterpret_cast<uint32_t*>(&ns1);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t pk0 = f32x2_to_bf16x2_u32(
+          fmaf(upd[2 * k], wr, x0[2 * k] * rt),
+          fmaf(upd[2 * k + 1], wr, x0[2 * k + 1] * rt));
+      const uint32_t pk1 = f32x2_to_bf16x2_u32(
+          fmaf(upd[8 + 2 * k], wr, x1[2 * k] * rt),
+          fmaf(upd[8 + 2 * k + 1], wr, x1[2 * k + 1] * rt));
+      w0[k] = pk0;
+      w1[k] = pk1;
+      const float xn0_lo = __uint_as_float(pk0 << 16);
+      const float xn0_hi = __uint_as_float(pk0 & 0xFFFF0000u);
+      const float xn1_lo = __uint_as_float(pk1 << 16);
+      const float xn1_hi = __uint_as_float(pk1 & 0xFFFF0000u);
+      mix1[2 * k] = fmaf(f1, xn0_lo, mix1[2 * k]);
+      mix1[2 * k + 1] = fmaf(f1, xn0_hi, mix1[2 * k + 1]);
+      mix1[8 + 2 * k] = fmaf(f1, xn1_lo, mix1[8 + 2 * k]);
+      mix1[8 + 2 * k + 1] = fmaf(f1, xn1_hi, mix1[8 + 2 * k + 1]);
+      if constexpr (READ2) {
+        mix2[2 * k] = fmaf(f2, xn0_lo, mix2[2 * k]);
+        mix2[2 * k + 1] = fmaf(f2, xn0_hi, mix2[2 * k + 1]);
+        mix2[8 + 2 * k] = fmaf(f2, xn1_lo, mix2[8 + 2 * k]);
+        mix2[8 + 2 * k + 1] = fmaf(f2, xn1_hi, mix2[8 + 2 * k + 1]);
+      }
+    }
+    *reinterpret_cast<uint4*>(new_streams + soff) = ns0;
+    *reinterpret_cast<uint4*>(new_streams + soff + 8) = ns1;
+  }
+
+  uint4 m1_bf0, m1_bf1, m2_bf0, m2_bf1;
+  uint32_t* m1w0 = reinterpret_cast<uint32_t*>(&m1_bf0);
+  uint32_t* m1w1 = reinterpret_cast<uint32_t*>(&m1_bf1);
+  uint32_t* m2w0 = reinterpret_cast<uint32_t*>(&m2_bf0);
+  uint32_t* m2w1 = reinterpret_cast<uint32_t*>(&m2_bf1);
+  float sq1 = 0.0f, sq2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t p1 = f32x2_to_bf16x2_u32(mix1[2 * k], mix1[2 * k + 1]);
+    m1w0[k] = p1;
+    const float a0 = __uint_as_float(p1 << 16);
+    const float a1 = __uint_as_float(p1 & 0xFFFF0000u);
+    sq1 = fmaf(a0, a0, sq1);
+    sq1 = fmaf(a1, a1, sq1);
+    if constexpr (READ2) {
+      const uint32_t p2 = f32x2_to_bf16x2_u32(mix2[2 * k], mix2[2 * k + 1]);
+      m2w0[k] = p2;
+      const float c0 = __uint_as_float(p2 << 16);
+      const float c1 = __uint_as_float(p2 & 0xFFFF0000u);
+      sq2 = fmaf(c0, c0, sq2);
+      sq2 = fmaf(c1, c1, sq2);
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint32_t p1 = f32x2_to_bf16x2_u32(mix1[8 + 2 * k], mix1[8 + 2 * k + 1]);
+    m1w1[k] = p1;
+    const float b0 = __uint_as_float(p1 << 16);
+    const float b1 = __uint_as_float(p1 & 0xFFFF0000u);
+    sq1 = fmaf(b0, b0, sq1);
+    sq1 = fmaf(b1, b1, sq1);
+    if constexpr (READ2) {
+      const uint32_t p2 = f32x2_to_bf16x2_u32(mix2[8 + 2 * k], mix2[8 + 2 * k + 1]);
+      m2w1[k] = p2;
+      const float d0 = __uint_as_float(p2 << 16);
+      const float d1 = __uint_as_float(p2 & 0xFFFF0000u);
+      sq2 = fmaf(d0, d0, sq2);
+      sq2 = fmaf(d1, d1, sq2);
+    }
+  }
+  const uint4 w1v0 = ld128_global(weight1 + c);
+  const uint4 w1v1 = ld128_global(weight1 + c + 8);
+  uint4 w2v0, w2v1;
+  if constexpr (READ2) {
+    w2v0 = ld128_global(weight2 + c);
+    w2v1 = ld128_global(weight2 + c + 8);
+  }
+#pragma unroll
+  for (int sh = 16; sh >= 1; sh >>= 1) {
+    sq1 += __shfl_xor_sync(0xffffffffu, sq1, sh);
+    if constexpr (READ2) sq2 += __shfl_xor_sync(0xffffffffu, sq2, sh);
+  }
+  if (lane == 0) {
+    s_red1[warp] = sq1;
+    if constexpr (READ2) s_red2[warp] = sq2;
+  }
+  __syncthreads();
+
+  float tot1 = 0.0f, tot2 = 0.0f;
+#pragma unroll
+  for (int wp = 0; wp < kWarps; ++wp) {
+    tot1 += s_red1[wp];
+    if constexpr (READ2) tot2 += s_red2[wp];
+  }
+  const float rstd1 = rsqrtf(tot1 * (1.0f / (float)kH) + eps1);
+  const float rstd2 = READ2 ? rsqrtf(tot2 * (1.0f / (float)kH) + eps2) : 0.0f;
+
+  emit_rmsnorm_read_packed<kH>(m1_bf0, m1_bf1, rstd1, w1v0, w1v1, (flags_mask & 1) != 0, (flags_mask & 2) != 0,
+                               out1, q1, sf1, m, M, tid, c, e0);
+  if constexpr (READ2) {
+    emit_rmsnorm_read_packed<kH>(m2_bf0, m2_bf1, rstd2, w2v0, w2v1, (flags_mask & 4) != 0, (flags_mask & 8) != 0,
+                                 out2, q2, sf2, m, M, tid, c, e0);
+  }
+
+  __syncthreads();
+  complete_consumer_seq(ctrl, tid);
+  __syncthreads();
+  if constexpr (PDL) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+}
+
 // =============================================================================
 // 3. Single-CTA P2P All-Gather for small [M<=8, D<=4] FP32 tensors (TP=4 & TP=2)
 // =============================================================================
@@ -1452,6 +1761,125 @@ void wait_reduce_wide_bf16_tp2(
     dispatch_wait_reduce_wide_tp2<3072>(
         x_local, rank, M_MAX, pool_H, rbuf, flags, ctrl, extra_update, streams, new_streams,
         write_logit, retention_logit, max_forget, read_logit1, weight1, eps1, flags_mask,
+        out1, q1, sf1, read_logit2, weight2, eps2, out2, q2, sf2, timeout_flag, use_pdl);
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
+void push_wait_reduce_tp2_v5(
+    torch::Tensor x_local, int64_t M_MAX, int64_t pool_H, int64_t rank,
+    int64_t peer_data, int64_t peer_flag, torch::Tensor rbuf, torch::Tensor flags,
+    torch::Tensor ctrl, torch::Tensor out, torch::Tensor timeout_flag, bool use_pdl) {
+  using namespace nemochonk_p2p_wide;
+  const int M = (int)x_local.size(0);
+  const int H = (int)x_local.size(1);
+  if (M == 0) return;
+  TORCH_CHECK(M <= kFlagStride && (H % 16) == 0 && (H / 16) <= 1024);
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(x_local.data_ptr());
+  auto* rp = reinterpret_cast<const __nv_bfloat16*>(rbuf.data_ptr());
+  auto* fp = reinterpret_cast<const unsigned*>(flags.data_ptr());
+  auto* cp = reinterpret_cast<unsigned*>(ctrl.data_ptr());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  auto* tp = reinterpret_cast<unsigned*>(timeout_flag.data_ptr());
+  if (use_pdl) {
+    launch_pdl(dim3(M), dim3(H / 16), stream, push_wait_reduce_tp2_v5_kernel<true>,
+               xp, H, (int)M_MAX, (int)pool_H, (int)rank, (uint64_t)peer_data, (uint64_t)peer_flag,
+               rp, fp, cp, op, tp);
+  } else {
+    push_wait_reduce_tp2_v5_kernel<false><<<M, H / 16, 0, stream>>>(
+        xp, H, (int)M_MAX, (int)pool_H, (int)rank, (uint64_t)peer_data, (uint64_t)peer_flag,
+        rp, fp, cp, op, tp);
+  }
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+}
+
+template <int kH>
+static void dispatch_push_wait_reduce_wide_tp2_v5(
+    torch::Tensor x_local, int64_t rank, int64_t M_MAX, int64_t pool_H,
+    int64_t peer_data, int64_t peer_flag,
+    torch::Tensor rbuf, torch::Tensor flags, torch::Tensor ctrl,
+    c10::optional<torch::Tensor> extra_update,
+    torch::Tensor streams, torch::Tensor new_streams, torch::Tensor write_logit,
+    torch::Tensor retention_logit, double max_forget, torch::Tensor read_logit1,
+    torch::Tensor weight1, double eps1, int64_t flags_mask,
+    c10::optional<torch::Tensor> out1, c10::optional<torch::Tensor> q1, c10::optional<torch::Tensor> sf1,
+    c10::optional<torch::Tensor> read_logit2, c10::optional<torch::Tensor> weight2, double eps2,
+    c10::optional<torch::Tensor> out2, c10::optional<torch::Tensor> q2, c10::optional<torch::Tensor> sf2,
+    torch::Tensor timeout_flag, bool use_pdl) {
+  using namespace nemochonk_p2p_wide;
+  const int M = (int)x_local.size(0);
+  TORCH_CHECK(M <= kFlagStride);
+  const bool has_extra = extra_update.has_value();
+  const bool read2 = read_logit2.has_value();
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+
+  const __nv_bfloat16* x_p = reinterpret_cast<const __nv_bfloat16*>(x_local.data_ptr());
+  const __nv_bfloat16* rb_p = reinterpret_cast<const __nv_bfloat16*>(rbuf.data_ptr());
+  const unsigned* fl_p = reinterpret_cast<const unsigned*>(flags.data_ptr());
+  unsigned* ct_p = reinterpret_cast<unsigned*>(ctrl.data_ptr());
+  const __nv_bfloat16* ex_p = has_extra ? reinterpret_cast<const __nv_bfloat16*>(extra_update->data_ptr()) : nullptr;
+  const __nv_bfloat16* st_p = reinterpret_cast<const __nv_bfloat16*>(streams.data_ptr());
+  __nv_bfloat16* nst_p = reinterpret_cast<__nv_bfloat16*>(new_streams.data_ptr());
+  const float* wl_p = write_logit.data_ptr<float>();
+  const float* rl_p = retention_logit.data_ptr<float>();
+  const float* r1_p = read_logit1.data_ptr<float>();
+  const __nv_bfloat16* w1_p = reinterpret_cast<const __nv_bfloat16*>(weight1.data_ptr());
+  __nv_bfloat16* o1_p = out1.has_value() ? reinterpret_cast<__nv_bfloat16*>(out1->data_ptr()) : nullptr;
+  uint8_t* q1_p = q1.has_value() ? reinterpret_cast<uint8_t*>(q1->data_ptr()) : nullptr;
+  uint8_t* sf1_p = sf1.has_value() ? sf1->data_ptr<uint8_t>() : nullptr;
+  const float* r2_p = read2 ? read_logit2->data_ptr<float>() : nullptr;
+  const __nv_bfloat16* w2_p = read2 ? reinterpret_cast<const __nv_bfloat16*>(weight2->data_ptr()) : nullptr;
+  __nv_bfloat16* o2_p = (read2 && out2.has_value()) ? reinterpret_cast<__nv_bfloat16*>(out2->data_ptr()) : nullptr;
+  uint8_t* q2_p = (read2 && q2.has_value()) ? reinterpret_cast<uint8_t*>(q2->data_ptr()) : nullptr;
+  uint8_t* sf2_p = (read2 && sf2.has_value()) ? sf2->data_ptr<uint8_t>() : nullptr;
+  unsigned* to_p = reinterpret_cast<unsigned*>(timeout_flag.data_ptr());
+
+  auto go = [&]<bool EX, bool R2>() {
+    if (use_pdl) {
+      launch_pdl(dim3(M), dim3(kH / 16), stream, p2p_push_wait_reduce_wide_bf16_tp2_v5_kernel<kH, EX, R2, true>,
+                 x_p, (int)rank, M, (int)M_MAX, (int)pool_H, (uint64_t)peer_data, (uint64_t)peer_flag,
+                 rb_p, fl_p, ct_p, ex_p, st_p, nst_p, wl_p, rl_p, (float)max_forget,
+                 r1_p, w1_p, (float)eps1, (int)flags_mask, o1_p, q1_p, sf1_p,
+                 r2_p, w2_p, (float)eps2, o2_p, q2_p, sf2_p, to_p);
+    } else {
+      p2p_push_wait_reduce_wide_bf16_tp2_v5_kernel<kH, EX, R2, false><<<M, kH / 16, 0, stream>>>(
+          x_p, (int)rank, M, (int)M_MAX, (int)pool_H, (uint64_t)peer_data, (uint64_t)peer_flag,
+          rb_p, fl_p, ct_p, ex_p, st_p, nst_p, wl_p, rl_p, (float)max_forget,
+          r1_p, w1_p, (float)eps1, (int)flags_mask, o1_p, q1_p, sf1_p,
+          r2_p, w2_p, (float)eps2, o2_p, q2_p, sf2_p, to_p);
+    }
+  };
+  if (!has_extra && !read2) go.template operator()<false, false>();
+  else if (!has_extra && read2) go.template operator()<false, true>();
+  else if (has_extra && !read2) go.template operator()<true, false>();
+  else go.template operator()<true, true>();
+}
+
+void push_wait_reduce_wide_bf16_tp2_v5(
+    torch::Tensor x_local, int64_t rank, int64_t M_MAX, int64_t pool_H,
+    int64_t peer_data, int64_t peer_flag, torch::Tensor rbuf,
+    torch::Tensor flags, torch::Tensor ctrl, c10::optional<torch::Tensor> extra_update,
+    torch::Tensor streams, torch::Tensor new_streams, torch::Tensor write_logit,
+    torch::Tensor retention_logit, double max_forget, torch::Tensor read_logit1,
+    torch::Tensor weight1, double eps1, int64_t flags_mask,
+    c10::optional<torch::Tensor> out1, c10::optional<torch::Tensor> q1, c10::optional<torch::Tensor> sf1,
+    c10::optional<torch::Tensor> read_logit2, c10::optional<torch::Tensor> weight2, double eps2,
+    c10::optional<torch::Tensor> out2, c10::optional<torch::Tensor> q2, c10::optional<torch::Tensor> sf2,
+    torch::Tensor timeout_flag, bool use_pdl) {
+  const int M = (int)x_local.size(0);
+  if (M == 0) return;
+  const int H = (int)x_local.size(1);
+  TORCH_CHECK((H == 5632 || H == 3072) && streams.scalar_type() == torch::kBFloat16);
+  if (H == 5632) {
+    dispatch_push_wait_reduce_wide_tp2_v5<5632>(
+        x_local, rank, M_MAX, pool_H, peer_data, peer_flag, rbuf, flags, ctrl, extra_update,
+        streams, new_streams, write_logit, retention_logit, max_forget, read_logit1, weight1, eps1, flags_mask,
+        out1, q1, sf1, read_logit2, weight2, eps2, out2, q2, sf2, timeout_flag, use_pdl);
+  } else {
+    dispatch_push_wait_reduce_wide_tp2_v5<3072>(
+        x_local, rank, M_MAX, pool_H, peer_data, peer_flag, rbuf, flags, ctrl, extra_update,
+        streams, new_streams, write_logit, retention_logit, max_forget, read_logit1, weight1, eps1, flags_mask,
         out1, q1, sf1, read_logit2, weight2, eps2, out2, q2, sf2, timeout_flag, use_pdl);
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
@@ -5244,6 +5672,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("push_tp2", &push_tp2);
   m.def("wait_reduce_tp2", &wait_reduce_tp2);
   m.def("wait_reduce_wide_bf16_tp2", &wait_reduce_wide_bf16_tp2);
+  m.def("push_wait_reduce_tp2_v5", &push_wait_reduce_tp2_v5);
+  m.def("push_wait_reduce_wide_bf16_tp2_v5", &push_wait_reduce_wide_bf16_tp2_v5);
   m.def("allgather_small_f32", &allgather_small_f32);
   m.def("allgather_bf16", &allgather_bf16);
   m.def("raw_malloc", &raw_malloc);

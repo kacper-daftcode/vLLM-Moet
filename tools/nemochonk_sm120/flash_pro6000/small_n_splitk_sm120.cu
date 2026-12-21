@@ -139,21 +139,22 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 //     using <= 56 regs x 352 = <= 19,712 regs/CTA (< 24,576 free regs/SM alongside 2x moe_w4a8_v5!)
 //   - Reads W ONCE for M_CTA tokens (2x-4x less W traffic, 2x-4x fewer CTAs!), 0-bit-diff!
 // =============================================================================
-template <int M_CTA, bool W_EF>
-__global__ void __launch_bounds__(352, (M_CTA <= 2) ? 4 : 2)
+template <int M_CTA, bool W_EF, int K_DIM = kK, int THREADS = 352>
+__global__ void __launch_bounds__(THREADS, (M_CTA <= 2) ? 4 : 2)
 simt_v8_splitm_352t_parburst_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ W,
     __nv_bfloat16* __restrict__ Y,
     int M, int N) {
+  constexpr int kWarps = THREADS / 32;
   const int n = blockIdx.x;
   const int m0 = blockIdx.y * M_CTA;
-  const int tid = threadIdx.x;  // 0..351
-  const int warp = tid >> 5;    // 0..10
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
   const int lane = tid & 31;
   const int byte_off = tid << 5;
 
-  const char* w_row = reinterpret_cast<const char*>(W + (int64_t)n * kK);
+  const char* w_row = reinterpret_cast<const char*>(W + (int64_t)n * K_DIM);
   const char* x_base = reinterpret_cast<const char*>(X) + byte_off;
 
   uint32_t wv[8];
@@ -164,11 +165,11 @@ simt_v8_splitm_352t_parburst_kernel(
 #pragma unroll
   for (int dm = 0; dm < M_CTA; ++dm) {
     if (m0 + dm < M) {
-      ld_v8_ca(x_base + (int64_t)(m0 + dm) * (kK * 2), xv[dm]);
+      ld_v8_ca(x_base + (int64_t)(m0 + dm) * (K_DIM * 2), xv[dm]);
     }
   }
 
-  __shared__ float s_red[M_CTA][11];
+  __shared__ float s_red[M_CTA][kWarps];
 #pragma unroll
   for (int dm = 0; dm < M_CTA; ++dm) {
     if (m0 + dm < M) {
@@ -181,7 +182,7 @@ simt_v8_splitm_352t_parburst_kernel(
   if (warp < M_CTA) {
     const int m = m0 + warp;
     if (m < M) {
-      float v = (lane < 11) ? s_red[warp][lane] : 0.0f;
+      float v = (lane < kWarps) ? s_red[warp][lane] : 0.0f;
       v = warp_sum(v);
       if (lane == 0) Y[(int64_t)m * N + n] = f32_to_bf16(v);
     }
@@ -677,7 +678,7 @@ torch::Tensor small_n_splitk_sm120(torch::Tensor x, torch::Tensor w, int64_t var
   TORCH_CHECK(x.is_cuda() && w.is_cuda() && x.is_contiguous() && w.is_contiguous());
   TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && w.scalar_type() == torch::kBFloat16);
   const int M = (int)x.size(0), K = (int)x.size(1), N = (int)w.size(0);
-  TORCH_CHECK(K == kK && w.size(1) == kK && M >= 1 && M <= 16);
+  TORCH_CHECK((K == kK || K == 3072) && w.size(1) == K && M >= 1 && M <= 16);
   auto out = torch::empty({M, N}, x.options());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   int dev = x.device().index();
@@ -687,6 +688,24 @@ torch::Tensor small_n_splitk_sm120(torch::Tensor x, torch::Tensor w, int64_t var
   auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
   auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
   auto* yp = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+
+  if (K == 3072) {
+    // Nano K=3072: 192 threads = 6 warps, exact 16 BF16/thread (0 wasted threads, 0 spills!)
+    if (M == 1) {
+      simt_v8_splitm_352t_parburst_kernel<1, true, 3072, 192><<<dim3(N, 1), 192, 0, stream>>>(xp, wp, yp, M, N);
+    } else if (M <= 2) {
+      simt_v8_splitm_352t_parburst_kernel<2, true, 3072, 192><<<dim3(N, 1), 192, 0, stream>>>(xp, wp, yp, M, N);
+    } else if (M <= 4) {
+      simt_v8_splitm_352t_parburst_kernel<4, true, 3072, 192><<<dim3(N, 1), 192, 0, stream>>>(xp, wp, yp, M, N);
+    } else if (M <= 8) {
+      simt_v8_splitm_352t_parburst_kernel<4, false, 3072, 192><<<dim3(N, (M + 3) / 4), 192, 0, stream>>>(xp, wp, yp, M, N);
+    } else {
+      simt_v8_splitm_352t_parburst_kernel<4, false, 3072, 192><<<dim3(N, (M + 3) / 4), 192, 0, stream>>>(xp, wp, yp, M, N);
+    }
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+    return out;
+  }
+
   auto* wsr = g_ws[dev].ws_red;
   auto* wsc = g_ws[dev].ws_cnt;
 

@@ -63,14 +63,21 @@ def prepare_weights_sm120(
     return w_prep, sf_prep
 
 
+
+
 def _get_ws(device: torch.device, max_m: int, topk: int, H: int, N: int, num_experts: int) -> dict[str, Any]:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    ws = _WORKSPACES.get(dev_idx)
-    max_pairs = max(max_m * topk, 640)
+    # Keep decode workspace (M <= 64) immutable forever so CUDA-graph-captured pointers
+    # (a_q, a_sf, inter_q, inter_sf, route_out, ctrl) are NEVER invalidated by M > 64 prefills!
+    is_dec_ws = (max_m <= 64)
+    key = (dev_idx, is_dec_ws)
+    ws = _WORKSPACES.get(key)
+    eff_m = 64 if is_dec_ws else max(max_m, 64)
+    max_pairs = max(eff_m * topk, 640)
     max_chunks = max_pairs + num_experts
     if (
         ws is None
-        or ws["max_m"] < max_m
+        or ws["max_m"] < eff_m
         or ws["max_pairs"] < max_pairs
         or ws["H"] < H
         or ws["N"] < N
@@ -80,13 +87,13 @@ def _get_ws(device: torch.device, max_m: int, topk: int, H: int, N: int, num_exp
         ctrl = torch.empty(ext.dec_ctrl_ints(), dtype=torch.int32, device=device)
         ext.dec_ctrl_init(ctrl)
         ws = {
-            "max_m": max(max_m, 64),
+            "max_m": eff_m,
             "max_pairs": max_pairs,
             "H": H,
             "N": N,
             "E": num_experts,
-            "a_q": torch.empty((max(max_m, 64), H // 4), dtype=torch.uint32, device=device),
-            "a_sf": torch.empty((max(max_m, 64), H // 128), dtype=torch.uint32, device=device),
+            "a_q": torch.empty((eff_m, H // 4), dtype=torch.uint32, device=device),
+            "a_sf": torch.empty((eff_m, H // 128), dtype=torch.uint32, device=device),
             "inter_q": torch.empty((max_pairs, N // 4), dtype=torch.uint32, device=device),
             "inter_sf": torch.empty((max_pairs, N // 128), dtype=torch.uint32, device=device),
             "route_out": torch.empty((max_pairs, H), dtype=torch.bfloat16, device=device),
@@ -100,7 +107,7 @@ def _get_ws(device: torch.device, max_m: int, topk: int, H: int, N: int, num_exp
             "chunk_nrows": torch.empty(max_chunks, dtype=torch.int32, device=device),
             "total_chunks": torch.empty(1, dtype=torch.int32, device=device),
         }
-        _WORKSPACES[dev_idx] = ws
+        _WORKSPACES[key] = ws
     return ws
 
 
@@ -185,6 +192,7 @@ def run_moe_w4a8_sm120(
             a_q, a_sf, w1, w1_sf, inter_q, inter_sf, w2, w2_sf,
             ids_c, w_c, route_out, output, ws["ctrl"],
             float(clamp_scale), H, N, num_experts, pf_depth, use_ef,
+            prequant_a is None,
         )
     else:
         ext.moe_prefill(

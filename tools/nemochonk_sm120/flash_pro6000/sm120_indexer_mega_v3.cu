@@ -325,8 +325,8 @@ __device__ __forceinline__ void do_k_norm_cache_w32(
   }
 }
 
-template <int MODE, bool MX_SCALE, bool SLOT_I64, bool PDL>
-__global__ void __launch_bounds__((MODE == 2) ? 160 : 32, (MODE == 2) ? 4 : 16)
+template <int MODE, int N_HEADS, bool MX_SCALE, bool SLOT_I64, bool PDL>
+__global__ void __launch_bounds__((MODE == 2) ? (32 + (N_HEADS / 2) * 32) : 32, (MODE == 2) ? 4 : 16)
 indexer_qk_prep_v3_kernel(
     const __nv_bfloat16* __restrict__ q_ptr, int64_t q_s0, int64_t q_s1,
     const __nv_bfloat16* __restrict__ weights_ptr, int64_t weights_s0,
@@ -983,7 +983,7 @@ __device__ __forceinline__ void run_parallel_row_phase2(
   }
 }
 
-template <int NEXT_N, bool FUSE_REMAP, bool MX_SCALE, bool WRITE_LOGITS_ONLY, bool PDL>
+template <int NEXT_N, int N_HEADS, bool FUSE_REMAP, bool MX_SCALE, bool WRITE_LOGITS_ONLY, bool PDL>
 __global__ void __launch_bounds__(kThreads, 1)
 sm120_indexer_mqa_topk_remap_v3_kernel(
     const uint8_t* __restrict__ q_fp8, int64_t q_s0, int64_t q_s1,
@@ -1053,20 +1053,33 @@ sm120_indexer_mqa_topk_remap_v3_kernel(
   const int g = lane >> 2;  // 0..7
   const int t = lane & 3;   // 0..3
 
-  // Load ALL NEXT_N query tokens into registers ONCE!
+  // Load ALL NEXT_N query tokens into registers ONCE (supports N_HEADS=4 Nano & N_HEADS=8 Flash!)
   uint32_t b_q[NEXT_N][4][2];
   float w0[NEXT_N], w1[NEXT_N];
 #pragma unroll
   for (int qi = 0; qi < NEXT_N; ++qi) {
-    const uint8_t* q_head = q_fp8 + (int64_t)(r0 + qi) * q_s0 + (int64_t)g * q_s1;
+    if (g < N_HEADS) {
+      const uint8_t* q_head = q_fp8 + (int64_t)(r0 + qi) * q_s0 + (int64_t)g * q_s1;
 #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      b_q[qi][ks][0] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + t * 4));
-      b_q[qi][ks][1] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + 16 + t * 4));
+      for (int ks = 0; ks < 4; ++ks) {
+        b_q[qi][ks][0] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + t * 4));
+        b_q[qi][ks][1] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + 16 + t * 4));
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        b_q[qi][ks][0] = 0u;
+        b_q[qi][ks][1] = 0u;
+      }
     }
-    const float* w_row = weights + (int64_t)(r0 + qi) * w_s0;
-    w0[qi] = __ldg(w_row + 2 * t);
-    w1[qi] = __ldg(w_row + 2 * t + 1);
+    if (2 * t < N_HEADS) {
+      const float* w_row = weights + (int64_t)(r0 + qi) * w_s0;
+      w0[qi] = __ldg(w_row + 2 * t);
+      w1[qi] = __ldg(w_row + 2 * t + 1);
+    } else {
+      w0[qi] = 0.0f;
+      w1[qi] = 0.0f;
+    }
   }
 
   __shared__ uint32_t s_hist[NEXT_N][kRadix11];
@@ -1301,7 +1314,7 @@ sm120_indexer_mqa_topk_remap_v3_kernel(
 //             GPU-side `L <= 2048` direct 256-bit remap!
 // Crushes r10 (DeepGEMM + TopK + Remap) at EVERY context length L = 512 .. 131,072!
 // ============================================================================
-template <int NEXT_N, bool MX_SCALE, bool SKIP_SHORT, bool PDL>
+template <int NEXT_N, int N_HEADS, bool MX_SCALE, bool SKIP_SHORT, bool PDL>
 __global__ void __launch_bounds__(kThreads, 2)
 sm120_fp8_mqa_logits_v3_kernel(
     const uint8_t* __restrict__ q_fp8, int64_t q_s0, int64_t q_s1,
@@ -1351,15 +1364,28 @@ sm120_fp8_mqa_logits_v3_kernel(
   float w0[NEXT_N], w1[NEXT_N];
 #pragma unroll
   for (int qi = 0; qi < NEXT_N; ++qi) {
-    const uint8_t* q_head = q_fp8 + (int64_t)(r0 + qi) * q_s0 + (int64_t)g * q_s1;
+    if (g < N_HEADS) {
+      const uint8_t* q_head = q_fp8 + (int64_t)(r0 + qi) * q_s0 + (int64_t)g * q_s1;
 #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      b_q[qi][ks][0] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + t * 4));
-      b_q[qi][ks][1] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + 16 + t * 4));
+      for (int ks = 0; ks < 4; ++ks) {
+        b_q[qi][ks][0] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + t * 4));
+        b_q[qi][ks][1] = __ldg(reinterpret_cast<const uint32_t*>(q_head + ks * 32 + 16 + t * 4));
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        b_q[qi][ks][0] = 0u;
+        b_q[qi][ks][1] = 0u;
+      }
     }
-    const float* w_row = weights + (int64_t)(r0 + qi) * w_s0;
-    w0[qi] = __ldg(w_row + 2 * t);
-    w1[qi] = __ldg(w_row + 2 * t + 1);
+    if (2 * t < N_HEADS) {
+      const float* w_row = weights + (int64_t)(r0 + qi) * w_s0;
+      w0[qi] = __ldg(w_row + 2 * t);
+      w1[qi] = __ldg(w_row + 2 * t + 1);
+    } else {
+      w0[qi] = 0.0f;
+      w1[qi] = 0.0f;
+    }
   }
 
   const int32_t* kv_bt_row = kv_bt + (int64_t)req * kv_bt_s0;
@@ -1641,18 +1667,20 @@ std::tuple<torch::Tensor, torch::Tensor> sm120_indexer_qk_prep_v3(
     bool use_pdl) {
   using namespace sm120_idx_v3;
   const int M = (int)q.size(0);
-  auto q_fp8 = torch::empty({M, 8, 128}, q.options().dtype(torch::kFloat8_e4m3fn));
-  auto w_out = torch::empty({M, 8}, q.options().dtype(torch::kFloat32));
+  const int n_heads = (int)q.size(1);
+  TORCH_CHECK(n_heads == 4 || n_heads == 8, "sm120_indexer_qk_prep_v3 supports n_heads in {4, 8}, got ", n_heads);
+  auto q_fp8 = torch::empty({M, n_heads, 128}, q.options().dtype(torch::kFloat8_e4m3fn));
+  auto w_out = torch::empty({M, n_heads}, q.options().dtype(torch::kFloat32));
   if (M == 0) return {q_fp8, w_out};
 
   const bool slot_i64 = (slot_mapping.scalar_type() == torch::kInt64);
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
 
-  auto launch = [&]<int MD, bool MX, bool S64, bool PDL>() {
-    dim3 grid(M, (MD == 0) ? 9 : ((MD == 1) ? 5 : 1), 1);
-    dim3 block((MD == 2) ? 160 : 32, 1, 1);
+  auto launch = [&]<int MD, int NH, bool MX, bool S64, bool PDL>() {
+    dim3 grid(M, (MD == 0) ? (1 + NH) : ((MD == 1) ? (1 + NH / 2) : 1), 1);
+    dim3 block((MD == 2) ? (32 + (NH / 2) * 32) : 32, 1, 1);
     launch_maybe_pdl(grid, block, 0, stream, PDL,
-        indexer_qk_prep_v3_kernel<MD, MX, S64, PDL>,
+        indexer_qk_prep_v3_kernel<MD, NH, MX, S64, PDL>,
         reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), q.stride(0), q.stride(1),
         reinterpret_cast<const __nv_bfloat16*>(weights.data_ptr()), weights.stride(0),
         reinterpret_cast<uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
@@ -1667,20 +1695,26 @@ std::tuple<torch::Tensor, torch::Tensor> sm120_indexer_qk_prep_v3(
         (float)k_amax_floor);
   };
 
-  auto disp_flags = [&]<int MD>() {
-    if (!use_mx_scale && !slot_i64 && !use_pdl) launch.template operator()<MD, false, false, false>();
-    else if (!use_mx_scale && slot_i64 && !use_pdl) launch.template operator()<MD, false, true, false>();
-    else if (!use_mx_scale && !slot_i64 && use_pdl) launch.template operator()<MD, false, false, true>();
-    else if (!use_mx_scale && slot_i64 && use_pdl) launch.template operator()<MD, false, true, true>();
-    else if (use_mx_scale && !slot_i64 && !use_pdl) launch.template operator()<MD, true, false, false>();
-    else if (use_mx_scale && slot_i64 && !use_pdl) launch.template operator()<MD, true, true, false>();
-    else if (use_mx_scale && !slot_i64 && use_pdl) launch.template operator()<MD, true, false, true>();
-    else launch.template operator()<MD, true, true, true>();
+  auto disp_flags = [&]<int MD, int NH>() {
+    if (!use_mx_scale && !slot_i64 && !use_pdl) launch.template operator()<MD, NH, false, false, false>();
+    else if (!use_mx_scale && slot_i64 && !use_pdl) launch.template operator()<MD, NH, false, true, false>();
+    else if (!use_mx_scale && !slot_i64 && use_pdl) launch.template operator()<MD, NH, false, false, true>();
+    else if (!use_mx_scale && slot_i64 && use_pdl) launch.template operator()<MD, NH, false, true, true>();
+    else if (use_mx_scale && !slot_i64 && !use_pdl) launch.template operator()<MD, NH, true, false, false>();
+    else if (use_mx_scale && slot_i64 && !use_pdl) launch.template operator()<MD, NH, true, true, false>();
+    else if (use_mx_scale && !slot_i64 && use_pdl) launch.template operator()<MD, NH, true, false, true>();
+    else launch.template operator()<MD, NH, true, true, true>();
   };
 
-  if (mode == 0) disp_flags.template operator()<0>();
-  else if (mode == 1) disp_flags.template operator()<1>();
-  else disp_flags.template operator()<2>();
+  if (n_heads == 4) {
+    if (mode == 0) disp_flags.template operator()<0, 4>();
+    else if (mode == 1) disp_flags.template operator()<1, 4>();
+    else disp_flags.template operator()<2, 4>();
+  } else {
+    if (mode == 0) disp_flags.template operator()<0, 8>();
+    else if (mode == 1) disp_flags.template operator()<1, 8>();
+    else disp_flags.template operator()<2, 8>();
+  }
 
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
   return {q_fp8, w_out};
@@ -1707,7 +1741,9 @@ void sm120_indexer_mqa_topk_remap_v3(
     c10::optional<torch::Tensor> token_to_req_opt = c10::nullopt) {
   using namespace sm120_idx_v3;
   const int num_rows = (int)q_fp8.size(0);
-  TORCH_CHECK(next_n == 1 || next_n == 2 || next_n == 4);
+  const int n_heads = (int)q_fp8.size(1);
+  TORCH_CHECK(n_heads == 4 || n_heads >= 8);
+  TORCH_CHECK(next_n >= 1 && next_n <= 4);
   TORCH_CHECK(num_rows % next_n == 0);
   const int B = num_rows / (int)next_n;
   if (B == 0) return;
@@ -1717,10 +1753,12 @@ void sm120_indexer_mqa_topk_remap_v3(
   if (dev < 0) cudaGetDevice(&dev);
   TORCH_CHECK(ensure_ws(dev, num_rows, stream), "MegaIdxWs not warmed up before capture!");
 
-  // Use up to 184 SMs (1 CTA/SM, 100% co-resident & deadlock-free on 188-SM GB202!)
-  int max_ctas = (ctas_per_req_override > 0) ? (int)ctas_per_req_override : (184 / B);
+  int sms = 170;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+  const int cap_sms = std::max(4, sms - 4);
+  int max_ctas = (ctas_per_req_override > 0) ? (int)ctas_per_req_override : (cap_sms / B);
   if (max_seq_len <= kTopK) max_ctas = (int)next_n;
-  if (max_ctas * B > 184) max_ctas = std::max((int)next_n, 184 / B);
+  if (max_ctas * B > cap_sms) max_ctas = std::max((int)next_n, cap_sms / B);
   max_ctas = (max_ctas / (int)next_n) * (int)next_n;
   if (max_ctas < (int)next_n) max_ctas = (int)next_n;
 
@@ -1733,11 +1771,11 @@ void sm120_indexer_mqa_topk_remap_v3(
   int32_t* vc_ptr = valid_counts_opt.has_value() ? valid_counts_opt->data_ptr<int32_t>() : nullptr;
   const int32_t* t2r_ptr = token_to_req_opt.has_value() ? token_to_req_opt->data_ptr<int32_t>() : nullptr;
 
-  auto launch = [&]<int NN, bool FR, bool MX, bool WLO, bool PDL>() {
+  auto launch = [&]<int NN, int NH, bool FR, bool MX, bool WLO, bool PDL>() {
     dim3 grid(max_ctas, B, 1);
     dim3 block(kThreads, 1, 1);
     launch_maybe_pdl(grid, block, 0, stream, PDL,
-        sm120_indexer_mqa_topk_remap_v3_kernel<NN, FR, MX, WLO, PDL>,
+        sm120_indexer_mqa_topk_remap_v3_kernel<NN, NH, FR, MX, WLO, PDL>,
         reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
         weights.data_ptr<float>(), weights.stride(0),
         reinterpret_cast<const uint8_t*>(kv_cache.data_ptr()), kv_cache.stride(0),
@@ -1750,26 +1788,34 @@ void sm120_indexer_mqa_topk_remap_v3(
         B, (int)max_seq_len, max_ctas);
   };
 
-  auto disp_mode = [&]<int NN>() {
+  auto disp_mode = [&]<int NN, int NH>() {
     if (write_logits_only) {
-      if (!use_mx_scale) launch.template operator()<NN, false, false, true, false>();
-      else               launch.template operator()<NN, false, true,  true, false>();
+      if (!use_mx_scale) launch.template operator()<NN, NH, false, false, true, false>();
+      else               launch.template operator()<NN, NH, false, true,  true, false>();
     } else if (fuse_remap) {
-      if (!use_mx_scale && !use_pdl) launch.template operator()<NN, true, false, false, false>();
-      else if (!use_mx_scale && use_pdl) launch.template operator()<NN, true, false, false, true>();
-      else if (use_mx_scale && !use_pdl) launch.template operator()<NN, true, true, false, false>();
-      else launch.template operator()<NN, true, true, false, true>();
+      if (!use_mx_scale && !use_pdl) launch.template operator()<NN, NH, true, false, false, false>();
+      else if (!use_mx_scale && use_pdl) launch.template operator()<NN, NH, true, false, false, true>();
+      else if (use_mx_scale && !use_pdl) launch.template operator()<NN, NH, true, true, false, false>();
+      else launch.template operator()<NN, NH, true, true, false, true>();
     } else {
-      if (!use_mx_scale && !use_pdl) launch.template operator()<NN, false, false, false, false>();
-      else if (!use_mx_scale && use_pdl) launch.template operator()<NN, false, false, false, true>();
-      else if (use_mx_scale && !use_pdl) launch.template operator()<NN, false, true, false, false>();
-      else launch.template operator()<NN, false, true, false, true>();
+      if (!use_mx_scale && !use_pdl) launch.template operator()<NN, NH, false, false, false, false>();
+      else if (!use_mx_scale && use_pdl) launch.template operator()<NN, NH, false, false, false, true>();
+      else if (use_mx_scale && !use_pdl) launch.template operator()<NN, NH, false, true, false, false>();
+      else launch.template operator()<NN, NH, false, true, false, true>();
     }
   };
 
-  if (next_n == 1) disp_mode.template operator()<1>();
-  else if (next_n == 2) disp_mode.template operator()<2>();
-  else disp_mode.template operator()<4>();
+  if (n_heads == 4) {
+    if (next_n == 1) disp_mode.template operator()<1, 4>();
+    else if (next_n == 2) disp_mode.template operator()<2, 4>();
+    else if (next_n == 3) disp_mode.template operator()<3, 4>();
+    else disp_mode.template operator()<4, 4>();
+  } else {
+    if (next_n == 1) disp_mode.template operator()<1, 8>();
+    else if (next_n == 2) disp_mode.template operator()<2, 8>();
+    else if (next_n == 3) disp_mode.template operator()<3, 8>();
+    else disp_mode.template operator()<4, 8>();
+  }
 
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
@@ -1793,7 +1839,9 @@ void sm120_indexer_pipeline_v3(
     bool use_pdl) {
   using namespace sm120_idx_v3;
   const int num_rows = (int)q_fp8.size(0);
-  TORCH_CHECK(next_n == 1 || next_n == 2 || next_n == 4);
+  const int n_heads = (int)q_fp8.size(1);
+  TORCH_CHECK(n_heads == 4 || n_heads >= 8);
+  TORCH_CHECK(next_n >= 1 && next_n <= 4);
   TORCH_CHECK(num_rows % next_n == 0);
   const int B = num_rows / (int)next_n;
   if (B == 0) return;
@@ -1802,6 +1850,9 @@ void sm120_indexer_pipeline_v3(
   int dev = q_fp8.device().index();
   if (dev < 0) cudaGetDevice(&dev);
   TORCH_CHECK(ensure_ws(dev, num_rows, stream), "MegaIdxWs not warmed up!");
+
+  int sms = 170;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
 
   const bool fuse_remap = attn_bt_opt.has_value();
   const int32_t* abt_ptr = fuse_remap ? attn_bt_opt->data_ptr<int32_t>() : nullptr;
@@ -1812,12 +1863,12 @@ void sm120_indexer_pipeline_v3(
   int32_t* vc_ptr = valid_counts_opt.has_value() ? valid_counts_opt->data_ptr<int32_t>() : nullptr;
   const int32_t* t2r_ptr = token_to_req_opt.has_value() ? token_to_req_opt->data_ptr<int32_t>() : nullptr;
 
-  // Launch 1: 0-SMEM 0-spill PIPE2 FP8 H=8 QMMA (skipped completely on host when max_seq_len <= 2048 -> 1-launch -44%!)
+  // Launch 1: 0-SMEM 0-spill PIPE2 FP8 QMMA (skipped completely when max_seq_len <= 2048 -> 1-launch!)
   if (max_seq_len > kTopK) {
-    const int mqa_ctas = std::min(376, std::max(1, 376 / B));
-    auto launch_mqa = [&]<int NN, bool MX, bool PDL>() {
+    const int mqa_ctas = std::min(sms * 2, std::max(1, (sms * 2) / B));
+    auto launch_mqa = [&]<int NN, int NH, bool MX, bool PDL>() {
       launch_maybe_pdl(dim3(mqa_ctas, B, 1), dim3(kThreads, 1, 1), 0, stream, PDL,
-          sm120_fp8_mqa_logits_v3_kernel<NN, MX, true, PDL>,
+          sm120_fp8_mqa_logits_v3_kernel<NN, NH, MX, true, PDL>,
           reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
           weights.data_ptr<float>(), weights.stride(0),
           reinterpret_cast<const uint8_t*>(kv_cache.data_ptr()), kv_cache.stride(0),
@@ -1826,26 +1877,27 @@ void sm120_indexer_pipeline_v3(
           logits_buf.data_ptr<float>(), logits_buf.stride(0),
           B, (int)max_seq_len);
     };
-    if (next_n == 1) {
-      if (!use_mx_scale && !use_pdl) launch_mqa.template operator()<1, false, false>();
-      else if (!use_mx_scale && use_pdl) launch_mqa.template operator()<1, false, true>();
-      else if (use_mx_scale && !use_pdl) launch_mqa.template operator()<1, true, false>();
-      else launch_mqa.template operator()<1, true, true>();
-    } else if (next_n == 2) {
-      if (!use_mx_scale && !use_pdl) launch_mqa.template operator()<2, false, false>();
-      else if (!use_mx_scale && use_pdl) launch_mqa.template operator()<2, false, true>();
-      else if (use_mx_scale && !use_pdl) launch_mqa.template operator()<2, true, false>();
-      else launch_mqa.template operator()<2, true, true>();
+    auto disp_mqa = [&]<int NN, int NH>() {
+      if (!use_mx_scale && !use_pdl) launch_mqa.template operator()<NN, NH, false, false>();
+      else if (!use_mx_scale && use_pdl) launch_mqa.template operator()<NN, NH, false, true>();
+      else if (use_mx_scale && !use_pdl) launch_mqa.template operator()<NN, NH, true, false>();
+      else launch_mqa.template operator()<NN, NH, true, true>();
+    };
+    if (n_heads == 4) {
+      if (next_n == 1) disp_mqa.template operator()<1, 4>();
+      else if (next_n == 2) disp_mqa.template operator()<2, 4>();
+      else if (next_n == 3) disp_mqa.template operator()<3, 4>();
+      else disp_mqa.template operator()<4, 4>();
     } else {
-      if (!use_mx_scale && !use_pdl) launch_mqa.template operator()<4, false, false>();
-      else if (!use_mx_scale && use_pdl) launch_mqa.template operator()<4, false, true>();
-      else if (use_mx_scale && !use_pdl) launch_mqa.template operator()<4, true, false>();
-      else launch_mqa.template operator()<4, true, true>();
+      if (next_n == 1) disp_mqa.template operator()<1, 8>();
+      else if (next_n == 2) disp_mqa.template operator()<2, 8>();
+      else if (next_n == 3) disp_mqa.template operator()<3, 8>();
+      else disp_mqa.template operator()<4, 8>();
     }
   }
 
   // Launch 2: High-occupancy (4 CTAs/SM) Zero-Memset Radix TopK + Fused 256-bit Remap!
-  int topk_ctas = std::min(46, std::max(1, 184 / num_rows));
+  int topk_ctas = std::min(46, std::max(1, (sms - 4) / num_rows));
   if (max_seq_len <= kTopK) topk_ctas = 1;
   auto launch_tr = [&]<bool FR, bool PDL>() {
     launch_maybe_pdl(dim3(topk_ctas, num_rows, 1), dim3(kThreads, 1, 1), 0, stream, PDL,

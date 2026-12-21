@@ -110,16 +110,67 @@ rms_norm_v8_kernel(
   }
 }
 
-// 2. Upgraded BF16 LayerNorm H=5632 (`cvt.rn.bf16x2.f32`, 352t, 0 spills, `st.global.wb.v8`!)
-__global__ void __launch_bounds__(352, 4)
-ln_h5632_352t_v3_kernel(
+// 1b. 1-warp zero-SMEM zero-sync 128-bit RMSNorm for Nano H_latent=768 (32 lanes x 3 uint4 = 768 BF16)
+__global__ void __launch_bounds__(32, 16)
+rms_norm_h768_1w_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ inp,
+    const __nv_bfloat16* __restrict__ weight,
+    float eps) {
+  const int row = blockIdx.x;
+  const int lane = threadIdx.x;
+  const uint4* x4 = reinterpret_cast<const uint4*>(inp + (int64_t)row * 768);
+  const uint4* w4 = reinterpret_cast<const uint4*>(weight);
+  uint4* o4 = reinterpret_cast<uint4*>(out + (int64_t)row * 768);
+  uint4 xv[3], wv[3];
+  float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+  for (int u = 0; u < 3; ++u) {
+    xv[u] = x4[lane + u * 32];
+    wv[u] = w4[lane + u * 32];
+  }
+#pragma unroll
+  for (int u = 0; u < 3; ++u) {
+    const uint32_t r[4] = {xv[u].x, xv[u].y, xv[u].z, xv[u].w};
+#pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+      float a0 = __uint_as_float((r[i] & 0xFFFFu) << 16);
+      float a1 = __uint_as_float(r[i] & 0xFFFF0000u);
+      float a2 = __uint_as_float((r[i + 1] & 0xFFFFu) << 16);
+      float a3 = __uint_as_float(r[i + 1] & 0xFFFF0000u);
+      s0 = fmaf(a0, a0, s0); s1 = fmaf(a1, a1, s1);
+      s2 = fmaf(a2, a2, s2); s3 = fmaf(a3, a3, s3);
+    }
+  }
+  float inv_rms = rsqrtf(fmaf(warp_sum((s0 + s1) + (s2 + s3)), 1.0f / 768.0f, eps));
+#pragma unroll
+  for (int u = 0; u < 3; ++u) {
+    const uint32_t rx[4] = {xv[u].x, xv[u].y, xv[u].z, xv[u].w};
+    const uint32_t rw[4] = {wv[u].x, wv[u].y, wv[u].z, wv[u].w};
+    uint32_t ro[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float x0 = __uint_as_float((rx[i] & 0xFFFFu) << 16);
+      float x1 = __uint_as_float(rx[i] & 0xFFFF0000u);
+      float w0 = __uint_as_float((rw[i] & 0xFFFFu) << 16);
+      float w1 = __uint_as_float(rw[i] & 0xFFFF0000u);
+      ro[i] = pack_f2_bf16x2(x0 * inv_rms * w0, x1 * inv_rms * w1);
+    }
+    o4[lane + u * 32] = make_uint4(ro[0], ro[1], ro[2], ro[3]);
+  }
+}
+
+// 2. Upgraded BF16 LayerNorm (H=5632 352t & H=3072 192t, `cvt.rn.bf16x2.f32`, 0 spills, `st.global.wb.v8`!)
+template <int kH, int kThreads>
+__global__ void __launch_bounds__(kThreads, 4)
+ln_v8_v3_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* __restrict__ bias,
     __nv_bfloat16* __restrict__ out,
     float eps) {
-  constexpr int kH = 5632;
-  constexpr float kInvH = 1.0f / 5632.0f;
+  constexpr float kInvH = 1.0f / (float)kH;
+  constexpr int kWarps = kThreads / 32;
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
@@ -148,8 +199,8 @@ ln_h5632_352t_v3_kernel(
   if (lane == 0) { s_sum[warp] = wsum; s_sq[warp] = wsq; }
   __syncthreads();
   if (warp == 0) {
-    float vs = (lane < 11) ? s_sum[lane] : 0.0f;
-    float vq = (lane < 11) ? s_sq[lane] : 0.0f;
+    float vs = (lane < kWarps) ? s_sum[lane] : 0.0f;
+    float vq = (lane < kWarps) ? s_sq[lane] : 0.0f;
     vs = warp_sum(vs); vq = warp_sum(vq);
     if (lane == 0) {
       float mean = vs * kInvH;
@@ -186,6 +237,10 @@ void rms_norm_v8(torch::Tensor out, torch::Tensor inp, torch::Tensor w, double e
   if (H == 1536) {
     if (mode == 32) sm120_norms_v2::rms_norm_v8_kernel<32, 3, 1536><<<M, 32, 0, s>>>(o, x, wp, (float)eps);
     else            sm120_norms_v2::rms_norm_v8_kernel<96, 1, 1536><<<M, 96, 0, s>>>(o, x, wp, (float)eps);
+  } else if (H == 3072) {
+    sm120_norms_v2::rms_norm_v8_kernel<192, 1, 3072><<<M, 192, 0, s>>>(o, x, wp, (float)eps);
+  } else if (H == 768) {
+    sm120_norms_v2::rms_norm_h768_1w_kernel<<<M, 32, 0, s>>>(o, x, wp, (float)eps);
   } else {
     sm120_norms_v2::rms_norm_v8_kernel<352, 1, 5632><<<M, 352, 0, s>>>(o, x, wp, (float)eps);
   }
@@ -193,13 +248,17 @@ void rms_norm_v8(torch::Tensor out, torch::Tensor inp, torch::Tensor w, double e
 }
 
 void layernorm_v3(torch::Tensor out, torch::Tensor inp, torch::Tensor w, torch::Tensor b, double eps) {
-  const int M = (int)inp.size(0);
+  const int M = (int)inp.size(0), H = (int)inp.size(1);
   auto s = c10::cuda::getCurrentCUDAStream().stream();
-  sm120_norms_v2::ln_h5632_352t_v3_kernel<<<M, 352, 0, s>>>(
-      reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr()),
-      reinterpret_cast<const __nv_bfloat16*>(w.data_ptr()),
-      reinterpret_cast<const __nv_bfloat16*>(b.data_ptr()),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), (float)eps);
+  auto* xp = reinterpret_cast<const __nv_bfloat16*>(inp.data_ptr());
+  auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
+  auto* bp = reinterpret_cast<const __nv_bfloat16*>(b.data_ptr());
+  auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  if (H == 3072) {
+    sm120_norms_v2::ln_v8_v3_kernel<3072, 192><<<M, 192, 0, s>>>(xp, wp, bp, op, (float)eps);
+  } else {
+    sm120_norms_v2::ln_v8_v3_kernel<5632, 352><<<M, 352, 0, s>>>(xp, wp, bp, op, (float)eps);
+  }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
 

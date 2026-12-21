@@ -153,8 +153,8 @@ class NanoHybridRuntime:
             self.R_per_layer = [r_uni] * 29
         self.hot_order: list[list[int]] = plc["hot_order"]
 
-        self.promote_window = int(os.environ.get("VLLM_MOET_NANO_PROMOTE_WINDOW", "12"))
-        self.promote_cap = int(os.environ.get("VLLM_MOET_NANO_PROMOTE_CAP", "4"))
+        self.promote_window = int(os.environ.get("VLLM_MOET_NANO_PROMOTE_WINDOW", "6"))
+        self.promote_cap = int(os.environ.get("VLLM_MOET_NANO_PROMOTE_CAP", "2"))
         self.timeout_ms = int(os.environ.get("VLLM_MOET_NANO_TIMEOUT_MS", "2000"))
         self.scratch_slots = int(os.environ.get("VLLM_MOET_NANO_SCRATCH", "64"))
         self.enable_promotions = os.environ.get("VLLM_MOET_NANO_PROMOTIONS", "1") != "0"

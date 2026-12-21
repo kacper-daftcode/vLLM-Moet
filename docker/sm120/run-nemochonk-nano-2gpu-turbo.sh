@@ -5,16 +5,16 @@
 # + zero-VRAM UVA tok_embeddings + TP=2 PDL P2P AR + optional 4-bit L=12 trellis-kv (25.94 GiB/card).
 #
 # Certified profiles (select via PROFILE=...):
-#   PROFILE=fp8 (default) : 406K GPU VRAM FP8 KV (262K ctx), 540.6 tok/s @ 600W / 493 tok/s @ 400W cap, C=8 1,057 tok/s
-#   PROFILE=vram512k      : 709K GPU VRAM trellis-kv (524K ctx 100% in VRAM!), 470 tok/s @ 600W, 262K NIAH PASS @ 10.7K tok/s
-#   PROFILE=1m            : 1.38M Cold-RAM UVA trellis-kv (1M ctx, 3.25 GiB RAM/rank), 432 tok/s @ 400W cap
+#   PROFILE=fp8 (default) : 293K GPU VRAM FP8 KV (262K ctx), 747.9 tok/s @ 600W / 698.2 tok/s @ 400W cap, C=8 1,253 tok/s
+#   PROFILE=vram512k      : 546K GPU VRAM trellis-kv V2 (524K ctx 100% in VRAM!), 585.5 tok/s @ 600W / 542.2 @ 400W, 268K NIAH PASS
+#   PROFILE=1m            : 1.38M Cold-RAM UVA trellis-kv V2 (1M ctx, 3.25 GiB RAM/rank)
 set -euo pipefail
 
 : "${MODEL_DIR:=/srv/models/NemoChonk-Nano-95B-A7B-Preview}"
 : "${EXL3_DIR:=/srv/models/NemoChonk-Nano-95B-A7B-EXL3-Trunk-d7v6}"
 
 PROFILE="${PROFILE:-fp8}"
-IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r5}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-nano-r6}"
 NAME="${NAME:-nemochonk-nano-2gpu-turbo}"
 GPUS="${GPUS:-0,1}"
 PORT="${PORT:-8022}"
@@ -25,11 +25,11 @@ DOCKER="${DOCKER:-docker}"
 
 case "$PROFILE" in
   fp8)
-    DEFAULT_TKV=0; DEFAULT_COLD=0; DEFAULT_MAXLEN=262144; DEFAULT_KVMEM=2500000000 ;;
+    DEFAULT_TKV=0; DEFAULT_COLD=0; DEFAULT_MAXLEN=262144; DEFAULT_KVMEM=1800000000 ;;
   vram512k)
-    DEFAULT_TKV=1; DEFAULT_COLD=0; DEFAULT_MAXLEN=524288; DEFAULT_KVMEM=2600000000 ;;
+    DEFAULT_TKV=1; DEFAULT_COLD=0; DEFAULT_MAXLEN=524288; DEFAULT_KVMEM=2000000000 ;;
   1m)
-    DEFAULT_TKV=1; DEFAULT_COLD=1; DEFAULT_MAXLEN=1048576; DEFAULT_KVMEM=1800000000 ;;
+    DEFAULT_TKV=1; DEFAULT_COLD=1; DEFAULT_MAXLEN=1048576; DEFAULT_KVMEM=1600000000 ;;
   *)
     echo "Unknown PROFILE='$PROFILE' (expected: fp8 | vram512k | 1m)" >&2; exit 1 ;;
 esac
@@ -39,6 +39,15 @@ TRELLIS_CPU_RAM="${TRELLIS_CPU_RAM:-$DEFAULT_COLD}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-$DEFAULT_MAXLEN}"
 KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-$DEFAULT_KVMEM}"
 SPEC_TOKENS="${SPEC_TOKENS:-2}"
+FAST_OPS="${FAST_OPS:-1}"
+DRAFT_LMHEAD_EXL3="${DRAFT_LMHEAD_EXL3:-}"
+if [[ -z "$DRAFT_LMHEAD_EXL3" ]]; then
+  if [[ -f "$EXL3_DIR/draft_lm_head_k3.safetensors" ]]; then
+    DRAFT_LMHEAD_EXL3="/exl3/draft_lm_head_k3.safetensors"
+  elif [[ -f "$EXL3_DIR/draft_lm_head_k4.safetensors" ]]; then
+    DRAFT_LMHEAD_EXL3="/exl3/draft_lm_head_k4.safetensors"
+  fi
+fi
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-64}"
@@ -99,6 +108,8 @@ $DOCKER run -d --name "$NAME" --restart no \
   -e VLLM_MOET_NANO_MODEL_DIR=/model \
   -e VLLM_MOET_NANO_CPU_EMBED=1 \
   -e VLLM_MOET_NANO_SASS_K7=1 \
+  -e VLLM_MOET_NANO_FAST_OPS="${FAST_OPS}" \
+  -e VLLM_MOET_NANO_DRAFT_LMHEAD_EXL3="${DRAFT_LMHEAD_EXL3}" \
   -e VLLM_MOET_NANO_HYBRID=0 \
   -e VLLM_MOET_NANO_TRELLIS_KV="${TRELLIS_KV}" \
   -e VLLM_MOET_NANO_TRELLIS_CPU_RAM="${TRELLIS_CPU_RAM}" \

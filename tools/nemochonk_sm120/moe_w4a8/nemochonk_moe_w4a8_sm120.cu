@@ -1540,7 +1540,7 @@ __global__ void pf_topk_sum_v5_kernel(const __nv_bfloat16* __restrict__ route_ou
 }
 
 template <int COLS, int STAGES, int MAX_ROWS, int MIN_BLOCKS>
-void launch_v5(DecodeArgs a, int ctas_per_sm, int k_stat_c, cudaStream_t stream, int dev_idx) {
+void launch_v5(DecodeArgs a, int ctas_per_sm, int k_stat_c, cudaStream_t stream, int dev_idx, bool use_pdl = true) {
   using Cfg = DecCfg<COLS, STAGES, MAX_ROWS>;
   auto fn = moe_w4a8_v5_decode_kernel<COLS, STAGES, MAX_ROWS, MIN_BLOCKS>;
   static int sms = 0, max_res = 0;
@@ -1555,17 +1555,24 @@ void launch_v5(DecodeArgs a, int ctas_per_sm, int k_stat_c, cudaStream_t stream,
   // k_static = 0: 100% dynamic FC1 work-stealing -> mathematically deadlock-IMPOSSIBLE under
   // dual-stream SM contention (routed_moe_overlap), even when 187/188 SMs are busy on stream 17!
   a.k_static = 0;
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(grid, 1, 1);
-  cfg.blockDim = dim3(Cfg::kThreads, 1, 1);
-  cfg.dynamicSmemBytes = Cfg::kDynSmem;
-  cfg.stream = stream;
-  cudaLaunchAttribute attr{};
-  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = &attr;
-  cfg.numAttrs = 1;
-  TORCH_CHECK(cudaLaunchKernelEx(&cfg, fn, a) == cudaSuccess);
+  if (use_pdl) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(grid, 1, 1);
+    cfg.blockDim = dim3(Cfg::kThreads, 1, 1);
+    cfg.dynamicSmemBytes = Cfg::kDynSmem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    TORCH_CHECK(cudaLaunchKernelEx(&cfg, fn, a) == cudaSuccess);
+  } else {
+    // When prequant_a skipped quant_bf16_mxfp8_ex, the predecessor kernel on this stream is
+    // gate_topk512 (which writes topk_ids). Do NOT overlap build_tables_v5 with gate_topk512!
+    fn<<<grid, Cfg::kThreads, Cfg::kDynSmem, stream>>>(a);
+    TORCH_CHECK(cudaGetLastError() == cudaSuccess);
+  }
 
   topk_sum_v5_pdl_kernel<<<a.M, a.H / 8, 0, stream>>>(a.route_out, a.ids, a.out, a.M, a.topk, a.H);
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
@@ -1633,7 +1640,7 @@ void moe_fused_decode(torch::Tensor a_q, torch::Tensor a_sf, torch::Tensor w1, t
                       torch::Tensor inter_q, torch::Tensor inter_sf, torch::Tensor w2, torch::Tensor w2_sf,
                       torch::Tensor topk_ids, torch::Tensor topk_weights, torch::Tensor route_out,
                       torch::Tensor out, torch::Tensor ctrl, double clamp_scale, int64_t H, int64_t N,
-                      int64_t num_experts, int64_t pf_depth, int64_t use_ef) {
+                      int64_t num_experts, int64_t pf_depth, int64_t use_ef, bool use_pdl = true) {
   using namespace nemochonk_moe_w4a8;
   (void)pf_depth;
   (void)use_ef;
@@ -1673,41 +1680,51 @@ void moe_fused_decode(torch::Tensor a_q, torch::Tensor a_sf, torch::Tensor w1, t
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const int dev_idx = out.device().index();
 
-  if (num_pairs > 3 * num_experts && M >= 16) {
+  if (H == 768 && N >= 3584 && num_pairs <= 64) {
+    // Nano TP=1 (1x5090 single-stream, N=4096): c=3 (-2.30 us/layer = -67 us/step, 0 bit diffs)
+    a.fd_fc1 = make_fastdiv((int)N >> 6);
+    a.fd_fc2 = make_fastdiv((int)H >> 6);
+    launch_v5<64, 6, 8, 4>(a, 3, 2, stream, dev_idx, use_pdl);
+  } else if (H == 768 && num_pairs <= 256) {
+    // Nano TP=2 (2x5090 dual-stream N=2048): c=2 keeps SM headroom for main_stream (286.2 st/s C=1, 1,216 tok/s C=8!)
+    a.fd_fc1 = make_fastdiv((int)N >> 6);
+    a.fd_fc2 = make_fastdiv((int)H >> 6);
+    launch_v5<64, 6, 8, 4>(a, 2, 2, stream, dev_idx, use_pdl);
+  } else if (num_pairs > 3 * num_experts && M >= 16) {
     a.fd_fc1 = make_fastdiv((int)N >> 7);
     a.fd_fc2 = make_fastdiv((int)H >> 7);
-    launch_v5<128, 4, 16, 3>(a, 2, 2, stream, dev_idx);
+    launch_v5<128, 4, 16, 3>(a, 2, 2, stream, dev_idx, use_pdl);
   } else if (num_pairs <= 16) {
     if (N <= 3584) {
       a.fd_fc1 = make_fastdiv((int)N >> 6);
       a.fd_fc2 = make_fastdiv((int)H >> 6);
-      launch_v5<64, 6, 8, 4>(a, 3, 2, stream, dev_idx);
+      launch_v5<64, 6, 8, 4>(a, 3, 2, stream, dev_idx, use_pdl);
     } else {
       a.fd_fc1 = make_fastdiv((int)N >> 7);
       a.fd_fc2 = make_fastdiv((int)H >> 7);
-      launch_v5<128, 6, 8, 2>(a, 1, 1, stream, dev_idx);
+      launch_v5<128, 6, 8, 2>(a, 1, 1, stream, dev_idx, use_pdl);
     }
   } else if (num_pairs <= 64) {
     if (N <= 1792) {
       a.fd_fc1 = make_fastdiv((int)N >> 7);
       a.fd_fc2 = make_fastdiv((int)H >> 7);
       // c=2, ks=2 fits 100% resident under 56-SM contention (376 <= 396!) -> -6.4% dual-stream win on M=4 uniform!
-      launch_v5<128, 4, 8, 3>(a, 2, 2, stream, dev_idx);
+      launch_v5<128, 4, 8, 3>(a, 2, 2, stream, dev_idx, use_pdl);
     } else {
       a.fd_fc1 = make_fastdiv((int)N >> 6);
       a.fd_fc2 = make_fastdiv((int)H >> 6);
-      launch_v5<64, 6, 8, 4>(a, 2, 2, stream, dev_idx);
+      launch_v5<64, 6, 8, 4>(a, 2, 2, stream, dev_idx, use_pdl);
     }
   } else if (M <= 8 && N <= 1792) {
     // M=8 TP4: 128c_S4 c=2 ks=2 beats 128c_S6 both standalone (-0.8%) AND dual-stream (-3.4%)!
     a.fd_fc1 = make_fastdiv((int)N >> 7);
     a.fd_fc2 = make_fastdiv((int)H >> 7);
-    launch_v5<128, 4, 8, 3>(a, 2, 2, stream, dev_idx);
+    launch_v5<128, 4, 8, 3>(a, 2, 2, stream, dev_idx, use_pdl);
   } else {
     // M=16, 32, 64 (C=4, C=8) & TP2/TP1 large M: 128c_S6 c=1 ks=1 -> 1830-1877 GB/s, zero dual-stream stalls!
     a.fd_fc1 = make_fastdiv((int)N >> 7);
     a.fd_fc2 = make_fastdiv((int)H >> 7);
-    launch_v5<128, 6, 8, 2>(a, 1, 1, stream, dev_idx);
+    launch_v5<128, 6, 8, 2>(a, 1, 1, stream, dev_idx, use_pdl);
   }
   TORCH_CHECK(cudaGetLastError() == cudaSuccess);
 }
@@ -1820,7 +1837,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("prepare_weights", &prepare_weights);
   m.def("quant_bf16_mxfp8", &quant_bf16_mxfp8);
   m.def("quant_bf16_mxfp8_ex", &quant_bf16_mxfp8_ex);
-  m.def("moe_fused_decode", &moe_fused_decode);
+  m.def("moe_fused_decode", &moe_fused_decode,
+        py::arg("a_q"), py::arg("a_sf"), py::arg("w1"), py::arg("w1_sf"),
+        py::arg("inter_q"), py::arg("inter_sf"), py::arg("w2"), py::arg("w2_sf"),
+        py::arg("topk_ids"), py::arg("topk_weights"), py::arg("route_out"),
+        py::arg("out"), py::arg("ctrl"), py::arg("clamp_scale"),
+        py::arg("H"), py::arg("N"), py::arg("num_experts"),
+        py::arg("pf_depth"), py::arg("use_ef"), py::arg("use_pdl") = true);
   m.def("moe_prefill", &moe_fused_prefill);
   m.def("moe_fused_prefill", &moe_fused_prefill);
   m.def("dec_ctrl_init", &dec_ctrl_init);

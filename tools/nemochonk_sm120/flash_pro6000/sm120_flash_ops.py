@@ -90,9 +90,11 @@ def sm120_layernorm_bf16(
     if not x2d.is_contiguous():
         x2d = x2d.contiguous()
     M, H = int(x2d.shape[0]), int(x2d.shape[1])
-    out = torch.empty_like(x2d)
     if M == 0:
-        return out.reshape(orig_shape)
+        return torch.empty_like(x2d).reshape(orig_shape)
+    if H == 3072:
+        return sm120_layernorm_v3_bf16(x2d, weight, bias, eps).reshape(orig_shape)
+    out = torch.empty_like(x2d)
     cs = int(torch.cuda.current_stream(x2d.device).cuda_stream)
     rc = _ln_lib().sm120_layernorm_bf16(
         int(x2d.data_ptr()),
@@ -142,7 +144,7 @@ def sm120_bf16_wk_proj(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     N = int(weight.shape[0])
     if M == 0:
         return torch.empty((0, N), dtype=torch.bfloat16, device=x2d.device)
-    if K == 5632 and N == 136 and M == 1:
+    if (K == 5632 and N == 136 and M == 1) or (K == 3072 and 1 <= M <= 16 and N <= 160):
         res = sm120_small_n_splitk(x2d, weight)
         if res is not None:
             return res
@@ -575,6 +577,20 @@ def _norms_v2_ext():
     return _load_pyext("vllm_moet_sm120_norms_v2", "sm120_norms_v2.cu")
 
 
+def sm120_layernorm_v3_bf16(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float
+) -> torch.Tensor:
+    orig_shape = x.shape
+    x2d = x.reshape(-1, orig_shape[-1])
+    if not x2d.is_contiguous():
+        x2d = x2d.contiguous()
+    out = torch.empty_like(x2d)
+    if x2d.shape[0] == 0:
+        return out.reshape(orig_shape)
+    _norms_v2_ext().layernorm_v3(out, x2d, weight, bias, float(eps))
+    return out.reshape(orig_shape)
+
+
 def sm120_rms_norm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1])
@@ -582,7 +598,7 @@ def sm120_rms_norm_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> to
         x2d = x2d.contiguous()
     out = torch.empty_like(x2d)
     H = int(x2d.shape[1])
-    if H in (1536, 5632) and x2d.shape[0] > 0:
+    if H in (768, 1536, 3072, 5632) and x2d.shape[0] > 0:
         _norms_v2_ext().rms_norm_v8(out, x2d, weight, float(eps), 32)
         return out.reshape(orig_shape)
     _fast_ane_ext().sm120_rms_norm_bf16(out, x2d, weight, float(eps), 0)
@@ -648,9 +664,11 @@ def sm120_small_n_splitk(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | Non
         return None
     M, K = int(x.shape[0]), int(x.shape[1])
     N = int(w.shape[0])
-    if K != 5632 or not (1 <= M <= 16):
+    if K not in (3072, 5632) or not (1 <= M <= 16):
         return None
-    if not (N <= 80 or N in (136, 160)):
+    if K == 5632 and not (N <= 80 or N in (136, 160)):
+        return None
+    if K == 3072 and not (1 <= N <= 160):
         return None
     return _small_n_splitk_ext().small_n_splitk_sm120(x.contiguous(), w.contiguous(), -1)
 
@@ -837,21 +855,24 @@ def sm120_resample_and_insert_v2(
 def warmup_sm120_flash_ops(device: torch.device | None = None) -> None:
     """Pre-load all AOT SM120 libraries & allocate static workspaces once before CUDA graph capture."""
     dev = device or torch.device(f"cuda:{torch.cuda.current_device()}")
-    try:
-        _get_wk_ws(dev)
-        _get_topk_ws(dev, 128)
-        get_fused_remap_vc_buf(dev, 128)
-        _ln_lib()
-        _glue_lib()
-        _zplane_muon_lib()
-        _zplane_muon_v2_lib()
-        _smqa_fp8_ext().warmup_workspace_sm120(64, 32, 64)
-        _fast_ane_ext().warmup_argmax_state()
-        _gdp_post_fused_ext().warmup_gdp_post_fused_sm120(64 * 40)
-        _small_n_splitk_ext().warmup_small_n_splitk_sm120()
-        _indexer_mega_v3_ext().warmup_indexer_mega_v3(128)
-        _gate_topk_ext().warmup_gate_topk_sm120()
-        _sampling_fast_v2_ext().warmup_sampling_v2(128, 256)
-        _norms_v2_ext()
-    except Exception:
-        pass
+    for fn in (
+        lambda: _get_wk_ws(dev),
+        lambda: _get_topk_ws(dev, 128),
+        lambda: get_fused_remap_vc_buf(dev, 128),
+        lambda: _ln_lib(),
+        lambda: _glue_lib(),
+        lambda: _zplane_muon_lib(),
+        lambda: _zplane_muon_v2_lib(),
+        lambda: _smqa_fp8_ext().warmup_workspace_sm120(64, 32, 64),
+        lambda: _fast_ane_ext().warmup_argmax_state(),
+        lambda: _gdp_post_fused_ext().warmup_gdp_post_fused_sm120(64 * 40),
+        lambda: _small_n_splitk_ext().warmup_small_n_splitk_sm120(),
+        lambda: _indexer_mega_v3_ext().warmup_indexer_mega_v3(128),
+        lambda: _gate_topk_ext().warmup_gate_topk_sm120(),
+        lambda: _sampling_fast_v2_ext().warmup_sampling_v2(128, 256),
+        lambda: _norms_v2_ext(),
+    ):
+        try:
+            fn()
+        except Exception:
+            pass

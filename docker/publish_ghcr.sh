@@ -47,6 +47,7 @@ IMAGES=(
   "inkling2-r13|vllm-moet-sm120:inkling2-b974b306-r13|Dockerfile.sm120-inkling2"
   "nemochonk-r8|vllm-moet-sm120:nemochonk-r8|Dockerfile.sm120-nemochonk + the post-compile SASS patch of docs/nemochonk-sm120.md"
   "nemochonk-nano-r5|vllm-moet-sm120:nemochonk-nano-r5|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu"
+  "nemochonk-nano-r6|vllm-moet-sm120:nemochonk-nano-r6|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu (Waves 1-5)"
 )
 
 matches_filter() {
