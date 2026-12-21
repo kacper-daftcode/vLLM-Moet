@@ -20,17 +20,18 @@ or leaves 2× performance and half the context on the table.
   silicon is faster with 0 bit diffs: 473 sites in five NemoChonk-Flash binaries on `nemochonk-r8`,
   ten kernels in five binaries on `nemochonk-flash-r13`.
 - **EXL3 trunks under native MXFP4 experts (NemoChonk Turbo)** — a Hessian-calibrated EXL3
-  `7/6-bpw` dense trunk next to the checkpoint's own MXFP4 routed experts (`KL 0.003–0.004` against
-  BF16) frees the VRAM for a `3.61M`-token FP8 KV pool and, with fused one-launch kernels, takes the
-  422B NemoChonk-Flash from `95.4` to `153.4 steps/s` on 4× RTX PRO 6000 (`324–447 tok/s` on one
-  stream); the same design serves NemoChonk-Nano with vision and a 1M context from two RTX 5090s at
-  `449–541 tok/s`.
+  `7/6-bpw` dense trunk next to the checkpoint's own MXFP4 routed experts (`KL 0.00295` against
+  BF16, `99/100` GSM8K) frees the VRAM for a `3.61M`-token FP8 KV pool and, with fused one-launch
+  kernels, takes the 422B NemoChonk-Flash to `153.7 steps/s` on 4× RTX PRO 6000 (`348–488 tok/s` on
+  one stream; the untouched official BF16 checkpoint on the same image reaches `116.2 steps/s`,
+  `242–355 tok/s` C=1, `772` C=8); the same design serves NemoChonk-Nano with vision and a 1M
+  context from two RTX 5090s at `449–541 tok/s`.
 - **Bit-exact GPU+CPU MoE inside CUDA graphs** — AVX-512 MXFP4 CPU experts + `io_uring` NVMe
   Engram streaming run DeepSeek-V4.1-Flash at full precision on 1–4× RTX 5090 (`147 tok/s`, 0 bit
   mismatches vs all-GPU). A CPU tier of the same kind serves the 422B NemoChonk-Flash from two RTX
-  PRO 6000s (`384/512` experts per layer resident, `99.5%` of expert calls on the GPUs,
-  `145–175 tok/s`) or from one (`50–86 tok/s`), and the 95B NemoChonk-Nano from a single RTX 5090
-  (`261–332 tok/s`).
+  PRO 6000s (`384/512` experts per layer resident, `99.6%` of expert calls on the GPUs,
+  `172–237 tok/s` C=1, `379` C=8, `99/100` GSM8K) or from one (`55–88 tok/s` at 524K VRAM, up to
+  `92` FP8, `99/100` GSM8K), and the 95B NemoChonk-Nano from a single RTX 5090 (`261–332 tok/s`).
 - **Sub-byte KV formats & Cold-RAM UVA (`trellis-kv` + NVFP4)** — 4-bit L=12 `trellis-kv` in two
   live engines: Qwen4 QSA (`132 B/vec`, 36 KB fused-SMEM Viterbi encoder, 2.22× lower KL than
   Qwen4's own QAT NVFP4 KV) + **Cold-RAM NUMA-local UVA** with 2-stage block-dedup & `uint4`
@@ -67,8 +68,10 @@ or leaves 2× performance and half the context on the table.
 | **Ripple-65B Preview (+ DFlash2)** | 4× RTX PRO 6000 (96 GB) | **740** C=1 · **3,350** C=8 · **5,800** C=32 (630/5,100 NVFP4) · **512K** ctx | [recipe](recipes/ripple-65b-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/ripple-65b-4xpro6000) · [doc](docs/ripple-sm120.md) |
 | **Inkling-2-Small (594B MoE)** | 4× RTX PRO 6000 (96 GB) | **490** C=1 · **1,840** C=8 · **4,200** C=32 · day-0 `sm_100` → `sm_120` port | [recipe](recipes/inkling2-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/inkling2-4xpro6000) · [doc](docs/inkling2-sm120.md) |
 | **Kimi-K3.1-Pro (+ DSpark)** | 8× B300 HGX (275 GiB HBM3e) | **252** C=1 (+77% vs stock) · **1,964** C=32 · **15.1M** GPU KV (`sm_103a` 148-SM unlock) | [recipe](recipes/kimi-k31-8xb300.md) · [blog](https://thepiratelab.com/recipes/kimi-k31-8xb300) · [doc](tools/k3_b300/README.md) |
-| **NemoChonk-Flash-422B-A24B (Turbo EXL3 + cubit SASS)** | 4× RTX PRO 6000 (96 GB) | **324–447** C=1 (`153` steps/s) · **770** C=8 · **8.5K** PF · **1M ctx** (`3.61M` KV) · Pixtral Vision | [recipe](recipes/nemochonk-flash-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
-| **NemoChonk-Flash-422B-A24B (Hybrid-Turbo EXL3 + CPU spillover)** | 2× RTX PRO 6000 (96 GB, ≥256 GB RAM) | **145–175** C=1 · **234** C=4 · **1M ctx** (Cold-RAM UVA) · **99.5%** of expert calls on GPU · Pixtral Vision on **2× PRO 6000** | [recipe](recipes/nemochonk-flash-2xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-2xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
+| **NemoChonk-Flash-422B-A24B (Turbo EXL3 + cubit SASS)** | 4× RTX PRO 6000 (96 GB) | **348–488** C=1 (`154` steps/s) · **770** C=8 · **8.5K** PF · **1M ctx** (`3.61M` KV) · **99%** GSM8K | [recipe](recipes/nemochonk-flash-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-4xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
+| **NemoChonk-Flash-422B-A24B (Official BF16 checkpoint)** | 4× RTX PRO 6000 (96 GB) | **242–355** C=1 (`116` steps/s) · **772** C=8 · **8.6K** PF · **1M ctx** · **99%** GSM8K (official BF16) | [recipe](recipes/nemochonk-flash-bf16-4xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-bf16-4xpro6000) · [doc](docs/nemochonk-sm120.md) |
+| **NemoChonk-Flash-422B-A24B (Hybrid-Turbo EXL3 + CPU spillover)** | 2× RTX PRO 6000 (96 GB, ≥256 GB RAM) | **172–237** C=1 · **379** C=8 · **1M ctx** at **157–239** · **99.6%** GPU hits · **99%** GSM8K on **2× PRO 6000** | [recipe](recipes/nemochonk-flash-2xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-2xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
+| **NemoChonk-Flash-422B-A24B (MoET Hybrid EXL3 + CPU tier)** | 1× RTX PRO 6000 (96 GB, ≥256 GB RAM) | **55–88** C=1 (92 speed) · **59** C=2 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× PRO 6000** | [recipe](recipes/nemochonk-flash-1xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-1xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)** | 2× RTX 5090 (32 GB) | **541** (600W) / **493** (400W) C=1 · **1,057** C=8 · **1M ctx** at **432** (400W) · Pixtral Vision on **2× 5090** | [recipe](recipes/nemochonk-nano-2x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-2x5090) · [doc](docs/nemochonk-nano-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (MoET Hybrid + EXL3 + trellis-kv)** | 1× RTX 5090 (32 GB, ≥64 GB RAM) | **332** (600W) / **305** (400W) C=1 · **530K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× 5090** | [recipe](recipes/nemochonk-nano-1x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-1x5090) · [doc](docs/nemochonk-nano-sm120.md) |
 <!-- END RECIPES TABLE -->

@@ -1,22 +1,19 @@
 # Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on SM120 (4× RTX PRO 6000)
 
-Reference guide for running `mistralai/NemoChonk-Flash-422B-A24B-Preview` on four `sm_120` (RTX PRO 6000 Blackwell, 96 GiB GDDR7) GPUs with TP=4, 1M context (`1,048,576` tokens, `1.70×` concurrency in GPU VRAM), and autoregressive MTP speculative decoding. This is the BF16 stack (`nemochonk-r8`): it serves the checkpoint's weights unchanged and is the base image and the quality reference of the EXL3-trunk stack for 1×, 2× and 4× RTX PRO 6000 that the recipes serve ([`nemochonk-flash-pro6000-sm120.md`](nemochonk-flash-pro6000-sm120.md)).
+Reference guide for running the **untouched official `mistralai/NemoChonk-Flash-422B-A24B-Preview` checkpoint** on four `sm_120` (RTX PRO 6000 Blackwell, 96 GiB GDDR7) GPUs with TP=4, 1M context (`1,048,576` tokens, `1.67×–1.70×` concurrency in GPU VRAM), and autoregressive MTP speculative decoding (`recipes/nemochonk-flash-bf16-4xpro6000.md`). All 484 dense trunk, vision, and target `lm_head` layers remain unquantized BF16, while the Waves 1–5 SM120 kernel stack in `nemochonk-flash-r13` lifts the official checkpoint from `95.4` (`nemochonk-r8`) to **`116.2 steps/s`** (`+81%` vs stock SM120). For the EXL3-trunk Turbo and 1×/2× Hybrid recipes from the same image, see [`nemochonk-flash-pro6000-sm120.md`](nemochonk-flash-pro6000-sm120.md).
 
 ## Build & Run
 
 ```bash
-# Build the self-contained SM120 image (AOT-compiled CUDA extensions + anchored patchers)
-DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-nemochonk -t vllm-moet-sm120:nemochonk-r8 .
+# Pre-built GHCR image carrying the full Waves 1–5 SM120 stack + sasskit patches
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
+docker pull "$IMAGE"
 
-# Launch maxed-out SM120 stack (all VLLM_MOET_* engines + lossless nvfp4 draft lm_head enabled)
-SERVED=1 MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview docker/sm120/run-nemochonk.sh
-
-# Optional peak high-acceptance C=1 mode (MTP k=4, ZPLANE_MAX_M=8; up to 306.5 tok/s C=1)
-SERVED=1 SPEC_TOKENS=4 EXTRA_DOCKER_ARGS="-e VLLM_MOET_ZPLANE_MAX_M=8" \
-  MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview docker/sm120/run-nemochonk.sh
+# Launch maxed-out SM120 official-BF16 stack (116.2 steps/s, 242–355 tok/s C=1, 772 C=8, 400 W cap)
+SERVED=1 IMAGE="$IMAGE" MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview docker/sm120/run-nemochonk.sh
 
 # Launch stock SM120 baseline (only native SM120 MXFP4 MoE enablement; all optional engines OFF)
-SERVED=0 MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview docker/sm120/run-nemochonk.sh
+SERVED=0 IMAGE="$IMAGE" MODEL_DIR=/path/to/NemoChonk-Flash-422B-A24B-Preview docker/sm120/run-nemochonk.sh
 ```
 
 Note on checkpoint loading: `LOAD_FORMAT=mistral` (default) loads all 77,432 tensors cleanly in ~22–24 s on 96 GiB cards, avoiding the ~52 GiB temporary multi-shard buffering spike from `runai_streamer` distributed mode.
@@ -46,18 +43,17 @@ All optimizations are opt-in and default to OFF (`0`) unless `SERVED=1` is set o
 
 Measured on a 4-GPU PCIe Gen5 node with asymmetric link topology (`1× x8 + 3× x16`); symmetric `4× x16` nodes achieve higher prefill throughput.
 
-| Metric | Stock SM120 (`SERVED=0`, 400 W) | Maxed `r6` BF16 draft (425 W) | Maxed `r8` `nvfp4` draft + `sasskit` (`k=3`, 425 W) | Peak C=1 `r8` (`k=4`, `MAX_M=8`, 425 W) | Gain vs Stock |
+| Metric | Stock SM120 (`SERVED=0`, 400 W) | `nemochonk-r8` (`k=3`, 425 W) | Peak `r8` (`k=4`, 425 W) | **`nemochonk-flash-r13` BF16 (`k=3`, 400 W, `+5000`)** | Gain vs Stock |
 |---|---:|---:|---:|---:|---:|
-| C=1 decode step rate | `64.1 steps/s` (`15.60 ms`) | `92.1 steps/s` (`10.86 ms`) | **`95.4 steps/s` (`10.48 ms`)** | `87.0 steps/s` (`11.49 ms`) | **`+48.8%`** |
-| C=1 `math_step` | `208.8 tok/s` | `273.1 tok/s` | `291.3 tok/s` | **`306.5 tok/s`** | **`+46.8%`** |
-| C=1 `prime_check` / `code_fib` | `182.8 / 159.2 tok/s` | `254.2 / 222.0 tok/s` | **`279.5 / 250.9 tok/s`** | `269.9 / 221.7 tok/s` | **`+52.9% / +57.6%`** |
-| C=1 Fraser code greedy (best) | `150.9 tok/s` | `231.2 tok/s` | **`239.3 tok/s`** | `221.8 tok/s` | **`+58.6%`** |
-| C=1 Fraser sampled (`t=1.0, min_p=0.005`) | `122.9 / 136.0 tok/s` | `182.4 / 194.9 tok/s` | `192.0 / 198.4 tok/s` | **`195.1 / 200.8 tok/s`** | **`+58.7%`** |
-| C=4 concurrent aggregate | `388.7 tok/s` | `496.2 tok/s` | **`480.9 tok/s`** | `450.7 tok/s` | **`+23.7%–27.7%`** |
-| C=8 concurrent aggregate (per-req) | `539.6 tok/s` (`90.3`) | `652.5 tok/s` (`114.1`) | **`655.8 tok/s` (`118.2`)** | `652.3 tok/s` (`116.5`) | **`+21.5%`** |
-| Cold prefill 4.7K–5.7K tok | `4,006 tok/s` | `6,098 tok/s` | **`6,375 tok/s`** | `6,360 tok/s` | **`+59.1%`** |
-| Cold prefill 38K–45K tok | `6,542 tok/s` | `8,514 tok/s` | **`8,580 tok/s`** | `8,563 tok/s` | **`+31.2%`** |
-| Cold prefill 153K–182K tok | `6,321 tok/s` | **`7,620 tok/s`** | `7,254 tok/s` | `7,237 tok/s` | **`+20.6%`** |
+| C=1 decode step rate | `64.1 steps/s` (`15.60 ms`) | `95.4 steps/s` (`10.48 ms`) | `87.0 steps/s` (`11.49 ms`) | **`116.2 steps/s` (`8.61 ms`)** | **`+81.3%`** |
+| C=1 `math_step` (best) | `208.8 tok/s` | `291.3 tok/s` | `306.5 tok/s` | **`355.4 tok/s`** | **`+70.2%`** |
+| C=1 `prime_check` / `code_fib` (best) | `182.8 / 159.2 tok/s` | `279.5 / 250.9 tok/s` | `269.9 / 221.7 tok/s` | **`328.1 / 285.4 tok/s`** | **`+79.5% / +79.3%`** |
+| C=1 Fraser code greedy (best) | `150.9 tok/s` | `239.3 tok/s` | `221.8 tok/s` | **`241.9 tok/s`** | **`+60.3%`** |
+| C=1 Fraser sampled (`t=1.0, min_p=0.005`, best) | `136.0 tok/s` | `198.4 tok/s` | `200.8 tok/s` | **`244.2 tok/s`** | **`+79.6%`** |
+| C=4 concurrent aggregate | `388.7 tok/s` | `480.9 tok/s` | `450.7 tok/s` | **`571.2 tok/s`** (`196.2`/req) | **`+47.0%`** |
+| C=8 concurrent aggregate (per-req) | `539.6 tok/s` (`90.3`) | `655.8 tok/s` (`118.2`) | `652.3 tok/s` (`116.5`) | **`772.0 tok/s` (`143.3`; `824.5` GSM8K)** | **`+43.1%`** |
+| Cold prefill 38K–47K tok | `6,542 tok/s` | `8,580 tok/s` | `8,563 tok/s` | **`8,621 tok/s`** | **`+31.8%`** |
+| Cold prefill 153K–187K tok | `6,321 tok/s` | `7,254 tok/s` | `7,237 tok/s` | **`7,412 tok/s`** | **`+17.3%`** |
 
 ## Quality & Binary Verification
 

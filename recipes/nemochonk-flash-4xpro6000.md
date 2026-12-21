@@ -20,17 +20,18 @@ stay in the checkpoint's native MXFP4 on the GPUs (`51.6 GiB/card`). The dense t
 Hessian-calibrated EXL3 `7/6-bpw` pack (`12.83 GiB`) through 277 `cubit`-assembled SM120 SASS cubins,
 the MTP drafter reads an EXL3 `K=4` `lm_head`, and `tok_embeddings` sit in pinned host RAM. That
 leaves an FP8 KV pool of `3.61M` tokens (`3.44×` concurrency at 1M context), twice the pool of the
-BF16 stack, at `1.6×` its decode step rate.
+BF16 recipe, at `1.32×` its decode step rate (`2.4×` stock SM120).
 
-- **Measured record (`nemochonk-flash-r13`, `400 W` cap, GDDR7 `+5000` clock offset, MTP `k=3`, Vision ON, `0` Xids):**
-  - **C=1 decode:** **`153.1–153.4 steps/s`** (`6.52 ms/step`; the BF16 stack: `95.4`), median
-    **`446.5 tok/s`** `math_step` (best `481–488`), **`380.3`** `code_fib`, **`388.1`** `prime_check`,
-    **`323.6` / `294.0`** Fraser greedy / sampled.
+- **Measured record (`nemochonk-flash-r13`, `400 W` cap, GDDR7 `+5000` clock offset, MTP `k=3`, Vision ON, `0` Xids — best results):**
+  - **C=1 decode:** **`153.7 steps/s`** (peak `155.1`; stock SM120: `64.1`), **`487.7 tok/s`**
+    `math_step`, **`431.8`** `prime_check`, **`395.7`** `code_fib`, **`347.7`** Fraser greedy,
+    **`304.4`** Fraser sampled (`t=1.0, min_p=0.005`).
   - **Concurrent & prefill:** **`686.7 tok/s`** C=4 (`245.8` per request), **`769.5 tok/s`** C=8
-    (`145.7` per request), **`8.45K tok/s`** cold prefill of a 47K-token prompt (`6.75K` at 7K tokens).
-  - **Quality:** **`KL = 0.00322–0.00388`** vs the official BF16 model (`top1 = 97.1–98.1%`),
-    NIAH 32K and Tool Calling PASS. The first image of this stack (`r9`) also passed GSM8K-100
-    `98/100`, 3/3 NIAH (`32K / 131K / 262K`) and Pixtral Vision.
+    (`145.7` per request; **`885.5 tok/s`** on GSM8K-100 C=8), **`8.49K tok/s`** cold prefill at
+    47K tokens (`7.51K` at 187K, `6.75K` at 7K).
+  - **Quality (all certified on `r13`):** **GSM8K-100 `99/100 (99.0%)`** (identical single miss as
+    official BF16), **`KL = 0.00295–0.00388`** vs official BF16 (`top1 = 96.5–98.1%`, `code 99.4–100%`),
+    **3/3 NIAH (`32.8K / 134.4K / 268.8K`) PASS**, **Pixtral Vision (`0.34s`) & Tool Calling (`0.34s`) PASS**.
 - **Deep dive:** [`docs/nemochonk-flash-pro6000-sm120.md`](../docs/nemochonk-flash-pro6000-sm120.md),
   [`docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md`](../docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md).
 
@@ -47,8 +48,8 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (pre-built GHCR image, shared with the `2×` and `1× RTX PRO 6000` recipes; it carries the
-post-compile `sasskit` patch of five kernel libraries):
+Primary (pre-built GHCR image, shared with the `4×` official BF16, `2×`, and `1× RTX PRO 6000`
+recipes; it carries the post-compile `sasskit` patch of five kernel libraries):
 
 ```bash
 export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13
@@ -110,6 +111,7 @@ Expected: `Model loading took 56.78 GiB`, `GPU KV cache size: 3,606,127 tokens` 
   (`16,501 MHz`). Both are host settings, not part of the image or the launcher.
 - **The launcher sets `--ulimit memlock=-1:-1`** so the pinned host-RAM UVA `tok_embeddings`
   (`2.75 GiB`) can be registered; keep it when wrapping the launcher.
-- **The trunk is EXL3, not the checkpoint's BF16.** The BF16 stack this one builds on
-  ([`docs/nemochonk-sm120.md`](../docs/nemochonk-sm120.md), image `nemochonk-r8`,
-  `docker/sm120/run-nemochonk.sh`) serves the official weights unchanged at `95.4 steps/s`.
+- **Want the untouched official BF16 checkpoint with no EXL3 sidecar?** Use
+  [`recipes/nemochonk-flash-bf16-4xpro6000.md`](nemochonk-flash-bf16-4xpro6000.md), which runs the
+  same `nemochonk-flash-r13` image directly on `mistralai/NemoChonk-Flash-422B-A24B-Preview` at
+  `116.2 steps/s` (`242–355 tok/s` C=1, `772 tok/s` C=8).

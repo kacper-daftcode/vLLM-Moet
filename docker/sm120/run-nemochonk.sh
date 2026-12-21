@@ -4,7 +4,7 @@
 set -euo pipefail
 
 : "${MODEL_DIR:=/workspace/models/NemoChonk-Flash-422B-A24B-Preview}"
-IMAGE="${IMAGE:-vllm-moet-sm120:nemochonk-r8}"
+IMAGE="${IMAGE:-ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r13}"
 NAME="${NAME:-nemochonk-flash}"
 GPUS="${GPUS:-4,5,6,7}"
 TP="${TP:-4}"
@@ -13,7 +13,7 @@ BIND="${BIND-127.0.0.1:}"
 CACHE_DIR="${CACHE_DIR:-/workspace/nemochonk/cache-${NAME}}"
 SERVED_NAME="${SERVED_NAME:-mistralai/NemoChonk-Flash-422B-A24B-Preview}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-1048576}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-64}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.95}"
@@ -23,6 +23,10 @@ LOAD_FORMAT="${LOAD_FORMAT:-mistral}"
 SERVED="${SERVED:-0}"
 MOE_OVERLAP="${MOE_OVERLAP:-1}"
 CE_AR="${CE_AR:-1}"
+FAST_OPS="${FAST_OPS:-1}"
+GDP_FUSED="${GDP_FUSED:-1}"
+CPU_EMBED="${CPU_EMBED:-1}"
+P2P_WIDE_MAX_ROWS="${P2P_WIDE_MAX_ROWS:-16}"
 CPUSET="${CPUSET:-64-127,192-255}"
 PROFILER="${PROFILER:-0}"
 PROFILE_DIR="${PROFILE_DIR:-/workspace/nemochonk/profiles-${NAME}}"
@@ -80,6 +84,7 @@ if [[ "$SERVED" == "1" ]]; then
     -e VLLM_MOET_P2P_AR=1
     -e VLLM_MOET_P2P_AR_WIDE=1
     -e VLLM_MOET_P2P_AR_ONESHOT_MAX_ROWS=8
+    -e VLLM_MOET_P2P_WIDE_MAX_ROWS="${P2P_WIDE_MAX_ROWS}"
     -e VLLM_MOET_P2P_AR_MAX_ROWS=64
     -e VLLM_MOET_P2P_AR_PDL=1
     -e VLLM_MOET_P2P_XOR=1
@@ -91,6 +96,10 @@ if [[ "$SERVED" == "1" ]]; then
     -e VLLM_MOET_ZPLANE_BF16=1
     -e VLLM_MOET_ZPLANE_BF16_SITES=wqkv_gate,routed_expert_up_proj,routed_expert_down_proj,o_proj
     -e VLLM_MOET_ZPLANE_MAX_M=4
+    -e VLLM_MOET_FLASH_MODEL_DIR=/model
+    -e VLLM_MOET_FLASH_CPU_EMBED="${CPU_EMBED}"
+    -e VLLM_MOET_FLASH_FAST_OPS="${FAST_OPS}"
+    -e VLLM_MOET_GDP_SPAGHETTI_FUSED="${GDP_FUSED}"
   )
 fi
 

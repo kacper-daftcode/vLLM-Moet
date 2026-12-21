@@ -13,17 +13,17 @@ All 37 layers of MXFP4 routed experts (`206.39 GiB`, 512 experts/layer, `H_laten
 
 ## Configurations
 
-| | 4× RTX PRO 6000 (Turbo) | 2× RTX PRO 6000 (Hybrid-Turbo) | 1× RTX PRO 6000 (MoET Hybrid) |
-|---|---|---|---|
-| Recipe | [`nemochonk-flash-4xpro6000`](../recipes/nemochonk-flash-4xpro6000.md) | [`nemochonk-flash-2xpro6000`](../recipes/nemochonk-flash-2xpro6000.md) | [`nemochonk-flash-1xpro6000`](../recipes/nemochonk-flash-1xpro6000.md) (runbook, not in the catalog) |
-| Launcher | `docker/sm120/run-nemochonk-flash-4gpu-turbo.sh` | `docker/sm120/run-nemochonk-flash-2gpu-turbo.sh` | `docker/sm120/run-nemochonk-flash-1gpu.sh` |
-| Tensor parallelism | TP=4 | TP=2 | TP=1 |
-| Dense trunk | EXL3 `7/6 bpw` (+9 Muon BF16) | EXL3 `7/6 bpw` (+9 Muon BF16) | EXL3 `7/6 bpw` (+9 Muon BF16) |
-| Routed experts (MXFP4) | 100% on the GPUs (`51.6 GiB/card`) | `384/512` on GPUs (`77.4 GiB/card`, `99.5%` hit) + Rank-0 CPU spillover | `180/512` on GPU (`72.5 GiB`, `90.3%` hit) + AVX-512 CPU tier |
-| Token embeddings | host RAM (UVA, `0 GiB` VRAM) | host RAM (UVA, `0 GiB` VRAM) | host RAM (UVA, `0 GiB` VRAM) |
-| KV cache | FP8 (`3.61M` = `3.44×` @ 1M) or `trellis-kv` | FP8 (`493K`) or 4-bit `trellis-kv` (`1.36M` UVA @ 1M) | 4-bit `trellis-kv` (`574K` VRAM / `1.22M` UVA @ 1M) or FP8 (`276K`) |
-| MTP draft tokens | `k=3` | `k=3` | `k=2` |
-| Host requirements | PCIe P2P, `>= 64 GiB` RAM | PCIe P2P, AVX-512 VNNI, `>= 256 GiB` RAM | AVX-512 VNNI, `>= 256 GiB` RAM |
+| | 4× RTX PRO 6000 (Turbo) | 4× RTX PRO 6000 (Official BF16) | 2× RTX PRO 6000 (Hybrid-Turbo) | 1× RTX PRO 6000 (MoET Hybrid) |
+|---|---|---|---|---|
+| Recipe | [`nemochonk-flash-4xpro6000`](../recipes/nemochonk-flash-4xpro6000.md) | [`nemochonk-flash-bf16-4xpro6000`](../recipes/nemochonk-flash-bf16-4xpro6000.md) | [`nemochonk-flash-2xpro6000`](../recipes/nemochonk-flash-2xpro6000.md) | [`nemochonk-flash-1xpro6000`](../recipes/nemochonk-flash-1xpro6000.md) |
+| Launcher | `docker/sm120/run-nemochonk-flash-4gpu-turbo.sh` | `docker/sm120/run-nemochonk.sh` (`SERVED=1`) | `docker/sm120/run-nemochonk-flash-2gpu-turbo.sh` | `docker/sm120/run-nemochonk-flash-1gpu.sh` |
+| Tensor parallelism | TP=4 | TP=4 | TP=2 | TP=1 |
+| Dense trunk | EXL3 `7/6 bpw` (+9 Muon BF16) | 100% official BF16 (+Zero-Plane 12+4) | EXL3 `7/6 bpw` (+9 Muon BF16) | EXL3 `7/6 bpw` (+9 Muon BF16) |
+| Routed experts (MXFP4) | 100% on the GPUs (`51.6 GiB/card`) | 100% on the GPUs (`51.6 GiB/card`) | `384/512` on GPUs (`77.4 GiB/card`, `99.6%` hit) + Rank-0 CPU spillover | `180/512` on GPU (`72.5 GiB`, `91.6%` hit) + AVX-512 CPU tier |
+| Token embeddings | host RAM (UVA, `0 GiB` VRAM) | host RAM (UVA, `0 GiB` VRAM) | host RAM (UVA, `0 GiB` VRAM) | host RAM (UVA, `0 GiB` VRAM) |
+| KV cache | FP8 (`3.61M` = `3.44×` @ 1M) or `trellis-kv` | FP8 (`1.75M` = `1.67×` @ 1M) | FP8 (`503K`) or 4-bit `trellis-kv` (`1.36M` UVA @ 1M) | 4-bit `trellis-kv` (`574K` VRAM / `1.22M` UVA @ 1M) or FP8 (`276K`) |
+| MTP draft tokens | `k=3` (EXL3 `K=4` draft `lm_head`) | `k=3` (lossless `nvfp4` draft `lm_head`) | `k=3` (EXL3 `K=4` draft `lm_head`) | `k=2` (EXL3 `K=4` draft `lm_head`) |
+| Host requirements | PCIe P2P, `>= 128 GiB` RAM | PCIe P2P, `>= 128 GiB` RAM | PCIe P2P, AVX-512 VNNI, `>= 256 GiB` RAM | AVX-512 VNNI, `>= 256 GiB` RAM |
 
 ## Build & Run
 
@@ -43,18 +43,21 @@ export EXL3_DIR=/srv/models/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
 hf download mistralai/NemoChonk-Flash-422B-A24B-Preview --local-dir "$MODEL_DIR"
 hf download thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6 --local-dir "$EXL3_DIR"
 
-# 4x PRO 6000 Turbo: 100% GPU, 3.61M FP8 KV (3.44x @ 1M), 153.4 steps/s, 324-447 tok/s C=1, 687 tok/s C=4, 770 tok/s C=8
+# 4x PRO 6000 Turbo: 100% GPU, 3.61M FP8 KV (3.44x @ 1M), 153.7 steps/s, 348-488 tok/s C=1, 687 C=4, 770 C=8
 docker/sm120/run-nemochonk-flash-4gpu-turbo.sh
+
+# 4x PRO 6000 Official BF16 (no EXL3 sidecar): 1.75M FP8 KV (1.67x @ 1M), 116.2 steps/s, 242-355 C=1, 772 C=8
+SERVED=1 docker/sm120/run-nemochonk.sh
 
 # Build contiguous 206.39 GiB MXFP4 expert store once (shared by 2x and 1x Hybrid)
 export STORE_DIR=/srv/nemochonk-flash-hybrid/store
 python3 tools/nemochonk_sm120/flash_pro6000/build_flash_store.py \
   --model-dir "$MODEL_DIR" --store-dir "$STORE_DIR"
 
-# 2x PRO 6000 Hybrid-Turbo: 99.5% GPU hit rate, 145-175 tok/s C=1, PROFILE=fp8|vram512k|1m
+# 2x PRO 6000 Hybrid-Turbo: 99.6% GPU hit rate, 172-237 tok/s C=1, 315 C=4, 379 C=8, PROFILE=fp8|vram512k|1m
 PROFILE=fp8 docker/sm120/run-nemochonk-flash-2gpu-turbo.sh
 
-# 1x PRO 6000 Hybrid: 574K VRAM / 1.22M UVA 1M ctx on a single 96 GB card (50-86 tok/s C=1)
+# 1x PRO 6000 Hybrid: 574K VRAM / 1.22M UVA 1M ctx on one 96 GB card (55-88 tok/s vram512k, 92 speed, 59 C=2)
 PROFILE=vram512k docker/sm120/run-nemochonk-flash-1gpu.sh
 ```
 
@@ -92,18 +95,19 @@ All new paths are opt-in and off by default unless `VLLM_MOET_FLASH_*` is set.
 | `VLLM_MOET_FLASH_PROMOTE_EVERY` | `1` / `8` | — | `8` | `1` | Steps between lockstep LRU promotion syncs |
 | `VLLM_MOET_FLASH_DISPATCHER_CPU` / `_POOL_CPUS` | auto | — | NUMA-local | NUMA-local | Dispatcher and AVX-512 VNNI worker CPU pinning |
 
-## Measured Silicon Results (`nemochonk-flash-r13`, 400 W cap, Pixtral Vision + MTP ON, `0` Xids)
+## Measured Silicon Results (`nemochonk-flash-r13`, 400 W cap, GDDR7 `+5000`, Pixtral Vision + MTP ON, `0` Xids — best results)
 
 Full record: [`benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md`](benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md).
 
-| Configuration | VRAM / card | KV Pool | C=1 `math_step` | `code_fib` / `prime` | Fraser greedy / sampled | C=4 / C=8 agg | Cold PF `32K` | Quality & KL vs BF16 |
+| Configuration | VRAM / card | KV Pool | C=1 `math_step` | `prime` / `code_fib` | Fraser greedy / sampled | Multi-stream agg | Cold PF `47K` (`187K`) | Quality & KL vs BF16 |
 |---|---:|---|---:|---:|---:|---:|---:|---|
-| **4× PRO 6000 Turbo** (`r13`, `fp8`, `k=3`) | `56.78 GiB` | **`3.61M`** (`3.44×` @ 1M) | **`446.5–449.5`** (best `487.7`; **`153.4`** st/s, **`+39.3%`** vs `r9`) | **`375.6–380.3` / `388.1–429.7`** | **`323.6–332.4`** (best `347.7`) / **`294.0–302.6`** | **`686.7 / 769.5`** (`per-req 245.8 / 145.7`) | **`8.45K–8.52K`** (`6.75K` @ 5K) | `KL=0.00322–0.00388`, `top1=97.1–98.1%` (`code 100%`), NIAH 32K (`4.02s`) + Tools (`0.34s`) PASS |
-| **2× PRO 6000 Hybrid-Turbo** (`r13`, `fp8`, `SLOTS=384`, `k=3`) | `86.01 GiB` | **`493K`** (`393K` ctx) | **`173.4`** (best `237.3`; `56–76` st/s across the workloads) | **`175.2 / 144.9`** (best `183.7`) | **`146.3 / 146.8`** | **`233.8`** (C=4) | `1.37K` (@ 5K) | `KL=0.00349`, `top1=97.11%` (`code 99.36%`), Tools PASS |
-| **2× PRO 6000 Hybrid-Turbo** (`r9`, `1m`, Cold-RAM UVA, `k=3`) | `86.03 GiB` | **`1.36M`** (`1.30×` @ 1M) | **`165.4`** (`59.2` st/s) | **`157.9 / 148.1`** | **`126.3 / 120.6`** | — | — | `KL=0.00360`, **268K NIAH PASS** (`4.68 GiB` UVA RAM/rank) |
-| **1× PRO 6000 Hybrid** (`r13`, `vram512k`, `SLOTS=180`, `k=2`) | `88.03 GiB` | **`574K`** (`1.09×` @ 512K) | **`86.0`** (best **`88.4`**, `33.0` st/s) | **`51.2 / 50.4`** (best `54.8`) | **`54.0 / 54.6`** | — | `679` (`r9`) | `KL=0.00486`, `top1=97.73%` (`code 100%`), Tools PASS |
-| **1× PRO 6000 Hybrid** (`r9`, `speed`, FP8, `SLOTS=180`, `k=2`) | `88.04 GiB` | **`276K`** (`262K` ctx) | **`79.7`** (`28.6` st/s) | **`50.7 / 50.0`** | **`50.8 / 52.8`** | — | **`1,120`** (`batch=4096`) | hit `90.31%`, `gpu_wait=6 µs` |
-| **1× PRO 6000 Hybrid** (`r9`, `1m`, Cold-RAM UVA, `k=2`) | `88.08 GiB` | **`1.22M`** (`1.16×` @ 1M) | **`63.3`** (`25.5` st/s) | **`48.1 / 46.4`** | **`44.0 / 51.6`** | — | — | **32K NIAH PASS** (`4.33 GiB` UVA RAM, `gpu_wait=21 µs`) |
+| **4× PRO 6000 Turbo** (`r13`, `fp8`, `k=3`) | `56.78 GiB` | **`3.61M`** (`3.44×` @ 1M) | **`487.7`** (`153.7` st/s) | **`431.8 / 395.7`** | **`347.7 / 304.4`** | **`686.7`** C=4 / **`769.5`** C=8 (`885.5` GSM8K) | **`8.49K`** (`7.51K`) | GSM8K **`99/100`**, `KL=0.00295`, 3/3 NIAH (`32K/134K/269K`), Vision + Tools PASS |
+| **4× PRO 6000 Official BF16** (`r13`, `SERVED=1`, `k=3`) | `68.19 GiB` | **`1.75M`** (`1.67×` @ 1M) | **`355.4`** (`116.2` st/s) | **`328.1 / 285.4`** | **`241.9 / 244.2`** | **`571.2`** C=4 / **`772.0`** C=8 (`824.5` GSM8K) | **`8.62K`** (`7.41K`) | 100% BF16 trunk, GSM8K **`99/100`**, 3/3 NIAH (`32K/134K/269K`), Vision + Tools PASS |
+| **2× PRO 6000 Hybrid-Turbo** (`r13`, `fp8`, `SLOTS=384`, `k=3`) | `86.88 GiB` | **`503K`** (`393K` ctx) | **`237.3`** (pk `81.3` st/s) | **`212.9 / 205.5`** | **`172.4 / 168.8`** | **`314.5`** C=4 / **`378.9`** C=8 | **`1.95K`** (`2.11K`) | GSM8K **`99/100`**, `KL=0.00311`, `99.63%` hit (`28.4M`), 2/2 NIAH (`32K/134K`), Vision + Tools PASS |
+| **2× PRO 6000 Hybrid-Turbo** (`r13`, `1m`, Cold-RAM UVA, `k=3`) | `86.91 GiB` | **`1.36M`** (`1.30×` @ 1M) | **`239.0`** (`79.0` st/s) | **`177.2 / 204.4`** | **`156.6 / 160.4`** | **`290.6`** C=4 | — | `KL=0.00331`, 2/2 NIAH (**`32K / 269K`**) PASS (`4.68 GiB` UVA RAM/rank) |
+| **1× PRO 6000 Hybrid** (`r13`, `vram512k`, `SLOTS=180`, `k=2`) | `88.75 GiB` | **`574K`** (`1.09×` @ 524K) | **`88.4`** (`34.0` st/s) | **`55.4 / 60.2`** | **`57.3 / 58.7`** | **`59.1`** C=2 (`52.6` GSM8K) | **`710`** (`b=2048`) | GSM8K **`99/100`**, `KL=0.00440`, `91.6%` hit (`20.0M`), 2/2 NIAH (`32K/134K`), Vision + Tools PASS |
+| **1× PRO 6000 Hybrid** (`r13`, `speed`, FP8, `SLOTS=180`, `k=2`) | `88.75 GiB` | **`276K`** (`262K` ctx) | **`92.3`** (`32.3` st/s) | **`56.3 / 54.5`** | **`61.9 / 58.0`** | **`55.1`** C=2 | **`737`** (`b=2048`) | `KL=0.00341`, `top1=97.32%` |
+| **1× PRO 6000 Hybrid** (`r13`, `1m`, Cold-RAM UVA, `k=2`) | `88.76 GiB` | **`1.22M`** (`1.16×` @ 1M) | **`89.5`** (`35.2` st/s) | **`56.3 / 54.7`** | **`55.1 / 58.2`** | **`52.6`** C=2 | — | `KL=0.00401`, **32.8K NIAH PASS** (`4.33 GiB` UVA RAM) |
 
 ## Files
 

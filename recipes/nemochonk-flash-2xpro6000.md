@@ -15,25 +15,27 @@ blog_url: https://thepiratelab.com/recipes/nemochonk-flash-2xpro6000
 # Recipe: NemoChonk-Flash-422B-A24B (Mistral 5 Flash) Hybrid-Turbo on 2× RTX PRO 6000
 
 Serves the full `422B-A24B` Mistral 5 Flash model (**Pixtral Vision, MTP `k=3`, every routed expert
-in the checkpoint's native MXFP4**) on **two 96 GB RTX PRO 6000s (`sm_120`, TP=2, `86.01 GiB/card`)**
+in the checkpoint's native MXFP4**) on **two 96 GB RTX PRO 6000s (`sm_120`, TP=2, `86.88 GiB/card`)**
 and a host with `>= 256 GiB` of RAM and AVX-512 VNNI. The `206.39 GiB` of routed experts do not fit
 two cards: the GPUs keep 14,208 of the 18,944 experts resident (`SLOTS=384`, `320–480` per layer,
-`77.40 GiB/card`), which serves `99.5%` of the expert calls in decode. A miss is computed on rank 0's
-AVX-512 VNNI CPU tier while both GPUs run the layer's mixer and resident experts, and is added
-before the TP=2 P2P all-reduce. Rank 1 reads its half of the store on demand, so the host holds the
-store once. The trunk is the EXL3 `7/6-bpw` pack of the `4×` recipe.
+`77.40 GiB/card`), which serves **`99.63%`** of the expert calls in decode. A miss is computed on
+rank 0's AVX-512 VNNI CPU tier while both GPUs run the layer's mixer and resident experts, and is
+added before the TP=2 P2P all-reduce. Rank 1 reads its half of the store on demand, so the host
+holds the store once. The trunk is the EXL3 `7/6-bpw` pack of the `4×` recipe.
 
-- **Measured record (`nemochonk-flash-r13`, `400 W` cap, GDDR7 `+5000` clock offset, `SLOTS=384`, MTP `k=3`, Vision ON, `0` Xids):**
-  - **`PROFILE=fp8` (default, `393K` ctx, `493,447` GPU KV):** median **`173.4 tok/s`** `math_step`
-    (best `237.3`), **`175.2`** `code_fib`, **`144.9`** `prime_check`, **`146.3` / `146.8`** Fraser
-    greedy / sampled, **`233.8 tok/s`** C=4 (`96.2` per request), `1.37K tok/s` cold prefill of a
-    7K-token prompt, **`KL = 0.00349`** vs the official BF16 model (`top1 = 97.11%`), Tool Calling PASS.
-  - **First image of this stack (`r9`), `PROFILE=fp8`:** `208.3 tok/s` `math_step`, `323.5 tok/s` C=8,
-    **GSM8K-100 `99/100`**, hit rate `99.54%` over `21.6M` expert calls, 2/2 NIAH (`32K / 131K`),
-    Pixtral Vision PASS.
+- **Measured record (`nemochonk-flash-r13`, `400 W` cap, GDDR7 `+5000` clock offset, `SLOTS=384`, MTP `k=3`, Vision ON, `0` Xids — best results, all certified on `r13`):**
+  - **`PROFILE=fp8` (default, `393K` ctx, `503,316` GPU KV):** **`237.3 tok/s`** `math_step` (peak
+    `81.3 steps/s`), **`212.9`** `prime_check`, **`205.5`** `code_fib`, **`172.4`** Fraser greedy,
+    **`168.8`** Fraser sampled, **`314.5 tok/s`** C=4 (`119.9` per request), **`378.9 tok/s`** C=8
+    (`69.9` per request, `150.2` batch steps/s), **`2.11K tok/s`** cold prefill at 187K tokens
+    (`1.95K` at 47K, `1.37K` at 7K); **GSM8K-100 `99/100 (99.0%)`** (`283.8 tok/s` C=8), hit rate
+    **`99.63%`** over `28.4M` expert calls (`gpu_wait = 0 µs`), **2/2 NIAH (`32.8K / 134.4K`) PASS**,
+    **Pixtral Vision (`1.43s`) & Tool Calling (`1.71s`) PASS**, **`KL = 0.00311`** (`top1 = 97.11%`,
+    `code = 100.0%`).
   - **`PROFILE=1m` (native `1M` ctx, `1,359,159` tokens of `trellis-kv` in Cold-RAM UVA, `4.68 GiB`
-    RAM per rank; measured on `r9`):** **`165.4 tok/s`** `math_step`, `157.9 / 148.1` `code_fib` /
-    `prime_check`, `126.3 / 120.6` Fraser greedy / sampled, `KL = 0.00360`, **268K NIAH PASS**.
+    RAM per rank):** **`239.0 tok/s`** `math_step` (`79.0 steps/s`), **`204.4`** `code_fib`,
+    **`177.2`** `prime_check`, **`156.6` / `160.4`** Fraser greedy / sampled, **`290.6 tok/s`** C=4
+    (`108.4` per request), **`KL = 0.00331`** (`top1 = 96.91%`), **2/2 NIAH (`32.8K / 268.8K`) PASS**.
 - **Deep dive:** [`docs/nemochonk-flash-pro6000-sm120.md`](../docs/nemochonk-flash-pro6000-sm120.md),
   [`docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md`](../docs/benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md).
 
@@ -41,7 +43,7 @@ store once. The trunk is the EXL3 `7/6-bpw` pack of the `4×` recipe.
 
 ```bash
 python3 tools/moet_preflight.py nemochonk-flash-2xpro6000 --disk-path /srv
-# 2 FREE 96 GB cards required (86.01 GiB per card with the resident expert pool)
+# 2 FREE 96 GB cards required (86.88 GiB per card with the resident expert pool)
 nvidia-smi --query-gpu=index,name,memory.total,memory.used --format=csv
 nvidia-smi topo -p2p r
 # Host CPU: AVX-512 VNNI (AMD Zen 4/5 EPYC / Threadripper PRO or Intel Sapphire/Emerald Rapids)
@@ -89,7 +91,7 @@ store and the same EXL3 pack.
 ## 4. Launch
 
 ```bash
-# Default: 393K context, FP8 KV in VRAM (493K tokens), the fastest profile:
+# Default: 393K context, FP8 KV in VRAM (503K tokens), the fastest profile:
 GPUS=0,1 PROFILE=fp8 IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" STORE_DIR="$STORE_DIR" \
   docker/sm120/run-nemochonk-flash-2gpu-turbo.sh
 
@@ -104,7 +106,8 @@ GPUS=0,1 PROFILE=1m IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" EXL3_DIR="$EXL3_DIR" S
 
 The launcher binds `127.0.0.1:8025` by default; pass `BIND=""` to expose `0.0.0.0:8025`. Set
 `CPUSET` to the CPUs of the NUMA node of `GPUS`: the CPU tier takes its dispatcher and up to 60
-workers from the container's CPU set (`POOL_CPUS` and `DISPATCHER_CPU` override the choice).
+workers from the container's CPU set (`POOL_CPUS` takes a comma-separated list of CPU indices if
+overriding).
 
 ## 5. Post-Deploy Verification Gate
 
@@ -113,7 +116,7 @@ python3 tools/moet_verify.py nemochonk-flash-2xpro6000 --url http://127.0.0.1:80
 docker logs nemochonk-flash-2gpu-turbo 2>&1 | grep -E "Model loading|GPU KV cache size|FlashHybrid" | tail -n 12
 ```
 
-Expected: `Model loading took 86.01 GiB`, `GPU KV cache size: 493,447` (`fp8`) or `1,359,159`
+Expected: `Model loading took 86.88 GiB`, `GPU KV cache size: 503,316` (`fp8`) or `1,359,159`
 (`1m`), `[FlashHybrid] CPU tier dispatcher + ... workers STARTED (37 layers)`, a
 `[FlashHybrid KPI ...] hit=0.99..` line under load, `0` fatal/Xid lines.
 
@@ -122,8 +125,8 @@ Expected: `Model loading took 86.01 GiB`, `GPU KV cache size: 493,447` (`fp8`) o
 - **The measured figures are at a `400 W` power cap with a GDDR7 clock offset of `+5000`**
   (`16,501 MHz`). Both are host settings, not part of the image or the launcher.
 - **Decode speed follows the expert hit rate.** The resident pool starts from a measured placement
-  and adapts by promotions, so the first requests after a start, and a workload that routes unusual
-  experts, run below the steady rate: the medians above span `56–76 steps/s` within one run.
+  and adapts by lockstep LRU promotions, so the first request on a new workload warms the pool
+  before reaching steady-state speed (`74–81 steps/s`).
 - **Host RAM:** the store is mapped once and served from the page cache (`~215 GiB` in use), which
   is why the recipe asks for `>= 256 GiB`.
 - **The launcher sets `--ulimit memlock=-1:-1`** for the pinned host-RAM `tok_embeddings`

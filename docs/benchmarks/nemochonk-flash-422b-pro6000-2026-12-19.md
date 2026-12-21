@@ -54,24 +54,29 @@ Zero NVRM Xids were observed in `dmesg` across all runs (`> 26M` hybrid routed e
 
 Image: **`vllm-moet-sm120:nemochonk-flash-r13`** (`277` `cubit`-verified SM120 direct SASS cubins + `5` Gate 0+1+3 `sasskit`-patched `.so` binaries, `0` Xids, 400 W cap, GDDR7 `+5000` VF offset `16,501 MHz`).
 
-### 4× RTX PRO 6000 Turbo Wave-by-Wave Progression (`8192/64`, MTP `k=3`, FP8 KV, `draft_lm_head_k4`)
+### 4× RTX PRO 6000 Turbo Wave-by-Wave Progression (`8192/64`, MTP `k=3`, FP8 KV, `draft_lm_head_k4` — best results)
 
-| Benchmark (4× RTX PRO 6000) | `r9` (baseline) | `r10` (Waves 1–2) | `r11` (Waves 1–3) | `r12` (Waves 1–4) | **`r13` (Waves 1–5)** | **Total (`r9` → `r13`)** |
+| Benchmark (4× RTX PRO 6000) | `r9` (baseline) | `r10` (Waves 1–2) | `r11` (Waves 1–3) | `r12` (Waves 1–4) | **`r13` (Waves 1–5, best)** | **Total (`r9` → `r13`)** |
 |---|---:|---:|---:|---:|---:|---:|
-| **C=1 `math_step` (`steps/s`)** | `110.1` (`9.08 ms`) | `130.4` (`7.67 ms`) | `149.8` (`6.67 ms`) | `152.8` (`6.54 ms`) | **`153.1–153.4`** (`6.52 ms`) | **`+39.3%` (`-2.56 ms/step`)** |
-| **C=1 `math_step` (`tok/s`)** | `345.1` | `380.9` | `481.3` (best `484.7`) | `476.1` (best `489.9`) | **`446.5–449.5`** (best `487.7`) | **`+30..41%`** |
-| **C=1 `prime_check` / `code_fib`** | `270.6` / `284.3` | `336.8` / `315.1` | `369.4` / `375.6` | `388.7` / `407.1` | **`388.1–429.7`** / **`380.3`** (best `431.8` / `395.7`) | **`+43..59%`** / **`+34..43%`** |
-| **C=1 `fraser_greedy` / `sampled`** | `228.0` / `227.9` | `254.8` / `262.6` | `316.3` / `302.8` | `322.5` / `302.6` | **`323.6–332.4`** (best `347.7`) / **`294.0`** | **`+42..46%`** / **`+29%`** |
+| **C=1 `math_step` (`steps/s`)** | `110.1` (`9.08 ms`) | `130.4` (`7.67 ms`) | `149.8` (`6.67 ms`) | `152.8` (`6.54 ms`) | **`153.7`** (pk `155.1`, `6.51 ms`) | **`+39.6%` (`-2.57 ms/step`)** |
+| **C=1 `math_step` (`tok/s`)** | `345.4` | `380.9` | `484.7` | `489.9` | **`487.7`** | **`+41.2%`** |
+| **C=1 `prime_check` / `code_fib`** | `270.7` / `284.4` | `336.8` / `315.1` | `369.4` / `375.6` | `388.7` / `407.1` | **`431.8`** / **`395.7`** | **`+59.5%`** / **`+39.1%`** |
+| **C=1 `fraser_greedy` / `sampled`** | `228.0` / `229.0` | `254.8` / `262.6` | `316.3` / `302.8` | `322.5` / `302.6` | **`347.7`** / **`304.4`** | **`+52.5%`** / **`+32.9%`** |
 | **C=4 concurrent (`agg tok/s`)** | `523.9` | `635.0` | `639.2` (`per-req 228.3`) | `632.4` (`per-req 217.2`) | **`686.7`** (`per-req 245.8`, `2.98s`) | **`+31.1%` (`+162.8 tok/s`)** |
-| **C=8 concurrent (`agg tok/s`)** | `645.6` | `742.2` | `758.8` (`per-req 143.4`) | `758.1` (`per-req 141.8`) | **`769.5`** (`per-req 145.7`, `300.4` st/s) | **`+19.2%` (`+123.9 tok/s`)** |
-| **Cold Prefill `5K` / `32K` (`tok/s`)** | `6.57K` / `7.28K` | `—` / `8.47K` | `—` / `8.50K` | `6.74K` / `8.52K` | **`6.75K`** (`1.09s`) / **`8.45K`** (`5.54s`) | **`+16.1%` (`+1,170 tok/s`)** |
-| **KL vs BF16 (`485 tok`)** | `0.00335` | `0.00285` | `0.00315–0.00331` | `0.00316` | **`0.00322–0.00388`** (`top1 97.1–98.1%`, `code 100%`) | **0 Xids, NIAH 32K (`4.02s`) + Tools (`0.34s`) PASS** |
+| **C=8 concurrent (`agg tok/s`)** | `645.6` | `742.2` | `758.8` (`per-req 143.4`) | `758.1` (`per-req 141.8`) | **`769.5`** (`per-req 145.7`; **`885.5`** GSM8K) | **`+19.2%` (`+123.9 tok/s`)** |
+| **Cold Prefill `7K` / `47K` / `187K`** | `6.57K` / `7.28K` / `6.95K` | `—` / `8.47K` / `—` | `—` / `8.50K` / `—` | `6.74K` / `8.52K` / `—` | **`6.75K`** / **`8.49K`** / **`7.51K`** | **`+16.6%` (`47K`)** |
+| **Quality (`r13` certified)** | GSM8K `98/100`, `KL=0.00335` | `KL=0.00285` | `KL=0.00315` | `KL=0.00316` | **GSM8K `99/100`**, **`KL=0.00295`**, 3/3 NIAH (`32K/134K/269K`), Vision + Tools PASS | **0 Xids, identical miss `[12]` as BF16** |
 
 *(Live A/B test of real-Hessian `draft_lm_head_k3.safetensors` raised `C=4` batch step rate to `268.5 steps/s`, but reduced MTP acceptance `-3..5%` -> `659.4` vs `686.7 tok/s` C=4 and `749.1` vs `769.5 tok/s` C=8; `draft_lm_head_k4.safetensors` remains the default.)*
 
-### 2× Hybrid-Turbo & 1× Hybrid (`nemochonk-flash-r13` vs `r9`)
+### Full `nemochonk-flash-r13` Certified Matrix (4× Turbo, 4× Official BF16, 2× Hybrid-Turbo, 1× Hybrid — best results, 400 W cap, GDDR7 `+5000`, `0` Xids)
 
-| Configuration | `r9` C=1 `math_step` | **`r13` C=1 `math_step`** | Other `r13` Metrics | `r13` KL vs BF16 (`485 tok`) |
-|---|---:|---:|---|---|
-| **2× PRO 6000 Hybrid-Turbo (`fp8`, `SLOTS=384`, `k=3`)** | `208.3 tok/s` | **median `173.4`, best `237.3 tok/s`** | `code_fib` `175.2`, `prime_check` `144.9`, `fraser` `146.3 / 146.8 tok/s` (`56–76` st/s across the workloads), **C=4 `agg = 233.8 tok/s`**, Tools PASS | `KL = 0.00349`, `top1 = 97.11%` (`code 99.36%`) |
-| **1× PRO 6000 Hybrid (`vram512k`, `SLOTS=180`, `k=2`)** | `80.0 tok/s` | **`86.0` (`+7.5%`; best `88.4 tok/s`, `33.0` st/s)** | `fraser` `54.0 / 54.6 tok/s`, Tools PASS | `KL = 0.00486`, `top1 = 97.73%` (`code 100.00%`) |
+| Configuration | VRAM / card | KV Pool | C=1 `math` / `prime` / `code` | Fraser greedy / sampled | Multi-stream agg | Cold PF `47K` (`187K`) | Quality Gates (`r13` certified) |
+|---|---:|---|---:|---:|---:|---:|---|
+| **4× Turbo EXL3** (`fp8`, `k=3`) | `56.78 GiB` | `3.61M` (`3.44×` 1M) | **`487.7 / 431.8 / 395.7`** (`153.7` st/s) | **`347.7 / 304.4`** | **`686.7`** C=4 / **`769.5`** C=8 (`885.5` GSM8K) | **`8.49K`** (`7.51K`) | GSM8K **`99/100`**, `KL=0.00295`, 3/3 NIAH (`32K/134K/269K`), Vision `0.34s` + Tools `0.35s` PASS |
+| **4× Official BF16** (`SERVED=1`, no EXL3, `k=3`) | `68.19 GiB` | `1.75M` (`1.67×` 1M) | **`355.4 / 328.1 / 285.4`** (`116.2` st/s) | **`241.9 / 244.2`** | **`571.2`** C=4 / **`772.0`** C=8 (`824.5` GSM8K) | **`8.62K`** (`7.41K`) | 100% BF16 trunk (`484` linears), GSM8K **`99/100`**, 3/3 NIAH (`32K/134K/269K`), Vision `0.34s` + Tools `0.37s` PASS |
+| **2× Hybrid-Turbo** (`fp8`, `SLOTS=384`, `k=3`) | `86.88 GiB` | `503K` (`393K` ctx) | **`237.3 / 212.9 / 205.5`** (pk `81.3` st/s) | **`172.4 / 168.8`** | **`314.5`** C=4 / **`378.9`** C=8 (`283.8` GSM8K) | **`1.95K`** (`2.11K`) | GSM8K **`99/100`**, `KL=0.00311` (`code 100%`), `hit=99.63%` (`28.4M`, `gpu_wait=0 µs`), 2/2 NIAH (`32K/134K`), Vision `1.43s` + Tools `1.71s` PASS |
+| **2× Hybrid-Turbo** (`1m`, Cold-RAM UVA, `k=3`) | `86.91 GiB` | `1.36M` (`1.30×` 1M) | **`239.0 / 177.2 / 204.4`** (`79.0` st/s) | **`156.6 / 160.4`** | **`290.6`** C=4 (`108.4`/req) | — | `KL=0.00331` (`top1 96.91%`), 2/2 NIAH (**`32K / 268.8K`**) PASS, `hit=99.47%` (`4.68 GiB` UVA RAM/rank) |
+| **1× Hybrid** (`vram512k`, `SLOTS=180`, `k=2`, `b=2048`) | `88.75 GiB` | `574K` (`1.09×` 524K) | **`88.4 / 55.4 / 60.2`** (`34.0` st/s) | **`57.3 / 58.7`** | **`59.1`** C=2 (`52.6` GSM8K) | **`710`** (`544` @ 7K) | GSM8K **`99/100`**, `KL=0.00440` (`code 100%`), `hit=91.6%` (`20.0M`), 2/2 NIAH (`32K/134K`), Vision `2.28s` + Tools `3.71s` PASS |
+| **1× Hybrid** (`speed`, FP8, `SLOTS=180`, `k=2`, `b=2048`) | `88.75 GiB` | `276K` (`262K` ctx) | **`92.3 / 56.3 / 54.5`** (`32.3` st/s) | **`61.9 / 58.0`** | **`55.1`** C=2 (`36.5`/req) | **`737`** | `KL=0.00341` (`top1 97.32%`) |
+| **1× Hybrid** (`1m`, Cold-RAM UVA, `SLOTS=180`, `k=2`, `b=2048`) | `88.76 GiB` | `1.22M` (`1.16×` 1M) | **`89.5 / 56.3 / 54.7`** (`35.2` st/s) | **`55.1 / 58.2`** | **`52.6`** C=2 (`34.5`/req) | — | `KL=0.00401` (`code 100%`), **32.8K NIAH PASS**, `hit=91.1%` (`4.33 GiB` UVA RAM) |
