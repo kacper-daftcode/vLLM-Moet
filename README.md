@@ -97,7 +97,7 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 
 - **[thepiratelab.com](https://thepiratelab.com)** — recipe cards, benchmark writeups, and copy-paste agent prompts
 - **[blackwellsmatter.com](https://blackwellsmatter.com)** — empirical Blackwell silicon laws (#001–#032), port maps & ISA field notes
-- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** · **[cubit](https://github.com/kacper-daftcode/cubit)** — canonical 128-bit Blackwell ISA databases (`166,117` variants) and open-source Rust SASS assembler, symbolic RA, and RD8/RD9-guarded scheduler
+- **[blackwell-isa](https://github.com/kacper-daftcode/blackwell-isa)** · **[cubit](https://github.com/kacper-daftcode/cubit)** — canonical 128-bit Blackwell ISA databases (`166,153` variants) and open-source Rust SASS assembler, symbolic RA, and RD8/RD9-guarded scheduler
 - **[sasskit](https://github.com/kacper-daftcode/sasskit)** — post-compilation SASS auditor (38 RD1–RD9 rules), 14-pass rewriter, pure-stdlib `sasskit.physics` TDP/DVFS predictor, and dual-process `.so` AB/BA certifier
 - **[trellis-kv](https://github.com/kacper-daftcode/trellis-kv)** — standalone 4-bit trellis-coded KV cache specification, codebooks & benchmarks
 - **[rtx-p2p](https://github.com/kacper-daftcode/rtx-p2p)** — zero-patch PCIe P2P unlock for consumer RTX 5090 via GSP registry keys
