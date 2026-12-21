@@ -128,6 +128,11 @@ def twoshot_w2_enabled() -> bool:
     return os.environ.get("VLLM_MOET_P2P_AR_TWOSHOT_W2", "1") != "0"
 
 
+def trap_on_timeout_enabled() -> bool:
+    """Fail closed with __trap() if a peer flag spin-wait times out (default 1 = on; 0 = diagnostic break without trap)."""
+    return os.environ.get("VLLM_MOET_P2P_AR_TRAP_ON_TIMEOUT", "1") != "0"
+
+
 def twoshot_ctas() -> int:
     """Max CTAs/dest for two-shot all-reduce (0 = auto-tuned by slice bytes when Wave-2 is enabled, 64 on legacy path)."""
     return int(os.environ.get("VLLM_MOET_P2P_TWOSHOT_CTAS", "0"))
@@ -154,6 +159,8 @@ def _build():
     name, flags = "p2p_allreduce_sm120", ["-O3", "-gencode=arch=compute_120a,code=sm_120a"]
     if H != 5120:
         name, flags = f"p2p_allreduce_sm120_h{H}", flags + [f"-DP2P_AR_H={H}"]
+    if not trap_on_timeout_enabled():
+        name, flags = f"{name}_notrap", flags + ["-DP2P_AR_TRAP_ON_TIMEOUT=0"]
     return load(
         name=name,
         sources=[os.path.join(here, "p2p_allreduce_sm120.cu")],

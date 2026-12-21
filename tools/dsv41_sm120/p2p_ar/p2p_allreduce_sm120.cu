@@ -36,6 +36,21 @@
 #define FLAG_STRIDE 32
 #define M_MAX_G 64
 
+// Fail closed on peer spin-wait timeout: record the offending peer bit, make it visible across the system,
+// and trap the kernel loudly instead of breaking out to sum stale receive-slot memory.
+// Compile with -DP2P_AR_TRAP_ON_TIMEOUT=0 (VLLM_MOET_P2P_AR_TRAP_ON_TIMEOUT=0) only for diagnostic bring-up.
+#ifndef P2P_AR_TRAP_ON_TIMEOUT
+#define P2P_AR_TRAP_ON_TIMEOUT 1
+#endif
+
+__device__ __forceinline__ void p2p_wait_timeout(unsigned* timeout_flag, int peer_rank) {
+  atomicOr(timeout_flag, 1u << peer_rank);
+#if P2P_AR_TRAP_ON_TIMEOUT
+  __threadfence_system();
+  __trap();
+#endif
+}
+
 struct Peers3 {
   __nv_bfloat16* data[NPEER];
   unsigned* flags[NPEER];
@@ -237,7 +252,7 @@ __global__ void wait_reduce_kernel(__nv_bfloat16* x_local, int rank, int M_MAX,
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
     while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
     }
     fence_acquire_sys();
   }
@@ -356,7 +371,7 @@ __global__ void wait_gather_kernel(const uint4* __restrict__ x_local, int rank, 
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
     while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
     }
     fence_acquire_sys();
   }
@@ -450,7 +465,7 @@ __global__ void reduce_slice_kernel(const __nv_bfloat16* __restrict__ x_local, i
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
     while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
     }
     fence_acquire_sys();
   }
@@ -476,7 +491,7 @@ __global__ void assemble_kernel(int rank, int M_MAX, const __nv_bfloat16* __rest
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
     while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
     }
     fence_acquire_sys();
   }
@@ -572,7 +587,7 @@ __global__ void reduce_slice_contig_kernel(__nv_bfloat16* x_local, int rank, int
     const unsigned* f = flags + (size_t)(slot * NSRC + threadIdx.x) * FLAG_STRIDE;
     unsigned spins = 0;
     while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-      if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+      if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
     }
     fence_acquire_sys();
   }
@@ -621,7 +636,7 @@ __global__ void reduce_push_ag_pdl_kernel(__nv_bfloat16* x_local, __nv_bfloat16*
       const unsigned* f = flags + (slot_base + threadIdx.x) * FLAG_STRIDE;
       unsigned spins = 0;
       while ((int)(ld_relaxed_sys_u32(f) - seq_rs) < 0) {
-        if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << threadIdx.x); break; }
+        if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, threadIdx.x); break; }
       }
       fence_acquire_sys();
     }
@@ -709,7 +724,7 @@ __global__ void assemble_contig_kernel(int rank, int M_MAX, __nv_bfloat16* rbuf,
       const unsigned* f = flags + (size_t)(slot * NSRC + s) * FLAG_STRIDE;
       unsigned spins = 0;
       while ((int)(ld_relaxed_sys_u32(f) - seq) < 0) {
-        if (++spins > (1u << 27)) { atomicOr(timeout_flag, 1u << s); break; }
+        if (++spins > (1u << 27)) { p2p_wait_timeout(timeout_flag, s); break; }
       }
       fence_acquire_sys();
     }

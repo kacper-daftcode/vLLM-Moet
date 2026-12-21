@@ -341,6 +341,27 @@ LAYER_RETURN_NEW = (
 )
 
 # write_kv (the first replay layer's KV for every row)
+WRITE_KV_PP_GUARD = (
+    "        if residual is None:\n"
+    "            # First layer of a PP stage starting at the replay cut: x is the hc state from the previous stage.\n"
+    "            assert isinstance(x, torch.Tensor) and x.dim() == 3\n"
+    "            _, _, x, _ = mhc_pre_delayed_tilelang(\n"
+    "                x,\n"
+    "                self.hc_attn_fn,\n"
+    "                self.hc_attn_scale,\n"
+    "                self.hc_attn_base,\n"
+    "                self.rms_norm_eps,\n"
+    "                self.hc_eps,\n"
+    "                self.hc_eps,\n"
+    "                self.hc_post_alpha,\n"
+    "                self.hc_sinkhorn_iters,\n"
+    "                pre_mix=pre_mix,\n"
+    "                norm_weight=self.attn_norm.weight,\n"
+    "                norm_eps=self.attn_norm.variance_epsilon,\n"
+    "            )\n"
+    "            self.attn.forward_kv(positions, x)\n"
+    "            return\n"
+)
 WRITE_KV_ANCHOR = (
     "        # The replay batch rules out Engram and sequence parallel here.\n"
     "        assert self.engram is None and not self.use_sequence_parallel\n"
@@ -349,11 +370,23 @@ WRITE_KV_ANCHOR = (
 WRITE_KV_NEW = (
     "        # The replay batch rules out Engram and sequence parallel here.\n"
     "        assert self.engram is None and not self.use_sequence_parallel\n"
-    f"        moet_sp = _moet_sp_sharded(residual, positions)  # {MARKER}: the boundary on this rank's rows\n"
+    + WRITE_KV_PP_GUARD
+    + f"        moet_sp = _moet_sp_sharded(residual, positions)  # {MARKER}: the boundary on this rank's rows\n"
     "        if moet_sp:\n"
     "            x = _moet_sp_reduce_scatter(x)\n"
     "        _moet_sp_pin(positions.shape[0] if moet_sp else None)\n"
     "        *_, x, _, _ = mhc_shifted_post_pre(\n"
+)
+WRITE_KV_PP_UPGRADE_ANCHOR = (
+    "        # The replay batch rules out Engram and sequence parallel here.\n"
+    "        assert self.engram is None and not self.use_sequence_parallel\n"
+    f"        moet_sp = _moet_sp_sharded(residual, positions)  # {MARKER}: the boundary on this rank's rows\n"
+)
+WRITE_KV_PP_UPGRADE_NEW = (
+    "        # The replay batch rules out Engram and sequence parallel here.\n"
+    "        assert self.engram is None and not self.use_sequence_parallel\n"
+    + WRITE_KV_PP_GUARD
+    + f"        moet_sp = _moet_sp_sharded(residual, positions)  # {MARKER}: the boundary on this rank's rows\n"
 )
 WRITE_KV_TAIL_ANCHOR = (
     "            reduce_results=self.fuse_mhc_all_reduce,\n"
@@ -640,6 +673,13 @@ FILES = [
 def patch_text(src: str, edits, name: str, check: bool) -> tuple[str, str]:
     """Apply the edits; returns (new source, status) with status in {applied, already, missing:<edit>}."""
     if MARKER in src:
+        if name == "models/deepseek_v41/nvidia/model.py" and WRITE_KV_PP_UPGRADE_ANCHOR in src:
+            n = src.count(WRITE_KV_PP_UPGRADE_ANCHOR)
+            if n != 1:
+                return src, f"missing:write_kv_pp_cut ({n} matches)"
+            if check:
+                return src, "applied"
+            return src.replace(WRITE_KV_PP_UPGRADE_ANCHOR, WRITE_KV_PP_UPGRADE_NEW, 1), "applied"
         return src, "already"
     for label, anchor, new in edits:
         n = src.count(anchor)

@@ -431,7 +431,43 @@ MODEL_EDITS_K8 = [
         "            if state.wrote_kv:\n"
         "                hidden_states, pre_mix, *late_aux = _moet_sp_decoder_replay_rest(\n",
     ),
+    (
+        "pp replay cut",
+        "        hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(\n"
+        "            range(self.start_layer, self.decoder_replay_start),\n"
+        "            hidden_states,\n"
+        "            positions,\n"
+        "            input_ids,\n"
+        "            pre_mix,\n"
+        "            post_mix,\n"
+        "            res_mix,\n"
+        "            residual,\n"
+        "            aux_hidden_by_layer,\n"
+        "            engram_hashes,\n"
+        "            engram_mask,\n"
+        "        )\n",
+        "        if self.start_layer == self.decoder_replay_start:\n"
+        "            # This PP stage starts at the replay cut: no layer runs before the replay; states stay as received.\n"
+        "            assert self.decoder_replay_layers is not None and not get_pp_group().is_first_rank\n"
+        "        else:\n"
+        "            hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(\n"
+        "                range(self.start_layer, self.decoder_replay_start),\n"
+        "                hidden_states,\n"
+        "                positions,\n"
+        "                input_ids,\n"
+        "                pre_mix,\n"
+        "                post_mix,\n"
+        "                res_mix,\n"
+        "                residual,\n"
+        "                aux_hidden_by_layer,\n"
+        "                engram_hashes,\n"
+        "                engram_mask,\n"
+        "            )\n",
+    ),
 ]
+
+# Idempotent upgrade for a model.py already patched by an earlier phase-graph stage without the PP replay-cut guard
+MODEL_EDITS_PP_CUT_UPGRADE = [MODEL_EDITS_K8[-1]]
 
 # K-9 (third stage): one replay tail for both groups - the replay call goes through the rendezvous (None = this group's own
 # tail as today), and a layer that releases the mHC split-k pin inside the shared tail pins it to the group's row count.
@@ -808,6 +844,8 @@ def patch_text(src: str, edits, check: bool, edits_k8=(), edits_k9=()) -> tuple[
         stages.append(("k8", edits_k8))
     elif edits_k8 is ENGRAM_EDITS_K8 and "wait_engram_event_in_graph" not in src:
         stages.append(("k8_engram_wait", ENGRAM_EDITS_K8_UPGRADE))
+    elif edits_k8 is MODEL_EDITS_K8 and "self.start_layer == self.decoder_replay_start" not in src:
+        stages.append(("pp_cut", MODEL_EDITS_PP_CUT_UPGRADE))
     if edits_k9 and MARKER3 not in src:
         stages.append(("k9", edits_k9))
     if not stages:
@@ -847,7 +885,9 @@ def main() -> int:
             print(f"{rel}: already patched")
             continue
         n_edits = {"applied": len(edits) + len(edits_k8) + len(edits_k9), "applied:k8": len(edits_k8) + len(edits_k9),
-                   "applied:k8_engram_wait": len(ENGRAM_EDITS_K8_UPGRADE), "applied:k9": len(edits_k9)}[status]
+                   "applied:k8_engram_wait": len(ENGRAM_EDITS_K8_UPGRADE),
+                   "applied:pp_cut": len(MODEL_EDITS_PP_CUT_UPGRADE) + (len(edits_k9) if MARKER3 not in src else 0),
+                   "applied:k9": len(edits_k9)}[status]
         if args.check:
             print(f"{rel}: all {n_edits} anchors present (dry run{', later stages only: ' + status[8:] if status != 'applied' else ''})")
         else:
