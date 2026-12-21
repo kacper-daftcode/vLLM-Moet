@@ -64,13 +64,27 @@ def _make_fused_desc(tr: torch.Tensor, svh: torch.Tensor, a_ptr: int, in_f: int,
     return torch.frombuffer(blobs, dtype=torch.uint8).to(tr.device).contiguous()
 
 
-def _select_draft_fused_cubin(fused_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632) -> tuple[str, str, int] | None:
+def _select_draft_fused_cubin(
+    fused_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632, *, is_170sm: bool = False
+) -> tuple[str, str, int] | None:
     if bits == 4:
-        wk = 8 if in_f == 3072 else (4 if m_pad == 8 else 8)
-        sym = f"fe2_k4_m{m_pad}_k{in_f}_sk1_wk{wk}_r2_pdl1"
+        if is_170sm and in_f == 5632 and n_out <= 65536:
+            # RTX 5090 (170 SM) TP=4 silicon winner: wk=8 (-25%..-32% vs wk=4: 135-139 us vs 185-187 us!)
+            wk = 8
+            ring = 2
+        else:
+            wk = 8 if in_f == 3072 else (4 if m_pad == 8 else 8)
+            ring = 2
+        sym = f"fe2_k4_m{m_pad}_k{in_f}_sk1_wk{wk}_r{ring}_pdl1"
     elif bits == 3:
-        wk = 8 if in_f == 3072 else ((16 if n_out <= 65536 else 8) if m_pad == 8 else 8)
-        sym = f"fe2_k3_m{m_pad}_k{in_f}_sk1_wk{wk}_r2_pdl1"
+        if is_170sm and in_f == 5632 and n_out <= 65536:
+            # RTX 5090 (170 SM) TP=4: avoid fe2_wk16 512=3*170+2 cliff -> wk8_r3 (107.9 us at M=8!)
+            wk = 8
+            ring = 3 if m_pad == 8 else 2
+        else:
+            wk = 8 if in_f == 3072 else ((16 if n_out <= 65536 else 8) if m_pad == 8 else 8)
+            ring = 2
+        sym = f"fe2_k3_m{m_pad}_k{in_f}_sk1_wk{wk}_r{ring}_pdl1"
     else:
         return None
     search_dirs = [fused_dir]
@@ -84,10 +98,12 @@ def _select_draft_fused_cubin(fused_dir: Path, bits: int, m_pad: int, n_out: int
     return None
 
 
-def _select_draft_cubin(cubin_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632) -> tuple[str, str, int, int]:
+def _select_draft_cubin(
+    cubin_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632, *, is_170sm: bool = False
+) -> tuple[str, str, int, int]:
     suite = f"k{bits}_pdl"
     entry = f"exl3_dense_k{bits}_m{m_pad}_k{in_f}"
-    use_wk8 = (n_out >= 131072) or (m_pad == 16)
+    use_wk8 = (n_out >= 131072) or (m_pad == 16) or (is_170sm and bits == 3 and in_f == 5632)
     wk = 8 if use_wk8 else 16
     suffix = "_wk8" if use_wk8 else "_wk16"
     search_dirs = [cubin_dir]
@@ -176,17 +192,19 @@ class DraftExl3LMHeadMethod:
         self.suh = suh_cpu.contiguous().to(device=dev)
         self.svh = svh_cpu[o0:o1].contiguous().to(device=dev)
 
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+        self._is_170sm = sms < 176
         self._a_had, self._c_buf = _get_draft_workspace(dev, self.out_features, self.in_features)
         self._desc8 = _make_dense_desc(self.trellis, self._a_had.data_ptr(), self._c_buf.data_ptr(), self.out_features, bits, wnt=4)
         self._desc16 = _make_dense_desc(self.trellis, self._a_had.data_ptr(), self._c_buf.data_ptr(), self.out_features, bits, wnt=4)
-        self._cub8 = _select_draft_cubin(self.cubin_dir, bits, 8, self.out_features, self.in_features)
-        self._cub16 = _select_draft_cubin(self.cubin_dir, bits, 16, self.out_features, self.in_features)
+        self._cub8 = _select_draft_cubin(self.cubin_dir, bits, 8, self.out_features, self.in_features, is_170sm=self._is_170sm)
+        self._cub16 = _select_draft_cubin(self.cubin_dir, bits, 16, self.out_features, self.in_features, is_170sm=self._is_170sm)
         self._narrow_ext = load_narrow_sass_ext()
         self._exl3_ext = load_exl3_ext()
-        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
         fused_dir = Path(os.environ.get("VLLM_MOET_FLASH_FUSED_DIR", str(Path(__file__).resolve().parent / "sass_fused")))
-        f8 = _select_draft_fused_cubin(fused_dir, bits, 8, self.out_features, self.in_features)
-        f16 = _select_draft_fused_cubin(fused_dir, bits, 16, self.out_features, self.in_features)
+        f8 = _select_draft_fused_cubin(fused_dir, bits, 8, self.out_features, self.in_features, is_170sm=self._is_170sm)
+        f16 = _select_draft_fused_cubin(fused_dir, bits, 16, self.out_features, self.in_features, is_170sm=self._is_170sm)
         if f8 is not None and f16 is not None and hasattr(self._narrow_ext, "exl3_dense_sass_fused_bf16"):
             if (
                 self._narrow_ext.exl3_splitk_preload(int(dev_idx), f8[0], f8[1]) == 0
@@ -196,6 +214,10 @@ class DraftExl3LMHeadMethod:
                 d16 = _make_fused_desc(self.trellis, self.svh, self._a_had.data_ptr(), self.in_features, self.out_features, 16, bits)
                 self._fused8 = (f8[0], f8[1], f8[2], d8)
                 self._fused16 = (f16[0], f16[1], f16[2], d16)
+                # On 170-SM RTX 5090 K=3 TP=4, also preload k3_pdl_wk8 which wins M=1..4 & M=9..16 (114.8-118.1 us)!
+                if self._is_170sm and bits == 3 and self.in_features == 5632 and self.out_features <= 65536:
+                    assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub8[0], self._cub8[1]) == 0
+                    assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub16[0], self._cub16[1]) == 0
                 return
         assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub8[0], self._cub8[1]) == 0
         assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub16[0], self._cub16[1]) == 0
@@ -218,7 +240,14 @@ class DraftExl3LMHeadMethod:
             m_pad = 8 if M <= 8 else 16
             y2d = torch.empty((M, self.out_features), dtype=torch.bfloat16, device=xc.device)
             sv, swpc = (2, 4) if M == 1 else (1, 1)
-            if self._fused8 is not None and self._fused16 is not None:
+            use_pdl_k3_170 = (
+                getattr(self, "_is_170sm", False)
+                and self.bits == 3
+                and self.in_features == 5632
+                and self.out_features <= 65536
+                and (M <= 4 or M > 8)
+            )
+            if (not use_pdl_k3_170) and self._fused8 is not None and self._fused16 is not None:
                 cub_path, sym, total_warps, desc = self._fused8 if m_pad == 8 else self._fused16
                 self._narrow_ext.exl3_dense_sass_fused_bf16(
                     xc, y2d, desc, self._a_had, [self.suh.data_ptr()],

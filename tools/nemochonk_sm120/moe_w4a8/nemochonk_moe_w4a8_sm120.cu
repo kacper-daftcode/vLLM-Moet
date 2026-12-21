@@ -1679,6 +1679,12 @@ void moe_fused_decode(torch::Tensor a_q, torch::Tensor a_sf, torch::Tensor w1, t
 
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   const int dev_idx = out.device().index();
+  static int sms_by_dev[16] = {};
+  int sms = (dev_idx >= 0 && dev_idx < 16) ? sms_by_dev[dev_idx] : 0;
+  if (!sms) {
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx);
+    if (dev_idx >= 0 && dev_idx < 16) sms_by_dev[dev_idx] = sms;
+  }
 
   if (H == 768 && N >= 3584 && num_pairs <= 64) {
     // Nano TP=1 (1x5090 single-stream, N=4096): c=3 (-2.30 us/layer = -67 us/step, 0 bit diffs)
@@ -1690,6 +1696,23 @@ void moe_fused_decode(torch::Tensor a_q, torch::Tensor a_sf, torch::Tensor w1, t
     a.fd_fc1 = make_fastdiv((int)N >> 6);
     a.fd_fc2 = make_fastdiv((int)H >> 6);
     launch_v5<64, 6, 8, 4>(a, 2, 2, stream, dev_idx, use_pdl);
+  } else if (H == 1536 && N <= 1792 && sms <= 170) {
+    // Flash TP=4 on RTX 5090 (170 SMs, H=1536, N=1792):
+    // 64c_S6 c=1 (M=1, ties 24.9 us solo & wins -1.7 us/layer DS) and c=2 (M=2..8, -0.7..-3.3 us/layer solo & DS,
+    // only 36 KB SMEM / 36% RF per SM for dual-stream hybrid overlap); 128c_S6 for M>=12 (avoid slow 128c_S4_R16).
+    if (num_pairs <= 16) {
+      a.fd_fc1 = make_fastdiv((int)N >> 6);
+      a.fd_fc2 = make_fastdiv((int)H >> 6);
+      launch_v5<64, 6, 8, 4>(a, 1, 0, stream, dev_idx, use_pdl);
+    } else if (M <= 8) {
+      a.fd_fc1 = make_fastdiv((int)N >> 6);
+      a.fd_fc2 = make_fastdiv((int)H >> 6);
+      launch_v5<64, 6, 8, 4>(a, 2, 0, stream, dev_idx, use_pdl);
+    } else {
+      a.fd_fc1 = make_fastdiv((int)N >> 7);
+      a.fd_fc2 = make_fastdiv((int)H >> 7);
+      launch_v5<128, 6, 8, 2>(a, (M <= 16 ? 2 : 1), 0, stream, dev_idx, use_pdl);
+    }
   } else if (num_pairs > 3 * num_experts && M >= 16) {
     a.fd_fc1 = make_fastdiv((int)N >> 7);
     a.fd_fc2 = make_fastdiv((int)H >> 7);

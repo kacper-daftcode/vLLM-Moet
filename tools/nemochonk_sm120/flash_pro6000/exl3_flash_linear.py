@@ -370,7 +370,7 @@ def _select_k6_splitk_policy(in_f: int, tot_out: int, m_pad: int) -> tuple[int, 
 
 
 def _select_fused_epilogue_policy(
-    bits: int, in_f: int, tot_out: int, m_pad: int, fused_all: bool
+    bits: int, in_f: int, tot_out: int, m_pad: int, fused_all: bool, *, is_170sm: bool = False
 ) -> tuple[int, int, int, int, str] | None:
     """Return W19 GPU-5 certified (sk, wk, ring, wn, prefix) for Fused-Epilogue COLS=128 SASS, or None.
 
@@ -378,7 +378,7 @@ def _select_fused_epilogue_policy(
       - K=640  m8:  fe2r48 sk1 wk4 r2 (-17.47 us DS || MoE, +0.07 us MoE, 16/16 wins, zero atomics!)
       - K=640  m16: fe2    sk2 wk5 r2 (-186.33 us DS || MoE, -0.51 us ST, 16/16 wins!)
       - K=1536 m8:  fe2r48 sk4 wk4 r2 (-13.19 us DS || MoE, 16/16 wins)
-      - K=1536 m16: fe2r48 sk4 wk6 r2 (-0.50 us ST, -0.93 us med DS)
+      - K=1536 m16: fe2r48 sk4 wk6 r2 (-0.50 us ST, -0.93 us med DS); on 170-SM RTX 5090 fe2 sk4 wk4 avoids 176=170+6 wave cliff (-18.0%)
       - K=1792 m8:  fe2r48 sk4 wk4 r2 (-12.73 us DS || MoE, -0.24 us ST, 16/16 wins)
       - K=1792 m16: fe2r48 sk4 wk4 r2 (-1.09 us med ST, tie DS)
       - K=2048 m8:  fe2r48 sk4 wk4 r2 (-11.42 us DS || MoE, 16/16 wins)
@@ -386,7 +386,8 @@ def _select_fused_epilogue_policy(
     """
     if bits == 6 and in_f == 5632 and tot_out >= 65536:
         if m_pad == 8:
-            wk = 4 if tot_out >= 262144 else 8
+            # On 170-SM RTX 5090: wk=4 fits 2 CTAs/SM -> avoids 512=3*170+2 cliff (-10.2% at M=8 vs ol1/wk8!)
+            wk = 4 if (tot_out >= 262144 or is_170sm) else 8
         else:
             wk = 4
         return (1, wk, 3, 4, "fe2")
@@ -397,9 +398,14 @@ def _select_fused_epilogue_policy(
         return (4, 8 if m_pad == 8 else 4, 2, 4, "fe2")
     if fused_all and bits == 7 and tot_out == 5632:
         if in_f == 640:
+            # On 170-SM RTX 5090: fe2_sk4_wk5 (20 warps, 1 CTA/SM) spills 176=170+6 -> fe2_sk1_wk8 wins -10.6%..-12.3%!
+            if is_170sm:
+                return (1, 8, 2, 4, "fe2") if m_pad == 8 else (2, 5, 2, 4, "fe2")
             # Live 4x PRO 6000 certified: M=8 keeps sk4_wk5 (-28 us vs fe2r48 sk1); M=16 W19 sk2_wk5 (-406 us/step!)
             return (4, 5, 2, 4, "fe2") if m_pad == 8 else (2, 5, 2, 4, "fe2")
         if in_f == 1536:
+            if is_170sm:
+                return (4, 4, 2, 4, "fe2r48") if m_pad == 8 else (4, 4, 2, 4, "fe2")
             return (4, 4, 2, 4, "fe2r48") if m_pad == 8 else (4, 6, 2, 4, "fe2r48")
         if in_f == 1792:
             # Live 4x PRO 6000 certified: M=16 keeps fe2 sk4_wk4 (-218 us/step vs fe2r48!)
@@ -657,16 +663,19 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                     a_had, c_f16, c_f32 = get_pdl_sass_workspace(dev, is_side=is_side_stream_proj)
 
                     # Path 0: W10 Fused-Epilogue Direct SM120 SASS COLS=128 (0 epilogue_reduce launch!)
-                    # + W14b 1-LAUNCH K=6 lm_head (M<=8: 0 stage_in, 0 epilogue, -0.70 us, 13/16 wins, cos=1.0000000)
+                    # + W14b 1-LAUNCH K=6 lm_head (M<=8 on 188 SM; M<=2 on 170 SM where fe2_wk4_r3 wins M>=3!)
+                    sms = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+                    is_170sm = sms < 176
                     if _SM120_SASS_FUSED and K0 in (6, 7) and hasattr(narrow, "exl3_dense_sass_fused_bf16"):
-                        f8 = _select_fused_epilogue_policy(K0, in_f, tot_out, 8, _SM120_SASS_FUSED_ALL)
-                        f16 = _select_fused_epilogue_policy(K0, in_f, tot_out, 16, _SM120_SASS_FUSED_ALL)
+                        f8 = _select_fused_epilogue_policy(K0, in_f, tot_out, 8, _SM120_SASS_FUSED_ALL, is_170sm=is_170sm)
+                        f16 = _select_fused_epilogue_policy(K0, in_f, tot_out, 16, _SM120_SASS_FUSED_ALL, is_170sm=is_170sm)
                         if f8 is not None and f16 is not None:
                             fdir = Path(_default_fused_cubin_dir())
                             fe_parts, fe_ctrs = get_fused_sk_workspace(dev, is_side=is_side_stream_proj)
                             cfgs = {}
                             ok_fe = True
                             for m_pad, (sk, wk, ring, wn, pfx) in ((8, f8), (16, f16)):
+                                ol_cfg = None
                                 if (
                                     m_pad == 8
                                     and K0 == 6
@@ -678,8 +687,10 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                                     ol_path = fdir / f"{ol_sym}.cubin"
                                     if ol_path.is_file() and narrow.exl3_splitk_preload(int(dev_idx), str(ol_path), ol_sym) == 0:
                                         ol_desc = _build_1launch_descs(self._runners, K0, dev)
-                                        cfgs[8] = ("1launch", ol_desc, 32, _SM120_SASS_PDL, str(ol_path), ol_sym)
-                                        continue
+                                        ol_cfg = ("1launch", ol_desc, 32, _SM120_SASS_PDL, str(ol_path), ol_sym)
+                                        if not is_170sm:
+                                            cfgs[8] = ol_cfg
+                                            continue
                                 sym = f"{pfx}_k{K0}_m{m_pad}_k{in_f}_sk{sk}_wk{wk}_r{ring}_pdl1"
                                 cpath = fdir / f"{sym}.cubin"
                                 if not cpath.is_file() and pfx != "fe2":
@@ -695,10 +706,18 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                                     if fb_path.is_file():
                                         sk, wk, sym, cpath = 1, 8, fb_sym, fb_path
                                 if not cpath.is_file() or narrow.exl3_splitk_preload(int(dev_idx), str(cpath), sym) != 0:
+                                    if ol_cfg is not None:
+                                        cfgs[8] = ol_cfg
+                                        continue
                                     ok_fe = False
                                     break
                                 desc = _build_fused_descs(self._runners, a_had.data_ptr(), in_f, m_pad, sk, K0, dev)
-                                cfgs[m_pad] = ("fe2", desc, sk, wn * wk, _SM120_SASS_PDL, str(cpath), sym)
+                                fe_cfg = ("fe2", desc, sk, wn * wk, _SM120_SASS_PDL, str(cpath), sym)
+                                if ol_cfg is not None:
+                                    # 170-SM split: M<=2 uses 1launch ol1 (195.3 us), M=3..8 uses 2-CTA/SM fe2_wk4_r3 (185.8-198.5 us!)
+                                    cfgs[8] = ("1launch_or_fe2", ol_cfg, fe_cfg)
+                                else:
+                                    cfgs[m_pad] = fe_cfg
                             if ok_fe:
                                 self._fused_sass_meta = (
                                     cfgs[8], cfgs[16], a_had, suh_ptrs, tot_out, fe_parts, fe_ctrs
@@ -834,6 +853,8 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                 y2d = torch.empty((M, tot_out), dtype=torch.bfloat16, device=xc.device)
                 m_pad = 8 if M <= 8 else 16
                 cfg = cfg8 if m_pad == 8 else cfg16
+                if cfg[0] == "1launch_or_fe2":
+                    cfg = cfg[1] if M <= 2 else cfg[2]
                 if cfg[0] == "1launch":
                     _, ol_desc, total_warps, use_pdl, cpath, sym = cfg
                     self._narrow.exl3_dense_sass_1launch_bf16(

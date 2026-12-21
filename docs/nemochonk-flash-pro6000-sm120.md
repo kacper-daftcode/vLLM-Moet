@@ -1,6 +1,6 @@
-# Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on SM120 (1×, 2× and 4× RTX PRO 6000)
+# Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on SM120 (1×, 2× and 4× RTX PRO 6000 & 4× RTX 5090)
 
-Reference guide for running `mistralai/NemoChonk-Flash-422B-A24B-Preview` (`422B` parameters, `24B` active, `240.52 GiB` checkpoint) on one, two or four `sm_120` RTX PRO 6000 Blackwell cards (96 GiB GDDR7) from one image, `nemochonk-flash-r13` (`Dockerfile.sm120-nemochonk-flash-pro6000`).
+Reference guide for running `mistralai/NemoChonk-Flash-422B-A24B-Preview` (`422B` parameters, `24B` active, `240.52 GiB` checkpoint) on one, two or four `sm_120` RTX PRO 6000 Blackwell cards (96 GiB GDDR7) or **four 32 GiB RTX 5090 cards (TP=4 MoET Hybrid)** from one image, `nemochonk-flash-r14` (`Dockerfile.sm120-nemochonk-flash-pro6000`).
 
 The image is the BF16 stack of `nemochonk-r8` ([`nemochonk-sm120.md`](nemochonk-sm120.md)) with four additions:
 
@@ -89,7 +89,11 @@ All new paths are opt-in and off by default unless `VLLM_MOET_FLASH_*` is set.
 | `VLLM_MOET_FLASH_CPU_EMBED` | `0` | `1` | `1` | `1` | `[262144, 5632]` `tok_embeddings` in pinned host RAM (UVA) |
 | `VLLM_MOET_FLASH_TRELLIS_KV` | `0` | by profile | by profile | by profile | 4-bit L=12 `trellis-kv` for 13 Sparse-MQA layers |
 | `VLLM_MOET_FLASH_TRELLIS_CPU_RAM` | `0` | `0` | by profile | by profile | NUMA-local Cold-RAM UVA slab for `trellis-kv` (1M ctx) |
-| `VLLM_MOET_FLASH_HYBRID` | `0` | `0` | `1` | `1` | MoET Hybrid GPU pool + Rank-0 AVX-512 VNNI CPU tier |
+| `VLLM_MOET_FLASH_HYBRID` | `0` | `0` | `1` | `1` | MoET Hybrid GPU pool + Rank-0 AVX-512 VNNI CPU tier (supports TP=1, TP=2, and TP=4 on 4× RTX 5090) |
+| `VLLM_MOET_FLASH_HYBRID_OVERLAP` | `0` | `0` | `0` | `0` (`1` on 4× 5090) | Dual-Stream Hybrid Overlap: runs resident `moe_w4a8` on `moe_side_stream` concurrently with `Mixer + shared_experts` on high-priority `main_stream` and CPU misses |
+| `VLLM_MOET_FLASH_MTP_SLOTS` | unset | — | — | unset (`400` on 4× 5090) | Zero-extra-VRAM slot boost for MTP `layer36` (redistributed from highest-R main layers) |
+| `VLLM_MOET_FLASH_CPU_PREFILL_MAX_M` | `96` | — | `96` | `96` | Short-prompt chunked CPU-tier prefill threshold (`32 < M <= 96`; avoids PCIe scratch-streaming on short prompts) |
+| `VLLM_MOET_FLASH_MADV_MODE` | `smart` (<320 GiB) / `willneed` | — | auto | auto | Evicts dead checkpoint safetensors after load and pre-faults store records (`512/512` hot in 256 GiB RAM) |
 | `VLLM_MOET_FLASH_STORE` | `/store` | — | `/store` | `/store` | 37-layer contiguous MXFP4 expert store (`206.39 GiB`) |
 | `VLLM_MOET_FLASH_SLOTS` | `180` / `384` | — | `384` | `180` | Per-layer non-uniform allocation from `placement_flash_pro6000.json` |
 | `VLLM_MOET_FLASH_PROMOTE_EVERY` | `1` / `8` | — | `8` | `1` | Steps between lockstep LRU promotion syncs |
@@ -108,6 +112,11 @@ Full record: [`benchmarks/nemochonk-flash-422b-pro6000-2026-12-19.md`](benchmark
 | **1× PRO 6000 Hybrid** (`r13`, `vram512k`, `SLOTS=180`, `k=2`) | `88.75 GiB` | **`574K`** (`1.09×` @ 524K) | **`88.4`** (`34.0` st/s) | **`55.4 / 60.2`** | **`57.3 / 58.7`** | **`59.1`** C=2 (`52.6` GSM8K) | **`710`** (`b=2048`) | GSM8K **`99/100`**, `KL=0.00440`, `91.6%` hit (`20.0M`), 2/2 NIAH (`32K/134K`), Vision + Tools PASS |
 | **1× PRO 6000 Hybrid** (`r13`, `speed`, FP8, `SLOTS=180`, `k=2`) | `88.75 GiB` | **`276K`** (`262K` ctx) | **`92.3`** (`32.3` st/s) | **`56.3 / 54.5`** | **`61.9 / 58.0`** | **`55.1`** C=2 | **`737`** (`b=2048`) | `KL=0.00341`, `top1=97.32%` |
 | **1× PRO 6000 Hybrid** (`r13`, `1m`, Cold-RAM UVA, `k=2`) | `88.76 GiB` | **`1.22M`** (`1.16×` @ 1M) | **`89.5`** (`35.2` st/s) | **`56.3 / 54.7`** | **`55.1 / 58.2`** | **`52.6`** C=2 | — | `KL=0.00401`, **32.8K NIAH PASS** (`4.33 GiB` UVA RAM) |
+| **4× RTX 5090 Hybrid** (`r14`, `fp8`, `SLOTS=200`, `k=3`, `400 W / 600 W`) | `25.35 GiB` | **`271K`** (`262K` ctx) | **`180.3 / 196.3`** (`211.6` best) | **`101.3 / 95.9`** | **`108.4 / 101.0`** (`113.9 / 107.6`) | **`123.9 / 178.0`** (`195.7` OC) | **`775 / 1,017`** (`1,057` @ 187K) | GSM8K **`99/100`**, `KL=0.00383`, 3/3 NIAH (`32.8K/131K/246K`), Vision+OCR+Tools PASS |
+| **4× RTX 5090 Hybrid** (`r14`, `vram512k`, `SLOTS=192`, `k=3`, `400 W / 600 W`) | `24.56 GiB` | **`586K`** (`1.12×` @ 524K) | **`148.9 / 176.8`** | **`94.1 / 94.7`** (`97.3 / 96.2`) | **`98.5 / 93.5`** (`104.0 / 91.1`) | **`113.0 / 173.1`** (`178.0` OC) | — | `KL=0.00498` (`97.73%`), **262.4K NIAH PASS** |
+| **4× RTX 5090 Hybrid** (`r14`, `1m`, Cold-RAM UVA, `k=3`, `400 W / 600 W`) | `25.37 GiB` | **`1.22M`** (`1.16×` @ 1M) | **`158.1 / 172.1`** best | **`105.3 / 86.1`** | **`93.6 / 93.6`** (`98.1 / 91.9`) | — | — | `KL=0.00442` (`97.53%`), **32.8K NIAH PASS** (`4.04 GiB` UVA/rank) |
+
+Full 4× RTX 5090 record: [`benchmarks/nemochonk-flash-422b-4x5090-2026-12-21.md`](benchmarks/nemochonk-flash-422b-4x5090-2026-12-21.md); recipe: [`recipes/nemochonk-flash-4x5090.md`](../recipes/nemochonk-flash-4x5090.md).
 
 ## Files
 

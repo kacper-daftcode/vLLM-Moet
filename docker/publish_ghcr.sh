@@ -49,6 +49,7 @@ IMAGES=(
   "nemochonk-nano-r5|vllm-moet-sm120:nemochonk-nano-r5|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu"
   "nemochonk-nano-r6|vllm-moet-sm120:nemochonk-nano-r6|Dockerfile.sm120-nemochonk (as -r4) + Dockerfile.sm120-nemochonk-1gpu (Waves 1-5)"
   "nemochonk-flash-r13|vllm-moet-sm120:nemochonk-flash-r13|Dockerfile.sm120-nemochonk-flash-pro6000 + the post-compile sasskit patch of docs/nemochonk-flash-pro6000-sm120.md"
+  "nemochonk-flash-r14|vllm-moet-sm120:nemochonk-flash-r14|Dockerfile.sm120-nemochonk-flash-pro6000 (1x/2x/4x PRO 6000 & 4x RTX 5090 TP=4 Hybrid) + sasskit Gate 0+1+3 patch"
 )
 
 matches_filter() {

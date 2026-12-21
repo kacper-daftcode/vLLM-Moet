@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// flash_hybrid_cuda_opt.cu — Optimized SM120 In-Graph Hybrid MoET Kernels (1x & 2x RTX PRO 6000)
+// flash_hybrid_cuda.cu — Optimized SM120 In-Graph Hybrid MoET Kernels (TP=1, TP=2, TP=4)
 //   1. publish_flash_hybrid_opt         : SMEM-staged coalesced PCIe writes + 192t single-wave uint4 copy for M=1
 //   2. wait_inject_flash_hybrid_opt     : Vectorized uint4 (8 BF16) + 2x float4 (8 FP32) coalesced PCIe read/add
 //                                         (replaces scalar loop -> 4x fewer PCIe TLPs, 100% bit-exact!)
-//   3. repack_one_proj_slots_tp_opt     : 100%-coalesced SMEM-tiled LDG.E.EF.128 + STG.E.128 with ZERO 64-bit divisions
-//                                         and fused SF repack (8x DRAM cache-line utilization vs baseline, 100% bit-exact!)
-//   4. remap_only / update_slot_map / prefill_remap (ABI-compatible drop-in!)
+//   3. repack_one_proj_slots_tp_smem    : 100%-coalesced SMEM-tiled LDG.E.EF.128 + STG.E.128 with ZERO 64-bit divisions
+//                                         and fused SF repack; supports BOTH full-record and compact sharded H2D staging
+//                                         (4x less PCIe traffic & 4x smaller raw_stage_gpu at TP=4, 2x at TP=2, 100% bit-exact!)
+//   4. remap_only / update_slot_map / prefill_remap / selective madvise & fadvise (ABI-compatible drop-in!)
 
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
@@ -17,6 +18,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "flash_hybrid_abi.h"
 
@@ -213,6 +216,7 @@ wait_inject_flash_hybrid_opt_kernel(
 __global__ void __launch_bounds__(256, 6)
 repack_one_proj_slots_tp_smem_kernel(
     const uint8_t* __restrict__ raw_recs,
+    int64_t rec_stride,
     int64_t off_w, int64_t off_sf,
     const int32_t* __restrict__ dst_slots,
     uint32_t* __restrict__ w_pool,
@@ -238,7 +242,7 @@ repack_one_proj_slots_tp_smem_kernel(
     const int r_loc = tid >> 3;           // 0..31
     const int col16 = tid & 7;            // 0..7 (16 B chunk)
     const int row = n_off + nt128 * 128 + w * 32 + r_loc;
-    const uint8_t* src_ptr = raw_recs + (int64_t)e_idx * FLASH_REC_BYTES + off_w +
+    const uint8_t* src_ptr = raw_recs + (int64_t)e_idx * rec_stride + off_w +
                              (int64_t)row * k_full_half + k_off_half + (kb_grp * 8 + col16) * 16;
     uint4 v;
     asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
@@ -271,7 +275,7 @@ repack_one_proj_slots_tp_smem_kernel(
         const int col = tid & 127;        // 0..127
         const int s = kb_grp * 2 + (tid >> 7);
         const int sf_row = n_off + nt128 * 128 + col;
-        const uint8_t* sf_src = raw_recs + (int64_t)e_idx * FLASH_REC_BYTES + off_sf +
+        const uint8_t* sf_src = raw_recs + (int64_t)e_idx * rec_stride + off_sf +
                                 (int64_t)sf_row * k_full_32 + k_off_32 + s * 4;
         uint32_t sf_val;
         asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
@@ -323,14 +327,247 @@ int64_t host_ptr_to_dev_ptr(int64_t host_ptr) {
     return reinterpret_cast<int64_t>(dev_ptr);
 }
 
-int64_t mmap_and_pin_file(const std::string& path, int64_t expected_bytes) {
+int64_t shard_rec_bytes(int64_t n_shard) {
+    TORCH_CHECK(n_shard > 0 && n_shard <= FLASH_N && (FLASH_N % n_shard) == 0 && (n_shard % 256) == 0,
+                "Invalid n_shard=", n_shard, " (expected 1792, 3584, or 7168)");
+    return n_shard * (FLASH_H / 2) + n_shard * (FLASH_H / 32)
+         + FLASH_H * (n_shard / 2) + FLASH_H * (n_shard / 32);
+}
+
+static inline void validate_shard_params(int64_t n_shard, int64_t n_off) {
+    TORCH_CHECK(n_shard > 0 && n_shard <= FLASH_N && (FLASH_N % n_shard) == 0 && (n_shard % 256) == 0,
+                "Invalid n_shard=", n_shard, " (expected 1792, 3584, or 7168)");
+    TORCH_CHECK(n_off >= 0 && n_off + n_shard <= FLASH_N && (n_off % 128) == 0,
+                "Invalid n_off=", n_off, " for n_shard=", n_shard);
+}
+
+static inline void pread_exact(int fd, uint8_t* dst, size_t nbytes, int64_t file_off) {
+    size_t got = 0;
+    while (got < nbytes) {
+        ssize_t r = pread(fd, dst + got, nbytes - got, (off_t)(file_off + (int64_t)got));
+        TORCH_CHECK(r > 0, "pread failed at offset ", file_off + (int64_t)got);
+        got += (size_t)r;
+    }
+}
+
+static inline void gather_shard_from_rec(
+    uint8_t* __restrict__ dst_h,
+    const uint8_t* __restrict__ src_rec,
+    int64_t n_shard,
+    int64_t n_off
+) {
+    if (n_shard == FLASH_N) {
+        memcpy(dst_h, src_rec, (size_t)FLASH_REC_BYTES);
+        return;
+    }
+    const int64_t w1_b = n_shard * (FLASH_H / 2);
+    const int64_t w1s_b = n_shard * (FLASH_H / 32);
+    const int64_t w2_row_b = n_shard / 2;
+    const int64_t w2s_row_b = n_shard / 32;
+    const int64_t w2_b = FLASH_H * w2_row_b;
+
+    // 1. W1 shard: contiguous rows [n_off .. n_off + n_shard)
+    memcpy(dst_h, src_rec + n_off * (FLASH_H / 2), (size_t)w1_b);
+    // 2. W1S shard: contiguous rows [n_off .. n_off + n_shard)
+    memcpy(dst_h + w1_b, src_rec + FLASH_W1_BYTES + n_off * (FLASH_H / 32), (size_t)w1s_b);
+    // 3. W2 shard: 1536 rows x (n_shard / 2) bytes
+    const uint8_t* src_w2 = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + (n_off / 2);
+    uint8_t* dst_w2 = dst_h + w1_b + w1s_b;
+    constexpr int64_t w2_src_stride = FLASH_N / 2;
+    for (int r = 0; r < FLASH_H; ++r) {
+        memcpy(dst_w2 + (int64_t)r * w2_row_b, src_w2 + (int64_t)r * w2_src_stride, (size_t)w2_row_b);
+    }
+    // 4. W2S shard: 1536 rows x (n_shard / 32) bytes
+    const uint8_t* src_w2s = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES + (n_off / 32);
+    uint8_t* dst_w2s = dst_w2 + w2_b;
+    constexpr int64_t w2s_src_stride = FLASH_N / 32;
+    for (int r = 0; r < FLASH_H; ++r) {
+        memcpy(dst_w2s + (int64_t)r * w2s_row_b, src_w2s + (int64_t)r * w2s_src_stride, (size_t)w2s_row_b);
+    }
+}
+
+static inline void gather_shard_from_fd(
+    uint8_t* __restrict__ dst_h,
+    int fd,
+    int64_t file_off,
+    int64_t n_shard,
+    int64_t n_off
+) {
+    if (n_shard == FLASH_N) {
+        pread_exact(fd, dst_h, (size_t)FLASH_REC_BYTES, file_off);
+        return;
+    }
+    const int64_t w1_b = n_shard * (FLASH_H / 2);
+    const int64_t w1s_b = n_shard * (FLASH_H / 32);
+    const int64_t w2_row_b = n_shard / 2;
+    const int64_t w2s_row_b = n_shard / 32;
+    const int64_t w2_b = FLASH_H * w2_row_b;
+
+    // 1 & 2: W1 and W1S shards are contiguous on disk -> 1 pread each
+    pread_exact(fd, dst_h, (size_t)w1_b, file_off + n_off * (FLASH_H / 2));
+    pread_exact(fd, dst_h + w1_b, (size_t)w1s_b, file_off + FLASH_W1_BYTES + n_off * (FLASH_H / 32));
+
+    // 3 & 4: Read W2+W2S in ONE pread into a tiny reusable thread-local buffer, then gather rows via memcpy
+    thread_local std::vector<uint8_t> w2_tmp;
+    constexpr size_t w2_all_b = (size_t)(FLASH_W2_BYTES + FLASH_W2S_BYTES);
+    if (w2_tmp.size() < w2_all_b) {
+        w2_tmp.resize(w2_all_b);
+    }
+    pread_exact(fd, w2_tmp.data(), w2_all_b, file_off + FLASH_W1_BYTES + FLASH_W1S_BYTES);
+
+    const uint8_t* src_w2 = w2_tmp.data() + (n_off / 2);
+    uint8_t* dst_w2 = dst_h + w1_b + w1s_b;
+    constexpr int64_t w2_src_stride = FLASH_N / 2;
+    for (int r = 0; r < FLASH_H; ++r) {
+        memcpy(dst_w2 + (int64_t)r * w2_row_b, src_w2 + (int64_t)r * w2_src_stride, (size_t)w2_row_b);
+    }
+    const uint8_t* src_w2s = w2_tmp.data() + FLASH_W2_BYTES + (n_off / 32);
+    uint8_t* dst_w2s = dst_w2 + w2_b;
+    constexpr int64_t w2s_src_stride = FLASH_N / 32;
+    for (int r = 0; r < FLASH_H; ++r) {
+        memcpy(dst_w2s + (int64_t)r * w2s_row_b, src_w2s + (int64_t)r * w2s_src_stride, (size_t)w2s_row_b);
+    }
+}
+
+int64_t mmap_store_file(const std::string& path, int64_t expected_bytes, int64_t madv_mode) {
     int fd = open(path.c_str(), O_RDONLY);
     TORCH_CHECK(fd >= 0, "open failed for ", path);
     void* ptr = mmap(nullptr, (size_t)expected_bytes, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     TORCH_CHECK(ptr != MAP_FAILED, "mmap(MAP_SHARED) failed for ", path);
-    madvise(ptr, (size_t)expected_bytes, MADV_WILLNEED);
+    if (madv_mode == 1) {
+        madvise(ptr, (size_t)expected_bytes, MADV_RANDOM);
+    } else if (madv_mode == 2) {
+        madvise(ptr, (size_t)expected_bytes, MADV_WILLNEED);
+    }
+#ifdef MADV_HUGEPAGE
+    madvise(ptr, (size_t)expected_bytes, MADV_HUGEPAGE);
+#endif
     return reinterpret_cast<int64_t>(ptr);
+}
+
+int64_t mmap_and_pin_file(const std::string& path, int64_t expected_bytes) {
+    return mmap_store_file(path, expected_bytes, 2);
+}
+
+static void build_merged_ranges(
+    torch::Tensor expert_ids_cpu,
+    int64_t rec_bytes,
+    int64_t total_bytes,
+    std::vector<std::pair<int64_t, int64_t>>& ranges
+) {
+    ranges.clear();
+    const int64_t n = expert_ids_cpu.numel();
+    if (n <= 0 || rec_bytes <= 0) return;
+    auto ids_c = expert_ids_cpu.to(torch::kInt32).contiguous();
+    const int32_t* p = ids_c.data_ptr<int32_t>();
+    std::vector<int32_t> sorted;
+    sorted.reserve((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t e = p[i];
+        if (e >= 0 && (int64_t)(e + 1) * rec_bytes <= total_bytes) {
+            sorted.push_back(e);
+        }
+    }
+    if (sorted.empty()) return;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+    long ps_l = sysconf(_SC_PAGESIZE);
+    const int64_t ps = (ps_l > 0) ? (int64_t)ps_l : 4096;
+    size_t idx = 0;
+    while (idx < sorted.size()) {
+        int32_t s = sorted[idx];
+        int32_t e = s;
+        while (idx + 1 < sorted.size() && sorted[idx + 1] == e + 1) {
+            ++idx;
+            e = sorted[idx];
+        }
+        const int64_t off0 = (int64_t)s * rec_bytes;
+        const int64_t off1 = (int64_t)(e + 1) * rec_bytes;
+        const int64_t a0 = (off0 + ps - 1) & ~(ps - 1);
+        const int64_t a1 = off1 & ~(ps - 1);
+        if (a1 > a0) {
+            ranges.emplace_back(a0, a1 - a0);
+        }
+        ++idx;
+    }
+}
+
+void madvise_records(
+    int64_t base_ptr,
+    int64_t total_bytes,
+    torch::Tensor expert_ids_cpu,
+    int64_t rec_bytes,
+    int64_t advice_mode
+) {
+    if (base_ptr == 0 || total_bytes <= 0) return;
+    int adv = MADV_DONTNEED;
+    if (advice_mode == 1) adv = MADV_WILLNEED;
+    else if (advice_mode == 2) adv = MADV_RANDOM;
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    build_merged_ranges(expert_ids_cpu, rec_bytes, total_bytes, ranges);
+    uint8_t* base = reinterpret_cast<uint8_t*>(base_ptr);
+    for (const auto& rg : ranges) {
+        madvise(base + rg.first, (size_t)rg.second, adv);
+    }
+}
+
+void fadvise_dontneed_records(
+    const std::string& path,
+    int64_t total_bytes,
+    torch::Tensor expert_ids_cpu,
+    int64_t rec_bytes
+) {
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    build_merged_ranges(expert_ids_cpu, rec_bytes, total_bytes, ranges);
+    if (ranges.empty()) return;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    for (const auto& rg : ranges) {
+        posix_fadvise(fd, (off_t)rg.first, (off_t)rg.second, POSIX_FADV_DONTNEED);
+    }
+    close(fd);
+}
+
+int64_t prefault_records(
+    int64_t base_ptr,
+    int64_t total_bytes,
+    torch::Tensor expert_ids_cpu,
+    int64_t rec_bytes,
+    bool do_mlock
+) {
+    if (base_ptr == 0 || total_bytes <= 0) return 0;
+    std::vector<std::pair<int64_t, int64_t>> ranges;
+    build_merged_ranges(expert_ids_cpu, rec_bytes, total_bytes, ranges);
+    if (ranges.empty()) return 0;
+    long ps_l = sysconf(_SC_PAGESIZE);
+    const int64_t ps = (ps_l > 0) ? (int64_t)ps_l : 4096;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(base_ptr);
+    int64_t faulted_bytes = 0;
+    int64_t locked_bytes = 0;
+    {
+        pybind11::gil_scoped_release rel;
+        volatile uint8_t sink = 0;
+        for (const auto& rg : ranges) {
+            const uint8_t* p = base + rg.first;
+            const size_t len = (size_t)rg.second;
+            madvise(const_cast<uint8_t*>(p), len, MADV_WILLNEED);
+            uint8_t acc = 0;
+            for (size_t off = 0; off < len; off += (size_t)ps) {
+                acc ^= p[off];
+            }
+            sink = acc;
+            faulted_bytes += (int64_t)len;
+            if (do_mlock) {
+                if (mlock(p, len) == 0) {
+                    locked_bytes += (int64_t)len;
+                }
+            }
+        }
+        (void)sink;
+    }
+    return do_mlock ? locked_bytes : faulted_bytes;
 }
 
 int open_store_fd(const std::string& path) {
@@ -396,7 +633,7 @@ void wait_inject_flash_hybrid(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Pure GPU repack helper (for direct CUDA-Graph Cold-L2 repack benchmarking too!)
+// Pure GPU repack helper from FULL FLASH_REC_BYTES records (backwards-compatible!)
 void repack_slots_tp_gpu_only(
     torch::Tensor raw_stage_gpu,
     torch::Tensor dst_slots_gpu,
@@ -406,6 +643,10 @@ void repack_slots_tp_gpu_only(
 ) {
     const int K_cnt = (int)dst_slots_gpu.numel();
     if (K_cnt == 0) return;
+    validate_shard_params(n_shard, n_off);
+    const int64_t stage_bytes = raw_stage_gpu.numel() * raw_stage_gpu.element_size();
+    TORCH_CHECK(stage_bytes >= (int64_t)K_cnt * FLASH_REC_BYTES,
+                "raw_stage_gpu too small for full repack: ", stage_bytes, " < ", (int64_t)K_cnt * FLASH_REC_BYTES);
     const c10::cuda::OptionalCUDAGuard guard(w1_pool.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     const uint8_t* stage_base = raw_stage_gpu.data_ptr<uint8_t>();
@@ -417,25 +658,80 @@ void repack_slots_tp_gpu_only(
         const int k128_cnt = FLASH_H / 128;   // 12
         dim3 grid(k32_cnt / 8, n_tiles * 4, K_cnt);
         repack_one_proj_slots_tp_smem_kernel<<<grid, 256, 0, stream>>>(
-            stage_base, 0, FLASH_W1_BYTES,
+            stage_base, FLASH_REC_BYTES, 0, FLASH_W1_BYTES,
             dst_slots_gpu.data_ptr<int32_t>(),
             reinterpret_cast<uint32_t*>(w1_pool.data_ptr()),
             reinterpret_cast<uint32_t*>(w1_sf_pool.data_ptr()),
             n_tiles, k32_cnt, k128_cnt, FLASH_H / 2, FLASH_H / 32, (int)n_off, 0, 0
         );
     }
-    // W2: 1536 x N_shard -> n_tiles = 12, k32_cnt = n_shard/32 (14 or 28 groups of 8), k128_cnt = n_shard/128
+    // W2: 1536 x N_shard -> n_tiles = 12, k32_cnt = n_shard/32 (7, 14, or 28 groups of 8), k128_cnt = n_shard/128
     {
         const int n_tiles = FLASH_H / 128;    // 12
         const int k32_cnt = (int)(n_shard / 32);
         const int k128_cnt = (int)(n_shard / 128);
         dim3 grid(k32_cnt / 8, n_tiles * 4, K_cnt);
         repack_one_proj_slots_tp_smem_kernel<<<grid, 256, 0, stream>>>(
-            stage_base, FLASH_W1_BYTES + FLASH_W1S_BYTES, FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES,
+            stage_base, FLASH_REC_BYTES,
+            FLASH_W1_BYTES + FLASH_W1S_BYTES, FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES,
             dst_slots_gpu.data_ptr<int32_t>(),
             reinterpret_cast<uint32_t*>(w2_pool.data_ptr()),
             reinterpret_cast<uint32_t*>(w2_sf_pool.data_ptr()),
             n_tiles, k32_cnt, k128_cnt, FLASH_N / 2, FLASH_N / 32, 0, (int)(n_off / 2), (int)(n_off / 32)
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Pure GPU repack helper from compact SHARDED records (rec_stride = FLASH_REC_BYTES / tp_size, n_off=0, k_off=0)
+void repack_sharded_slots_gpu_only(
+    torch::Tensor raw_stage_gpu,
+    torch::Tensor dst_slots_gpu,
+    torch::Tensor w1_pool, torch::Tensor w1_sf_pool,
+    torch::Tensor w2_pool, torch::Tensor w2_sf_pool,
+    int64_t n_shard
+) {
+    const int K_cnt = (int)dst_slots_gpu.numel();
+    if (K_cnt == 0) return;
+    validate_shard_params(n_shard, 0);
+    const int64_t w1_b = n_shard * (FLASH_H / 2);
+    const int64_t w1s_b = n_shard * (FLASH_H / 32);
+    const int64_t w2_b = FLASH_H * (n_shard / 2);
+    const int64_t rec_bytes = w1_b + w1s_b + w2_b + FLASH_H * (n_shard / 32);
+    const int64_t stage_bytes = raw_stage_gpu.numel() * raw_stage_gpu.element_size();
+    TORCH_CHECK(stage_bytes >= (int64_t)K_cnt * rec_bytes,
+                "raw_stage_gpu too small for sharded repack: ", stage_bytes, " < ", (int64_t)K_cnt * rec_bytes);
+
+    const c10::cuda::OptionalCUDAGuard guard(w1_pool.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    const uint8_t* stage_base = raw_stage_gpu.data_ptr<uint8_t>();
+
+    // W1 shard: [n_shard, 1536] contiguous at offset 0 / w1_b
+    {
+        const int n_tiles = (int)(n_shard / 128);
+        const int k32_cnt = FLASH_H / 32;     // 48 (6 groups of 8)
+        const int k128_cnt = FLASH_H / 128;   // 12
+        dim3 grid(k32_cnt / 8, n_tiles * 4, K_cnt);
+        repack_one_proj_slots_tp_smem_kernel<<<grid, 256, 0, stream>>>(
+            stage_base, rec_bytes, 0, w1_b,
+            dst_slots_gpu.data_ptr<int32_t>(),
+            reinterpret_cast<uint32_t*>(w1_pool.data_ptr()),
+            reinterpret_cast<uint32_t*>(w1_sf_pool.data_ptr()),
+            n_tiles, k32_cnt, k128_cnt, FLASH_H / 2, FLASH_H / 32, 0, 0, 0
+        );
+    }
+    // W2 shard: [1536, n_shard] compact dense rows at offset (w1_b + w1s_b) / (w1_b + w1s_b + w2_b)
+    {
+        const int n_tiles = FLASH_H / 128;    // 12
+        const int k32_cnt = (int)(n_shard / 32);
+        const int k128_cnt = (int)(n_shard / 128);
+        dim3 grid(k32_cnt / 8, n_tiles * 4, K_cnt);
+        repack_one_proj_slots_tp_smem_kernel<<<grid, 256, 0, stream>>>(
+            stage_base, rec_bytes, w1_b + w1s_b, w1_b + w1s_b + w2_b,
+            dst_slots_gpu.data_ptr<int32_t>(),
+            reinterpret_cast<uint32_t*>(w2_pool.data_ptr()),
+            reinterpret_cast<uint32_t*>(w2_sf_pool.data_ptr()),
+            n_tiles, k32_cnt, k128_cnt, (int)(n_shard / 2), (int)(n_shard / 32), 0, 0, 0
         );
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -454,6 +750,15 @@ void h2d_and_repack_slots_tp(
 ) {
     const int K_cnt = (int)src_experts_cpu.numel();
     if (K_cnt == 0) return;
+    validate_shard_params(n_shard, n_off);
+    const int64_t w1_b = n_shard * (FLASH_H / 2);
+    const int64_t w1s_b = n_shard * (FLASH_H / 32);
+    const int64_t w2_b = FLASH_H * (n_shard / 2);
+    const int64_t rec_bytes = w1_b + w1s_b + w2_b + FLASH_H * (n_shard / 32);
+    const int64_t stage_bytes = raw_stage_gpu.numel() * raw_stage_gpu.element_size();
+    TORCH_CHECK(stage_bytes >= (int64_t)K_cnt * rec_bytes,
+                "raw_stage_gpu too small: ", stage_bytes, " < ", (int64_t)K_cnt * rec_bytes);
+
     const c10::cuda::OptionalCUDAGuard guard(w1_pool.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
@@ -466,15 +771,54 @@ void h2d_and_repack_slots_tp(
             cudaStreamSynchronize(stream);
             uint8_t* bounce = reinterpret_cast<uint8_t*>(host_bounce_ptr);
             for (int i = 0; i < K_cnt; ++i) {
-                uint8_t* dst_h = bounce + (int64_t)i * FLASH_REC_BYTES;
-                memcpy(dst_h, store_base + (int64_t)exps[i] * FLASH_REC_BYTES, FLASH_REC_BYTES);
-                cudaMemcpyAsync(stage_base + (int64_t)i * FLASH_REC_BYTES, dst_h, FLASH_REC_BYTES, cudaMemcpyHostToDevice, stream);
+                gather_shard_from_rec(
+                    bounce + (int64_t)i * rec_bytes,
+                    store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
+                    n_shard, n_off
+                );
+            }
+            // ONE coalesced pinned H2D transfer of K_cnt * rec_bytes (4x less PCIe traffic at TP=4!)
+            cudaError_t err = cudaMemcpyAsync(
+                stage_base, bounce, (size_t)K_cnt * (size_t)rec_bytes, cudaMemcpyHostToDevice, stream
+            );
+            TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(sharded) failed: ", cudaGetErrorString(err));
+        } else if (n_shard == FLASH_N) {
+            for (int i = 0; i < K_cnt; ++i) {
+                cudaError_t err = cudaMemcpyAsync(
+                    stage_base + (int64_t)i * FLASH_REC_BYTES,
+                    store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
+                    FLASH_REC_BYTES, cudaMemcpyHostToDevice, stream
+                );
+                TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(full) failed: ", cudaGetErrorString(err));
             }
         } else {
+            // Direct sharded H2D without bounce buffer (supports legacy tests passing pinned h_buf + bounce=0)
+            const size_t w2_row_b = (size_t)(n_shard / 2);
+            const size_t w2s_row_b = (size_t)(n_shard / 32);
             for (int i = 0; i < K_cnt; ++i) {
-                cudaMemcpyAsync(stage_base + (int64_t)i * FLASH_REC_BYTES,
-                                store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
-                                FLASH_REC_BYTES, cudaMemcpyHostToDevice, stream);
+                const uint8_t* src_rec = store_base + (int64_t)exps[i] * FLASH_REC_BYTES;
+                uint8_t* dst_gpu = stage_base + (int64_t)i * rec_bytes;
+                cudaError_t err = cudaMemcpyAsync(
+                    dst_gpu, src_rec + n_off * (FLASH_H / 2), (size_t)w1_b, cudaMemcpyHostToDevice, stream
+                );
+                TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(w1) failed: ", cudaGetErrorString(err));
+                err = cudaMemcpyAsync(
+                    dst_gpu + w1_b, src_rec + FLASH_W1_BYTES + n_off * (FLASH_H / 32), (size_t)w1s_b,
+                    cudaMemcpyHostToDevice, stream
+                );
+                TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(w1s) failed: ", cudaGetErrorString(err));
+                err = cudaMemcpy2DAsync(
+                    dst_gpu + w1_b + w1s_b, w2_row_b,
+                    src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + (n_off / 2), (size_t)(FLASH_N / 2),
+                    w2_row_b, (size_t)FLASH_H, cudaMemcpyHostToDevice, stream
+                );
+                TORCH_CHECK(err == cudaSuccess, "cudaMemcpy2DAsync(w2) failed: ", cudaGetErrorString(err));
+                err = cudaMemcpy2DAsync(
+                    dst_gpu + w1_b + w1s_b + w2_b, w2s_row_b,
+                    src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES + (n_off / 32), (size_t)(FLASH_N / 32),
+                    w2s_row_b, (size_t)FLASH_H, cudaMemcpyHostToDevice, stream
+                );
+                TORCH_CHECK(err == cudaSuccess, "cudaMemcpy2DAsync(w2s) failed: ", cudaGetErrorString(err));
             }
         }
     } else {
@@ -482,19 +826,83 @@ void h2d_and_repack_slots_tp(
         cudaStreamSynchronize(stream);
         uint8_t* bounce = reinterpret_cast<uint8_t*>(host_bounce_ptr);
         for (int i = 0; i < K_cnt; ++i) {
-            const int64_t file_off = (int64_t)exps[i] * FLASH_REC_BYTES;
-            size_t got = 0;
-            uint8_t* dst_h = bounce + (int64_t)i * FLASH_REC_BYTES;
-            while (got < (size_t)FLASH_REC_BYTES) {
-                ssize_t r = pread((int)store_fd, dst_h + got, (size_t)FLASH_REC_BYTES - got, (off_t)(file_off + got));
-                TORCH_CHECK(r > 0, "pread failed");
-                got += (size_t)r;
-            }
-            cudaMemcpyAsync(stage_base + (int64_t)i * FLASH_REC_BYTES, dst_h, FLASH_REC_BYTES, cudaMemcpyHostToDevice, stream);
+            gather_shard_from_fd(
+                bounce + (int64_t)i * rec_bytes,
+                (int)store_fd,
+                (int64_t)exps[i] * FLASH_REC_BYTES,
+                n_shard, n_off
+            );
         }
+        cudaError_t err = cudaMemcpyAsync(
+            stage_base, bounce, (size_t)K_cnt * (size_t)rec_bytes, cudaMemcpyHostToDevice, stream
+        );
+        TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(fd-sharded) failed: ", cudaGetErrorString(err));
     }
 
-    repack_slots_tp_gpu_only(raw_stage_gpu, dst_slots_gpu, w1_pool, w1_sf_pool, w2_pool, w2_sf_pool, n_shard, n_off);
+    repack_sharded_slots_gpu_only(raw_stage_gpu, dst_slots_gpu, w1_pool, w1_sf_pool, w2_pool, w2_sf_pool, n_shard);
+}
+
+void gather_shards_to_bounce(
+    int64_t store_host_ptr,
+    int64_t store_fd,
+    int64_t dst_bounce_ptr,
+    torch::Tensor src_experts_cpu,
+    int64_t n_shard,
+    int64_t n_off
+) {
+    const int K_cnt = (int)src_experts_cpu.numel();
+    if (K_cnt == 0) return;
+    validate_shard_params(n_shard, n_off);
+    const int64_t rec_bytes = shard_rec_bytes(n_shard);
+    const int32_t* exps = src_experts_cpu.data_ptr<int32_t>();
+    uint8_t* bounce = reinterpret_cast<uint8_t*>(dst_bounce_ptr);
+    if (store_host_ptr != 0) {
+        const uint8_t* store_base = reinterpret_cast<const uint8_t*>(store_host_ptr);
+        for (int i = 0; i < K_cnt; ++i) {
+            gather_shard_from_rec(
+                bounce + (int64_t)i * rec_bytes,
+                store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
+                n_shard, n_off
+            );
+        }
+    } else {
+        TORCH_CHECK(store_fd >= 0);
+        for (int i = 0; i < K_cnt; ++i) {
+            gather_shard_from_fd(
+                bounce + (int64_t)i * rec_bytes,
+                (int)store_fd,
+                (int64_t)exps[i] * FLASH_REC_BYTES,
+                n_shard, n_off
+            );
+        }
+    }
+}
+
+void h2d_from_bounce_and_repack_sharded(
+    int64_t src_bounce_ptr,
+    torch::Tensor dst_slots_gpu,
+    torch::Tensor raw_stage_gpu,
+    torch::Tensor w1_pool, torch::Tensor w1_sf_pool,
+    torch::Tensor w2_pool, torch::Tensor w2_sf_pool,
+    int64_t n_shard
+) {
+    const int K_cnt = (int)dst_slots_gpu.numel();
+    if (K_cnt == 0) return;
+    const int64_t rec_bytes = shard_rec_bytes(n_shard);
+    const int64_t stage_bytes = raw_stage_gpu.numel() * raw_stage_gpu.element_size();
+    TORCH_CHECK(stage_bytes >= (int64_t)K_cnt * rec_bytes,
+                "raw_stage_gpu too small: ", stage_bytes, " < ", (int64_t)K_cnt * rec_bytes);
+    const c10::cuda::OptionalCUDAGuard guard(w1_pool.device());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    cudaError_t err = cudaMemcpyAsync(
+        raw_stage_gpu.data_ptr<uint8_t>(),
+        reinterpret_cast<const void*>(src_bounce_ptr),
+        (size_t)K_cnt * (size_t)rec_bytes,
+        cudaMemcpyHostToDevice,
+        stream
+    );
+    TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync(bounce-sharded) failed: ", cudaGetErrorString(err));
+    repack_sharded_slots_gpu_only(raw_stage_gpu, dst_slots_gpu, w1_pool, w1_sf_pool, w2_pool, w2_sf_pool, n_shard);
 }
 
 void update_slot_map(torch::Tensor slot_map, torch::Tensor keys, torch::Tensor vals) {
@@ -523,13 +931,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("alloc_mapped_host_bytes", &alloc_mapped_host_bytes);
     m.def("alloc_pinned_host_bytes", &alloc_pinned_host_bytes);
     m.def("host_ptr_to_dev_ptr", &host_ptr_to_dev_ptr);
+    m.def("shard_rec_bytes", &shard_rec_bytes);
+    m.def("mmap_store_file", &mmap_store_file);
     m.def("mmap_and_pin_file", &mmap_and_pin_file);
+    m.def("madvise_records", &madvise_records);
+    m.def("fadvise_dontneed_records", &fadvise_dontneed_records);
+    m.def("prefault_records", &prefault_records);
     m.def("open_store_fd", &open_store_fd);
     m.def("publish_flash_hybrid", &publish_flash_hybrid);
     m.def("remap_only_flash_hybrid", &remap_only_flash_hybrid);
     m.def("wait_inject_flash_hybrid", &wait_inject_flash_hybrid);
     m.def("repack_slots_tp_gpu_only", &repack_slots_tp_gpu_only);
+    m.def("repack_sharded_slots_gpu_only", &repack_sharded_slots_gpu_only);
     m.def("h2d_and_repack_slots_tp", &h2d_and_repack_slots_tp);
+    m.def("gather_shards_to_bounce", &gather_shards_to_bounce);
+    m.def("h2d_from_bounce_and_repack_sharded", &h2d_from_bounce_and_repack_sharded);
     m.def("update_slot_map", &update_slot_map);
     m.def("prefill_remap", &prefill_remap);
 }

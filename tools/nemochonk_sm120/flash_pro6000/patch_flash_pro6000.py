@@ -217,8 +217,9 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
                 "                router_biases=self.mlp.router_biases,\n"
                 "                routed_scale=float(getattr(self.mlp.experts.routed_experts.moe_config, 'routed_scaling_factor', 3.16)),\n"
                 "                bias_space=_fh_bs,\n"
+                "                _moet_gate=self.mlp.gate,\n"
                 "            )\n"
-                "            _flash_hyb_rt.early_publish(_flash_hyb_lid, _fh_ri, _fh_ti, _fh_tw)\n"
+                "            _flash_hyb_rt.early_publish(_flash_hyb_lid, _fh_ri, _fh_ti, _fh_tw, clamp_scale=float(self.mlp.shared_experts.clamp_scale))\n"
                 "        if isinstance(self.self_attn, MistralGDPAttention):\n"
                 "            assert normed is not None\n",
             ),
@@ -1205,8 +1206,6 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
                 "    if mc.dp_size != 1 or mc.pcp_size != 1 or mc.is_sequence_parallel or mc.moe_parallel_config.use_ep:\n"
                 "        return False\n"
                 "    if getattr(moe.experts, 'is_monolithic', False):\n"
-                "        return False\n"
-                "    if getattr(getattr(moe.experts, 'routed_experts', None), '_flash_hybrid_layer_id', -1) >= 0:\n"
                 "        return False\n"
                 "    if not (\n"
                 "        x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2\n"

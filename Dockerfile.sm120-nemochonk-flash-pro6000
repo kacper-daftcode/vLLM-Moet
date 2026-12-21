@@ -1,4 +1,4 @@
-# vLLM-Moet: Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) unified 1x/2x/4x RTX PRO 6000 stack (r13).
+# vLLM-Moet: Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) unified 1x/2x/4x RTX PRO 6000 & 4x RTX 5090 stack (r14).
 # Layers the full custom SM120 Blackwell stack cleanly on top of vllm-moet-sm120:nemochonk-r8:
 #   - Wave 1 (r9-r10): moe_w4a8 V3, 92 cubit K=7 Split-K PDL + 36 dense K=7/K=6 cubins, BF16 HMMA Split-K=11 moe.gate,
 #                      barrier-free gdp_decode, 1.4-2.1x trellis_kv_smqa, 0-memset Top-K, FUSED_QK_PREP, 40-layer GDP fusion,
@@ -9,6 +9,8 @@
 #   - Wave 3 (r12):    277 cubit SM120 direct SASS cubins (fused_mlp_splitk, fused_moe_k4, K=6 Split-K, 1-launch EXL3 narrow),
 #                      sm120_indexer_mega_v3, moe_gate_topk_fused, sm120_sampling_fast_v2, sm120_norms_v2, sm120_zplane_muon_v2
 #   - Wave 4-5 (r13):  sasskit Gate 0+1+3 binary patching, physopt GDDR7 +5000 VF (16,501 MHz), C=1/C=4/C=8 & 1x/2x/4x cert
+#   - Wave 6 (r14):    4x RTX 5090 TP=4 MoET Hybrid (4x sharded zero-sync H2D repack, Dual-Stream Hybrid Overlap,
+#                      170-SM wave-cliff fixes across moe_w4a8/trellis_kv/draft/exl3, 0-spill vpdpbusd Zen 5 CPU tier)
 #
 # All new paths are opt-in via VLLM_MOET_FLASH_* env vars so stock 4x PRO 6000 BF16 (-r8) stays identical.
 
@@ -88,7 +90,7 @@ RUN BD=/opt/vllm-moet/nemochonk_sm120/flash_pro6000/build \
     && nvcc -O3 -std=c++20 -gencode=arch=compute_120a,code=sm_120a -Xfatbin=--compress-mode=none -lineinfo -shared -Xcompiler -fPIC "$FP/sm120_zplane_muon_v2.cu" -o "$BD/libsm120_zplane_muon_v2.so" \
     && nvcc -O3 -std=c++20 -gencode=arch=compute_120a,code=sm_120a -lineinfo -shared -Xcompiler -fPIC "$FP/sm120_indexer_glue.cu" -o "$BD/libsm120_indexer_glue.so" \
     && python3 -c "from torch.utils.cpp_extension import load; \
-bd='/opt/vllm-moet/nemochonk_sm120/flash_pro6000/build'; fp='/opt/vllm-moet/nemochonk_sm120/flash_pro6000'; fl=['-O3', '-std=c++20', '-gencode=arch=compute_120a,code=sm_120a', '-lineinfo']; \
+bd='/opt/vllm-moet/nemochonk_sm120/flash_pro6000/build'; fp='/opt/vllm-moet/nemochonk_sm120/flash_pro6000'; fl=['-O3', '-std=c++20', '-gencode=arch=compute_120a,code=sm_120a', '-lineinfo', '-Xfatbin=--compress-mode=none']; \
 m1 = load(name='vllm_moet_flash_uva_embed', sources=[f'{fp}/flash_uva_embed.cu'], build_directory=bd, extra_cuda_cflags=['-O3', '-lineinfo']); \
 m2 = load(name='vllm_moet_flash_hybrid_cuda', sources=[f'{fp}/flash_hybrid_cuda.cu'], build_directory=bd, extra_cuda_cflags=fl); \
 m3 = load(name='vllm_moet_flash_trellis_kv_smqa', sources=[f'{fp}/trellis_kv_smqa.cu'], build_directory=bd, extra_cuda_cflags=fl); \
@@ -110,9 +112,9 @@ RUN VLLM_ROOT=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__
     && python3 /opt/vllm-moet/nemochonk_sm120/flash_pro6000/patch_flash_pro6000.py --root "$VLLM_ROOT" \
     && python3 /opt/vllm-moet/nemochonk_sm120/flash_pro6000/patch_flash_pro6000.py --root "$VLLM_ROOT" --check
 
-LABEL org.opencontainers.image.title="vLLM-Moet NemoChonk-Flash PRO 6000 SM120 r13" \
-      org.opencontainers.image.description="Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on 1x/2x/4x RTX PRO 6000 (Waves 1-5 cubit SASS + sasskit + physopt + PDL + Co-Residency stack)" \
-      com.vllm-moet.nemochonk.moe-w4a8="5.4-v5-zero-alias-zero-cctl" \
-      com.vllm-moet.nemochonk.flash-pro6000="5-r13" \
-      com.vllm-moet.nemochonk.trellis-kv="3" \
+LABEL org.opencontainers.image.title="vLLM-Moet NemoChonk-Flash SM120 r14" \
+      org.opencontainers.image.description="Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on 1x/2x/4x RTX PRO 6000 & 4x RTX 5090 (Waves 1-6 cubit SASS + sasskit + physopt + PDL + Dual-Stream Hybrid)" \
+      com.vllm-moet.nemochonk.moe-w4a8="5.4-v5-170sm-zero-alias" \
+      com.vllm-moet.nemochonk.flash-pro6000="6-r14" \
+      com.vllm-moet.nemochonk.trellis-kv="4-170sm" \
       com.vllm-moet.nemochonk.sass-cubins="277"

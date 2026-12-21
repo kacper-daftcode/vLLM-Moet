@@ -858,24 +858,47 @@ void smqa_trellis_fwd(
     const int cap_l = (int)(partial_lse.numel() / ((int64_t)M * num_heads));
     const int max_avail_splits = std::max(1, std::min(cap_o, cap_l));
 
-    // Adaptive SM120 (G, num_splits) selection tuned on RTX PRO 6000 (188 SMs):
-    //   G=4 (108 regs -> 2x SM occupancy) for small M*(nh/4) <= 16; G=8 for larger M*nh
-    const bool use_g4 = (num_heads % 8 != 0) || (M * (num_heads / 4) <= 16);
+    const c10::cuda::OptionalCUDAGuard guard(query.device());
+    const int dev_idx = query.device().index();
+    static int sms_cache[16] = {};
+    int sms = (dev_idx >= 0 && dev_idx < 16) ? sms_cache[dev_idx] : 0;
+    if (!sms) {
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx);
+        if (dev_idx >= 0 && dev_idx < 16) sms_cache[dev_idx] = sms;
+    }
+
+    // Adaptive SM120 (G, num_splits) selection:
+    //   - On 170-SM RTX 5090 (sms <= 176): k_smqa_trellis_splitk<8> occupies 3 CTAs/SM = 510 slots,
+    //     so avoid the 512=510+2 wave cliff (sp=31 at M=16 -> -28.9%, sp=63 at M=8 -> -7.2%, sp=85 at M=3 -> -8.5%,
+    //     sp=128 at M=1 -> -10.9%)!
+    //   - On 188-SM PRO 6000 (sms > 176): preserve original power-of-2 [16, 64] policy unchanged.
+    const bool is_170sm = (sms > 0 && sms <= 176);
+    const bool use_g4 = (num_heads % 8 != 0) || (is_170sm ? (M * (num_heads / 4) < 16) : (M * (num_heads / 4) <= 16));
     const int G = use_g4 ? 4 : 8;
     const int base_ctas = M * (num_heads / G);
     int num_splits = 1;
     if (M <= 64) {
-        const int target_ctas = 512;
-        int want = (target_ctas + base_ctas - 1) / base_ctas;
-        // Round to clean power-of-2 split count in [16, 64] so topk=2048 divides evenly across warps!
-        int sp = 16;
-        if (want >= 48) sp = 64;
-        else if (want >= 24) sp = 32;
-        int max_useful = std::max(1, topk / 16);
-        num_splits = std::min({max_avail_splits, max_useful, sp});
+        const int max_useful = std::max(1, topk / 16);
+        if (is_170sm) {
+            int sp;
+            if (G == 4 && M == 1) {
+                sp = 128;
+            } else {
+                const int cap_ctas = sms * 3;  // 510 on 170-SM RTX 5090
+                sp = std::max(1, cap_ctas / base_ctas);
+            }
+            num_splits = std::min({max_avail_splits, max_useful, sp});
+        } else {
+            const int target_ctas = 512;
+            int want = (target_ctas + base_ctas - 1) / base_ctas;
+            // Round to clean power-of-2 split count in [16, 64] so topk=2048 divides evenly across warps!
+            int sp = 16;
+            if (want >= 48) sp = 64;
+            else if (want >= 24) sp = 32;
+            num_splits = std::min({max_avail_splits, max_useful, sp});
+        }
     }
 
-    const c10::cuda::OptionalCUDAGuard guard(query.device());
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
 
     const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(query.data_ptr());
@@ -957,11 +980,19 @@ void smqa_trellis_fwd_uva(
     }
 
     const c10::cuda::OptionalCUDAGuard guard(query.device());
+    const int dev_idx = query.device().index();
+    static int uva_sms_cache[16] = {};
+    int sms = (dev_idx >= 0 && dev_idx < 16) ? uva_sms_cache[dev_idx] : 0;
+    if (!sms) {
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx);
+        if (dev_idx >= 0 && dev_idx < 16) uva_sms_cache[dev_idx] = sms;
+    }
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     const int32_t* vcp = (valid_counts.defined() && valid_counts.numel() > 0) ? valid_counts.data_ptr<int32_t>() : nullptr;
 
     if (M == 1) {
-        const int ctas = std::min((topk + 3) / 4, 512);
+        const int m1_cap = (sms > 0 && sms <= 176) ? (sms * 3) : 512;
+        const int ctas = std::min((topk + 3) / 4, m1_cap);
         k_uva_burst_gather_m1<<<ctas, 128, 0, stream>>>(
             host_kv_rows.data_ptr<uint8_t>(), indices.data_ptr<int32_t>(), vcp,
             vram_staging.data_ptr<uint8_t>(), remapped_indices.data_ptr<int32_t>(), topk
