@@ -40,7 +40,7 @@ supporting **`530K` context 100% in VRAM** or **native `1M` (`1,088,032` tok) in
 # 1 free RTX 5090 (32 GB, sm_120)
 nvidia-smi --query-gpu=index,name,memory.total,memory.used,power.limit --format=csv
 # Host CPU: AVX-512 VNNI (AMD Zen 4/5 Ryzen 7950X/9950X/Threadripper PRO or Intel Sapphire/Emerald Rapids)
-grep -m1 -o 'avx512vnni' /proc/cpuinfo
+grep -m1 -o 'avx512_vnni' /proc/cpuinfo
 # Host RAM: >= 64 GiB (~48-52 GiB used); Free disk: >= 120 GB
 free -g && df -h /srv
 ```
