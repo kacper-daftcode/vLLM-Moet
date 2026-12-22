@@ -14,6 +14,13 @@
  *   - Unlike SM120, B300 PCIe Gen6 cuMemcpyHtoD compresses natively at full 1.65x-1.96x strength!
  *   - B300 L2-ROP requires >= 128 B contiguous warp stores (16/32/64 B partial-line stores -> 1.000x);
  *     at >= 128 B contiguous, plain STG.E.128, .wb, and .cs all achieve identical full compression.
+ *   - RD10 Front W VMM chunk coalescing & sparse-VA L3 TLB laws on B300:
+ *       * Multi-chunk paged VMM KV-cache pools (> 64 GiB) MUST coalesce handles to >= 32 MiB
+ *         (B300_VMM_COALESCE_MIN_CHUNK_BYTES; <= 16 MiB chunks hit a binary -33.84% BW / +21.65%
+ *         pJ/B uncoalesced L3->L2 refill cliff at 512 B). Opt into pool-level 32 MiB alignment via
+ *         VLLM_MOET_B300_VMM_COALESCE_32M=1 or call b300_vmm_recommended_pool_chunk_bytes().
+ *       * Cap reserved sparse VA to <= 512 GiB/Die (1.00 TiB dual-die; 128 GiB/Die random PDE0 PDC
+ *         cap; exceeding 512 GiB/Die triggers 104.8x @ 512 B / 17.64x @ 4 KiB L3 TLB collapse).
  *
  * Build:
  *   gcc -O2 -Wall -Wextra -Werror -shared -fPIC vmm_comp_alloc_b300.c -ldl -pthread -o libvmm_comp_alloc_b300.so
@@ -48,6 +55,11 @@ typedef void* CUstream;
 
 #define CU_MEM_ALLOCATION_COMP_NONE 0x0
 #define CU_MEM_ALLOCATION_COMP_GENERIC 0x1
+
+/* RD10 Front W B300 VMM coalescing & L3 TLB / PDE0 PDC caps */
+#define B300_VMM_COALESCE_MIN_CHUNK_BYTES (32ULL * 1024ULL * 1024ULL)
+#define B300_SPARSE_VA_CAP_BYTES_PER_DIE  (512ULL * 1024ULL * 1024ULL * 1024ULL)
+#define B300_PDE0_PDC_CAP_BYTES_PER_DIE   (128ULL * 1024ULL * 1024ULL * 1024ULL)
 
 typedef struct { int type; int id; } CUmemLocation;
 typedef struct {
@@ -216,7 +228,12 @@ static void* alloc_internal(ssize_t size, int device, CUstream stream, uint8_t c
         pthread_mutex_unlock(&g_lock);
         return NULL;
     }
-    size_t alloc_sz = (((size_t)size + gran - 1) / gran) * gran;
+    const char* coalesce_env = getenv("VLLM_MOET_B300_VMM_COALESCE_32M");
+    size_t eff_gran = gran;
+    if (coalesce_env && coalesce_env[0] == '1' && eff_gran < B300_VMM_COALESCE_MIN_CHUNK_BYTES) {
+        eff_gran = ((B300_VMM_COALESCE_MIN_CHUNK_BYTES + gran - 1) / gran) * gran;
+    }
+    size_t alloc_sz = (((size_t)size + eff_gran - 1) / eff_gran) * eff_gran;
 
     /* O(1) reuse from per-device free list when size, comp_type, and stream match */
     Block** pp = &g_dev[device].free_head;
@@ -443,4 +460,13 @@ uint64_t b300_vmm_empty_cache(int device) {
     }
     pthread_mutex_unlock(&g_lock);
     return freed;
+}
+
+/* RD10 Front W: enforce >= 32 MiB VMM chunk floor for multi-chunk paged pools on B300
+ * (<= 16 MiB triggers -33.84% BW / +21.65% pJ/B uncoalesced L3->L2 refill cliff at 512 B). */
+uint64_t b300_vmm_recommended_pool_chunk_bytes(uint64_t requested_bytes, int is_b300, uint64_t min_gran_bytes) {
+    uint64_t gran = (min_gran_bytes > 0) ? min_gran_bytes : (2ULL * 1024ULL * 1024ULL);
+    uint64_t floor_sz = is_b300 ? B300_VMM_COALESCE_MIN_CHUNK_BYTES : gran;
+    uint64_t target = (requested_bytes < floor_sz) ? floor_sz : requested_bytes;
+    return ((target + gran - 1ULL) / gran) * gran;
 }

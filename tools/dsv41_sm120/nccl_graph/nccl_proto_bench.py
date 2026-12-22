@@ -3,15 +3,24 @@
 DeepSeek-V4.1 TP4 message sizes: decode (6 x 5120 bf16, 60 KB), the CED-trimmed prefill rows (128 x 5120, 1.3 MB),
 a quarter chunk (1024 x 5120) and a prefill chunk (4096 x 5120, 42 MB). Each configuration is one process group
 (NCCL reads its environment at init), e.g. inside the serving image on GPUs 0-3:
-    for cfg in "" NCCL_PROTO=LL NCCL_PROTO=Simple NCCL_ALGO=Tree NCCL_BUFFSIZE=16777216; do
+    for cfg in "" "NCCL_P2P_READ_ENABLE=1" "NCCL_P2P_USE_CUDA_MEMCPY=1 NCCL_BUFFSIZE=16777216" \
+               "NCCL_ALGO=Tree NCCL_P2P_READ_ENABLE=1"; do
       env $cfg NCCL_P2P_DISABLE=0 NCCL_P2P_LEVEL=SYS torchrun --nproc_per_node=4 nccl_proto_bench.py; done
-Rank 0 prints: configuration, size, us per all-reduce (median of ITERS after 5 warm-ups), GB/s of payload. The
-allocator is capped at 2 % of the GPU so it runs next to a serving job. Result on 4x RTX PRO 6000 (PCIe Gen5 x16, one
-host bridge), 2026-10-15: the default equals Simple at 1,600 us for 42 MB (26 GB/s payload, 39 GB/s per link and
-direction), LL 3,293, LL128 1,711, Tree 27,800; buffer size, thread count, channel count change nothing
-(docs/dsv41-sm120-internals.md, "Where the time goes")."""
+RD12 NCCL 2.30.7 PCIe Gen5 rescue laws:
+  - Bare `NCCL_P2P_LEVEL=SYS` triggers SM120's One-PCIe-Aperture-Egress collapse on Tree (`2.26 GB/s`) & A2A (`8.12 GB/s`).
+  - `NCCL_P2P_READ_ENABLE=1` rescues Tree `11.2x` (`25.32 GB/s`) & MoE A2A `10.6x` (`86.68 GB/s`, `+51%` > SHM).
+  - `NCCL_P2P_USE_CUDA_MEMCPY=1 + NCCL_BUFFSIZE=16777216` pushes large AR to `27.42 GB/s` (sync <= 16 launches).
+  - NEVER set both `NCCL_P2P_USE_CUDA_MEMCPY=1` and `NCCL_P2P_READ_ENABLE=1` (crashes with `ncclInternalError`!)."""
 import os, statistics, time
 import torch, torch.distributed as dist
+
+if (
+    os.environ.get("NCCL_P2P_USE_CUDA_MEMCPY", "0").strip().lower() in ("1", "true", "yes", "on")
+    and os.environ.get("NCCL_P2P_READ_ENABLE", "0").strip().lower() in ("1", "true", "yes", "on")
+):
+    raise SystemExit(
+        "ERROR: NCCL_P2P_USE_CUDA_MEMCPY=1 + NCCL_P2P_READ_ENABLE=1 crashes NCCL 2.30.7 (ncclInternalError)."
+    )
 
 dist.init_process_group("nccl")
 rank, ws = dist.get_rank(), dist.get_world_size()

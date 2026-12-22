@@ -22,6 +22,11 @@ def test_compile_and_cpu_alloc_roundtrip() -> None:
         cache = Path(td)
         vlib, vso = vcomp.ensure_b300_vmm_lib(cache_dir=cache)
         assert vso.is_file() and vlib is not None
+        # RD10 Front W: B300 >= 32 MiB VMM chunk coalescing floor (SM120 keeps 2 MiB)
+        assert vcomp.recommended_vmm_pool_chunk_bytes(2 * 1024 * 1024, is_b300=True, cache_dir=cache) == 32 * 1024 * 1024
+        assert vcomp.recommended_vmm_pool_chunk_bytes(16 * 1024 * 1024, is_b300=True, cache_dir=cache) == 32 * 1024 * 1024
+        assert vcomp.recommended_vmm_pool_chunk_bytes(64 * 1024 * 1024, is_b300=True, cache_dir=cache) == 64 * 1024 * 1024
+        assert vcomp.recommended_vmm_pool_chunk_bytes(2 * 1024 * 1024, is_b300=False, cache_dir=cache) == 2 * 1024 * 1024
         hlib, hso = h2m.ensure_b300_host_2m_lib(cache_dir=cache)
         assert hso.is_file() and hlib is not None
 

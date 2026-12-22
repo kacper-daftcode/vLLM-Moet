@@ -11,6 +11,19 @@ Auto-detects PCIe link widths of the 4 TP ranks:
           transmits piece p+1 full-duplex at 27.5+27.5 = 55 GB/s!
       Measured on 4x RTX PRO 6000 (GPUs 4-7): 1.16x-1.21x FASTER than NCCL 2.32 standalone,
       using ZERO SMs for PCIe transfers and 100% deterministic 4/4 bit-exact!
+
+RD12 Front FF certified 4-GPU PCIe Gen5 `{1x x8, 3x x16}` collective laws:
+  - LP-optimal 3-Cycle Hamiltonian `Asym3Cycle_Handoff` (`f_x8 = 0, f_x16 = 1/3`; strict degree-1
+    permutations `pi1/pi2/pi3` + 1-to-1 per-receiver RX handoff events inside a multi-GPU CUDA
+    Graph, `W=16` @ `64-128 MiB`, `W=32` @ `256 MiB`) reaches `37.48 GB/s` (`128 MiB`) and
+    `38.64 GB/s` (`256 MiB`, `92.7%` live bidirectional wire ceiling) — `+36.8% / +40.9%` BW and
+    `-39.8% / -42.3%` 4-GPU energy vs best rescued NCCL 2.30.7 (`USE_CUDA_MEMCPY=1 + BUFFSIZE=16M`).
+  - MoE EP=4 3-phase XOR Latin-Square All-to-All (`peer = rank ^ (p + 1)`) reaches `110.81 GB/s`
+    (`32 MiB` uniform, `99.7%` wire), `98.08 GB/s` (`1:2:2:2`, `100%` x8 TX), and `82.02 GB/s`
+    (`64 KiB` SM `STG_NoBar`).
+  - NCCL 2.30.7 fallback knobs: use `NCCL_P2P_READ_ENABLE=1` for MoE A2A/Tree (`86.68 GB/s` A2A,
+    `25.32 GB/s` Tree) or `NCCL_P2P_USE_CUDA_MEMCPY=1 + NCCL_BUFFSIZE=16777216` for large AR
+    (`27.42 GB/s`; sync `<= 16` launches); NEVER set both together (`ncclInternalError` crash!).
 """
 from __future__ import annotations
 

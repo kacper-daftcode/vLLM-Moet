@@ -488,10 +488,11 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertIn("2.13x", f_2c[0].message)
         self.assertEqual(kr_p.lds128_in_2cta_loop, 1)
 
-        # Negative: STS.128 + LDTM inside 2CTA loop (no LDS.128) -> clean
+        # Negative: STS.128 + LDTM inside 2CTA loop WITH multicast UTCBAR commit (no LDS.128) -> clean
         neg = "\n".join([
             ".entry two_cta_sts_ldtm_ok",
             "L_k: [B------:R-:W0:-:S02] UTCHMMA.2CTA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:-:S02] UTCBAR.2CTA [UR4], URZ ;",
             "    [B------:R-:W1:-:S02] STS.128 [R2], R4 ;",
             "    [B------:R-:W2:-:S02] LDTM.32x32b.x32 R8, tmem[UR4] ;",
             "    [B------:R-:W-:Y:S05] @P0 BRA L_k ;",
@@ -582,17 +583,34 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertEqual(f_bar[0].severity, "error")
         self.assertEqual(kr_pos.bar_defer_timer_slip_past, 2)
 
-        # Negative: MEMBAR.CTA (mio_pipe) between BAR.SYNC.DEFER_BLOCKING and CS2R -> clean!
+        # Positive 2 (RD11 P0 fix): BAR.SYNC.DEFER_BLOCKING [S01..S07] + MEMBAR.SC.CTA STILL BYPASSES 8,101c!
+        for bad_s in (1, 6, 7):
+            pos_lt8 = "\n".join([
+                f".entry bar_defer_s{bad_s:02d}_membar_bad",
+                f"    [B------:R-:W-:Y:S{bad_s:02d}] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+                "    [B------:R-:W-:-:S02] MEMBAR.SC.CTA ;",
+                "    [B------:R-:W-:-:S01] CS2R R2, SR_CLOCKLO ;",
+                "    [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr_lt8 = sa.audit_sass_text(pos_lt8).kernels[0]
+            f_lt8 = [f for f in kr_lt8.findings if f.law_id == "BAR_DEFER_BLOCKING_STALL_LT8"]
+            self.assertEqual(len(f_lt8), 1, f"expected STALL_LT8 error for S{bad_s:02d}")
+            self.assertEqual(f_lt8[0].severity, "error")
+            self.assertEqual(kr_lt8.bar_defer_stall_lt8, 1)
+
+        # Negative: BAR.SYNC.DEFER_BLOCKING >= S08 + MEMBAR.SC.CTA -> clean!
         neg = "\n".join([
             ".entry bar_defer_fenced_ok",
-            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
-            "    [B------:R-:W-:-:S02] MEMBAR.CTA ;",
+            "    [B------:R-:W-:Y:S08] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S02] MEMBAR.SC.CTA ;",
             "    [B------:R-:W-:-:S01] CS2R R2, SR_CLOCKLO ;",
             "    [B------:R-:W-:-:S05] EXIT ;",
             ".endentry",
         ])
         kr_neg = sa.audit_sass_text(neg).kernels[0]
         self.assertEqual(kr_neg.bar_defer_timer_slip_past, 0)
+        self.assertEqual(kr_neg.bar_defer_stall_lt8, 0)
         self.assertEqual(len(kr_neg.findings), 0)
 
     def test_b300_sts128_throttle_positive_and_negative(self) -> None:
@@ -744,7 +762,7 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertIn("FENCE", sa.DEFER_BLOCKING_FORCE_OPS)
         fenced = "\n".join([
             ".entry bar_defer_fence_view_ok",
-            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S08] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
             "    [B------:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
             "    [B------:R-:W-:-:S01] CS2R R2, SR_CLOCKLO ;",
             "    [B------:R-:W-:-:S05] EXIT ;",
@@ -752,6 +770,7 @@ class TestSassAuditSm103a(unittest.TestCase):
         ])
         kr = sa.audit_sass_text(fenced).kernels[0]
         self.assertEqual(kr.bar_defer_timer_slip_past, 0)
+        self.assertEqual(kr.bar_defer_stall_lt8, 0)
         self.assertEqual(len(kr.findings), 0)
 
     def test_rfc_zero_write_snoop_hazard_all_pipes_and_cures(self) -> None:
@@ -1219,6 +1238,192 @@ class TestSassAuditSm103a(unittest.TestCase):
             ".endentry",
         ])
         self.assertEqual(len(sa.audit_sass_text(neg_ex2).kernels[0].findings), 0)
+
+    def test_rd10_cctl_rml2_umemsets_utccp_ldtm_and_2cta_guards(self) -> None:
+        # 1. CCTL.E.RML2 dirty-discard P0 error
+        pos_rml2 = "\n".join([
+            ".entry cctl_rml2_pos",
+            "    [B------:R-:W-:-:S02] CCTL.E.RML2 [R4.64] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_r = sa.audit_sass_text(pos_rml2).kernels[0]
+        self.assertEqual(kr_r.cctl_rml2_ops, 1)
+        self.assertEqual(kr_r.findings[0].law_id, "CCTL_RML2_DIRTY_DISCARD")
+        self.assertEqual(kr_r.findings[0].severity, "error")
+
+        # 2. UMEMSETS non-URZ Trap 715 & missing FENCE.VIEW.ASYNC.S
+        pos_um = "\n".join([
+            ".entry umemsets_bad",
+            "    [B------:R-:W-:-:S02] UMEMSETS.64 [UR4], UR6, UR8 ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W0:-:S02] LDS.128 R4, [R10] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_um = sa.audit_sass_text(pos_um).kernels[0]
+        um_laws = {f.law_id for f in kr_um.findings}
+        self.assertIn("UMEMSETS_NON_URZ_TRAP715", um_laws)
+        self.assertIn("UMEMSETS_MISSING_FENCE_VIEW", um_laws)
+        self.assertEqual(kr_um.umemsets_non_urz_ops, 1)
+        self.assertEqual(kr_um.umemsets_missing_fence_view, 1)
+
+        neg_um = "\n".join([
+            ".entry umemsets_ok",
+            "    [B------:R-:W-:-:S02] UMEMSETS.64 [UR4], URZ, UR8 ;",
+            "    [B------:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W0:-:S02] LDS.128 R4, [R10] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_um).kernels[0].findings), 0)
+
+        # 3. UTCCP -> LDTM RAW without UTCBAR (even with BAR.SYNC!)
+        pos_cp = "\n".join([
+            ".entry utccp_ldtm_raw_pos",
+            "    [B------:R-:W0:-:S02] UTCCP.128x256b tmem[UR4], smem[UR6] ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W1:-:S02] LDTM.32x32b.x32 R4, tmem[UR4] ;",
+            "    [B1-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_cp = sa.audit_sass_text(pos_cp).kernels[0]
+        self.assertEqual(kr_cp.utccp_ldtm_raw_hazards, 1)
+        self.assertEqual(kr_cp.findings[0].law_id, "UTCCP_LDTM_RAW")
+        self.assertEqual(kr_cp.findings[0].severity, "error")
+
+        neg_cp = "\n".join([
+            ".entry utccp_ldtm_committed_ok",
+            "    [B------:R-:W0:-:S02] UTCCP.128x256b tmem[UR4], smem[UR6] ;",
+            "    [B------:R-:W-:-:S02] UTCBAR [UR8], URZ ;",
+            "    [B------:R-:W1:-:S02] LDTM.32x32b.x32 R4, tmem[UR4] ;",
+            "    [B1-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_cp).kernels[0].findings), 0)
+
+        # 4. cta_group::2 sB WAR & un-predicated UTCATOMSWS.2CTA Trap 719
+        pos_2c = "\n".join([
+            ".entry two_cta_war_and_alloc_pos",
+            "    [B------:R-:W-:-:S02] UTCATOMSWS.2CTA.FIND_AND_SET.ALIGN UR4, [R6], UR8 ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA.2CTA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W1:-:S02] STS.64 [R2], R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_2c = sa.audit_sass_text(pos_2c).kernels[0]
+        laws_2c = {f.law_id for f in kr_2c.findings}
+        self.assertIn("TWO_CTA_SB_WAR", laws_2c)
+        self.assertIn("TWO_CTA_MULTIWARP_ALLOC", laws_2c)
+
+        neg_2c = "\n".join([
+            ".entry two_cta_clean_ok",
+            "    [B------:R-:W-:-:S02] @UP0 UTCATOMSWS.2CTA.FIND_AND_SET.ALIGN UR4, [R6], UR8 ;",
+            "    [B------:R-:W0:-:S02] UTCHMMA.2CTA tmem[UR8], UR10, UR12, UR14 ;",
+            "    [B------:R-:W-:-:S02] UTCBAR.2CTA [UR4], URZ ;",
+            "    [B------:R-:W1:-:S02] STS.64 [R2], R4 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_2c).kernels[0].findings), 0)
+
+    def test_rd11_rd12_bra_s04_sb54_atoms_stsm_interleave_and_bit17_tma(self) -> None:
+        # 1. B300 BRA < S04 error vs BRA >= S04 clean
+        for bad_s in (1, 2, 3):
+            pos_bra = "\n".join([
+                f".entry bra_s{bad_s:02d}_pos",
+                f"    [B------:R-:W-:Y:S{bad_s:02d}] @P0 BRA L_end ;",
+                "L_end: [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr_b = sa.audit_sass_text(pos_bra).kernels[0]
+            self.assertEqual(kr_b.b300_bra_stall_lt4, 1)
+            self.assertEqual(kr_b.findings[0].law_id, "B300_BRA_STALL_LT4")
+            self.assertEqual(kr_b.findings[0].severity, "error")
+
+        # 2. 54-op SBx cap: 54 clean, 55 fail, W4/W5 striped 64 clean
+        sb54 = [".entry sb54_ok"] + [
+            f"    [B------:R-:W5:-:S02] LDG.E.256 R4, [R2.64+0x{i*32:x}] ;" for i in range(54)
+        ] + ["    [B-----5:R-:W-:-:S05] EXIT ;", ".endentry"]
+        self.assertEqual(sa.audit_sass_text("\n".join(sb54)).kernels[0].sb_overflow_54_hazards, 0)
+
+        sb55 = [".entry sb55_bad"] + [
+            f"    [B------:R-:W5:-:S02] LDG.E.256 R4, [R2.64+0x{i*32:x}] ;" for i in range(55)
+        ] + ["    [B-----5:R-:W-:-:S05] EXIT ;", ".endentry"]
+        kr_55 = sa.audit_sass_text("\n".join(sb55)).kernels[0]
+        self.assertEqual(kr_55.sb_overflow_54_hazards, 1)
+        self.assertEqual(kr_55.findings[0].law_id, "SB_CAPACITY_OVERFLOW_54")
+        self.assertEqual(kr_55.findings[0].severity, "error")
+
+        # 3. ATOMS.CAST.SPIN[.64], ATOMS.POPC cliff vs clean ATOMS.POPC.INC.32 RZ
+        pos_at = "\n".join([
+            ".entry atoms_cliffs_pos",
+            "    [B------:R-:W0:-:S02] ATOMS.CAST.SPIN.64 R4, [R10], R6 ;",
+            "    [B------:R-:W1:-:S02] ATOMS.ADD R8, [R10], 0x1 ;",
+            "    [B------:R-:W2:-:S02] ATOMS.INC RZ, [R10], 0x3ff ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_at = sa.audit_sass_text(pos_at).kernels[0]
+        self.assertEqual(kr_at.atoms_cast_spin_ops, 1)
+        self.assertEqual(kr_at.atoms_popc_cliff_ops, 2)
+
+        neg_at = "\n".join([
+            ".entry atoms_popc_clean",
+            "    [B------:R-:W0:-:S02] ATOMS.POPC.INC.32 RZ, [R10] ;",
+            "    [B------:R-:W1:-:S02] ATOMS.INC RZ, [R10], 0xffffffff ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(neg_at).kernels[0].findings), 0)
+
+        # 4. 1:1 LDS+STS interleave hides B300 7/8 STS.128 throttle -> 0 findings!
+        interl_ok = "\n".join([
+            ".entry sts128_lds128_interleave_ok",
+            "    [B------:R0:W-:-:S02] STS.128 [R10], R4 ;",
+            "    [B------:R-:W1:-:S02] LDS.128 R12, [R14] ;",
+            "    [B------:R0:W-:-:S02] STS.128 [R10+0x10], R8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(sa.audit_sass_text(interl_ok).kernels[0].b2b_sts128_pairs, 0)
+
+        # 5. B300 bit 17 / 128 KiB TMA SMEM conflict (SM120 64 KiB split 0x0 vs 0x10000 FAILS; 0x0 vs 0x20000 PASSES)
+        bad_bit17 = "\n".join([
+            ".entry tma_bit17_conflict_pos",
+            "L_t: [B------:R-:W0:-:S02] UBLKCP.S.G [UR4+0x0], [UR6] ;",
+            "    [B------:R1:W-:-:S02] STS.64 [R8+0x10000], R4 ;",
+            "    [B------:R-:W-:Y:S05] @P0 BRA L_t ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_17 = sa.audit_sass_text(bad_bit17).kernels[0]
+        f_17 = [f for f in kr_17.findings if f.law_id == "B300_TMA_SMEM_BIT17_CONFLICT"]
+        self.assertEqual(len(f_17), 1)
+        self.assertIn("64 KiB", f_17[0].message)
+
+        ok_bit17 = bad_bit17.replace("0x10000", "0x20000")
+        self.assertEqual(sa.audit_sass_text(ok_bit17).kernels[0].tma_smem_bit17_conflicts, 0)
+
+        # 6. B300 2-quad URF is clean (T_B300 = max(2, #q)); non-EX2 packed MUFU traps 715
+        ok_2q = "\n".join([
+            ".entry urf_2q_b300_ok",
+            "    [B------:R-:W-:-:S02] UIADD3 UR16, UR4, UR8, URZ ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(sa.audit_sass_text(ok_2q).kernels[0].urf_128b_quad_conflicts, 0)
+
+        bad_mufu = "\n".join([
+            ".entry mufu_packed_trap_pos",
+            "    [B------:R-:W0:-:S04] MUFU.TANH.BF16X2 R4, R6 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_mf = sa.audit_sass_text(bad_mufu).kernels[0]
+        self.assertEqual(kr_mf.mufu_packed_non_ex2_traps, 1)
+        self.assertEqual(kr_mf.findings[0].law_id, "MUFU_PACKED_NON_EX2_TRAP715")
+        self.assertEqual(kr_mf.findings[0].severity, "error")
 
 
 class TestTcgen05Formats(unittest.TestCase):

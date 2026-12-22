@@ -260,6 +260,44 @@ class TestB300GreenCtxAndL2Policy(unittest.TestCase):
         with self.assertRaises(ValueError):
             bg.validate_sm120_mps_pct(20, target_sms=48)
 
+    def test_rd10_rd12_cluster_domains_single_die_and_nccl_pcie_knobs(self) -> None:
+        # Exact 11-domain B300 & 12-domain SM120 cluster capacity
+        self.assertEqual(sum(bg.B300_CLUSTER_DOMAINS), 148)
+        self.assertEqual(sum(bg.SM120_CLUSTER_DOMAINS), 188)
+        self.assertEqual(bg.max_active_clusters_for_domains(4, blocks_per_sm=1, compute_capability=(10, 3)), 33)
+        self.assertEqual(bg.max_active_clusters_for_domains(8, blocks_per_sm=1, compute_capability=(10, 3)), 15)
+        self.assertEqual(bg.max_active_clusters_for_domains(16, blocks_per_sm=1, compute_capability=(10, 3)), 7)
+        # B300 relinquish_alloc_permit unlocks 8 CTAs/SM inside clusters (C=4 -> 1,136 CTAs [4.05%], C=16 -> 1,056 [10.81%])
+        self.assertEqual(bg.max_active_clusters_for_domains(4, blocks_per_sm=8, compute_capability=(10, 3)) * 4, 1136)
+        self.assertEqual(bg.max_active_clusters_for_domains(16, blocks_per_sm=8, compute_capability=(10, 3)) * 16, 1056)
+        # SM120 10x16+2x14 domains & hard 2 CTAs/SM cap even if blocks_per_sm > 2
+        self.assertEqual(bg.max_active_clusters_for_domains(4, blocks_per_sm=1, compute_capability=(12, 0)), 46)
+        self.assertEqual(bg.max_active_clusters_for_domains(8, blocks_per_sm=1, compute_capability=(12, 0)), 22)
+        self.assertEqual(bg.max_active_clusters_for_domains(9, blocks_per_sm=1, compute_capability=(12, 0)), 12)
+        self.assertEqual(bg.max_active_clusters_for_domains(16, blocks_per_sm=1, compute_capability=(12, 0)), 10)
+        self.assertEqual(bg.max_active_clusters_for_domains(1, blocks_per_sm=24, compute_capability=(12, 0)), 376)
+
+        self.assertEqual(bg.B300_SINGLE_DIE_MAX_CLUSTER_SPLITS, (8, 16, 24, 48, 64))
+        self.assertEqual(bg.B300_DYN_MPS_MAX_SUM_PCT, 90)
+        self.assertEqual(bg.B300_TMA_1D_QUEUE_SLOTS, 128)
+        self.assertEqual(bg.B300_TC_STRETCHER_DISENGAGE_KNEE_MHZ, (1690, 1790))
+
+        # RD12 NCCL 2.30.7 PCIe Gen5 rescue knobs + fail-closed ban on crashing combo
+        e_a2a = bg.recommend_sm120_nccl_pcie_env("moe_a2a")
+        self.assertEqual(e_a2a["NCCL_P2P_READ_ENABLE"], "1")
+        self.assertNotIn("NCCL_P2P_USE_CUDA_MEMCPY", e_a2a)
+
+        e_ar = bg.recommend_sm120_nccl_pcie_env("large_ar")
+        self.assertEqual(e_ar["NCCL_P2P_USE_CUDA_MEMCPY"], "1")
+        self.assertEqual(e_ar["NCCL_BUFFSIZE"], "16777216")
+        self.assertNotIn("NCCL_P2P_READ_ENABLE", e_ar)
+
+        with self.assertRaises(ValueError) as ctx_crash:
+            bg.validate_sm120_nccl_pcie_env(
+                {"NCCL_P2P_USE_CUDA_MEMCPY": "1", "NCCL_P2P_READ_ENABLE": "1"}
+            )
+        self.assertIn("ncclInternalError", str(ctx_crash.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

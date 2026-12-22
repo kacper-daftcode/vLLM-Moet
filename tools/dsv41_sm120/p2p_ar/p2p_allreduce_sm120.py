@@ -481,6 +481,41 @@ def all_gather(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def recommend_tp4_pcie_regime(nbytes: int) -> str:
+    """RD12 Front FF certified 4-regime TP=4 PCIe Gen5 AllReduce dispatch selector (SM120).
+
+      - `<= 4 KiB`: `direct_1shot_naive` (`10.06 us`, below write-combining burst collapse)
+      - `<= 64 KiB` (`16-64 KiB`, e.g. `M=2..6 @ H=5120`): `direct_3phase_single_aperture`
+        (`10.88-16.90 us`, `2.74-5.95x` vs Naive, `1.32-1.66x` faster vs fastest NCCL `SYS_AUTO`)
+      - `< 16 MiB` (`256 KiB-4 MiB`, e.g. `M=26..400 @ H=5120`): `sym2shot_rsag_stg`
+        (`28.65-75.76 us`, `13.98-21.34x` vs Naive, `1.13-1.59x` vs `SYS_AUTO`)
+      - `>= 16 MiB`: `asym3cycle_handoff_ce` (`37.48-38.64 GB/s`, `+36.8-40.9%` BW & `-40-42%`
+        4-GPU energy vs best rescued NCCL `USE_CUDA_MEMCPY=1 + BUFFSIZE=16M`)
+    """
+    if nbytes <= 4 * 1024:
+        return "direct_1shot_naive"
+    if nbytes <= 64 * 1024:
+        return "direct_3phase_single_aperture"
+    if nbytes < 16 * 1024 * 1024:
+        return "sym2shot_rsag_stg"
+    return "asym3cycle_handoff_ce"
+
+
+def validate_nccl_p2p_pcie_env(env: dict[str, str] | None = None) -> None:
+    """Fail closed if both NCCL_P2P_USE_CUDA_MEMCPY=1 and NCCL_P2P_READ_ENABLE=1 are set (RD12 FF-1).
+
+    In NCCL 2.30.7, combining both flags crashes immediately with `ncclInternalError: Internal check failed`.
+    """
+    env_map = os.environ if env is None else env
+    use_mc = str(env_map.get("NCCL_P2P_USE_CUDA_MEMCPY", "0")).strip().lower() in ("1", "true", "yes", "on")
+    rd_en = str(env_map.get("NCCL_P2P_READ_ENABLE", "0")).strip().lower() in ("1", "true", "yes", "on")
+    if use_mc and rd_en:
+        raise ValueError(
+            "NCCL 2.30.7 forbids NCCL_P2P_USE_CUDA_MEMCPY=1 + NCCL_P2P_READ_ENABLE=1 simultaneously "
+            "(crashes with ncclInternalError); pick READ_ENABLE=1 (A2A/Tree) or USE_CUDA_MEMCPY=1 + BUFFSIZE=16M (AR)."
+        )
+
+
 def timeouts() -> int:
     """Number of flag-wait timeouts seen so far (debug; synchronises)."""
     return int(_state["timeout"].item()) if _state else 0

@@ -1,7 +1,9 @@
 // One-shot push all-reduce over PCIe P2P for decode-sized [M, 5120] bf16, TP4.
 //
-// Platform rule (measured, p2p_bw_all.py): one GPU must write to ONE peer at a time - a kernel writing to several peers
-// concurrently is ~16x slower. push_phased therefore streams to peer 0, then peer 1, then peer 2, inside one launch:
+// Platform rule (measured, p2p_bw_all.py & RD12 Front FF): one GPU must write to ONE PCIe peer at a time —
+// simultaneous multi-peer writes hit SM120's One-PCIe-Aperture-Egress cliff (25.2x collapse on 3-peer STG/TMA,
+// -93.7% on cross-engine CE+SM+TMA; inbound 3-to-1 pulls remain 100% immune at 51.4/56.6 GB/s x16).
+// push_phased therefore streams to peer 0, then peer 1, then peer 2, inside one launch:
 // CTAs are partitioned by destination and a destination's CTAs wait (spin on a local counter) until the previous
 // destination's CTAs have issued their stores. Per CTA a gpu-scope fence orders the stores before the counter; the last
 // CTA of each phase does one system fence + st.release.sys of the peer's flag (one PCIe round trip per phase).

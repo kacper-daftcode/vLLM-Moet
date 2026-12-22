@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Iterator
 
 ENV_VMM_COMPRESS = "VLLM_MOET_B300_VMM_COMPRESS"
+ENV_VMM_COALESCE_32M = "VLLM_MOET_B300_VMM_COALESCE_32M"
+B300_VMM_COALESCE_MIN_CHUNK_BYTES = 32 * 1024 * 1024
+B300_SPARSE_VA_CAP_BYTES_PER_DIE = 512 * 1024 * 1024 * 1024
+B300_PDE0_PDC_CAP_BYTES_PER_DIE = 128 * 1024 * 1024 * 1024
 
 _THIS_DIR = Path(__file__).resolve().parent
 _C_SRC = _THIS_DIR / "vmm_comp_alloc_b300.c"
@@ -118,6 +122,8 @@ def ensure_b300_vmm_lib(cache_dir: Path | None = None) -> tuple[ctypes.CDLL, Pat
     lib.b300_vmm_get_stats.restype = ctypes.c_int
     lib.b300_vmm_empty_cache.argtypes = [ctypes.c_int]
     lib.b300_vmm_empty_cache.restype = ctypes.c_uint64
+    lib.b300_vmm_recommended_pool_chunk_bytes.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64]
+    lib.b300_vmm_recommended_pool_chunk_bytes.restype = ctypes.c_uint64
 
     _LIB_CACHE = lib
     _LIB_PATH = so_path
@@ -208,3 +214,21 @@ def to_b300_compressible(tensor, *, device: int | None = None, verify_grant: boo
 def empty_b300_vmm_cache(device: int = 0) -> int:
     lib, _ = ensure_b300_vmm_lib()
     return int(lib.b300_vmm_empty_cache(int(device)))
+
+
+def recommended_vmm_pool_chunk_bytes(
+    requested_bytes: int,
+    *,
+    is_b300: bool = True,
+    min_gran_bytes: int = 2 * 1024 * 1024,
+    cache_dir: Path | None = None,
+) -> int:
+    """Enforce RD10's >= 32 MiB B300 VMM chunk coalescing floor for multi-chunk paged KV pools."""
+    lib, _ = ensure_b300_vmm_lib(cache_dir=cache_dir)
+    return int(
+        lib.b300_vmm_recommended_pool_chunk_bytes(
+            ctypes.c_uint64(max(0, int(requested_bytes))),
+            ctypes.c_int(1 if is_b300 else 0),
+            ctypes.c_uint64(max(0, int(min_gran_bytes))),
+        )
+    )

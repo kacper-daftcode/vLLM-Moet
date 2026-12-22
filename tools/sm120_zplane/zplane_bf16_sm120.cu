@@ -149,12 +149,16 @@ __global__ void calib_bf16_count_lines_kernel(const uint16_t* __restrict__ W, si
                                               unsigned long long* __restrict__ zlines_out,
                                               unsigned long long* __restrict__ zelems_out) {
     __shared__ uint32_t s_bm[16];
-    __shared__ unsigned long long s_zl[16];
-    __shared__ unsigned long long s_ze[16];
+    // RD12 P1 SMEM atomic fix: neither SM120 nor B300 has a hardware U64 SMEM atomic ALU
+    // (unsigned long long lowers to a 5-insn ATOMS.CAST.SPIN.64 software CAS spin-loop: 96c SBDA /
+    // 3,433c SA). Per-CTA counts fit comfortably in uint32_t, lowering +1u to native ATOMS.POPC.INC.32
+    // (2.00c SM120 / 1.00c B300) and +cnt to native ATOMS.ADD, then widening to u64 on global reduction.
+    __shared__ uint32_t s_zl[16];
+    __shared__ uint32_t s_ze[16];
     if (threadIdx.x < 16) {
         s_bm[threadIdx.x] = best_mode[threadIdx.x];
-        s_zl[threadIdx.x] = 0;
-        s_ze[threadIdx.x] = 0;
+        s_zl[threadIdx.x] = 0u;
+        s_ze[threadIdx.x] = 0u;
     }
     __syncthreads();
 
@@ -190,16 +194,16 @@ __global__ void calib_bf16_count_lines_kernel(const uint16_t* __restrict__ W, si
                 cnt += __shfl_down_sync(0xffffffffu, cnt, off);
             }
             if (lane == 0) {
-                if (ok) atomicAdd(&s_zl[b], 1ULL);
-                if (cnt) atomicAdd(&s_ze[b], static_cast<unsigned long long>(cnt));
+                if (ok) atomicAdd(&s_zl[b], 1u);
+                if (cnt) atomicAdd(&s_ze[b], cnt);
             }
         }
     }
     __syncthreads();
 
     if (threadIdx.x < 16) {
-        if (s_zl[threadIdx.x]) atomicAdd(&zlines_out[threadIdx.x], s_zl[threadIdx.x]);
-        if (s_ze[threadIdx.x]) atomicAdd(&zelems_out[threadIdx.x], s_ze[threadIdx.x]);
+        if (s_zl[threadIdx.x]) atomicAdd(&zlines_out[threadIdx.x], static_cast<unsigned long long>(s_zl[threadIdx.x]));
+        if (s_ze[threadIdx.x]) atomicAdd(&zelems_out[threadIdx.x], static_cast<unsigned long long>(s_ze[threadIdx.x]));
     }
 }
 

@@ -1744,7 +1744,15 @@ class GreenSplit:
     """The process's static SM split: partition A (the comm side, >= n SMs) and partition B (the compute side, the remaining
     SMs), one green context each; the streams `comm` (A) and `compute`, `aux[0..2]` (B) as torch.cuda.ExternalStream. `sms` maps
     a raw stream handle to its partition's SM count (what a launch on that stream has to size a persistent grid by). Created
-    once (green_split) and never destroyed: the process's end frees it."""
+    once (green_split) and never destroyed: the process's end frees it.
+
+    RD11 P0 GreenCtx isolation invariants:
+      - StreamCapture on `self.comm` / `self.compute` / `self.aux` stays confined to its partition, whereas explicit
+        `cudaGraphAddKernelNode` created while PrimaryCtx is current silently escapes onto all SMs unless `cuCtxPushCurrent`
+        is active before `cudaGraphConditionalHandleCreate` + `AddKernelNode` (or Driver `CUkernel + ctx_small` is used).
+      - Never issue CDP2 (`cudaLaunchDevice`) inside a GreenCtx partition (uncurably escapes all SMs on both SM120 and B300).
+      - Never rely on `cudaDeviceSynchronize()` to drain `DevGraph TailLaunch` children on a GreenCtx stream (returns early
+        without draining; always synchronize the GreenCtx stream directly via `cudaStreamSynchronize`)."""
 
     AUX = 3  # the attention modules' aux streams (one list of three, shared by every layer)
 

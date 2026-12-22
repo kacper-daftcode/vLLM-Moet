@@ -200,9 +200,8 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
     const int q_ktiles,                             // kQuant: H / 128
     uint8_t* __restrict__ q_scale_rm) {             // optional row-major [T, H/32] ue8m0 scales for b12x_moe_fused
   __shared__ float s_red[kTLThreads + 4];
-  cg::cluster_group cluster = cg::this_cluster();
-  const int nb = H / kTLBlock;                            // CTAs per token = cluster size
-  const int b = static_cast<int>(cluster.block_rank());   // this CTA's TileLang block
+  const int nb = H / kTLBlock;                            // CTAs per token = cluster size (1 => non-cluster launch)
+  const int b = (nb > 1) ? static_cast<int>(cg::this_cluster().block_rank()) : 0;  // this CTA's TileLang block
   const int i = blockIdx.x / nb;                          // token
   const int ct = threadIdx.x;
   const int h0 = b * kTLBlock + ct * kVec;
@@ -317,8 +316,14 @@ __global__ void __launch_bounds__(kBlockThreads) mhc_post_norm_kernel(
     *reinterpret_cast<uint4*>(aux + static_cast<int64_t>(i) * H + h0) = av;
   }
   // every block's collapsed values are in L2: the arrive's MEMBAR.ALL.GPU publishes this block's stores, the wait
-  // acquires the peers'
-  cluster.sync();
+  // acquires the peers'. When nb == 1 the launch omits cudaLaunchAttributeClusterDimension (avoiding SM120's
+  // 12x residency collapse from 24 -> 2 CTAs/SM under clusterDim=(1,1,1), RD10 Front X).
+  if (nb > 1) {
+    cg::this_cluster().sync();
+  } else {
+    __threadfence_block();
+    __syncthreads();
+  }
 
   // TileLang's sum of squares, in its order, by 64 threads - in every CTA of the cluster (the five blocks' values
   // come over distributed shared memory; position b * 1024 + half * 512 + ct * 8 + e for j = half * 8 + e)
@@ -712,14 +717,25 @@ void mhc_post_norm(const at::Tensor& x, const at::Tensor& residual_in, const at:
   config.dynamicSmemBytes = 0;
   config.stream = stream;
   cudaLaunchAttribute attr[2];
-  attr[0].id = cudaLaunchAttributeClusterDimension;
-  attr[0].val.clusterDim.x = nb;
-  attr[0].val.clusterDim.y = 1;
-  attr[0].val.clusterDim.z = 1;
-  attr[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[1].val.programmaticStreamSerializationAllowed = 1;
-  config.attrs = attr;
-  config.numAttrs = pdl ? 2 : 1;
+  int num_attrs = 0;
+  // RD10 Front X P1 fix: on SM120 (10x16 + 2x14 domains), even clusterDim=(1,1,1) triggers the
+  // hard 2 CTAs/SM cluster residency cap (12x drop from 24 -> 2 CTAs/SM!). Only attach
+  // cudaLaunchAttributeClusterDimension when nb > 1 (and note SM120 Wave-1 cluster caps at B=2:
+  // C=4 <= 92 cl, C=8 <= 44 cl, C=16 <= 20 cl; Domains 0&1 have 14 SMs and blacklist C=15/16).
+  if (nb > 1) {
+    attr[num_attrs].id = cudaLaunchAttributeClusterDimension;
+    attr[num_attrs].val.clusterDim.x = nb;
+    attr[num_attrs].val.clusterDim.y = 1;
+    attr[num_attrs].val.clusterDim.z = 1;
+    num_attrs++;
+  }
+  if (pdl) {
+    attr[num_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[num_attrs].val.programmaticStreamSerializationAllowed = 1;
+    num_attrs++;
+  }
+  config.attrs = num_attrs > 0 ? attr : nullptr;
+  config.numAttrs = num_attrs;
   auto launch = [&](auto kernel) {
     C10_CUDA_CHECK(cudaLaunchKernelEx(
         &config, kernel, reinterpret_cast<__nv_bfloat16*>(x.data_ptr()),

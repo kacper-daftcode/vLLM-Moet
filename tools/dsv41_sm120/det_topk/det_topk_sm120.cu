@@ -786,8 +786,11 @@ ClusterInfo cluster_info(int device) {
         (void)cudaGetLastError();
         info.max_clusters = 0;
     }
-    // B300 (sm_103a, 148 SMs) cluster launch guard (#026): avoid the 2.00x stranded-GPC cliff
-    // at 136..148 CTAs (cl=4 capped at 33 clusters = 132 CTAs; cl=8 capped at 15 clusters = 120 CTAs).
+    // RD7/RD10 cluster launch guards across harvested cluster domains (1 CTA/SM at opt-in SMEM):
+    //   - B300 (sm_103a, 148 SMs = [18,18,18,18,2,2 | 20,20,20,10,2], SM 142..147 dead C>=3):
+    //       C=4 <= 33 cl (132 CTAs), C=8 <= 15 cl (120 CTAs), C=16 <= 7 cl (112 CTAs, 36 stranded).
+    //   - SM120 (sm_120a, 188 SMs = 10x16 + 2x14 domains, Domains 0&1 blacklisted at C=15/16):
+    //       C=4 <= 46 cl (184 CTAs), C=8 <= 22 cl (176 CTAs), C=16 <= 10 cl (160 CTAs, 28 stranded).
     int cc_maj = 0, cc_min = 0;
     cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, device);
     cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, device);
@@ -796,6 +799,16 @@ ClusterInfo cluster_info(int device) {
             if (info.max_clusters > 33) info.max_clusters = 33;
         } else if constexpr (C == 8) {
             if (info.max_clusters > 15) info.max_clusters = 15;
+        } else if constexpr (C == 16) {
+            if (info.max_clusters > 7) info.max_clusters = 7;
+        }
+    } else if (cc_maj == 12) {
+        if constexpr (C == 4) {
+            if (info.max_clusters > 46) info.max_clusters = 46;
+        } else if constexpr (C == 8) {
+            if (info.max_clusters > 22) info.max_clusters = 22;
+        } else if constexpr (C == 16) {
+            if (info.max_clusters > 10) info.max_clusters = 10;
         }
     }
     if (device < 64) cached[device] = info;

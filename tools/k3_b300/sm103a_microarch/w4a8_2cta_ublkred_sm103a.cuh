@@ -162,8 +162,13 @@ __device__ __forceinline__ uint32_t w4a8_cluster_ctarank() {
     return r;
 }
 
+// RD10 Front X P1 fix: barrier.cluster.arrive.relaxed.aligned skips ERRBAR + CGAERRBAR
+// (-264.1c, 3.26x faster: 381c -> 117c on B300; wait.aligned still emits CCTL.IVALL).
+// Note (RD10/RD12): tcgen05.relinquish_alloc_permit with 64 TMEM cols unlocks up to 8 CTAs/SM
+// (floor(512/64)) on B300; if future variants grow SMEM >= 128 KiB, place concurrent same-dir
+// TMA and warp staging on opposite sides of physical bit 17 / 128 KiB (0x20000).
 __device__ __forceinline__ void w4a8_cluster_sync() {
-    asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 }
 

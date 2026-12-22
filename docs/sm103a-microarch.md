@@ -336,27 +336,32 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
 
 - **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict] [--rlvr-deterministic]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y` stalls) and audits all 29 detectors (`LDTM_16X256B_CLIFF`,
-  `STTM_16X256B_CLIFF`, `FFMA2_IMAD_HFMA2_HAZARD`, `FFMA2_NO_REUSE_RF_WALL`,
-  `MUFU_EX2_B2B_STALL`, `MUFU_EX2_BF16X2_TRAP`, `SCALAR_FP32_OR_SHFL_MAX`,
-  `UTCCP_MMA_CONTENTION`, `LDG128_HBM3E_BW_GAP`, `RLVR_K96_DIVERGENCE`,
-  `ACOLLECTOR_COMMIT_FLUSH`, `TWO_CTA_LDS128_CONTENTION`, `SETMAXNREG_SPILL_MERGE_TRAP`,
-  `LDL_STL_L1_SPILL_CLIFF`, `PDL_LDG_CONSTANT_ABOVE_ACQBULK`,
-  `BAR_DEFER_BLOCKING_TIMER_SLIP_PAST`, `B300_STS128_THROTTLE`, `LDG_LTC256B_OVERFETCH`,
-  `LDG_BARE_NA128_L2_EF_TRAP`, `B300_L1_ICACHE_32KB_CLIFF`,
-  `MUFU_EX2_RCP_SILU_GELU_ANTIPATTERN`, `RFC_ZERO_WRITE_SNOOP_HAZARD`,
-  `STS_TO_ASYNC_MISSING_FENCE_VIEW`, `STTM_HOISTED_SYNCS_ARRIVE`,
-  `FENCE_PROXY_ALIAS_SYS_LANDMINE`, `UNNECESSARY_CCTL_IVALL_REDUCTION`,
-  `IMAD_WIDE_SAME_PARITY_SRC`, `URF_128B_QUAD_CONFLICT`, and `MOV_PIPE_FLIP_B300`).
-- **Opt-in GreenCtx GPC, cluster/MPS & `L2::64B`/TMA policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
+  words for exact `S`/`Y`/`SB0..SB5` barriers) and audits all 43 detectors across RD1–RD12,
+  including P0 gates `BAR_DEFER_BLOCKING_STALL_LT8` (`>= S08` before `MEMBAR.SC.CTA`),
+  `CCTL_RML2_DIRTY_DISCARD`, `UMEMSETS_NON_URZ_TRAP715`, `UMEMSETS_MISSING_FENCE_VIEW`,
+  `UTCCP_LDTM_RAW`, `TWO_CTA_SB_WAR`, `TWO_CTA_MULTIWARP_ALLOC`, `B300_BRA_STALL_LT4` (`>= S04`),
+  `SB_CAPACITY_OVERFLOW_54`, `MUFU_PACKED_NON_EX2_TRAP715`, `ATOMS_CAST_SPIN_SMEM`,
+  `ATOMS_POPC_INC_CLIFF`, and `B300_TMA_SMEM_BIT17_CONFLICT`.
+- **Opt-in GreenCtx GPC, cluster/MPS, `L2::64B`/TMA & NCCL PCIe policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
   Default OFF (`VLLM_MOET_B300_GREENCTX_SPLIT` unset). Exposes the 148-SM 8-GPC clock-domain map,
-  workload-aware `validate_b300_greenctx_split` / `select_b300_zero_leak_split` (`compute` `0x2`
-  `40+108`/`96+52` vs `memory_decode` 5-GPC `DEFAULT 0x0`), `validate_b300_cluster_grid`
-  (`cl=4 <= 132`, `cl=8 <= 120`), `validate_sm120_mps_pct` (`25%/74%` rejection, `26%+75%` Pareto),
-  `classify_ce_l2_impact`, `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`,
-  `recommend_tma_l2_promotion`, and `validate_tma_swizzle_direction` (unit-tested in
+  11-domain B300 & 12-domain SM120 cluster capacity (`max_active_clusters_for_domains`),
+  workload-aware `validate_b300_greenctx_split` / `select_b300_zero_leak_split`,
+  `validate_b300_cluster_grid`, `validate_sm120_mps_pct`, `classify_ce_l2_impact`,
+  `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`, `recommend_tma_l2_promotion`,
+  `validate_tma_swizzle_direction`, and RD12 NCCL 2.30.7 PCIe Gen5 helpers
+  `validate_sm120_nccl_pcie_env` / `recommend_sm120_nccl_pcie_env` (unit-tested in
   `tools/k3_b300/test_b300_greenctx_gpc.py`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
   Mode B preserves `Q11_FFMA2_ANTIPAIR_MIN_STALL = 2` on any `d=1` `FFMA2/FMUL2/FADD2 ×
   {IMAD, HFMA2, HMUL2, HADD2}` pair, and Mode A provides `check_sm103a_ffma2_antipair_budget()` and
   opt-in `verify_mode_a_frozen_sass(..., reject_ffma2_antipair=True)`.
+
+## 10. RD10–RD12 certified B300 & SM120 silicon laws
+
+| area | verified B300 (`sm_103a`) & SM120 (`sm_120a`) silicon law | engineering rule |
+|---|---|---|
+| **P0 `CCTL.E.RML2` & `UMEMSETS`** | `CCTL.E.RML2` (`discard.global.L2`) silently discards `100%` of dirty L2 lines across all dirty modes. `UMEMSETS.64` traps `715` on any non-`URZ` fill operand (`UR=0` included) and needs `FENCE.VIEW.ASYNC.S`. | Guard `discard_l2` with `tl.minimum(i, n_lines-1)` + `128 B` alignment/size/contig checks; emit `UMEMSETS` strictly with `URZ` + `fence.proxy.async.shared::cta`. |
+| **P0 `BAR.SYNC`, `BRA`, `SBx`, `UTCCP`, `2CTA`** | B300 `BAR.SYNC.DEFER_BLOCKING [Y:S01] + MEMBAR.SC.CTA` bypasses `8,101c` (`>= S08` required); `BRA [S01..S03]` triggers wrong-path fetch (`+3c`, `+141%` `pJ_dyn`); `SB0..SB5` cap at `54` ops; `UTCCP→LDTM` needs `UTCBAR`; `2CTA` needs multicast `UTCBAR` + `@UPx` alloc. | Enforce `BAR.SYNC.DEFER_BLOCKING >= S08`, `BRA >= S04`, `SBx <= 54` (`W4/W5` striping), `UTCBAR` before `LDTM`/SMEM reuse, and single-warp `UTCATOMSWS.2CTA`. |
+| **Clusters, VMM & GreenCtx** | B300 11 domains `[18×4,2,2\|20×3,10,2]` (`SM 142..147` dead `C>=3`); `relinquish_alloc_permit` unlocks `floor(512/NCOLS)` up to `16/8 CTAs/SM`; `UCGABAR.relaxed` saves `-264.1c` (`3.26×`). SM120 `10×16+2×14` caps clustered CTAs at `2/SM` even `C=1`. | Omit `clusterDim=(1,1,1)` on SM120; coalesce B300 paged VMM pools `>= 32 MiB` (`<= 512 GiB/Die` VA); forbid CDP2 in GreenCtx and sync `DevGraph TailLaunch` via `cudaStreamSynchronize`. |
+| **SMEM, `STSM.x2`, `ATOMS` & TMA halves** | B300 `STS.128`/`STSM.x4` (`7/8`, `Q_hw=14`) cured by `STSM.x2` (`-5.63% pJ/B`) / `STS.64` (`-4.68%`, `+14.28%` BW) or `1:1 LDS+STS`. `ATOMS.CAST.SPIN[.64]` hits `96–3,433c`; `ATOMS.POPC.INC.32 RZ` hits `1.001c`/`2.00c`. Async TMA splits at `bit 17 / 128 KiB` (B300) vs `bit 16 / 64 KiB` (SM120). | Use `uint32_t` SMEM counters (`ATOMS.POPC.INC.32`) or `SHFL+ELECT` for F32; split concurrent same-dir TMA & warp SMEM across `0x20000` (B300) / `0x10000` (SM120); avoid odd `15×2^17` B300 strides. |
+| **URF, `CREDUX`, L2, MPS & PCIe NCCL** | URF quad law: `T_SM120=max(1,#q)`, `T_B300=max(2,#q)`; B300 `CREDUX` `8c UR/10c R` (`8.13× pJ_dyn`); B300 Dyn MPS `sum<=90%` (`80/10` `0` UVM freezes); SM120 `L2::128B` regresses `-17..-24%` on sparse MoE gathers. | On 4×SM120 PCIe Gen5 NCCL 2.30.7, use `NCCL_P2P_READ_ENABLE=1` (MoE A2A `86.7 GB/s`, Tree `25.3 GB/s`) or `NCCL_P2P_USE_CUDA_MEMCPY=1 + BUFFSIZE=16M` (AR `27.4 GB/s`); NEVER combine both (`ncclInternalError`). |

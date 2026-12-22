@@ -143,6 +143,7 @@ class TestStaticHeaderRd7AndSassAuditComplianceCPU(unittest.TestCase):
         self.assertIn("tcgen05.fence::before_thread_sync;", w4_src)
         self.assertIn("tcgen05.fence::after_thread_sync;", w4_src)
         self.assertIn("fence.proxy.async.shared::cta;", w4_src)
+        self.assertIn("barrier.cluster.arrive.relaxed.aligned;", w4_src)
         self.assertNotIn("16dp256b", w4_src)
         self.assertNotIn("16x256b", w4_src)
 
@@ -174,7 +175,8 @@ class TestStaticHeaderRd7AndSassAuditComplianceCPU(unittest.TestCase):
             "    [B------:R-:W1:-:S02] LDTM.32x32b.x32 R4, tmem[UR6] ;",
             "    [B1-----:R-:W-:-:S02] STS.64 [R0], R4 ;",
             "    [B------:R-:W2:-:S02] FENCE.VIEW.ASYNC.S ;",
-            "    [B2-----:R-:W-:-:S02] BAR.SYNC.DEFER_BLOCKING 0x1, 0x80 ;",
+            "    [B2-----:R-:W-:-:S08] BAR.SYNC.DEFER_BLOCKING 0x1, 0x80 ;",
+            "    [B------:R-:W-:-:S02] MEMBAR.SC.CTA ;",
             "    [B------:R-:W-:-:S02] UBLKRED.G.S.ADD.BF16.RN [UR10], [UR12], UR14 ;",
             "    [B------:R-:W-:-:S05] EXIT ;",
             ".endentry",

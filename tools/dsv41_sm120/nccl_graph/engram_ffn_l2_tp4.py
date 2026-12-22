@@ -50,20 +50,34 @@ E_ALLOC = 40  # experts allocated per weight set; the 36 (token, expert) pairs h
 
 
 def discard_l2(buf: torch.Tensor) -> None:
+    """discard.global.L2 over `buf` (128 B lines) with fail-closed bounds and alignment guards.
+
+    RD10/RD12 P0 soundness guard: `CCTL.E.RML2` (`discard.global.L2`) silently discards dirty L2 lines
+    without DRAM writeback (100% data loss on live neighbor lines) and aligns downward to 128 B.
+    Require contiguous 128 B-aligned start and length, return early on empty tensors, and clamp spare
+    tail lanes via `tl.minimum(i, n_lines - 1)` so trailing lanes never overrun into adjacent allocations.
+    """
     import triton
     import triton.language as tl
+
+    assert buf.is_contiguous(), "discard_l2 requires a contiguous tensor"
+    nbytes = buf.numel() * buf.element_size()
+    assert buf.data_ptr() % 128 == 0, f"discard_l2 requires 128 B base alignment, got ptr%128={buf.data_ptr() % 128}"
+    assert nbytes % 128 == 0, f"discard_l2 requires 128 B byte-size multiple, got nbytes={nbytes}"
+    if nbytes == 0:
+        return
 
     global _discard_kernel
     if "_discard_kernel" not in globals():
         @triton.jit
         def _k(ptr, n_lines, BLOCK: tl.constexpr):
-            i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            i = tl.minimum(tl.program_id(0) * BLOCK + tl.arange(0, BLOCK), n_lines - 1)
             p = ptr + i.to(tl.int64) * 128
             tl.inline_asm_elementwise("discard.global.L2 [$1], 128;\n mov.u32 $0, 0;", "=r,l", [p],
                                       dtype=tl.int32, is_pure=False, pack=1)
 
         _discard_kernel = _k
-    n_lines = buf.numel() * buf.element_size() // 128
+    n_lines = nbytes // 128
     _discard_kernel[(triton.cdiv(n_lines, 1024),)](buf.view(torch.uint8), n_lines, BLOCK=1024)
 
 

@@ -49,6 +49,40 @@ B300_SM_COSCHED_ALIGNMENT = 8
 B300_BASE_CLOCK_MHZ = 2032.5
 B300_STRETCHED_CLOCK_MHZ = 1905.0
 B300_TC_STRETCHER_RATIO = 15.0 / 16.0  # -6.25% per-GPC when any SM runs tcgen05 or FP HMMA
+B300_TC_STRETCHER_DISENGAGE_KNEE_MHZ = (1690, 1790)  # RD10 X5 tightened disengagement band (r=0.983 @ 1683, 0.944 @ 1791)
+
+# RD11 DD-B300-1B: single-die safe SM counts under MAX_POTENTIAL_CLUSTER_SIZE (0x2) on 76+72 B300
+# (32, 72, 76, and 2x72 still straddle dies under all split flags).
+B300_SINGLE_DIE_MAX_CLUSTER_SPLITS: tuple[int, ...] = (8, 16, 24, 48, 64)
+
+# RD11 DD-B300-3A: B300 Dynamic MPS collision & UVM cure ceiling (sum <= 90%, e.g. 80/10 -> 0 UVM freezes;
+# 10/84 = 94% already collides +8.0%, 90/10 = 100% explodes +78.9% and bleeds 54-72 >5 ms UVM freezes).
+B300_DYN_MPS_MAX_SUM_PCT = 90
+
+# RD10 X1 & X-SM120-1A exact cluster domain vectors (sum_{N_g >= C} floor(B * N_g / C)):
+#   - B300 (11 domains, 76+72=148 SMs; SM 142..147 blacklisted at C>=3; relinquish_alloc_permit unlocks
+#     floor(512/NCOLS) up to 16 CTAs/SM non-cluster and 8 CTAs/SM clustered 1CTA & 2CTA).
+#   - SM120 (12 domains, 10x16 + 2x14 = 188 SMs; Domains 0&1 blacklisted at C=15/16; C=9 strands 80 SMs;
+#     hard 2 CTAs/SM cluster residency cap even at clusterDim=(1,1,1)).
+B300_CLUSTER_DOMAINS: tuple[int, ...] = (18, 18, 18, 18, 2, 2, 20, 20, 20, 10, 2)
+SM120_CLUSTER_DOMAINS: tuple[int, ...] = (14, 14, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16)
+
+# RD11 Front AA TMA_1D descriptor queue depth & L2 return bandwidth
+B300_TMA_1D_QUEUE_SLOTS = 128          # STAGES=16..32 wins +45.7%..+96.3% over STAGES=8
+SM120_TMA_1D_QUEUE_SLOTS = 15          # 8+7 slots (15->16 vertical issue cliff)
+B300_L2_RETURN_BYTES_PER_CY_SM = 128   # 4x SM120 (32 B/cy/SM)
+
+# RD11 P0 Two-Layer GreenCtx Escape & DevGraph TailLaunch drain race guardrail summary:
+#   - Layer 1 (CDP2 uncurable): cudaLaunchDevice escapes CUgreenCtx onto all SMs on SM120 & B300.
+#   - Layer 2 (explicit graphs): cudaGraphAddKernelNode created under PrimaryCtx escapes CUgreenCtx;
+#     cure via (a) cudaStreamBeginCapture(st_small), (b) cuCtxPushCurrent(ctx_small) BEFORE
+#     cudaGraphConditionalHandleCreate + AddKernelNode, or (c) Driver CUkernel + ctx_small.
+#   - Drain race: cudaDeviceSynchronize() does NOT drain DevGraph TailLaunch children on a GreenCtx
+#     stream (returns 0.01 ms, done=0); always call cudaStreamSynchronize(st_small)!
+GREENCTX_TWO_LAYER_ESCAPE_GUARDRAIL = (
+    "Forbid CDP2 under CUgreenCtx; create graphs via StreamCapture, cuCtxPushCurrent(ctx_small) before "
+    "HandleCreate+AddKernelNode, or Driver CUkernel+ctx_small; drain DevGraph TailLaunch via cudaStreamSynchronize."
+)
 
 # Exact 148 / 148 verified SMID -> physical GPC clock-domain map on 148-SM B300 SXM6 AC
 # (Die 0: 76 SMs = GPC 1, 2, 6, 7; Die 1: 72 SMs = GPC 0, 3, 4, 5).
@@ -717,21 +751,31 @@ def recommend_ldg_l2_hint(
                 hint, sass_mod = "L2::64B", "LTC64B"
                 benefit = (
                     "B300 L2::64B cuts silent 128B L2::NONE over-fetch in half: saves -112.6..-153.6 W "
-                    "GPU / -59.1..-79.0 W HBM3e (+2.0% BW on 4 GiB BF16 EmbeddingBag)."
+                    "GPU / -59.1..-79.0 W HBM3e (+2.0% BW on 4 GiB BF16 EmbeddingBag), shatters open-row "
+                    "Priv_Str128B by +47.39% BW / -33.27% pJ/B, and cuts sparse pJ/B -13.3%..-17.3%."
                 )
             else:
                 hint, sass_mod = "L2::128B", "LTC128B"
-                benefit = "B300 >=128B sparse row matches native 128B line width (avoid L2::256B -37% cliff)."
+                benefit = (
+                    "B300 >=128B sparse row matches native 128B default (LTC128B is a 1.00x no-op on B300; "
+                    "avoid L2::256B -37% sparse cliff)."
+                )
         else:
             if row_bytes <= 32:
                 hint, sass_mod = "L2::NONE", ""
-                benefit = "SM120 L2::NONE fetches a single 32B GDDR7 sector with zero over-fetch."
+                benefit = (
+                    "SM120 L2::NONE fetches a single 32B GDDR7 sector with zero over-fetch "
+                    "(WARNING: L2::128B on sparse random MoE/KV gathers regresses -17.3%..-24.0% BW / +20.7%..+32.5% pJ/B!)."
+                )
             elif row_bytes <= 64:
                 hint, sass_mod = "L2::64B", "LTC64B"
                 benefit = "SM120 L2::64B fetches 64B cleanly without crossing into unused upper sectors."
             else:
                 hint, sass_mod = "L2::128B", "LTC128B"
-                benefit = "SM120 L2::128B matches full cache line (L2::256B is hardware-clamped to 128B)."
+                benefit = (
+                    "SM120 L2::128B matches full cache line on regular strided/transposed streams "
+                    "(+180-200% on strided 32B transpose; avoid on zero-reuse sparse random gathers!)."
+                )
     else:
         hint, sass_mod = "L2::128B", "LTC128B"
         benefit = (
@@ -801,15 +845,18 @@ def recommend_tma_l2_promotion(
             enum_val = CU_TENSOR_MAP_L2_PROMOTION_L2_128B
             enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_128B"
             guide = (
-                "B300 full-tile TMA: L2_128B matches peak HBM3e BW without L2_256B over-fetch; "
-                "keep >= 192 KB/SM (12x16 KB) in flight for 31.66 TB/s L2-hot TMA BDP and pace "
-                "UTMAPF bursts within 192 KiB/SM (UTMAPF fills home-die L2 only)."
+                "B300 full-tile TMA: L2_128B matches native 128B default without L2_256B over-fetch; "
+                "keep >= 192 KB/SM (12x16 KB) in flight for 31.66 TB/s L2-hot TMA BDP (128-slot TMA_1D "
+                "engine: STAGES=16..32 gains +45.7%..+96.3% over STAGES=8; 128 B/cy/SM L2 return) and "
+                "pace UTMAPF bursts within 192 KiB/SM (UTMAPF fills home-die L2 only)."
             )
         else:
             enum_val = CU_TENSOR_MAP_L2_PROMOTION_L2_128B
             enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_128B"
             guide = (
-                "SM120 full-tile TMA: L2_128B reaches peak GDDR7 BW; pace UTMAPF within 128 KiB/SM."
+                "SM120 full-tile TMA: L2_128B reaches peak GDDR7 BW on regular/transposed tiles "
+                "(2.10x on TMA_2D Trans32x8; avoid L2_128B on sparse zero-reuse gathers); keep TMA_1D "
+                "within SM120's 8+7 queue slots and pace UTMAPF within 128 KiB/SM."
             )
 
     if not width_ok:
@@ -855,24 +902,99 @@ def validate_tma_swizzle_direction(swizzle_mode: str, direction: str) -> str:
     return swz
 
 
+def max_active_clusters_for_domains(
+    cluster_size: int,
+    *,
+    blocks_per_sm: int = 1,
+    compute_capability: tuple[int, int] = (10, 3),
+) -> int:
+    """Exact closed-form cluster capacity sum_{N_g >= C} floor(B * N_g / C) (RD10 Front X).
+
+    Accounts for B300's 11-domain vector [18,18,18,18,2,2 | 20,20,20,10,2] (SM 142..147 dead for C>=3)
+    and SM120's 12-domain vector [14,14,16x10] (hard B <= 2 CTAs/SM cluster residency cap even at C=1!).
+    """
+    if cluster_size <= 0 or blocks_per_sm <= 0:
+        raise ValueError(f"cluster_size and blocks_per_sm must be positive, got {cluster_size}, {blocks_per_sm}")
+    is_b300 = compute_capability == (10, 3)
+    domains = B300_CLUSTER_DOMAINS if is_b300 else SM120_CLUSTER_DOMAINS
+    eff_b = blocks_per_sm if is_b300 else min(blocks_per_sm, 2)
+    return sum((eff_b * n_g) // cluster_size for n_g in domains if n_g >= cluster_size)
+
+
+def validate_sm120_nccl_pcie_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Fail-closed RD12 validator for NCCL 2.30.7 PCIe Gen5 SM120 environment knobs.
+
+    RD12 Front FF proved two safe NCCL 2.30.7 rescue configurations on PCIe Gen5 4xSM120:
+      - `NCCL_P2P_READ_ENABLE=1` (`P2P/CUMEM/read`): MoE EP=4 All-to-All (`86.68 GB/s`, +51% vs SHM)
+        & Tree (`25.32 GB/s`, 11.2x vs bare SYS).
+      - `NCCL_P2P_USE_CUDA_MEMCPY=1` + `NCCL_BUFFSIZE=16777216` (`P2P/CUMEM/CE`): large AR (`27.42 GB/s`,
+        98.7% Ring CE ceiling; sync every <= 16 async launches to avoid CE-proxy FIFO stall at ~2,000 ops).
+      - HARD BAN: setting BOTH `NCCL_P2P_USE_CUDA_MEMCPY=1` and `NCCL_P2P_READ_ENABLE=1` crashes
+        immediately in NCCL 2.30.7 with `ncclInternalError: Internal check failed`.
+    """
+    env_map = os.environ if env is None else env
+    use_memcpy = str(env_map.get("NCCL_P2P_USE_CUDA_MEMCPY", "0")).strip().lower() in ("1", "true", "yes", "on")
+    read_enable = str(env_map.get("NCCL_P2P_READ_ENABLE", "0")).strip().lower() in ("1", "true", "yes", "on")
+    if use_memcpy and read_enable:
+        raise ValueError(
+            "Forbidden NCCL 2.30.7 combination: NCCL_P2P_USE_CUDA_MEMCPY=1 AND NCCL_P2P_READ_ENABLE=1 "
+            "crashes immediately with ncclInternalError (Internal check failed). Pick READ_ENABLE=1 for "
+            "MoE A2A/Tree or USE_CUDA_MEMCPY=1 + NCCL_BUFFSIZE=16777216 for large AllReduce."
+        )
+    return {k: str(v) for k, v in env_map.items() if k.startswith("NCCL_")}
+
+
+def recommend_sm120_nccl_pcie_env(workload: str = "moe_a2a") -> dict[str, str]:
+    """Return certified RD12 NCCL 2.30.7 PCIe Gen5 SM120 env knobs for `moe_a2a`, `large_ar`, or `decode_tp4`."""
+    kind = workload.strip().lower()
+    if kind in ("moe_a2a", "a2a", "tree", "dcp"):
+        env = {
+            "NCCL_P2P_DISABLE": "0",
+            "NCCL_P2P_LEVEL": "SYS",
+            "NCCL_P2P_READ_ENABLE": "1",
+        }
+    elif kind in ("large_ar", "prefill_ar", "training_ar"):
+        env = {
+            "NCCL_P2P_DISABLE": "0",
+            "NCCL_P2P_LEVEL": "SYS",
+            "NCCL_P2P_USE_CUDA_MEMCPY": "1",
+            "NCCL_BUFFSIZE": "16777216",
+        }
+    elif kind in ("decode_tp4", "decode"):
+        env = {
+            "NCCL_P2P_DISABLE": "0",
+            "NCCL_P2P_LEVEL": "SYS",
+        }
+    else:
+        raise ValueError(f"Unknown workload {workload!r} (expected moe_a2a, large_ar, or decode_tp4)")
+    validate_sm120_nccl_pcie_env(env)
+    return env
+
+
 __all__ = [
     "B300_BASE_CLOCK_MHZ",
     "B300_CLUSTER16_MAX_WAVE1_CTAS",
     "B300_CLUSTER4_MAX_WAVE1_CTAS",
     "B300_CLUSTER8_MAX_WAVE1_CTAS",
+    "B300_CLUSTER_DOMAINS",
+    "B300_DYN_MPS_MAX_SUM_PCT",
     "B300_GPC_DOMAINS",
     "B300_L2_HALF_CLIFF_BYTES",
     "B300_L2_HOT_TMA_BDP_BYTES_PER_SM",
     "B300_L2_MAX_PERSIST_WAYS",
+    "B300_L2_RETURN_BYTES_PER_CY_SM",
     "B300_L2_SAFE_PERSIST_MAX_MB",
     "B300_L2_TOTAL_BYTES",
     "B300_L2_WAYS",
     "B300_L2_WAY_BYTES",
     "B300_MAX_CLUSTER_GPC_ORDER",
+    "B300_SINGLE_DIE_MAX_CLUSTER_SPLITS",
     "B300_SM_COSCHED_ALIGNMENT",
     "B300_SM_COUNT",
     "B300_STRETCHED_CLOCK_MHZ",
+    "B300_TC_STRETCHER_DISENGAGE_KNEE_MHZ",
     "B300_TC_STRETCHER_RATIO",
+    "B300_TMA_1D_QUEUE_SLOTS",
     "B300_TMA_CE_PARITY_MIN_BYTES_PER_SM",
     "B300_UTMAPF_QUEUE_BYTES",
     "B300_ZERO_LEAK_MAGIC_SPLITS",
@@ -891,12 +1013,15 @@ __all__ = [
     "DESC_UR_HI_EVICT_NORMAL",
     "DESC_UR_HI_EVICT_UNCHANGED",
     "ENV_B300_GREENCTX_SPLIT",
+    "GREENCTX_TWO_LAYER_ESCAPE_GUARDRAIL",
     "GreenCtxSplitPlan",
     "L2GatherPolicy",
     "L2PersistQuantization",
+    "SM120_CLUSTER_DOMAINS",
     "SM120_FORBIDDEN_MPS_PCTS",
     "SM120_PARETO_MPS_PAIR",
     "SM120_SM_COUNT",
+    "SM120_TMA_1D_QUEUE_SLOTS",
     "SM120_UTMAPF_QUEUE_BYTES",
     "Sm120MpsVerdict",
     "TMA_SWIZZLE_VALID_DIRECTIONS",
@@ -905,13 +1030,16 @@ __all__ = [
     "b300_smid_to_die",
     "b300_smid_to_gpc",
     "classify_ce_l2_impact",
+    "max_active_clusters_for_domains",
     "quantize_b300_l2_persist_ways",
     "recommend_ldg_l2_hint",
     "recommend_sm120_mps_pct",
+    "recommend_sm120_nccl_pcie_env",
     "recommend_tma_l2_promotion",
     "select_b300_zero_leak_split",
     "validate_b300_cluster_grid",
     "validate_b300_greenctx_split",
     "validate_sm120_mps_pct",
+    "validate_sm120_nccl_pcie_env",
     "validate_tma_swizzle_direction",
 ]

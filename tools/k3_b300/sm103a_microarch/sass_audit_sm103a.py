@@ -106,6 +106,29 @@ against the silicon-verified B300 microarchitecture laws:
       (`FSETP.GEU.* -126` -> `@!P FMUL 0.5` -> `MUFU.EX2` -> `@!P FMUL`; raw `MUFU.EX2` early-out
       is `biased_exp >= 0x86` / `|x| >= 128.0f`, opening the `(-256.0, -126.0)` trap and costing
       `-4.72%..-5.33%` TF / `+4.96%..+5.80%` J on B300).
+  34. `BAR_DEFER_BLOCKING_STALL_LT8`: P0 (RD11) requires `BAR.SYNC.DEFER_BLOCKING` to carry
+      `>= S08` before `MEMBAR.SC.CTA` on B300 (`[Y:S01] + MEMBAR.SC.CTA` still bypasses `8,101c`!).
+  35. `CCTL_RML2_DIRTY_DISCARD`: P0 (RD10) flags `CCTL.E.RML2` (`discard.global.L2`, `100.0%`
+      silent data loss across all 11 dirty modes on B300 & SM120 including `st.wt`/`membar.sys`).
+  36. `UMEMSETS_NON_URZ_TRAP715` & `UMEMSETS_MISSING_FENCE_VIEW`: P0 (RD10) enforces `URZ`-only
+      fill operand (non-`URZ` traps `715` even when `UR=0`) and mandatory `FENCE.VIEW.ASYNC.S`
+      before SMEM/async consumers (`100/100` torn reads across full `1,024c` sweep on B300).
+  37. `UTCCP_LDTM_RAW`: P0 (RD10) flags `UTCCP` -> `LDTM` without intervening `UTCBAR`/`UTCCOMMIT`
+      (`200/200` silent RAW corruption when only `BAR.SYNC` separates `UTCCP` and `LDTM`).
+  38. `TWO_CTA_SB_WAR` & `TWO_CTA_MULTIWARP_ALLOC`: P0 (RD10) flags `cta_group::2` MMA followed
+      by SMEM writes without multicast `UTCBAR` (`200/200` silent Follower `sB` zeroing bare-metal,
+      `0/200` under `memcheck`) and un-predicated `UTCATOMSWS.2CTA` (`Trap 719`).
+  39. `B300_BRA_STALL_LT4`: P0 (RD11) flags `BRA`/`BRA.U` carrying `stall < 4` (`S01..S03` triggers
+      B300 wrong-path speculative fetch `+3.00c` diagonal `0x40/0x50/0x60` cliff & `+141.3%` `pJ_dyn`).
+  40. `SB_CAPACITY_OVERFLOW_54`: P0 (RD11) enforces Blackwell's exact `54`-op `SB0..SB5` pending
+      scoreboard cap (`54 -> 55` FIFO cliff; stripe `W4/W5` for `4.09x` B300 / `3.68x` SM120 rescue).
+  41. `ATOMS_CAST_SPIN_SMEM` & `ATOMS_POPC_INC_CLIFF`: P1 (RD12) flags `ATOMS.CAST.SPIN[.64]`
+      F32/U64 software CAS spin-loops and `ATOMS.ADD`/`ATOMS.INC` `32x` `POPC` trigger cliffs
+      (while allowing `ATOMS.POPC.INC.32 RZ` and `red.shared.inc [a], 0xffffffff`).
+  42. `B300_TMA_SMEM_BIT17_CONFLICT`: P1 (RD12) flags same-direction concurrent TMA + warp SMEM
+      staging sharing physical `bit 17 / 128 KiB` (`0x20000`) on B300 (SM120 `64 KiB` cure fails flat).
+  43. `MUFU_PACKED_NON_EX2_TRAP715`: P0 (RD11) flags all 14 non-`EX2` packed `MUFU.{F16x2,BF16x2}`
+      opcodes that trap `CUDA 715` on live B300 silicon.
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
@@ -178,6 +201,16 @@ _TMEM_UR_RE = re.compile(r"\btmem\[(UR\d+)\]", re.IGNORECASE)
 _GUARD_UP_RE = re.compile(r"^@!?(UP\d+)$", re.IGNORECASE)
 _UP_OPERAND_RE = re.compile(r"(?<![A-Za-z0-9_])!?(UP\d+)\b", re.IGNORECASE)
 _FSETP_NEG126_RE = re.compile(r"(?<!\w)(?:-126(?:\.0+)?|0x[cC]2[fF][cC]0000)(?!\w)")
+_DEPBAR_SB_RE = re.compile(r"\bSB([0-5])\s*,\s*(0x[0-9a-fA-F]+|\d+)", re.IGNORECASE)
+_SMEM_IMM_OFF_RE = re.compile(r"\[\s*(?:(?:[A-Z0-9_.]+\s*\+\s*)*)(0x[0-9a-fA-F]+)\s*\]", re.IGNORECASE)
+
+UMEMSETS_SMEM_CONSUMERS: frozenset[str] = frozenset(
+    {"LDS", "LDSM", "STS", "STSM", "UTMASTG", "UTMAREDG", "UBLKCP", "UBLKRED"} | TCGEN05_MMA_OPS
+)
+B300_MUFU_NON_EX2_OPS: frozenset[str] = frozenset(
+    {"COS", "SIN", "LG2", "RCP", "RSQ", "SQRT", "TANH"}
+)
+B300_SB_MAX_PENDING: int = 54
 
 _VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
 _PRED_TOK_RE = re.compile(r"^!?U?(?:P\d+|PT)$", re.IGNORECASE)
@@ -293,6 +326,19 @@ class KernelAuditResult:
     tcgen05_ur_up_latency_hazards: int = 0
     pdl_redundant_fence_preexit: int = 0
     nonftz_ex2_wrappers: int = 0
+    bar_defer_stall_lt8: int = 0
+    cctl_rml2_ops: int = 0
+    umemsets_non_urz_ops: int = 0
+    umemsets_missing_fence_view: int = 0
+    utccp_ldtm_raw_hazards: int = 0
+    two_cta_sb_war_hazards: int = 0
+    two_cta_multiwarp_allocs: int = 0
+    b300_bra_stall_lt4: int = 0
+    sb_overflow_54_hazards: int = 0
+    atoms_cast_spin_ops: int = 0
+    atoms_popc_cliff_ops: int = 0
+    tma_smem_bit17_conflicts: int = 0
+    mufu_packed_non_ex2_traps: int = 0
 
     @property
     def error_count(self) -> int:
@@ -427,6 +473,9 @@ def _parse_cuobjdump_entries(text: str) -> list[dict[str, Any]]:
                     "cubit_y": False,
                     "hw_stall": 1,
                     "has_ctrl": False,
+                    "waits": frozenset(),
+                    "rbar": None,
+                    "wbar": None,
                     "pred": im.group("pred") or "",
                     "op": im.group("op"),
                     "rest": (im.group("rest") or "").strip(),
@@ -447,6 +496,12 @@ def _parse_cuobjdump_entries(text: str) -> list[dict[str, Any]]:
                 # Hardware hi[45]==1 corresponds to cubit's `Y` flag (yield_flag=True; illegal at S12..S15).
                 last["cubit_y"] = ((hi_word >> 45) & 1) == 1
                 last["hw_stall"] = max(2, s) if y else s
+                wbar_raw = (hi_word >> 46) & 0x7
+                rbar_raw = (hi_word >> 49) & 0x7
+                wait_mask = (hi_word >> 52) & 0x3F
+                last["wbar"] = wbar_raw if wbar_raw < 6 else None
+                last["rbar"] = rbar_raw if rbar_raw < 6 else None
+                last["waits"] = frozenset(b for b in range(6) if (wait_mask >> b) & 1)
                 last["has_ctrl"] = True
 
     if cur is not None:
@@ -507,6 +562,9 @@ def _parse_cubit_entries(text: str) -> list[dict[str, Any]]:
                 cur["labels"][lbl] = idx
             st = int(fm.group("s"))
             y = fm.group("y") == "Y"
+            bar_str = fm.group("bar")[1:]
+            r_str = fm.group("r")[1]
+            w_str = fm.group("w")[1]
             cur["insns"].append(
                 {
                     "idx": idx,
@@ -518,6 +576,9 @@ def _parse_cubit_entries(text: str) -> list[dict[str, Any]]:
                     "cubit_y": y,
                     "hw_stall": max(2, st) if y else st,
                     "has_ctrl": True,
+                    "waits": frozenset(int(c) for c in bar_str if c != "-"),
+                    "rbar": int(r_str) if r_str != "-" else None,
+                    "wbar": int(w_str) if w_str != "-" else None,
                     "pred": fm.group("pred") or "",
                     "op": fm.group("op"),
                     "rest": fm.group("rest").strip(),
@@ -988,6 +1049,29 @@ def audit_parsed_entry(
     pdl_redundant_fence_preexit = 0
     nonftz_ex2_wrappers = 0
 
+    # RD10-RD12 trackers (Laws 34-43)
+    bar_defer_stall_lt8 = 0
+    cctl_rml2_ops = 0
+    umemsets_non_urz_ops = 0
+    umemsets_unviewed_idx: int | None = None
+    umemsets_missing_fence_view = 0
+    utccp_uncommitted_idx: int | None = None
+    utccp_ldtm_raw_hazards = 0
+    two_cta_mma_uncommitted_idx: int | None = None
+    two_cta_sb_war_hazards = 0
+    two_cta_multiwarp_allocs = 0
+    b300_bra_stall_lt4 = 0
+    pending_sb = [0] * 6
+    sb_overflow_54_hazards = 0
+    atoms_cast_spin_ops = 0
+    atoms_popc_cliff_ops = 0
+    tma_smem_bit17_conflicts = 0
+    mufu_packed_non_ex2_traps = 0
+    loop_tma_g2s_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+    loop_tma_s2g_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+    loop_warp_sts_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+    loop_warp_lds_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
+
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
 
@@ -1017,6 +1101,9 @@ def audit_parsed_entry(
             saw_errbar_since_sc_sys = False
             mov_def_gaps.clear()
             last_gpu_fence_idx = None
+            umemsets_unviewed_idx = None
+            utccp_uncommitted_idx = None
+            two_cta_mma_uncommitted_idx = None
             # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
             if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
                 a_keep_active = False
@@ -1076,8 +1163,27 @@ def audit_parsed_entry(
             if first_pdl_ldg_const_idx is None:
                 first_pdl_ldg_const_idx = i
 
-        # Law 16: BAR.SYNC.DEFER_BLOCKING + CS2R/CS2UR slip-past before any mio_pipe/cbu_pipe op
+        # Law 16 (P0 RD11 update): BAR.SYNC.DEFER_BLOCKING requires >= S08 BEFORE MEMBAR.SC.CTA on B300
+        # (even [Y:S01] + MEMBAR.SC.CTA bypasses by 8,101 cycles!), plus CS2R/CS2UR slip-past detection.
         if op_upper.startswith("BAR.SYNC.DEFER_BLOCKING"):
+            if insn["has_ctrl"] and int(insn["stall"]) < 8:
+                bar_defer_stall_lt8 += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="BAR_DEFER_BLOCKING_STALL_LT8",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"BAR.SYNC.DEFER_BLOCKING carries S{int(insn['stall']):02d} (< S08) on B300 "
+                            "(sm_103a); RD11 proved even BAR.SYNC.DEFER_BLOCKING [Y:S01] + MEMBAR.SC.CTA "
+                            "still bypasses by 8,101 cycles — require >= S08 ([Y:S08] or [-:S08]) before "
+                            "MEMBAR.SC.CTA / timer / shared reads."
+                        ),
+                    )
+                )
             defer_bar_idx = i
         elif defer_bar_idx is not None:
             if base in ("CS2R", "CS2UR"):
@@ -1094,7 +1200,7 @@ def audit_parsed_entry(
                             "CS2R/CS2UR issued after BAR.SYNC.DEFER_BLOCKING without an intervening "
                             "mio_pipe or cbu_pipe op silently executes before the barrier releases "
                             "(corrupting clock64/%globaltimer by the full barrier skew); insert "
-                            "__threadfence_block() (MEMBAR.CTA) or a memory/branch op before timing."
+                            "__threadfence_block() (MEMBAR.SC.CTA) with BAR.SYNC.DEFER_BLOCKING >= S08."
                         ),
                     )
                 )
@@ -1102,13 +1208,16 @@ def audit_parsed_entry(
             elif base in DEFER_BLOCKING_FORCE_OPS or base == "BAR":
                 defer_bar_idx = None
 
-        # Law 17: Back-to-back STS.128 / STSM.*.4 B300 hardwired 7/8 (112.0 B/cy/SM) store throttle
+        # Law 17 (RD12 update): Back-to-back STS.128 / STSM.*.4 B300 hardwired 7/8 (112.0 B/cy/SM, Q_hw=14)
+        # store throttle. Exempt 1:1 LDS+STS interleave (hides 7/8 throttle to 127.99 B/cy on B300).
         if _is_sts128_or_stsm4(op_upper):
             if prev_sts128_idx is not None and (i - prev_sts128_idx) <= 2:
                 b2b_sts128_pairs += 1
                 if first_b2b_sts128_idx is None:
                     first_b2b_sts128_idx = prev_sts128_idx
             prev_sts128_idx = i
+        elif base in ("LDS", "LDSM"):
+            prev_sts128_idx = None
 
         # Law 18 & 19: LDG.*.LTC256B over-fetch & bare LDG.E.{NA,CS}.{64,128} 1-way .EF / HBM3e spill trap (RD8 Note #028)
         if base == "LDG":
@@ -1343,7 +1452,25 @@ def audit_parsed_entry(
             elif shape == "32x32b":
                 sttm_32x32b += 1
 
-        # Law 5 & Law 6: MUFU.EX2.BF16x2 regression trap & back-to-back MUFU.EX2 S>=6 stalls
+        # Law 5 & Law 6 (RD11 update): MUFU.EX2.BF16x2 advisory/trap, 14 non-EX2 packed Trap 715, & B2B EX2 stalls
+        if base == "MUFU":
+            mufu_mods = set(op_upper.split(".")[1:])
+            if bool(mufu_mods & {"F16X2", "BF16X2"}) and bool(mufu_mods & B300_MUFU_NON_EX2_OPS):
+                mufu_packed_non_ex2_traps += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="MUFU_PACKED_NON_EX2_TRAP715",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"{op} traps CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715) on live B300 (sm_103a); "
+                            "only packed MUFU.EX2.{F16x2,BF16x2} are live — all 14 non-EX2 packed MUFU ops trap."
+                        ),
+                    )
+                )
         if op.startswith("MUFU.EX2"):
             ex2_indices.append(i)
             if "BF16" in op or "F16" in op:
@@ -1351,15 +1478,16 @@ def audit_parsed_entry(
                 findings.append(
                     AuditFinding(
                         law_id="MUFU_EX2_BF16X2_TRAP",
-                        severity="error",
+                        severity="warn",
                         entry=entry_name,
                         insn_index=i,
                         location=_format_loc(insn),
                         opcode=op,
                         message=(
-                            "MUFU.EX2.BF16x2/F16x2 runs at 1.00x element rate with +30% latency "
-                            "(18.69 vs 14.38 cy), 10,870x larger error, and -9.86% E2E FA4 regression; "
-                            "use FP32 MUFU.EX2 interleaved with FFMA2."
+                            "MUFU.EX2.BF16x2/F16x2 runs at 8.00c/wop (1.00x element rate vs 4.00c scalar EX2) "
+                            "with +30% latency (18 vs 14 cy) and 10,870x larger error vs FP32 (-9.86% E2E FA4 "
+                            "when interleaved with FFMA2); note RD11 proved -40.5%..-55.5% pJ_dyn and +11.12% "
+                            "throughput in serial BF16-tolerant FA loops on B300 (regresses -3.81% on SM120)."
                         ),
                     )
                 )
@@ -1651,9 +1779,10 @@ def audit_parsed_entry(
                 first_imad_wide_conflict_idx = i
                 first_imad_wide_conflict_desc = imad_wide_desc
 
-        # Law 28 (#024): 128-bit aligned quad URF read-port conflict (|{UR_i >> 2}| >= 2)
+        # Law 28 (RD10 update): B300 128-bit aligned quad URF law T_B300 = max(2, #q)
+        # (<= 2 quads hits 0.466 wops/cy; >= 3 quads drops to 0.320, +45.6% 2Q win; SM120 is max(1, #q)).
         urf_quads = _analyze_urf_quad_sources(op_upper, rest)
-        if len(urf_quads) >= 2:
+        if len(urf_quads) >= 3:
             urf_128b_quad_conflicts += 1
             if len(urf_quads) > max_urf_quads_seen:
                 max_urf_quads_seen = len(urf_quads)
@@ -1807,6 +1936,260 @@ def audit_parsed_entry(
                         )
                     )
 
+        # Law 35 (RD10 P0): CCTL.E.RML2 (discard.global.L2) dirty-write silent-obliteration guard
+        op_mods_u = set(op_upper.split(".")[1:])
+        if base == "CCTL" and "RML2" in op_mods_u:
+            cctl_rml2_ops += 1
+            findings.append(
+                AuditFinding(
+                    law_id="CCTL_RML2_DIRTY_DISCARD",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=op,
+                    message=(
+                        "CCTL.E.RML2 (discard.global.L2) silently discards dirty L2 lines without DRAM "
+                        "writeback (100.0% silent data loss across ALL 11 dirty modes on B300 & SM120: "
+                        "st.wt, st.release.sys+membar.sys, atomicAdd, partial writes, and prior kernels); "
+                        "use ONLY on provably dead, 128B-aligned scratch lines."
+                    ),
+                )
+            )
+
+        # Law 36 (RD10 P0): UMEMSETS URZ-only fill operand (Trap 715) & mandatory FENCE.VIEW.ASYNC.S
+        if op_upper.startswith("FENCE.VIEW.ASYNC.S"):
+            umemsets_unviewed_idx = None
+        if base == "UMEMSETS":
+            um_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            if len(um_ops) >= 2 and um_ops[1].upper().lstrip("-~|").rstrip("|") != "URZ":
+                umemsets_non_urz_ops += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="UMEMSETS_NON_URZ_TRAP715",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"UMEMSETS fill operand `{um_ops[1]}` != URZ triggers unconditional decode-time "
+                            "CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715) on B300 & SM120 even when register == 0."
+                        ),
+                    )
+                )
+            umemsets_unviewed_idx = i
+        elif umemsets_unviewed_idx is not None and base in UMEMSETS_SMEM_CONSUMERS:
+            umemsets_missing_fence_view += 1
+            u_ins = insns[umemsets_unviewed_idx]
+            findings.append(
+                AuditFinding(
+                    law_id="UMEMSETS_MISSING_FENCE_VIEW",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=f"{u_ins['op']} -> {op}",
+                    message=(
+                        f"{op} consumes SMEM after {u_ins['op']} at {_format_loc(u_ins)} without "
+                        "intervening FENCE.VIEW.ASYNC.S (100/100 deterministic torn reads across full "
+                        "1,024c sweep on B300; __syncthreads()/BAR.SYNC alone does not drain UMEMSETS)."
+                    ),
+                )
+            )
+            umemsets_unviewed_idx = None
+
+        # Law 37 (RD10 P0): UTCCP -> LDTM RAW hazard without intervening UTCBAR (tcgen05.commit)
+        if base == "UTCCP":
+            utccp_uncommitted_idx = i
+        elif base in ("UTCBAR", "UTCCOMMIT") or op_upper.startswith("TCGEN05.COMMIT"):
+            utccp_uncommitted_idx = None
+        elif base == "LDTM" and utccp_uncommitted_idx is not None:
+            utccp_ldtm_raw_hazards += 1
+            cp_ins = insns[utccp_uncommitted_idx]
+            findings.append(
+                AuditFinding(
+                    law_id="UTCCP_LDTM_RAW",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=f"{cp_ins['op']} -> {op}",
+                    message=(
+                        f"{op} reads TMEM after {cp_ins['op']} at {_format_loc(cp_ins)} without "
+                        "intervening UTCBAR (tcgen05.commit + mbarrier wait); BAR.SYNC alone suffers "
+                        "200/200 silent RAW corruption on B300."
+                    ),
+                )
+            )
+            utccp_uncommitted_idx = None
+
+        # Law 38 (RD10 P0): cta_group::2 sB WAR Heisenbug & multi-warp UTCATOMSWS.2CTA Trap 719
+        is_2cta_mma = base in TCGEN05_MMA_OPS and (
+            "2CTA" in op_upper or "CTA_GROUP_2" in op_upper or "2CTA" in rest_upper
+        )
+        if is_2cta_mma:
+            two_cta_mma_uncommitted_idx = i
+        elif base in ("UTCBAR", "UTCCOMMIT") or op_upper.startswith("TCGEN05.COMMIT"):
+            two_cta_mma_uncommitted_idx = None
+        elif two_cta_mma_uncommitted_idx is not None and (
+            base in ("STS", "STSM", "UTMALDG", "UMEMSETS")
+            or (base == "UBLKCP" and ".S.G" in op_upper)
+        ):
+            two_cta_sb_war_hazards += 1
+            m_ins = insns[two_cta_mma_uncommitted_idx]
+            findings.append(
+                AuditFinding(
+                    law_id="TWO_CTA_SB_WAR",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=f"{m_ins['op']} -> {op}",
+                    message=(
+                        f"SMEM write {op} after cta_group::2 MMA ({m_ins['op']} at {_format_loc(m_ins)}) "
+                        "without intervening multicast UTCBAR (tcgen05.commit.cta_group::2.multicast::cluster "
+                        "+ SYNCS wait); causes 200/200 silent Follower sB zeroing bare-metal (0/200 under memcheck!)."
+                    ),
+                )
+            )
+            two_cta_mma_uncommitted_idx = None
+
+        if base == "UTCATOMSWS" and ("2CTA" in op_upper or "2CTA" in rest_upper):
+            if not insn["pred"].strip():
+                two_cta_multiwarp_allocs += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="TWO_CTA_MULTIWARP_ALLOC",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"Un-predicated {op} risks multi-warp cta_group::2 TMEM allocation, which throws "
+                            "CUDA_ERROR_LAUNCH_FAILED (Trap 719) on B300; guard with single-warp election (@UPx)."
+                        ),
+                    )
+                )
+
+        # Law 39 (RD11 P0): B300 BRA/BRA.U stall >= S04 wrong-path speculative fetch floor
+        if base == "BRA" and insn["has_ctrl"] and int(insn["stall"]) < 4:
+            b300_bra_stall_lt4 += 1
+            findings.append(
+                AuditFinding(
+                    law_id="B300_BRA_STALL_LT4",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=op,
+                    message=(
+                        f"{op} carries S{int(insn['stall']):02d} (< S04) on B300; under-scheduled branches "
+                        "trigger wrong-path speculative fetch (+3.00c diagonal 0x40/0x50/0x60 cliff, -16 B L0 I$, "
+                        "and +141.3% branch pJ_dyn: 24.0 -> 57.9 pJ). Enforce >= S04 (S05); do NOT pad 0x40."
+                    ),
+                )
+            )
+
+        # Law 40 (RD11 P0): 54-op SB0..SB5 pending scoreboard cap (counts Rx & Wx until Bx / DEPBAR.LE)
+        if insn["has_ctrl"]:
+            for wb in insn.get("waits", ()):
+                pending_sb[wb] = 0
+            if base == "DEPBAR":
+                dm = _DEPBAR_SB_RE.search(rest)
+                if dm:
+                    sb_idx = int(dm.group(1))
+                    sb_lim = int(dm.group(2), 0)
+                    pending_sb[sb_idx] = min(pending_sb[sb_idx], sb_lim)
+            set_sbs = {b for b in (insn.get("rbar"), insn.get("wbar")) if b is not None}
+            for sb_idx in sorted(set_sbs):
+                pending_sb[sb_idx] += 1
+                if pending_sb[sb_idx] > B300_SB_MAX_PENDING:
+                    sb_overflow_54_hazards += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="SB_CAPACITY_OVERFLOW_54",
+                            severity="error",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=op,
+                            message=(
+                                f"SB{sb_idx} has {pending_sb[sb_idx]} unwaited ops (> {B300_SB_MAX_PENDING} "
+                                "Blackwell hardware FIFO cap); triggers +813..+853c drain cliff on B300 "
+                                "(stripe across W4/W5 for 4.09x issue rescue)."
+                            ),
+                        )
+                    )
+
+        # Law 41 (RD12 P1): ATOMS.CAST.SPIN[.64] & ATOMS.POPC.INC.32 32x cliff detector
+        if base == "ATOMS":
+            if {"CAST", "SPIN"}.issubset(op_mods_u):
+                atoms_cast_spin_ops += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="ATOMS_CAST_SPIN_SMEM",
+                        severity="warn",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"{op} lowers F32/U64 SMEM atomics to a 5-insn software CAS spin-loop "
+                            "(96c SBDA / 3,145-3,433c SA / 1,709-2,239c CTA storm); use SHFL.BFLY + ELECT + "
+                            "1-lane ATOMS for F32 (18.1x warp / 35.7-46.0x CTA, 16.9x pJ_dyn) or narrow U64 "
+                            "CTA counters to uint32_t (ATOMS.POPC.INC.32 = 1.001c on B300)."
+                        ),
+                    )
+                )
+            elif "POPC" not in op_mods_u:
+                a_ops = [p.strip() for p in rest.split(",") if p.strip()]
+                dst_i = 1 if (a_ops and _PRED_TOK_RE.match(a_ops[0])) else 0
+                dst_tok = a_ops[dst_i].upper() if dst_i < len(a_ops) else ""
+                val_tok = a_ops[-1].upper() if len(a_ops) >= dst_i + 3 else ""
+                is_live_inc1 = (
+                    "ADD" in op_mods_u
+                    and dst_tok != "RZ"
+                    and val_tok in ("1", "0X1", "0X00000001")
+                )
+                is_non_max_inc = (
+                    "INC" in op_mods_u
+                    and val_tok not in ("0XFFFFFFFF", "4294967295", "-1")
+                )
+                if is_live_inc1 or is_non_max_inc:
+                    atoms_popc_cliff_ops += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="ATOMS_POPC_INC_CLIFF",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=op,
+                            message=(
+                                f"{op} falls off B300's ATOMS.POPC.INC.32 fast path (1.001c -> 32.0c, "
+                                "11.86x-33.18x pJ_dyn cliff); use discarded-return RZ + compile-time +1 "
+                                "(red.shared.add.u32 [a], 1 or red.shared.inc.u32 [a], 0xffffffff) or "
+                                "REDUX.SUM + ELECT for arbitrary U32 values (2.80x / 4.31x pJ_dyn)."
+                            ),
+                        )
+                    )
+
+        # Law 42 (RD12 P1): Collect static SMEM immediate offsets inside loops for B300 bit 17 / 128 KiB TMA split
+        if inner is not None:
+            sm_m = _SMEM_IMM_OFF_RE.search(rest)
+            if sm_m:
+                imm_off = int(sm_m.group(1), 16)
+                if base == "UTMALDG" or (base == "UBLKCP" and ".S.G" in op_upper):
+                    loop_tma_g2s_offs[inner].append((i, imm_off))
+                elif base in ("UTMASTG", "UTMAREDG") or (base == "UBLKCP" and ".G.S" in op_upper):
+                    loop_tma_s2g_offs[inner].append((i, imm_off))
+                elif base in ("STS", "STSM"):
+                    loop_warp_sts_offs[inner].append((i, imm_off))
+                elif base in ("LDS", "LDSM"):
+                    loop_warp_lds_offs[inner].append((i, imm_off))
+
     if shfl_bfly_fmnmx > 0 and credux_max_f32 == 0:
         findings.append(
             AuditFinding(
@@ -1818,7 +2201,8 @@ def audit_parsed_entry(
                 opcode="SHFL.BFLY+FMNMX",
                 message=(
                     f"Detected {shfl_bfly_fmnmx} SHFL.BFLY+FMNMX warp-max stage(s) with 0 "
-                    "CREDUX.MAX.F32; replace with redux.sync.max.f32 (up to 4.04x faster)."
+                    "CREDUX.MAX.F32; replace with redux.sync.max.f32 (8c UR / 10c R, 1/2 rate, "
+                    "0 Q_hw=4 knee, up to 4.04x faster & 8.13x lower pJ_dyn / 6.66x lower pJ_tot)."
                 ),
             )
         )
@@ -1903,9 +2287,10 @@ def audit_parsed_entry(
                 message=(
                     f"Hot loop interleaves {utccp_in_mma_loop} UTCCP (tcgen05.cp) op(s) with "
                     f"{interleaved_mma_total} tcgen05 MMA op(s); tcgen05.cp.128x256b sustains only "
-                    "53.7-63.7 B/cy/SM (12.6-14.9x slower than STTM.32x32b.x32) and stalls concurrent "
-                    "tcgen05.mma by +37.2% (STTM dual-port adds +1.7%) — batch scale-factor copies "
-                    "outside the MMA inner loop or feed TMEM via LDS + STTM.32x32b."
+                    "53.7-63.7 B/cy/SM (12.6-14.9x slower than STTM.32x32b.x32, 0% overlap at N=64/128 "
+                    "and 50.0% [-32.0c] at N=256) and stalls concurrent tcgen05.mma by +37.2% (STTM "
+                    "dual-port adds +1.7%, 200.78 TB/s / 2.53 pJ/B) — prefer UTCCP.32x128b.wx4 "
+                    "(8.01c / 76.87 TB/s / 6.00 pJ/B = 2.84x cheaper) or batch outside the MMA loop."
                 ),
             )
         )
@@ -2043,7 +2428,7 @@ def audit_parsed_entry(
             )
         )
 
-    # Law 17: Back-to-back STS.128 / STSM.*.4 B300 7/8 store throttle
+    # Law 17 (RD12 update): Back-to-back STS.128 / STSM.*.4 B300 7/8 store throttle (Q_hw=14)
     if b2b_sts128_pairs > 0 and first_b2b_sts128_idx is not None:
         s_insn = insns[first_b2b_sts128_idx]
         findings.append(
@@ -2056,9 +2441,9 @@ def audit_parsed_entry(
                 opcode=s_insn["op"],
                 message=(
                     f"Detected {b2b_sts128_pairs} back-to-back STS.128/STSM.*.4 pair(s) hitting "
-                    "B300's hardwired 7/8 (112.0 B/cy/SM) SMEM store throttle; split into 2x STS.64 "
-                    "or 2x STSM.x2 to restore full 128.0 B/cy/SM (+13.93%..+15.67% on 64 KB epilogues, "
-                    "0% SM120 regression)."
+                    "B300's hardwired 7/8 (112.0 B/cy/SM, MIO FIFO Q_hw=14) SMEM store throttle; "
+                    "split into 2x STSM.x2 (-5.63% pJ_tot/B) or 2x STS.64 (-4.68% pJ_tot/B, +4c/op "
+                    "through M=24) to restore full 128.0 B/cy/SM (+14.28% BW; 1:1 LDS+STS also hides it)."
                 ),
             )
         )
@@ -2213,7 +2598,7 @@ def audit_parsed_entry(
             )
         )
 
-    # Law 28 (#024): 128-bit aligned quad URF read-port conflict (|{UR_i >> 2}| >= 2)
+    # Law 28 (RD10 update): B300 128-bit aligned quad URF read-port conflict (|{UR_i >> 2}| >= 3)
     if urf_128b_quad_conflicts > 0 and first_urf_quad_idx is not None:
         uq_insn = insns[first_urf_quad_idx]
         findings.append(
@@ -2225,13 +2610,55 @@ def audit_parsed_entry(
                 location=_format_loc(uq_insn),
                 opcode=uq_insn["op"],
                 message=(
-                    f"Detected {urf_128b_quad_conflicts} uniform ALU op(s) spanning >=2 distinct "
-                    f"128-bit URF quads UR[4k:4k+3] (max {max_urf_quads_seen} quads); Blackwell's "
-                    "single 128b-quad URF read port runs at cyc = max(II_ALU, |{UR_i >> 2}|) "
-                    "(no banking / no .reuse; co-locate simultaneously-read URs inside one UR[4k:4k+3] quad)."
+                    f"Detected {urf_128b_quad_conflicts} uniform ALU op(s) spanning >=3 distinct "
+                    f"128-bit URF quads UR[4k:4k+3] (max {max_urf_quads_seen} quads); B300 obeys "
+                    "T_B300 = max(2, |{UR_i >> 2}|) (<=2Q hits 0.466 wops/cy; 3Q drops to 0.320, "
+                    "+45.6% 2Q win; SM120 obeys T_SM120 = max(1, #q) — co-locate URs inside <=2 quads)."
                 ),
             )
         )
+
+    # Law 42 (RD12 P1): B300 physical bit 17 / 128 KiB (0x20000) dual-partition TMA SMEM split
+    all_tma_spans = set(loop_tma_g2s_offs) | set(loop_tma_s2g_offs)
+    for span in sorted(all_tma_spans):
+        for direction, tma_list, warp_list in (
+            ("W+W (TMA G2S + STS/STSM)", loop_tma_g2s_offs.get(span, ()), loop_warp_sts_offs.get(span, ())),
+            ("R+R (TMA S2G + LDS/LDSM)", loop_tma_s2g_offs.get(span, ()), loop_warp_lds_offs.get(span, ())),
+        ):
+            if not tma_list or not warp_list:
+                continue
+            for t_idx, t_off in tma_list:
+                t_half17 = (t_off >> 17) & 1
+                conflict_w = next(
+                    ((w_idx, w_off) for w_idx, w_off in warp_list if ((w_off >> 17) & 1) == t_half17),
+                    None,
+                )
+                if conflict_w is not None:
+                    w_idx, w_off = conflict_w
+                    tma_smem_bit17_conflicts += 1
+                    t_ins = insns[t_idx]
+                    sm120_note = (
+                        " (NOTE: SM120's bit-16 / 64 KiB 0x10000 split FAILS flat on B300: delta=0.00 B/cy!)"
+                        if ((t_off ^ w_off) & 0x10000) != 0
+                        else ""
+                    )
+                    findings.append(
+                        AuditFinding(
+                            law_id="B300_TMA_SMEM_BIT17_CONFLICT",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=t_idx,
+                            location=_format_loc(t_ins),
+                            opcode=f"{t_ins['op']} + {insns[w_idx]['op']}",
+                            message=(
+                                f"Same-direction concurrent {direction} places TMA SMEM offset 0x{t_off:x} "
+                                f"and warp SMEM offset 0x{w_off:x} in the SAME B300 128 KiB partition "
+                                f"(bit 17 = {t_half17}); B300 splits strictly at physical bit 17 / 128 KiB "
+                                f"(0x20000) to unlock 157.7-191.6 B/cy{sm120_note}"
+                            ),
+                        )
+                    )
+                    break
 
     # Compute MUFU.EX2 burst hardware cycles per EX2 op
     hw_cyc_per_ex2 = 0.0
@@ -2320,6 +2747,19 @@ def audit_parsed_entry(
         tcgen05_ur_up_latency_hazards=tcgen05_ur_up_latency_hazards,
         pdl_redundant_fence_preexit=pdl_redundant_fence_preexit,
         nonftz_ex2_wrappers=nonftz_ex2_wrappers,
+        bar_defer_stall_lt8=bar_defer_stall_lt8,
+        cctl_rml2_ops=cctl_rml2_ops,
+        umemsets_non_urz_ops=umemsets_non_urz_ops,
+        umemsets_missing_fence_view=umemsets_missing_fence_view,
+        utccp_ldtm_raw_hazards=utccp_ldtm_raw_hazards,
+        two_cta_sb_war_hazards=two_cta_sb_war_hazards,
+        two_cta_multiwarp_allocs=two_cta_multiwarp_allocs,
+        b300_bra_stall_lt4=b300_bra_stall_lt4,
+        sb_overflow_54_hazards=sb_overflow_54_hazards,
+        atoms_cast_spin_ops=atoms_cast_spin_ops,
+        atoms_popc_cliff_ops=atoms_popc_cliff_ops,
+        tma_smem_bit17_conflicts=tma_smem_bit17_conflicts,
+        mufu_packed_non_ex2_traps=mufu_packed_non_ex2_traps,
     )
 
 
