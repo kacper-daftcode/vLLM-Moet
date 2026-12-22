@@ -112,9 +112,9 @@ RUN VLLM_ROOT=$(python3 -c "import os, vllm; print(os.path.dirname(vllm.__file__
     && python3 /opt/vllm-moet/nemochonk_sm120/flash_pro6000/patch_flash_pro6000.py --root "$VLLM_ROOT" \
     && python3 /opt/vllm-moet/nemochonk_sm120/flash_pro6000/patch_flash_pro6000.py --root "$VLLM_ROOT" --check
 
-LABEL org.opencontainers.image.title="vLLM-Moet NemoChonk-Flash SM120 r14" \
-      org.opencontainers.image.description="Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on 1x/2x/4x RTX PRO 6000 & 4x RTX 5090 (Waves 1-6 cubit SASS + sasskit + sasskit.physics + PDL + Dual-Stream Hybrid)" \
-      com.vllm-moet.nemochonk.moe-w4a8="5.4-v5-170sm-zero-alias" \
-      com.vllm-moet.nemochonk.flash-pro6000="6-r14" \
-      com.vllm-moet.nemochonk.trellis-kv="4-170sm" \
+LABEL org.opencontainers.image.title="vLLM-Moet NemoChonk-Flash SM120 r15" \
+      org.opencontainers.image.description="Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on 1x/2x/4x RTX PRO 6000 & 2x/4x RTX 5090 (Waves 1-7 cubit SASS + sasskit + sasskit.physics + PDL + Dual-Stream Hybrid + GlobEMA)" \
+      com.vllm-moet.nemochonk.moe-w4a8="5.5-v5-170sm-tp2-tp4-zero-alias" \
+      com.vllm-moet.nemochonk.flash-pro6000="7-r15" \
+      com.vllm-moet.nemochonk.trellis-kv="5-170sm-tp2-tp4" \
       com.vllm-moet.nemochonk.sass-cubins="277"

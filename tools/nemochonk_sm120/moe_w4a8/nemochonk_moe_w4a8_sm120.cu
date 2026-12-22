@@ -1713,6 +1713,20 @@ void moe_fused_decode(torch::Tensor a_q, torch::Tensor a_sf, torch::Tensor w1, t
       a.fd_fc2 = make_fastdiv((int)H >> 7);
       launch_v5<128, 6, 8, 2>(a, (M <= 16 ? 2 : 1), 0, stream, dev_idx, use_pdl);
     }
+  } else if (H == 1536 && N == 3584 && sms <= 170) {
+    // Flash TP=2 on RTX 5090 (170 SMs, H=1536, N=3584, E=80..96):
+    // M=1..4 (np<=64): 64c_S6 c=2 ks=0 (-0.8..-1.3 us/layer M=1 solo, -33% SMEM vs c=3 for HYBRID_OVERLAP=1);
+    // M>=8 (np>64): 128c_S6 c=2 ks=0 (-2.1..-4.2 us/layer solo & -2.5..-4.5 us/layer DS makespan at M=8..16,
+    // avoids slow 128c_S4_R16 at M=16..32; 0 bit diffs decode==prefill!).
+    if (num_pairs <= 64) {
+      a.fd_fc1 = make_fastdiv((int)N >> 6);
+      a.fd_fc2 = make_fastdiv((int)H >> 6);
+      launch_v5<64, 6, 8, 4>(a, 2, 0, stream, dev_idx, use_pdl);
+    } else {
+      a.fd_fc1 = make_fastdiv((int)N >> 7);
+      a.fd_fc2 = make_fastdiv((int)H >> 7);
+      launch_v5<128, 6, 8, 2>(a, 2, 0, stream, dev_idx, use_pdl);
+    }
   } else if (num_pairs > 3 * num_experts && M >= 16) {
     a.fd_fc1 = make_fastdiv((int)N >> 7);
     a.fd_fc2 = make_fastdiv((int)H >> 7);

@@ -229,25 +229,56 @@ class FlashHybridRuntime:
         alloc_mode = os.environ.get("VLLM_MOET_FLASH_ALLOC_MODE", "interp").strip().lower()
         self.R_per_layer: list[int] = _resolve_r_per_layer(plc, self.target_slots, alloc_mode)
         # Optional zero-extra-VRAM MTP layer36 boosting (MTP runs k=2..3x per decode step!)
+        # Budget-invariant: deducts from highest-R main layers first (dynamic floor) before adding to layer36.
         mtp_slots_env = os.environ.get("VLLM_MOET_FLASH_MTP_SLOTS", "").strip()
         if mtp_slots_env:
+            budget_before = sum(self.R_per_layer)
             want_mtp = max(8, min(FLASH_E, (int(mtp_slots_env) // 8) * 8))
             delta = want_mtp - self.R_per_layer[FLASH_N_LAYERS - 1]
             if delta > 0:
-                self.R_per_layer[FLASH_N_LAYERS - 1] = want_mtp
-                rem = delta
-                while rem >= 8:
-                    # Take 8 slots at a time from the highest-R main layer (preserves total VRAM!)
+                min_main_r = min(self.R_per_layer[: FLASH_N_LAYERS - 1])
+                min_r_floor = min(40, max(24, min_main_r // 2))
+                taken = 0
+                while taken < delta:
                     best_l = max(range(FLASH_N_LAYERS - 1), key=lambda i: self.R_per_layer[i])
-                    if self.R_per_layer[best_l] <= 96:
+                    avail = self.R_per_layer[best_l] - min_r_floor
+                    if avail <= 0:
                         break
-                    self.R_per_layer[best_l] -= 8
-                    rem -= 8
+                    step = min(8, delta - taken, avail)
+                    self.R_per_layer[best_l] -= step
+                    taken += step
+                self.R_per_layer[FLASH_N_LAYERS - 1] += taken
+            assert sum(self.R_per_layer) == budget_before, (
+                f"MTP_SLOTS redistribution broke budget: {sum(self.R_per_layer)} != {budget_before}"
+            )
         self.hot_order: list[list[int]] = plc["hot_order"]
 
+        self.promote_policy = os.environ.get(
+            "VLLM_MOET_FLASH_PROMOTE_POLICY",
+            "ema" if (self.target_slots.isdigit() and int(self.target_slots) <= 128) else "lru",
+        ).strip().lower()
+        assert self.promote_policy in ("ema", "lru"), f"Invalid VLLM_MOET_FLASH_PROMOTE_POLICY={self.promote_policy!r}"
         self.promote_window = int(os.environ.get("VLLM_MOET_FLASH_PROMOTE_WINDOW", "12"))
-        self.promote_cap = int(os.environ.get("VLLM_MOET_FLASH_PROMOTE_CAP", "4"))
-        self.promote_every = int(os.environ.get("VLLM_MOET_FLASH_PROMOTE_EVERY", "1" if self.tp_size == 1 else "8"))
+        self.promote_cap = int(os.environ.get("VLLM_MOET_FLASH_PROMOTE_CAP", "3" if self.promote_policy == "ema" else "4"))
+        self.promote_every = int(os.environ.get(
+            "VLLM_MOET_FLASH_PROMOTE_EVERY",
+            "1" if (self.tp_size == 1 or self.promote_policy == "ema") else "8",
+        ))
+        self.promote_global_cap = int(os.environ.get(
+            "VLLM_MOET_FLASH_PROMOTE_GLOBAL_CAP",
+            "16" if self.promote_policy == "ema" else "0",
+        ))
+        self.ema_decay = float(os.environ.get("VLLM_MOET_FLASH_EMA_DECAY", "0.985"))
+        self.ema_margin = float(os.environ.get("VLLM_MOET_FLASH_EMA_MARGIN", "1.5"))
+        self.ema_min_delta = float(os.environ.get("VLLM_MOET_FLASH_EMA_MIN_DELTA", "4.5"))
+        self.ema_mtp_weight = float(os.environ.get("VLLM_MOET_FLASH_EMA_MTP_WEIGHT", "2.0"))
+        if self.is_leader and self.promote_policy == "ema":
+            self.ema_scores = np.zeros((FLASH_N_LAYERS, FLASH_E), dtype=np.float32)
+            for l_idx in range(FLASH_N_LAYERS):
+                for rk, e_id in enumerate(self.hot_order[l_idx]):
+                    self.ema_scores[l_idx, e_id] = np.float32(2.0 * np.exp(-rk / 64.0) / 64.0)
+        else:
+            self.ema_scores = None
         self.timeout_ms = int(os.environ.get("VLLM_MOET_FLASH_TIMEOUT_MS", "3000"))
         self.scratch_slots = int(os.environ.get("VLLM_MOET_FLASH_SCRATCH", "32"))
         self.cpu_prefill_max_m = int(os.environ.get("VLLM_MOET_FLASH_CPU_PREFILL_MAX_M", "96"))
@@ -289,10 +320,17 @@ class FlashHybridRuntime:
         self.raw_stage_gpu = torch.empty((stage_slots, self.rec_shard_bytes), dtype=torch.uint8, device=device)
         self.host_bounce_ptr = int(self.cuda_ext.alloc_pinned_host_bytes(stage_slots * self.rec_shard_bytes))
         # 2-bank pinned host promotion bounce buffers -> ZERO cudaStreamSynchronize in after_step()!
+        # When promote_global_cap > 0 (e.g. GlobEMA K_global=16), use compact flat bank (89.2 MiB vs 825.6 MiB -> -1.47 GiB RAM!)
         self._promo_cap_max = cap_max
         self._promo_layer_stride_b = cap_max * self.rec_shard_bytes
+        if self.promote_global_cap > 0:
+            self._promo_bank_bytes = self.promote_global_cap * self.rec_shard_bytes
+            self._max_sync_entries = self.promote_global_cap
+        else:
+            self._promo_bank_bytes = FLASH_N_LAYERS * self._promo_layer_stride_b
+            self._max_sync_entries = FLASH_N_LAYERS * cap_max
         self.promo_bounce_ptrs = [
-            int(self.cuda_ext.alloc_pinned_host_bytes(FLASH_N_LAYERS * self._promo_layer_stride_b))
+            int(self.cuda_ext.alloc_pinned_host_bytes(self._promo_bank_bytes))
             for _ in range(2)
         ]
         self._ev_promo_bank: list[torch.cuda.Event | None] = [None, None]
@@ -304,8 +342,7 @@ class FlashHybridRuntime:
         self.promo_slots_cpu = torch.empty((2, FLASH_N_LAYERS, cap_max), dtype=torch.int32, pin_memory=True)
         self.promo_exps_cpu = torch.empty((2, FLASH_N_LAYERS, cap_max), dtype=torch.int32, pin_memory=True)
 
-        # TP>1 lockstep promotion broadcast buffer: [1 + 37 * promote_cap * 4] int32 CPU
-        self._max_sync_entries = FLASH_N_LAYERS * max(self.promote_cap, 1)
+        # TP>1 lockstep promotion broadcast buffer: [1 + _max_sync_entries * 4] int32 CPU
         self._sync_buf = torch.zeros((1 + self._max_sync_entries * 4,), dtype=torch.int32, device="cpu")
 
         # 2 banks of scratch_slots prepared weights for double-buffered prefill streaming
@@ -375,9 +412,10 @@ class FlashHybridRuntime:
             )
             print(
                 f"[FlashHybrid rank=0/{self.tp_size}] Initialized: target_slots={self.target_slots} "
-                f"(sum={sum(self.R_per_layer)} slots = {pool_gib:.2f} GiB/card, N_shard={self.n_shard}), "
-                f"scratch={S}x{self.n_banks}, stage={stage_mib:.1f} MiB, madv={self.madv_mode} "
-                f"(host={self.host_mem_gib:.0f} GiB, follower_mmap={int(self.follower_mmap)}), "
+                f"(sum={sum(self.R_per_layer)} slots = {pool_gib:.2f} GiB/card, R36={self.R_per_layer[-1]}, N_shard={self.n_shard}), "
+                f"scratch={S}x{self.n_banks}, stage={stage_mib:.1f} MiB, policy={self.promote_policy}"
+                f"(every={self.promote_every},cap={self.promote_cap},gcap={self.promote_global_cap}), "
+                f"madv={self.madv_mode} (host={self.host_mem_gib:.0f} GiB, follower_mmap={int(self.follower_mmap)}), "
                 f"CPU pool={len(self.pool_cpus)}t (disp={self.dispatcher_cpu}, waves={self.max_waves})",
                 flush=True,
             )
@@ -828,6 +866,10 @@ class FlashHybridRuntime:
         n_u = int(self.tier_lib.flash_tier_drain_uses(
             self.tier_ptr, self._use_meta.ctypes.data, self._use_ids.ctypes.data, 2048
         ))
+        is_ema = (self.promote_policy == "ema" and self.ema_scores is not None)
+        if is_ema and n_u > 0:
+            self.ema_scores *= np.float32(self.ema_decay ** max(1, self.promote_every))
+
         touched_layers: set[int] = set()
         for i in range(n_u):
             l = int(self._use_meta[i, 1])
@@ -839,12 +881,14 @@ class FlashHybridRuntime:
                 hl.routed_last.clear()
                 touched_layers.add(l)
             row = self._use_ids[i, :n]
-            for e_raw in row:
+            valid = row[(row >= 0) & (row < FLASH_E)]
+            if is_ema and valid.size > 0:
+                np.add.at(self.ema_scores[l], valid, 1.0)
+            for e_raw in valid:
                 e = int(e_raw)
-                if e >= 0:
-                    hl.routed_last.add(e)
-                    if e in hl.lru:
-                        hl.lru.move_to_end(e)
+                hl.routed_last.add(e)
+                if (not is_ema) and (e in hl.lru):
+                    hl.lru.move_to_end(e)
 
         n_m = int(self.tier_lib.flash_tier_drain_misses(
             self.tier_ptr, self._miss_buf.ctypes.data, 4096
@@ -852,28 +896,75 @@ class FlashHybridRuntime:
         if (not self.enable_promotions) or n_m == 0:
             return []
 
+        if is_ema:
+            layer_cands: dict[int, set[int]] = {}
+            for i in range(n_m):
+                l = int(self._miss_buf[i, 1])
+                e = int(self._miss_buf[i, 2])
+                hl = self.layers.get(l)
+                if hl is not None and 0 <= e < FLASH_E and e not in hl.lru:
+                    layer_cands.setdefault(l, set()).add(e)
+
+            all_pairs: list[tuple[float, int, int, int]] = []
+            for l, cands in layer_cands.items():
+                hl = self.layers[l]
+                sc = self.ema_scores[l]
+                w_l = self.ema_mtp_weight if l == FLASH_N_LAYERS - 1 else 1.0
+                cold_sorted = sorted(cands, key=lambda x: float(sc[x]), reverse=True)[: self.promote_cap]
+                elig_vics = [c for c in hl.lru if c not in hl.routed_last]
+                elig_vics.sort(key=lambda x: float(sc[x]))
+                for ce, ve in zip(cold_sorted, elig_vics):
+                    sce, sve = float(sc[ce]), float(sc[ve])
+                    if sce > sve * self.ema_margin + self.ema_min_delta:
+                        all_pairs.append((w_l * (sce - sve), l, ve, ce))
+
+            all_pairs.sort(key=lambda x: x[0], reverse=True)
+            k_lim = self.promote_global_cap if self.promote_global_cap > 0 else len(all_pairs)
+            by_l: dict[int, tuple[list[int], list[int], list[int]]] = {}
+            for _g, l, vic, ce in all_pairs[:k_lim]:
+                hl = self.layers[l]
+                if vic in hl.lru and ce not in hl.lru:
+                    sl = hl.lru.pop(vic)
+                    hl.slot_to_exp[sl] = ce
+                    hl.lru[ce] = sl
+                    vl, sls, el = by_l.setdefault(l, ([], [], []))
+                    vl.append(vic)
+                    sls.append(sl)
+                    el.append(ce)
+            return [(l, vl, sls, el) for l, (vl, sls, el) in by_l.items()]
+
+        # Legacy LRU policy with fixed per-seq step-delta admission (prevents same-step multi-token self-triggering)
+        seen_seq_e: set[tuple[int, int, int]] = set()
         per_layer_promo: dict[int, list[int]] = {}
         for i in range(n_m):
+            seq = int(self._miss_buf[i, 0])
             l = int(self._miss_buf[i, 1])
             e = int(self._miss_buf[i, 2])
+            if (seq, l, e) in seen_seq_e:
+                continue
+            seen_seq_e.add((seq, l, e))
             hl = self.layers.get(l)
             if hl is None or e in hl.lru:
                 continue
-            prev = hl.last_miss_step.get(e, -10**9)
-            admit = (self.promote_window == 0) or ((self._step_num - prev) <= self.promote_window)
-            hl.last_miss_step[e] = self._step_num
+            prev_seq = hl.last_miss_step.get(e, -10**9)
+            delta = seq - prev_seq
+            admit = (self.promote_window == 0) or (1 <= delta <= self.promote_window)
+            hl.last_miss_step[e] = seq
             if admit:
                 lst = per_layer_promo.setdefault(l, [])
                 if len(lst) < self.promote_cap and e not in lst:
                     lst.append(e)
 
         plan_ops: list[tuple[int, list[int], list[int], list[int]]] = []
+        total_acc = 0
         for l, new_exps in per_layer_promo.items():
             hl = self.layers[l]
             victims: list[int] = []
             slots: list[int] = []
             accepted: list[int] = []
             for e in new_exps:
+                if self.promote_global_cap > 0 and total_acc >= self.promote_global_cap:
+                    break
                 vic = None
                 for cand in hl.lru:
                     if cand not in hl.routed_last:
@@ -887,6 +978,7 @@ class FlashHybridRuntime:
                 accepted.append(e)
                 hl.slot_to_exp[sl] = e
                 hl.lru[e] = sl
+                total_acc += 1
             if accepted:
                 plan_ops.append((l, victims, slots, accepted))
         return plan_ops
@@ -970,22 +1062,48 @@ class FlashHybridRuntime:
                 hasattr(self.cuda_ext, "gather_shards_to_bounce")
                 and hasattr(self.cuda_ext, "h2d_from_bounce_and_repack_sharded")
             )
+            use_batched_gather = use_async_bounce and hasattr(self.cuda_ext, "gather_all_layers_to_bounce")
             exec_plan: list[tuple[_HybridLayer, int, int]] = []
+            bounce_dsts: list[int] = []
+            g_ptrs: list[int] = []
+            g_fds: list[int] = []
+            g_exps: list[int] = []
+            g_cnts: list[int] = []
+            off_b = 0
             for l, victims, slots, accepted in plan_ops:
                 hl = self.layers[l]
                 k = len(accepted)
+                if self.promote_global_cap > 0:
+                    if off_b + k * self.rec_shard_bytes > self._promo_bank_bytes:
+                        break
+                    dst_ptr = self.promo_bounce_ptrs[bank] + off_b
+                    off_b += k * self.rec_shard_bytes
+                else:
+                    dst_ptr = self.promo_bounce_ptrs[bank] + l * self._promo_layer_stride_b
                 for idx_k in range(k):
                     self.promo_vic_cpu[bank, l, idx_k] = victims[idx_k]
                     self.promo_slots_cpu[bank, l, idx_k] = slots[idx_k]
                     self.promo_exps_cpu[bank, l, idx_k] = accepted[idx_k]
-                if use_async_bounce:
+                if use_batched_gather:
+                    g_ptrs.append(hl.store_host_ptr)
+                    g_fds.append(hl.store_fd)
+                    g_exps.extend(accepted)
+                    g_cnts.append(k)
+                elif use_async_bounce:
                     self.cuda_ext.gather_shards_to_bounce(
                         hl.store_host_ptr, hl.store_fd,
-                        self.promo_bounce_ptrs[bank] + l * self._promo_layer_stride_b,
+                        dst_ptr,
                         self.promo_exps_cpu[bank, l, :k],
                         self.n_shard, self.n_off,
                     )
                 exec_plan.append((hl, l, k))
+                bounce_dsts.append(dst_ptr)
+
+            if use_batched_gather and g_cnts:
+                self.cuda_ext.gather_all_layers_to_bounce(
+                    g_ptrs, g_fds, bounce_dsts, g_exps, g_cnts,
+                    self.n_shard, self.n_off,
+                )
 
             ev_u = torch.cuda.Event()
             ev_m = torch.cuda.Event()
@@ -999,10 +1117,10 @@ class FlashHybridRuntime:
                     self.cuda_ext.update_slot_map(hl.slot_map, self.promo_vic_gpu[bank, l, :k], self.promo_neg1_gpu[:k])
                 ev_u.record(self.copy_stream)
 
-                for hl, l, k in exec_plan:
+                for (hl, l, k), dst_ptr in zip(exec_plan, bounce_dsts):
                     if use_async_bounce:
                         self.cuda_ext.h2d_from_bounce_and_repack_sharded(
-                            self.promo_bounce_ptrs[bank] + l * self._promo_layer_stride_b,
+                            dst_ptr,
                             self.promo_slots_gpu[bank, l, :k], self.raw_stage_gpu,
                             hl.w1_pool, hl.w1_sf_pool, hl.w2_pool, hl.w2_sf_pool,
                             self.n_shard,

@@ -34,7 +34,8 @@ or leaves 2× performance and half the context on the table.
   mismatches vs all-GPU). A CPU tier of the same kind serves the 422B NemoChonk-Flash from two RTX
   PRO 6000s (`384/512` experts per layer resident, `99.6%` of expert calls on the GPUs,
   `172–237 tok/s` C=1, `379` C=8, `99/100` GSM8K), from one RTX PRO 6000 (`55–88 tok/s` at 524K
-  VRAM, up to `92` FP8, `99/100` GSM8K), or from four RTX 5090s (`r14`, `180–212 tok/s`, `99/100`
+  VRAM, up to `92` FP8, `99/100` GSM8K), from four RTX 5090s (`r14`, `180–212 tok/s`, `99/100`
+  GSM8K, `524K VRAM / 1M UVA`), or from two RTX 5090s (`r15`, `111–120 tok/s`, `107` C=8, `99/100`
   GSM8K, `524K VRAM / 1M UVA`), and the 95B NemoChonk-Nano from a single RTX 5090 (`349–367 tok/s`).
 - **Sub-byte KV formats & Cold-RAM UVA (`trellis-kv` + NVFP4)** — 4-bit L=12 `trellis-kv` in two
   live engines: Qwen4 QSA (`132 B/vec`, 36 KB fused-SMEM Viterbi encoder, 2.22× lower KL than
@@ -77,6 +78,7 @@ or leaves 2× performance and half the context on the table.
 | **NemoChonk-Flash-422B-A24B (Hybrid-Turbo EXL3 + CPU spillover)** | 2× RTX PRO 6000 (96 GB, ≥256 GB RAM) | **172–237** C=1 · **379** C=8 · **1M ctx** at **157–239** · **99.6%** GPU hits · **99%** GSM8K on **2× PRO 6000** | [recipe](recipes/nemochonk-flash-2xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-2xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
 | **NemoChonk-Flash-422B-A24B (MoET Hybrid EXL3 + CPU tier)** | 1× RTX PRO 6000 (96 GB, ≥256 GB RAM) | **55–88** C=1 (92 speed) · **59** C=2 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **1× PRO 6000** | [recipe](recipes/nemochonk-flash-1xpro6000.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-1xpro6000) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
 | **NemoChonk-Flash-422B-A24B (4x 5090 MoET Hybrid EXL3 + CPU tier)** | 4× RTX 5090 (32 GB, ≥256 GB RAM) | **180–212** C=1 (**196** @ 600W) · **196** C=8 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **4× RTX 5090** | [recipe](recipes/nemochonk-flash-4x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-4x5090) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
+| **NemoChonk-Flash-422B-A24B (2x 5090 MoET Hybrid EXL3 + CPU tier)** | 2× RTX 5090 (32 GB, ≥256 GB RAM) | **111–120** C=1 (**71–79** Fraser/code) · **107** C=8 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **2× RTX 5090** | [recipe](recipes/nemochonk-flash-2x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-flash-2x5090) · [doc](docs/nemochonk-flash-pro6000-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)** | 2× RTX 5090 (32 GB) | **748** (600W) / **698** (400W) C=1 · **1,253** C=8 · **17.5K** PF · **98%** GSM8K · Pixtral Vision on **2× 5090** | [recipe](recipes/nemochonk-nano-2x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-2x5090) · [doc](docs/nemochonk-nano-sm120.md) |
 | **NemoChonk-Nano-95B-A7B (MoET Hybrid + EXL3 + trellis-kv)** | 1× RTX 5090 (32 GB, ≥64 GB RAM) | **367** (600W) / **349** (400W) C=1 · **531K VRAM / 1M UVA** · **KL 0.0067** · Pixtral Vision on **1× 5090** | [recipe](recipes/nemochonk-nano-1x5090.md) · [blog](https://thepiratelab.com/recipes/nemochonk-nano-1x5090) · [doc](docs/nemochonk-nano-sm120.md) |
 <!-- END RECIPES TABLE -->
@@ -106,7 +108,7 @@ Machine-readable catalog: [`recipes/catalog.json`](recipes/catalog.json).
 
 ## Deep-dive documentation
 
-- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md) · [NemoChonk-Flash-422B on 1–4× RTX PRO 6000 & 4× RTX 5090](docs/nemochonk-flash-pro6000-sm120.md) ([BF16 stack](docs/nemochonk-sm120.md)) · [NemoChonk-Nano-95B on RTX 5090](docs/nemochonk-nano-sm120.md)
+- **Per-line references:** [DeepSeek-V4.1 native](docs/dsv41-sm120.md) ([internals](docs/dsv41-sm120-internals.md)) · [MoET Hybrid](docs/moet-hybrid.md) · [GLM-5.3 EXL3](docs/glm53-sm120.md) · [Kimi-K3.1 Hybrid 8× PRO 6000](docs/k31-hybrid-sm120.md) · [Qwen4-35B EXL3 + `trellis-kv`](docs/qwen4-sm120.md) · [Qwen3.8-Flash-Next](docs/qwen38-sm120.md) · [Ripple-65B](docs/ripple-sm120.md) · [Inkling-2-Small](docs/inkling2-sm120.md) · [Kimi-K3.1 B300](tools/k3_b300/README.md) · [NemoChonk-Flash-422B on 1–4× RTX PRO 6000 & 2–4× RTX 5090](docs/nemochonk-flash-pro6000-sm120.md) ([BF16 stack](docs/nemochonk-sm120.md)) · [NemoChonk-Nano-95B on RTX 5090](docs/nemochonk-nano-sm120.md)
 - **Hardware & kernels:** [`kernels/MANIFEST.md`](kernels/MANIFEST.md) · [`docs/sm120-alu-subunits.md`](docs/sm120-alu-subunits.md) · [`docs/sm103a-microarch.md`](docs/sm103a-microarch.md) · [`tools/sm120_perf/`](tools/sm120_perf/README.md)
 - **Releases & rules:** [`CHANGELOG.md`](CHANGELOG.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`AGENTS.md`](AGENTS.md)
 

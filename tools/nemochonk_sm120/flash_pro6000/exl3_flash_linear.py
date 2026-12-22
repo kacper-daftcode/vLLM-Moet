@@ -385,8 +385,11 @@ def _select_fused_epilogue_policy(
       - K=2048 m16: fe2r48 sk4 wk4 r2 (-0.27 us ST, -0.80 us med DS)
     """
     if bits == 6 and in_f == 5632 and tot_out >= 65536:
+        if is_170sm and tot_out == 131072:
+            # TP=2 (N=131072, 1024 CTAs) on 170-SM RTX 5090: wk=8 (6.02 waves) beats wk=4 (3.01 waves) by -5.1..-10.8 us!
+            return (1, 8, 3, 4, "fe2")
         if m_pad == 8:
-            # On 170-SM RTX 5090: wk=4 fits 2 CTAs/SM -> avoids 512=3*170+2 cliff (-10.2% at M=8 vs ol1/wk8!)
+            # On 170-SM RTX 5090 TP=4 (N=65536): wk=4 fits 2 CTAs/SM -> avoids 512=3*170+2 cliff (-10.2% at M=8 vs ol1/wk8!)
             wk = 4 if (tot_out >= 262144 or is_170sm) else 8
         else:
             wk = 4
@@ -394,6 +397,9 @@ def _select_fused_epilogue_policy(
     if bits == 7 and in_f == 5632 and tot_out in (7168, 7680, 8192):
         # Certified r11/r12 live trace winner: SK=4 WK=4 R=2 (26.50 us/call vs SK=1 39.20 us/call -> -508 us/step!)
         return (4, 4, 2, 4, "fe2")
+    if is_170sm and bits == 7 and in_f == 5632 and tot_out in (11264, 15360):
+        # TP=2 on 170-SM RTX 5090: GDP wqkv_gate (15360, 40x: 120 CTAs, frees 50 SMs) & Dense FFN w1 (11264, 3x: avoids 352 cliff)
+        return (1, 8, 3, 4, "fe2")
     if bits == 7 and in_f == 7168 and tot_out == 5632:
         return (4, 8 if m_pad == 8 else 4, 2, 4, "fe2")
     if fused_all and bits == 7 and tot_out == 5632:
@@ -647,7 +653,8 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                         self.prefix.endswith(".routed_expert_down_proj")
                         or self.prefix.endswith(".routed_expert_up_proj")
                     )
-                    self._ws = get_dense_workspace(dev, is_side=is_side_stream_proj)
+                    self._is_side_stream_proj = is_side_stream_proj
+                    self._ws = None  # Lazy-allocated only if M=17..32 CUDA fallback executes (-80 MiB/card VRAM!)
                     b_ptrs = [r.payload.trellis.data_ptr() for r in self._runners]
                     suh_ptrs = [r.payload.suh.data_ptr() for r in self._runners]
                     svh_ptrs = [r.payload.svh.data_ptr() for r in self._runners]
@@ -854,7 +861,8 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                 m_pad = 8 if M <= 8 else 16
                 cfg = cfg8 if m_pad == 8 else cfg16
                 if cfg[0] == "1launch_or_fe2":
-                    cfg = cfg[1] if M <= 2 else cfg[2]
+                    ol_max_m = 1 if (tot_out == 131072) else 2
+                    cfg = cfg[1] if M <= ol_max_m else cfg[2]
                 if cfg[0] == "1launch":
                     _, ol_desc, total_warps, use_pdl, cpath, sym = cfg
                     self._narrow.exl3_dense_sass_1launch_bf16(
@@ -907,6 +915,8 @@ def build_exl3_flash_linear_method(ckpt: Exl3FlashCheckpoint, prefix: str, shard
                 b_ptrs, suh_ptrs, svh_ptrs, out_w, K0, tot_out, _ = fm
                 xc = x2d if x2d.is_contiguous() else x2d.contiguous()
                 y2d = torch.empty((M, tot_out), dtype=torch.bfloat16, device=xc.device)
+                if self._ws is None:
+                    self._ws = get_dense_workspace(xc.device, is_side=getattr(self, "_is_side_stream_proj", False))
                 counters, partials = self._ws
                 if tot_out >= 65536 and M > 16:
                     for m0 in range(0, M, 16):

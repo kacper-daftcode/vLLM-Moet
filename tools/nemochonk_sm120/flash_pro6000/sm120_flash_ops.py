@@ -855,23 +855,30 @@ def sm120_resample_and_insert_v2(
 def warmup_sm120_flash_ops(device: torch.device | None = None) -> None:
     """Pre-load all AOT SM120 libraries & allocate static workspaces once before CUDA graph capture."""
     dev = device or torch.device(f"cuda:{torch.cuda.current_device()}")
-    for fn in (
+    trellis_kv = os.environ.get("VLLM_MOET_FLASH_TRELLIS_KV", "0") == "1"
+    compact_ws = os.environ.get("VLLM_MOET_FLASH_COMPACT_WS", "0") == "1"
+    ws_rows = 32 if compact_ws else 128
+    smqa_q, smqa_h = (16, 16) if compact_ws else (64, 32)
+    fns = [
         lambda: _get_wk_ws(dev),
-        lambda: _get_topk_ws(dev, 128),
-        lambda: get_fused_remap_vc_buf(dev, 128),
+        lambda: _get_topk_ws(dev, ws_rows),
+        lambda: get_fused_remap_vc_buf(dev, ws_rows),
         lambda: _ln_lib(),
         lambda: _glue_lib(),
         lambda: _zplane_muon_lib(),
         lambda: _zplane_muon_v2_lib(),
-        lambda: _smqa_fp8_ext().warmup_workspace_sm120(64, 32, 64),
         lambda: _fast_ane_ext().warmup_argmax_state(),
-        lambda: _gdp_post_fused_ext().warmup_gdp_post_fused_sm120(64 * 40),
+        lambda: _gdp_post_fused_ext().warmup_gdp_post_fused_sm120((16 if compact_ws else 64) * 40),
         lambda: _small_n_splitk_ext().warmup_small_n_splitk_sm120(),
-        lambda: _indexer_mega_v3_ext().warmup_indexer_mega_v3(128),
+        lambda: _indexer_mega_v3_ext().warmup_indexer_mega_v3(ws_rows),
         lambda: _gate_topk_ext().warmup_gate_topk_sm120(),
-        lambda: _sampling_fast_v2_ext().warmup_sampling_v2(128, 256),
+        lambda: _sampling_fast_v2_ext().warmup_sampling_v2(ws_rows, 256),
         lambda: _norms_v2_ext(),
-    ):
+    ]
+    if not trellis_kv:
+        # Skip 129 MiB FP8 Sparse-MQA workspace when 4-bit trellis-kv is active!
+        fns.insert(7, lambda: _smqa_fp8_ext().warmup_workspace_sm120(smqa_q, smqa_h, 64))
+    for fn in fns:
         try:
             fn()
         except Exception:

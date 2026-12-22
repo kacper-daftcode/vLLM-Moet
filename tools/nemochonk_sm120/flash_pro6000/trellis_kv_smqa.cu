@@ -873,13 +873,20 @@ void smqa_trellis_fwd(
     //     sp=128 at M=1 -> -10.9%)!
     //   - On 188-SM PRO 6000 (sms > 176): preserve original power-of-2 [16, 64] policy unchanged.
     const bool is_170sm = (sms > 0 && sms <= 176);
-    const bool use_g4 = (num_heads % 8 != 0) || (is_170sm ? (M * (num_heads / 4) < 16) : (M * (num_heads / 4) <= 16));
+    const bool is_170sm_tp2 = is_170sm && (num_heads >= 16);
+    const bool use_g4 = (num_heads % 8 != 0)
+        || (is_170sm_tp2 ? (M * (num_heads / 4) <= 16)
+                         : (is_170sm ? (M * (num_heads / 4) < 16) : (M * (num_heads / 4) <= 16)));
     const int G = use_g4 ? 4 : 8;
     const int base_ctas = M * (num_heads / G);
     int num_splits = 1;
     if (M <= 64) {
         const int max_useful = std::max(1, topk / 16);
-        if (is_170sm) {
+        if (is_170sm_tp2) {
+            // TP=2 (num_heads=16) on 170-SM RTX 5090: M=1..2 uses G=4, sp=42 (-39.6% at M=1); M=4 uses G=4, sp=31 (-13.3%).
+            const int sp = (M <= 2) ? 42 : std::max(1, (sms * 3) / base_ctas);
+            num_splits = std::min({max_avail_splits, max_useful, sp});
+        } else if (is_170sm) {
             int sp;
             if (G == 4 && M == 1) {
                 sp = 128;
@@ -989,9 +996,11 @@ void smqa_trellis_fwd_uva(
     }
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
     const int32_t* vcp = (valid_counts.defined() && valid_counts.numel() > 0) ? valid_counts.data_ptr<int32_t>() : nullptr;
+    const int num_heads = (int)query.size(1);
+    const bool is_170sm_tp2_uva = (sms > 0 && sms <= 176 && num_heads >= 16);
 
     if (M == 1) {
-        const int m1_cap = (sms > 0 && sms <= 176) ? (sms * 3) : 512;
+        const int m1_cap = is_170sm_tp2_uva ? 512 : ((sms > 0 && sms <= 176) ? (sms * 3) : 512);
         const int ctas = std::min((topk + 3) / 4, m1_cap);
         k_uva_burst_gather_m1<<<ctas, 128, 0, stream>>>(
             host_kv_rows.data_ptr<uint8_t>(), indices.data_ptr<int32_t>(), vcp,
@@ -1007,7 +1016,8 @@ void smqa_trellis_fwd_uva(
             unique_rows.data_ptr<int32_t>(), remapped_indices.data_ptr<int32_t>(), total_unique.data_ptr<int32_t>(),
             M, topk, ht_size - 1, max_unique, (int64_t)indices.stride(0)
         );
-        const int ctas = std::min((M * topk + 3) / 4, 640);
+        const int uva_cap = is_170sm_tp2_uva ? (M <= 3 ? 256 : (M <= 4 ? 340 : (sms * 4))) : 640;
+        const int ctas = std::min((M * topk + 3) / 4, uva_cap);
         k_uva_burst_gather_rows<<<ctas, 128, 0, stream>>>(
             host_kv_rows.data_ptr<uint8_t>(), unique_rows.data_ptr<int32_t>(),
             total_unique.data_ptr<int32_t>(), vram_staging.data_ptr<uint8_t>(), max_unique

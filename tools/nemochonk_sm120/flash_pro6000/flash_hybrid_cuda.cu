@@ -14,12 +14,21 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
+#if defined(__x86_64__) && !defined(__CUDA_ARCH__)
+#include <immintrin.h>
+#endif
 
 #include "flash_hybrid_abi.h"
 
@@ -350,14 +359,110 @@ static inline void pread_exact(int fd, uint8_t* dst, size_t nbytes, int64_t file
     }
 }
 
-static inline void gather_shard_from_rec(
+#if defined(__x86_64__) && !defined(__CUDA_ARCH__)
+static inline bool gather_has_avx512f() {
+    static const bool has = (__builtin_cpu_supports("avx512f") != 0);
+    return has;
+}
+
+__attribute__((target("avx512f")))
+static void nt_copy_bytes_avx512(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    if (nbytes < 256) {
+        memcpy(dst, src, nbytes);
+        return;
+    }
+    size_t head = (64 - ((uintptr_t)dst & 63)) & 63;
+    if (head) {
+        memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        nbytes -= head;
+    }
+    size_t i = 0;
+    const size_t n256 = nbytes & ~size_t(255);
+    for (; i < n256; i += 256) {
+        _mm_prefetch((const char*)(src + i + 1024), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(src + i + 1088), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(src + i + 1152), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(src + i + 1216), _MM_HINT_NTA);
+        __m512i v0 = _mm512_loadu_si512((const void*)(src + i + 0));
+        __m512i v1 = _mm512_loadu_si512((const void*)(src + i + 64));
+        __m512i v2 = _mm512_loadu_si512((const void*)(src + i + 128));
+        __m512i v3 = _mm512_loadu_si512((const void*)(src + i + 192));
+        _mm512_stream_si512((__m512i*)(dst + i + 0), v0);
+        _mm512_stream_si512((__m512i*)(dst + i + 64), v1);
+        _mm512_stream_si512((__m512i*)(dst + i + 128), v2);
+        _mm512_stream_si512((__m512i*)(dst + i + 192), v3);
+    }
+    const size_t n64 = nbytes & ~size_t(63);
+    for (; i < n64; i += 64) {
+        _mm512_stream_si512((__m512i*)(dst + i), _mm512_loadu_si512((const void*)(src + i)));
+    }
+    if (i < nbytes) {
+        memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+
+static void nt_copy_bytes_sse2(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    if (nbytes < 128) {
+        memcpy(dst, src, nbytes);
+        return;
+    }
+    size_t head = (16 - ((uintptr_t)dst & 15)) & 15;
+    if (head) {
+        memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        nbytes -= head;
+    }
+    size_t i = 0;
+    const size_t n64 = nbytes & ~size_t(63);
+    for (; i < n64; i += 64) {
+        _mm_prefetch((const char*)(src + i + 512), _MM_HINT_NTA);
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i + 0));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16));
+        __m128i v2 = _mm_loadu_si128((const __m128i*)(src + i + 32));
+        __m128i v3 = _mm_loadu_si128((const __m128i*)(src + i + 48));
+        _mm_stream_si128((__m128i*)(dst + i + 0), v0);
+        _mm_stream_si128((__m128i*)(dst + i + 16), v1);
+        _mm_stream_si128((__m128i*)(dst + i + 32), v2);
+        _mm_stream_si128((__m128i*)(dst + i + 48), v3);
+    }
+    if (i < nbytes) {
+        memcpy(dst + i, src + i, nbytes - i);
+    }
+}
+
+static inline void nt_copy_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    if (gather_has_avx512f()) nt_copy_bytes_avx512(dst, src, nbytes);
+    else nt_copy_bytes_sse2(dst, src, nbytes);
+}
+
+static inline void gather_sfence() { _mm_sfence(); }
+static inline void gather_pause() { _mm_pause(); }
+#else
+static inline void nt_copy_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t nbytes) {
+    memcpy(dst, src, nbytes);
+}
+static inline void gather_sfence() {}
+static inline void gather_pause() {}
+#endif
+
+// Gather slice [s_idx / n_slices .. (s_idx + 1) / n_slices) of ONE expert record using non-temporal stores
+// (eliminates RFO DRAM traffic and preserves L3 cache for the CPU expert tier; 100% bit-exact!)
+static void gather_shard_slice_nt(
     uint8_t* __restrict__ dst_h,
     const uint8_t* __restrict__ src_rec,
     int64_t n_shard,
-    int64_t n_off
+    int64_t n_off,
+    int s_idx,
+    int n_slices
 ) {
     if (n_shard == FLASH_N) {
-        memcpy(dst_h, src_rec, (size_t)FLASH_REC_BYTES);
+        const int64_t total_cl = FLASH_REC_BYTES / 64;
+        const int64_t c0 = (total_cl * s_idx) / n_slices;
+        const int64_t c1 = (total_cl * (s_idx + 1)) / n_slices;
+        if (c0 < c1) nt_copy_bytes(dst_h + c0 * 64, src_rec + c0 * 64, (size_t)((c1 - c0) * 64));
         return;
     }
     const int64_t w1_b = n_shard * (FLASH_H / 2);
@@ -366,24 +471,73 @@ static inline void gather_shard_from_rec(
     const int64_t w2s_row_b = n_shard / 32;
     const int64_t w2_b = FLASH_H * w2_row_b;
 
-    // 1. W1 shard: contiguous rows [n_off .. n_off + n_shard)
-    memcpy(dst_h, src_rec + n_off * (FLASH_H / 2), (size_t)w1_b);
-    // 2. W1S shard: contiguous rows [n_off .. n_off + n_shard)
-    memcpy(dst_h + w1_b, src_rec + FLASH_W1_BYTES + n_off * (FLASH_H / 32), (size_t)w1s_b);
-    // 3. W2 shard: 1536 rows x (n_shard / 2) bytes
-    const uint8_t* src_w2 = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + (n_off / 2);
-    uint8_t* dst_w2 = dst_h + w1_b + w1s_b;
-    constexpr int64_t w2_src_stride = FLASH_N / 2;
-    for (int r = 0; r < FLASH_H; ++r) {
-        memcpy(dst_w2 + (int64_t)r * w2_row_b, src_w2 + (int64_t)r * w2_src_stride, (size_t)w2_row_b);
+    // 1. W1 shard slice (64B aligned)
+    {
+        const int64_t cl = w1_b / 64;
+        const int64_t c0 = (cl * s_idx) / n_slices;
+        const int64_t c1 = (cl * (s_idx + 1)) / n_slices;
+        if (c0 < c1) {
+            nt_copy_bytes(dst_h + c0 * 64, src_rec + n_off * (FLASH_H / 2) + c0 * 64, (size_t)((c1 - c0) * 64));
+        }
     }
-    // 4. W2S shard: 1536 rows x (n_shard / 32) bytes
-    const uint8_t* src_w2s = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES + (n_off / 32);
-    uint8_t* dst_w2s = dst_w2 + w2_b;
-    constexpr int64_t w2s_src_stride = FLASH_N / 32;
-    for (int r = 0; r < FLASH_H; ++r) {
-        memcpy(dst_w2s + (int64_t)r * w2s_row_b, src_w2s + (int64_t)r * w2s_src_stride, (size_t)w2s_row_b);
+    // 2. W1S shard slice (64B aligned)
+    {
+        const int64_t cl = w1s_b / 64;
+        const int64_t c0 = (cl * s_idx) / n_slices;
+        const int64_t c1 = (cl * (s_idx + 1)) / n_slices;
+        if (c0 < c1) {
+            nt_copy_bytes(dst_h + w1_b + c0 * 64, src_rec + FLASH_W1_BYTES + n_off * (FLASH_H / 32) + c0 * 64, (size_t)((c1 - c0) * 64));
+        }
     }
+    // 3. W2 shard slice (row-sliced, w2_row_b is a multiple of 64B for n_shard % 256 == 0)
+    {
+        const uint8_t* src_w2 = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + (n_off / 2);
+        uint8_t* dst_w2 = dst_h + w1_b + w1s_b;
+        constexpr int64_t w2_src_stride = FLASH_N / 2;
+        const int r0 = (FLASH_H * s_idx) / n_slices;
+        const int r1 = (FLASH_H * (s_idx + 1)) / n_slices;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* sp = src_w2 + (int64_t)r * w2_src_stride;
+            uint8_t* dp = dst_w2 + (int64_t)r * w2_row_b;
+#if defined(__x86_64__) && !defined(__CUDA_ARCH__)
+            if (r + 1 < r1) {
+                const uint8_t* sn = sp + w2_src_stride;
+                for (int64_t o = 0; o < w2_row_b; o += 256) _mm_prefetch((const char*)(sn + o), _MM_HINT_NTA);
+            }
+#endif
+            nt_copy_bytes(dp, sp, (size_t)w2_row_b);
+        }
+    }
+    // 4. W2S shard slice (8-row groups -> 8 * w2s_row_b is always a multiple of 64B!)
+    {
+        const uint8_t* src_w2s = src_rec + FLASH_W1_BYTES + FLASH_W1S_BYTES + FLASH_W2_BYTES + (n_off / 32);
+        uint8_t* dst_w2s = dst_h + w1_b + w1s_b + w2_b;
+        constexpr int64_t w2s_src_stride = FLASH_N / 32;
+        constexpr int G8 = FLASH_H / 8;  // 192 groups of 8 rows
+        const int g0 = (G8 * s_idx) / n_slices;
+        const int g1 = (G8 * (s_idx + 1)) / n_slices;
+        alignas(64) uint8_t pack[8 * (FLASH_N / 32)];
+        const size_t grp_b = (size_t)(8 * w2s_row_b);
+        for (int g = g0; g < g1; ++g) {
+            const int rbase = g * 8;
+            for (int j = 0; j < 8; ++j) {
+                memcpy(pack + (size_t)j * (size_t)w2s_row_b,
+                       src_w2s + (int64_t)(rbase + j) * w2s_src_stride,
+                       (size_t)w2s_row_b);
+            }
+            nt_copy_bytes(dst_w2s + (int64_t)rbase * w2s_row_b, pack, grp_b);
+        }
+    }
+}
+
+static inline void gather_shard_from_rec(
+    uint8_t* __restrict__ dst_h,
+    const uint8_t* __restrict__ src_rec,
+    int64_t n_shard,
+    int64_t n_off
+) {
+    gather_shard_slice_nt(dst_h, src_rec, n_shard, n_off, 0, 1);
+    gather_sfence();
 }
 
 static inline void gather_shard_from_fd(
@@ -428,6 +582,160 @@ static inline void gather_shard_from_fd(
         memcpy(dst_w2s + (int64_t)r * w2s_row_b, src_w2s + (int64_t)r * w2s_src_stride, (size_t)w2s_row_b);
     }
 }
+
+struct GatherJob {
+    uint8_t* dst;
+    const uint8_t* src_rec;  // non-null for mmap store
+    int fd;                  // used when src_rec == nullptr
+    int64_t file_off;
+};
+
+// Persistent low-overhead gather pool (spins 150 us then sleeps on futex -> 0% idle CPU during decode).
+// Default 8 threads per rank (overridable via VLLM_MOET_FLASH_GATHER_THREADS=1..16).
+class ParallelGatherPool {
+public:
+    static ParallelGatherPool& instance() {
+        static ParallelGatherPool pool;
+        return pool;
+    }
+
+    void execute(const GatherJob* jobs, int n_jobs, int64_t n_shard, int64_t n_off) {
+        if (n_jobs <= 0) return;
+        if (nthreads_ <= 1) {
+            for (int j = 0; j < n_jobs; ++j) {
+                if (jobs[j].src_rec) gather_shard_slice_nt(jobs[j].dst, jobs[j].src_rec, n_shard, n_off, 0, 1);
+                else gather_shard_from_fd(jobs[j].dst, jobs[j].fd, jobs[j].file_off, n_shard, n_off);
+            }
+            gather_sfence();
+            return;
+        }
+        bool all_mmap = true;
+        for (int j = 0; j < n_jobs; ++j) {
+            if (!jobs[j].src_rec) { all_mmap = false; break; }
+        }
+        int spj = 1;
+        if (all_mmap) {
+            while (n_jobs * spj < nthreads_ * 2 && spj < 16) spj *= 2;
+        }
+        active_jobs_ = jobs;
+        active_n_jobs_ = n_jobs;
+        active_n_shard_ = n_shard;
+        active_n_off_ = n_off;
+        active_spj_ = spj;
+        cursor_.store(0, std::memory_order_relaxed);
+        done_.store(0, std::memory_order_relaxed);
+
+        gen_.fetch_add(1, std::memory_order_seq_cst);
+        if (n_sleeping_.load(std::memory_order_seq_cst) > 0) {
+            wake_seq_.fetch_add(1, std::memory_order_seq_cst);
+            syscall(SYS_futex, &wake_seq_, FUTEX_WAKE_PRIVATE, nworkers_, nullptr, nullptr, 0);
+        }
+        run_participant();
+        while (done_.load(std::memory_order_acquire) < nworkers_) gather_pause();
+    }
+
+private:
+    static inline int64_t now_ns() {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    }
+
+    ParallelGatherPool() {
+        int nt = 8;
+        if (const char* env = std::getenv("VLLM_MOET_FLASH_GATHER_THREADS")) {
+            int v = std::atoi(env);
+            if (v >= 1 && v <= 32) nt = v;
+        }
+        nthreads_ = nt;
+        nworkers_ = std::max(0, nt - 1);
+        workers_.reserve((size_t)nworkers_);
+        for (int i = 0; i < nworkers_; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~ParallelGatherPool() {
+        stop_.store(true, std::memory_order_release);
+        wake_seq_.fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, &wake_seq_, FUTEX_WAKE_PRIVATE, nworkers_, nullptr, nullptr, 0);
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    void run_participant() {
+        const int nj = active_n_jobs_;
+        const int spj = active_spj_;
+        const int total = nj * spj;
+        const int64_t ns = active_n_shard_;
+        const int64_t no = active_n_off_;
+        bool did_nt = false;
+        while (true) {
+            int t = cursor_.fetch_add(1, std::memory_order_relaxed);
+            if (t >= total) break;
+            int j = t / spj;
+            int s = t % spj;
+            const GatherJob& jb = active_jobs_[j];
+            if (jb.src_rec) {
+                gather_shard_slice_nt(jb.dst, jb.src_rec, ns, no, s, spj);
+                did_nt = true;
+            } else {
+                gather_shard_from_fd(jb.dst, jb.fd, jb.file_off, ns, no);
+            }
+        }
+        if (did_nt) gather_sfence();
+    }
+
+    void worker_loop() {
+        uint64_t my_gen = 0;
+        while (true) {
+            uint64_t g = gen_.load(std::memory_order_acquire);
+            if (g == my_gen) {
+                int64_t t_end = now_ns() + 150000LL;  // 150 us spin then futex sleep
+                uint32_t iter = 0;
+                while ((g = gen_.load(std::memory_order_acquire)) == my_gen) {
+                    if (stop_.load(std::memory_order_acquire)) return;
+                    gather_pause();
+                    if (((++iter & 255u) == 0u) && now_ns() >= t_end) {
+                        uint32_t ws = wake_seq_.load(std::memory_order_seq_cst);
+                        n_sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                        uint64_t g2 = gen_.load(std::memory_order_seq_cst);
+                        if (g2 != my_gen || stop_.load(std::memory_order_seq_cst)) {
+                            g = g2;
+                            n_sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+                            break;
+                        }
+                        syscall(SYS_futex, &wake_seq_, FUTEX_WAIT_PRIVATE, ws, nullptr, nullptr, 0);
+                        n_sleeping_.fetch_sub(1, std::memory_order_seq_cst);
+                        t_end = now_ns() + 150000LL;
+                    }
+                }
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+            my_gen = g;
+            run_participant();
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    int nthreads_ = 1;
+    int nworkers_ = 0;
+    std::vector<std::thread> workers_;
+
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<uint32_t> wake_seq_{0};
+    alignas(64) std::atomic<int> n_sleeping_{0};
+    alignas(64) std::atomic<int> done_{0};
+    alignas(64) std::atomic<bool> stop_{false};
+
+    const GatherJob* active_jobs_ = nullptr;
+    int active_n_jobs_ = 0;
+    int64_t active_n_shard_ = 0;
+    int64_t active_n_off_ = 0;
+    int active_spj_ = 1;
+    alignas(64) std::atomic<int> cursor_{0};
+};
 
 int64_t mmap_store_file(const std::string& path, int64_t expected_bytes, int64_t madv_mode) {
     int fd = open(path.c_str(), O_RDONLY);
@@ -770,13 +1078,11 @@ void h2d_and_repack_slots_tp(
         if (host_bounce_ptr != 0) {
             cudaStreamSynchronize(stream);
             uint8_t* bounce = reinterpret_cast<uint8_t*>(host_bounce_ptr);
+            std::vector<GatherJob> jobs((size_t)K_cnt);
             for (int i = 0; i < K_cnt; ++i) {
-                gather_shard_from_rec(
-                    bounce + (int64_t)i * rec_bytes,
-                    store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
-                    n_shard, n_off
-                );
+                jobs[i] = {bounce + (int64_t)i * rec_bytes, store_base + (int64_t)exps[i] * FLASH_REC_BYTES, -1, 0};
             }
+            ParallelGatherPool::instance().execute(jobs.data(), K_cnt, n_shard, n_off);
             // ONE coalesced pinned H2D transfer of K_cnt * rec_bytes (4x less PCIe traffic at TP=4!)
             cudaError_t err = cudaMemcpyAsync(
                 stage_base, bounce, (size_t)K_cnt * (size_t)rec_bytes, cudaMemcpyHostToDevice, stream
@@ -854,28 +1160,64 @@ void gather_shards_to_bounce(
     if (K_cnt == 0) return;
     validate_shard_params(n_shard, n_off);
     const int64_t rec_bytes = shard_rec_bytes(n_shard);
-    const int32_t* exps = src_experts_cpu.data_ptr<int32_t>();
+    auto exps_c = src_experts_cpu.to(torch::kInt32).contiguous();
+    const int32_t* exps = exps_c.data_ptr<int32_t>();
     uint8_t* bounce = reinterpret_cast<uint8_t*>(dst_bounce_ptr);
+    std::vector<GatherJob> jobs((size_t)K_cnt);
     if (store_host_ptr != 0) {
         const uint8_t* store_base = reinterpret_cast<const uint8_t*>(store_host_ptr);
         for (int i = 0; i < K_cnt; ++i) {
-            gather_shard_from_rec(
-                bounce + (int64_t)i * rec_bytes,
-                store_base + (int64_t)exps[i] * FLASH_REC_BYTES,
-                n_shard, n_off
-            );
+            jobs[i] = {bounce + (int64_t)i * rec_bytes, store_base + (int64_t)exps[i] * FLASH_REC_BYTES, -1, 0};
         }
     } else {
         TORCH_CHECK(store_fd >= 0);
         for (int i = 0; i < K_cnt; ++i) {
-            gather_shard_from_fd(
-                bounce + (int64_t)i * rec_bytes,
-                (int)store_fd,
-                (int64_t)exps[i] * FLASH_REC_BYTES,
-                n_shard, n_off
-            );
+            jobs[i] = {bounce + (int64_t)i * rec_bytes, nullptr, (int)store_fd, (int64_t)exps[i] * FLASH_REC_BYTES};
         }
     }
+    pybind11::gil_scoped_release rel;
+    ParallelGatherPool::instance().execute(jobs.data(), K_cnt, n_shard, n_off);
+}
+
+// Batched multi-layer parallel NT-store gather: gathers all promoted experts across all layers in ONE C++ call!
+void gather_all_layers_to_bounce(
+    const std::vector<int64_t>& store_host_ptrs,
+    const std::vector<int64_t>& store_fds,
+    const std::vector<int64_t>& dst_bounce_ptrs,
+    const std::vector<int32_t>& exp_ids_flat,
+    const std::vector<int32_t>& layer_counts,
+    int64_t n_shard,
+    int64_t n_off
+) {
+    const size_t n_layers = layer_counts.size();
+    if (n_layers == 0 || exp_ids_flat.empty()) return;
+    TORCH_CHECK(store_host_ptrs.size() == n_layers && store_fds.size() == n_layers && dst_bounce_ptrs.size() == n_layers,
+                "gather_all_layers_to_bounce vector length mismatch");
+    validate_shard_params(n_shard, n_off);
+    const int64_t rec_bytes = shard_rec_bytes(n_shard);
+    std::vector<GatherJob> jobs;
+    jobs.reserve(exp_ids_flat.size());
+    size_t flat_idx = 0;
+    for (size_t li = 0; li < n_layers; ++li) {
+        const int k = layer_counts[li];
+        TORCH_CHECK(flat_idx + (size_t)k <= exp_ids_flat.size(), "exp_ids_flat underflow");
+        uint8_t* bounce = reinterpret_cast<uint8_t*>(dst_bounce_ptrs[li]);
+        if (store_host_ptrs[li] != 0) {
+            const uint8_t* store_base = reinterpret_cast<const uint8_t*>(store_host_ptrs[li]);
+            for (int i = 0; i < k; ++i) {
+                int32_t e = exp_ids_flat[flat_idx++];
+                jobs.push_back({bounce + (int64_t)i * rec_bytes, store_base + (int64_t)e * FLASH_REC_BYTES, -1, 0});
+            }
+        } else {
+            TORCH_CHECK(store_fds[li] >= 0);
+            for (int i = 0; i < k; ++i) {
+                int32_t e = exp_ids_flat[flat_idx++];
+                jobs.push_back({bounce + (int64_t)i * rec_bytes, nullptr, (int)store_fds[li], (int64_t)e * FLASH_REC_BYTES});
+            }
+        }
+    }
+    pybind11::gil_scoped_release rel;
+    ParallelGatherPool::instance().execute(jobs.data(), (int)jobs.size(), n_shard, n_off);
 }
 
 void h2d_from_bounce_and_repack_sharded(
@@ -945,6 +1287,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("repack_sharded_slots_gpu_only", &repack_sharded_slots_gpu_only);
     m.def("h2d_and_repack_slots_tp", &h2d_and_repack_slots_tp);
     m.def("gather_shards_to_bounce", &gather_shards_to_bounce);
+    m.def("gather_all_layers_to_bounce", &gather_all_layers_to_bounce);
     m.def("h2d_from_bounce_and_repack_sharded", &h2d_from_bounce_and_repack_sharded);
     m.def("update_slot_map", &update_slot_map);
     m.def("prefill_remap", &prefill_remap);

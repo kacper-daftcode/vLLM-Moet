@@ -68,8 +68,8 @@ def _select_draft_fused_cubin(
     fused_dir: Path, bits: int, m_pad: int, n_out: int, in_f: int = 5632, *, is_170sm: bool = False
 ) -> tuple[str, str, int] | None:
     if bits == 4:
-        if is_170sm and in_f == 5632 and n_out <= 65536:
-            # RTX 5090 (170 SM) TP=4 silicon winner: wk=8 (-25%..-32% vs wk=4: 135-139 us vs 185-187 us!)
+        if is_170sm and in_f == 5632 and n_out <= 131072:
+            # RTX 5090 (170 SM) TP=4 & TP=2 fallback: wk=8 beats wk=4 (-25%..-32% TP=4; TP=2 routes to k4_pdl below)
             wk = 8
             ring = 2
         else:
@@ -77,8 +77,8 @@ def _select_draft_fused_cubin(
             ring = 2
         sym = f"fe2_k4_m{m_pad}_k{in_f}_sk1_wk{wk}_r{ring}_pdl1"
     elif bits == 3:
-        if is_170sm and in_f == 5632 and n_out <= 65536:
-            # RTX 5090 (170 SM) TP=4: avoid fe2_wk16 512=3*170+2 cliff -> wk8_r3 (107.9 us at M=8!)
+        if is_170sm and in_f == 5632 and n_out <= 131072:
+            # RTX 5090 (170 SM) TP=4 & TP=2: wk=8, ring=3 (m8) avoids 512 cliff & beats r2 (0 bit diffs!)
             wk = 8
             ring = 3 if m_pad == 8 else 2
         else:
@@ -103,15 +103,22 @@ def _select_draft_cubin(
 ) -> tuple[str, str, int, int]:
     suite = f"k{bits}_pdl"
     entry = f"exl3_dense_k{bits}_m{m_pad}_k{in_f}"
-    use_wk8 = (n_out >= 131072) or (m_pad == 16) or (is_170sm and bits == 3 and in_f == 5632)
+    # On 170-SM RTX 5090 TP=2 K=4 (N=131072): m8 uses wk16_r3 (-8.7..-11.4 us/call), m16 uses wk8 (-8.2..-8.4 us/call)
+    use_k4_tp2_170_m8 = (is_170sm and bits == 4 and in_f == 5632 and n_out == 131072 and m_pad == 8)
+    use_wk8 = (not use_k4_tp2_170_m8) and ((n_out >= 131072) or (m_pad == 16) or (is_170sm and bits == 3 and in_f == 5632))
     wk = 8 if use_wk8 else 16
     suffix = "_wk8" if use_wk8 else "_wk16"
     search_dirs = [cubin_dir]
     nano_sass = Path(__file__).resolve().parent.parent / "nano_1gpu" / "sass"
     if nano_sass.is_dir() and nano_sass not in search_dirs:
         search_dirs.append(nano_sass)
+    cands = (
+        (f"dense_k{bits}_m{m_pad}_k{in_f}_wk16_r3.cubin", f"dense_k{bits}_m{m_pad}_k{in_f}_wk16.cubin", f"dense_k{bits}_m{m_pad}_k{in_f}.cubin")
+        if use_k4_tp2_170_m8
+        else (f"dense_k{bits}_m{m_pad}_k{in_f}{suffix}.cubin", f"dense_k{bits}_m{m_pad}_k{in_f}.cubin")
+    )
     for sd in search_dirs:
-        for fn in (f"dense_k{bits}_m{m_pad}_k{in_f}{suffix}.cubin", f"dense_k{bits}_m{m_pad}_k{in_f}.cubin"):
+        for fn in cands:
             cand = sd / suite / fn
             if cand.is_file():
                 return str(cand), entry, wk, 64  # WNT=4 -> 64 cols/CTA
@@ -214,8 +221,11 @@ class DraftExl3LMHeadMethod:
                 d16 = _make_fused_desc(self.trellis, self.svh, self._a_had.data_ptr(), self.in_features, self.out_features, 16, bits)
                 self._fused8 = (f8[0], f8[1], f8[2], d8)
                 self._fused16 = (f16[0], f16[1], f16[2], d16)
-                # On 170-SM RTX 5090 K=3 TP=4, also preload k3_pdl_wk8 which wins M=1..4 & M=9..16 (114.8-118.1 us)!
-                if self._is_170sm and bits == 3 and self.in_features == 5632 and self.out_features <= 65536:
+                # On 170-SM RTX 5090 K=3 TP=4 and K=4 TP=2, also preload k_pdl cubins!
+                if self._is_170sm and self.in_features == 5632 and (
+                    (bits == 3 and self.out_features <= 65536)
+                    or (bits == 4 and self.out_features == 131072)
+                ):
                     assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub8[0], self._cub8[1]) == 0
                     assert self._narrow_ext.exl3_splitk_preload(int(dev_idx), self._cub16[0], self._cub16[1]) == 0
                 return
@@ -240,14 +250,15 @@ class DraftExl3LMHeadMethod:
             m_pad = 8 if M <= 8 else 16
             y2d = torch.empty((M, self.out_features), dtype=torch.bfloat16, device=xc.device)
             sv, swpc = (2, 4) if M == 1 else (1, 1)
-            use_pdl_k3_170 = (
+            use_pdl_170 = (
                 getattr(self, "_is_170sm", False)
-                and self.bits == 3
                 and self.in_features == 5632
-                and self.out_features <= 65536
-                and (M <= 4 or M > 8)
+                and (
+                    (self.bits == 3 and self.out_features <= 65536 and (M <= 4 or M > 8))
+                    or (self.bits == 4 and self.out_features == 131072)
+                )
             )
-            if (not use_pdl_k3_170) and self._fused8 is not None and self._fused16 is not None:
+            if (not use_pdl_170) and self._fused8 is not None and self._fused16 is not None:
                 cub_path, sym, total_warps, desc = self._fused8 if m_pad == 8 else self._fused16
                 self._narrow_ext.exl3_dense_sass_fused_bf16(
                     xc, y2d, desc, self._a_had, [self.suh.data_ptr()],

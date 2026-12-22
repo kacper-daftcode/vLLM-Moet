@@ -994,8 +994,8 @@ static SmqaWsV3& get_ws(const torch::Device& dev, int s_q, int h_q, int num_spli
   const int64_t need = (int64_t)s_q * h_q * num_splits;
   const int64_t need_qg = (int64_t)s_q * ((h_q + 7) / 8);
   if (!ws.mid_out.defined() || ws.mid_out.device() != dev || ws.cap_qhs < need || ws.cap_qg < need_qg) {
-    const int64_t alloc_qhs = std::max<int64_t>(need, 64LL * 32 * 64);
-    const int64_t alloc_qg = std::max<int64_t>(need_qg, 64LL * 16);
+    const int64_t alloc_qhs = std::max<int64_t>(need, 16LL * 16 * 64);
+    const int64_t alloc_qg = std::max<int64_t>(need_qg, 16LL * 4);
     auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
     auto uopts = torch::TensorOptions().dtype(torch::kInt32).device(dev);
     ws.mid_out = torch::empty({alloc_qhs, 256}, fopts);

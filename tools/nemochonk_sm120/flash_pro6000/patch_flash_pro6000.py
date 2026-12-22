@@ -19,12 +19,12 @@ from pathlib import Path
 MARKER = "# [vllm-moet] nemochonk flash-pro6000"
 
 
-def _patch_one(path: Path, replacements: list[tuple[str, str]], check: bool) -> str:
+def _patch_one(path: Path, replacements: list[tuple[str, str]], check: bool, marker: str = MARKER) -> str:
     src = path.read_text(encoding="utf-8")
-    if MARKER in src:
+    if marker in src:
         return "already_patched"
     if check:
-        raise RuntimeError(f"CHECK FAIL: {path} missing {MARKER}")
+        raise RuntimeError(f"CHECK FAIL: {path} missing {marker}")
     out = src
     for old, new in replacements:
         c = out.count(old)
@@ -270,7 +270,7 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
         check=check,
     )
 
-    # 3. v1/worker/gpu/model_runner.py: Hybrid hooks + eager pre-capture BF16 moe.gate & SM120 flash ops warmup
+    # 3. v1/worker/gpu/model_runner.py: Hybrid hooks + early bit-exact BF16 moe.gate release + SM120 flash ops warmup
     res["v1/worker/gpu/model_runner.py"] = _patch_one(
         vllm_root / "v1" / "worker" / "gpu" / "model_runner.py",
         [
@@ -344,6 +344,39 @@ def patch_all(vllm_root: Path, check: bool = False) -> dict[str, str]:
             ),
         ],
         check=check,
+    )
+    FREE_GATE_MARKER = "# [vllm-moet] nemochonk flash-free-fp32-gate"
+    res["v1/worker/gpu/model_runner.py:free_fp32_gate"] = _patch_one(
+        vllm_root / "v1" / "worker" / "gpu" / "model_runner.py",
+        [
+            (
+                "                    self.speculator.free_unused_weights(self.model)\n"
+                "        time_after_load = time.perf_counter()\n",
+                "                    self.speculator.free_unused_weights(self.model)\n"
+                f"        import os as _fg_os, types as _fg_types  {FREE_GATE_MARKER}\n"
+                "        if _fg_os.environ.get('VLLM_MOET_GATE_SM120', '0') == '1' and _fg_os.environ.get('VLLM_MOET_FLASH_FREE_FP32_GATE', '0') == '1':\n"
+                "            _fg_models = [self.model]\n"
+                "            if getattr(self, 'speculator', None) is not None and getattr(self.speculator, 'model', None) is not None:\n"
+                "                _fg_models.append(self.speculator.model)\n"
+                "            _fg_freed = 0\n"
+                "            for _fm in _fg_models:\n"
+                "                for _fmod in _fm.modules():\n"
+                "                    _fg = getattr(_fmod, 'gate', None)\n"
+                "                    _fw = getattr(_fg, 'weight', None) if _fg is not None else None\n"
+                "                    if isinstance(_fw, torch.Tensor) and _fw.dtype == torch.float32 and _fw.is_cuda and _fw.numel() > 0 and getattr(_fg, '_moet_w_bf16', None) is None:\n"
+                "                        _fcand = _fw.to(torch.bfloat16).contiguous()\n"
+                "                        if bool((_fw == _fcand.float()).all().item()):\n"
+                "                            _fg._moet_w_bf16 = _fcand\n"
+                "                            _fg.weight = torch.nn.Parameter(torch.empty((0,), dtype=torch.float32, device=_fw.device), requires_grad=False)\n"
+                "                            _fg.forward = _fg_types.MethodType(lambda _sg, _x: (torch.nn.functional.linear(_x.float(), _sg._moet_w_bf16.float()), None), _fg)\n"
+                "                            _fg_freed += 1\n"
+                "            if _fg_freed > 0:\n"
+                "                torch.cuda.empty_cache()\n"
+                "        time_after_load = time.perf_counter()\n",
+            ),
+        ],
+        check=check,
+        marker=FREE_GATE_MARKER,
     )
 
     # 4. sparse_mqa.py: 4-bit trellis-kv + native SM120 Sparse-MQA FP8 + write_fp8_rows + 36B-SMEM IndexRemap

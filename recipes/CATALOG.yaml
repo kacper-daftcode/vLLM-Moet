@@ -684,6 +684,55 @@ recipes:
       launch `docker/sm120/run-nemochonk-flash-4x5090.sh` with `PROFILE=fp8` (or `vram512k` / `1m`),
       and pass `tools/moet_verify.py`.
 
+  - id: nemochonk-flash-2x5090
+    name: NemoChonk-Flash-422B-A24B (2x 5090 MoET Hybrid EXL3 + CPU tier)
+    model: mistralai/NemoChonk-Flash-422B-A24B-Preview
+    hardware: 2× RTX 5090 (32 GB, ≥256 GB RAM)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/nemochonk-flash-2x5090
+    recipe_doc: recipes/nemochonk-flash-2x5090.md
+    reference_doc: docs/nemochonk-flash-pro6000-sm120.md
+    latest_benchmark: docs/benchmarks/nemochonk-flash-422b-2x5090-2026-12-21.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r15
+      local_tag: vllm-moet-sm120:nemochonk-flash-r15
+      dockerfile: Dockerfile.sm120-nemochonk-flash-pro6000
+      launcher: docker/sm120/run-nemochonk-flash-2x5090.sh
+    hf_models:
+      - repo: mistralai/NemoChonk-Flash-422B-A24B-Preview
+        role: official
+        size_gb: 241
+      - repo: thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6
+        role: sidecar
+        size_gb: 15
+    host_requirements:
+      gpus: 2
+      vram_gb_per_gpu: 32
+      min_ram_gb: 240
+      recommended_ram_gb: 384
+      disk_gb: 540
+      p2p_required: true
+      rtx_p2p_note: "Consumer RTX 5090 needs https://github.com/kacper-daftcode/rtx-p2p for PCIe P2P"
+      extra: "AVX-512 VNNI CPU (Zen 4/5 Threadripper PRO / EPYC or Intel SPR/EMR), 206.4 GiB MXFP4 expert store"
+      driver_min: "590.x (610.57.04 tested)"
+    headline:
+      decode_c1: "110.8 tok/s math / 69–77 code & Fraser @ 400W · 116.8 (best 120.4) / 71–79 @ 600W OC (PROFILE=vram256k, k=2)"
+      decode_multi: "80.4 @ C=4 · 106.8 @ C=8 (400W) · 83.4 @ C=4 · 101.7 @ C=8 (600W OC)"
+      prefill: "778 @ 7K · 953 @ 47K · 999 @ 187K (400W cap)"
+      kv_context: "262K ctx / 296K trellis-kv VRAM (default) · 272K FP8 · 524K ctx / 579K VRAM · 1M ctx / 1.21M Cold-RAM UVA · Pixtral Vision"
+      quality_gate: "GSM8K 99/100 (99.0%, identical miss [12] as BF16), KL 0.00424 FP8 / 0.00510 vram256k / 0.00551 vram512k / 0.00473 1M, 3/3 NIAH to 246K + 262K trellis-kv PASS, Vision+OCR+Tools PASS, 0 Xids"
+      short_summary: "**111–120** C=1 (**71–79** Fraser/code) · **107** C=8 · **524K VRAM / 1M UVA** · **99%** GSM8K · Pixtral Vision on **2× RTX 5090**"
+    agent_prompt: >-
+      Deploy Mistral 5 Flash / NemoChonk-Flash-422B-A24B-Preview on my 2x RTX 5090
+      (32 GB each, >=256 GB RAM, AVX-512 VNNI) using `recipes/nemochonk-flash-2x5090.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Run `tools/moet_preflight.py nemochonk-flash-2x5090`,
+      pull `ghcr.io/kacper-daftcode/vllm-moet:nemochonk-flash-r15`, download
+      `mistralai/NemoChonk-Flash-422B-A24B-Preview` + `thepiratelab/NemoChonk-Flash-422B-A24B-EXL3-Trunk-d7v6`,
+      build the MXFP4 expert store via `tools/nemochonk_sm120/flash_pro6000/build_flash_store.py`,
+      launch `docker/sm120/run-nemochonk-flash-2x5090.sh` with `PROFILE=vram256k` (or `fp8` / `vram512k` / `1m`),
+      and pass `tools/moet_verify.py`.
+
   - id: nemochonk-nano-2x5090
     name: NemoChonk-Nano-95B-A7B (Turbo EXL3 + trellis-kv)
     model: mistralai/NemoChonk-Nano-95B-A7B-Preview
