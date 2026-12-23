@@ -149,9 +149,11 @@ live on 148-SM B300 silicon (`compute-sanitizer --tool memcheck` `0 errors`, exa
   GPC NoC wall (`16.4–18.9 GB/s/SM` DSMEM, `0` cross-die NV-HBI hops even at `Cluster=16`).
 - **Hardware TMA BF16 reduction (`UBLKRED.ADD.NOFTZ.BF16`):** **`5,465–5,703 GB/s`** vs `4,371–4,522 GB/s` `atomicAdd`
   (**`+25–26%`** at `Split-K=4..32`, zero SM ALU cost; SM120 is `0.92–1.04×`).
-- **Fair `TMA 2D GATHER4` vs `LDG+STS` (swizzled SMEM) crossover:** below `512 B` (`128B`/`256B`), `LDG+STS` wins
-  `1.30–1.59×` (`4,098` vs `2,570` and `5,703` vs `4,369 GB/s`); at **`>= 512 B`** (DeepSeek MLA `512 B` & `1024 B`),
-  4-stage `L2_256B` `int4`-indexed `TMA GATHER4` reaches **`1.000×` parity (`5,699` / `5,962 GB/s`)** at `0%` consumer-warp cost.
+- **B300 `TMA 2D GATHER4` RD13 policy (`mla_tma_gather4_512b_sm103a.cuh`):** **`32 B` & `64 B`** use
+  **`CU_TENSOR_MAP_L2_PROMOTION_L2_64B`** (`32 B`: `1,589.4 GB/s`, `-178.9 W / -22.36% pJ/B`; **`64 B`:
+  `3,178.8 GB/s, 237.63 pJ/B` — `#1` on B300!**); **`128 B`** uses **`L2_NONE`** (`6,236.0 GB/s` Cold-HBM3e,
+  `15,503.3 GB/s` batched L2; **forbids `L2_256B`'s `-24.07%` cliff!**); `>= 256 B` (`512 B` MLA latent rows)
+  hits `7,080.9 GB/s / 148.58 pJ/B` with `GATHER4_NONE` (`L2_256B` strictly gated to `>= 256 B`).
 
 ## 4. L2 16-way half-L2 cliff, streaming-write RFO bypass and dynamic dual-die probing
 
@@ -336,19 +338,26 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
 
 - **SASS auditor:** `python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|bin> [--json] [--strict] [--rlvr-deterministic]`
   parses both `cubit --frozen` SASS and `cuobjdump -sass` (decoding Blackwell 64-bit upper control
-  words for exact `S`/`Y`/`SB0..SB5` barriers) and audits all 43 detectors across RD1–RD12,
+  words for exact `S`/`Y`/`SB0..SB5` barriers) and audits all 51 detectors across RD1–RD13,
   including P0 gates `BAR_DEFER_BLOCKING_STALL_LT8` (`>= S08` before `MEMBAR.SC.CTA`),
   `CCTL_RML2_DIRTY_DISCARD`, `UMEMSETS_NON_URZ_TRAP715`, `UMEMSETS_MISSING_FENCE_VIEW`,
   `UTCCP_LDTM_RAW`, `TWO_CTA_SB_WAR`, `TWO_CTA_MULTIWARP_ALLOC`, `B300_BRA_STALL_LT4` (`>= S04`),
   `SB_CAPACITY_OVERFLOW_54`, `MUFU_PACKED_NON_EX2_TRAP715`, `ATOMS_CAST_SPIN_SMEM`,
-  `ATOMS_POPC_INC_CLIFF`, and `B300_TMA_SMEM_BIT17_CONFLICT`.
+  `ATOMS_POPC_INC_CLIFF`, `B300_TMA_SMEM_BIT17_CONFLICT`, plus RD13 P0 gates `CS2R64_STALL_LT6`
+  (symmetric `lo=6/hi=6`), `B300_CS2UR_ABSENT_TRAP`, `BAR0_PARTIAL_COUNT_TRAP715`,
+  `USETMAXREG_UNGATED_SPIN`, `THREE_WG_CTAPOOL_504_CAP`, `TMA_SMEM_ALIGN_128B_TRAP716`,
+  `TMA_SWIZZLE_0X080_PHASE_TRAP`, `TMA_MBAR_EXPECT_TX_20BIT_TRAP719`,
+  `TMA_UTMASTG_NEG_COORD_TRAP715`, `UTMALDG_3D_W128_SPARSE_STRIDE`, and
+  `TCGEN05_MISSING_RELINQUISH_ALLOC_PERMIT`.
 - **Opt-in GreenCtx GPC, cluster/MPS, `L2::64B`/TMA & NCCL PCIe policy helper (`tools/k3_b300/b300_greenctx_gpc.py`):**
   Default OFF (`VLLM_MOET_B300_GREENCTX_SPLIT` unset). Exposes the 148-SM 8-GPC clock-domain map,
   11-domain B300 & 12-domain SM120 cluster capacity (`max_active_clusters_for_domains`),
   workload-aware `validate_b300_greenctx_split` / `select_b300_zero_leak_split`,
   `validate_b300_cluster_grid`, `validate_sm120_mps_pct`, `classify_ce_l2_impact`,
   `quantize_b300_l2_persist_ways`, `recommend_ldg_l2_hint`, `recommend_tma_l2_promotion`,
-  `validate_tma_swizzle_direction`, and RD12 NCCL 2.30.7 PCIe Gen5 helpers
+  `validate_tma_swizzle_direction`, `validate_tma_swizzle_alignment` (`0x080` period guard),
+  `validate_mbar_expect_tx` (`< 2^20`), `validate_tma_gather4_descriptor`,
+  `compute_b300_w128_footprint`, and RD12 NCCL 2.30.7 PCIe Gen5 helpers
   `validate_sm120_nccl_pcie_env` / `recommend_sm120_nccl_pcie_env` (unit-tested in
   `tools/k3_b300/test_b300_greenctx_gpc.py`).
 - **`cubit` Q11 scheduler anti-pairing (`tools/k3_b300/warpspec_tcgen05_kda/q11_cubit_sched.py`):**
@@ -365,3 +374,13 @@ Measured apples-to-apples at B300's `1100 W` TDP (`100 ms` NVML polling, steady-
 | **Clusters, VMM & GreenCtx** | B300 11 domains `[18×4,2,2\|20×3,10,2]` (`SM 142..147` dead `C>=3`); `relinquish_alloc_permit` unlocks `floor(512/NCOLS)` up to `16/8 CTAs/SM`; `UCGABAR.relaxed` saves `-264.1c` (`3.26×`). SM120 `10×16+2×14` caps clustered CTAs at `2/SM` even `C=1`. | Omit `clusterDim=(1,1,1)` on SM120; coalesce B300 paged VMM pools `>= 32 MiB` (`<= 512 GiB/Die` VA); forbid CDP2 in GreenCtx and sync `DevGraph TailLaunch` via `cudaStreamSynchronize`. |
 | **SMEM, `STSM.x2`, `ATOMS` & TMA halves** | B300 `STS.128`/`STSM.x4` (`7/8`, `Q_hw=14`) cured by `STSM.x2` (`-5.63% pJ/B`) / `STS.64` (`-4.68%`, `+14.28%` BW) or `1:1 LDS+STS`. `ATOMS.CAST.SPIN[.64]` hits `96–3,433c`; `ATOMS.POPC.INC.32 RZ` hits `1.001c`/`2.00c`. Async TMA splits at `bit 17 / 128 KiB` (B300) vs `bit 16 / 64 KiB` (SM120). | Use `uint32_t` SMEM counters (`ATOMS.POPC.INC.32`) or `SHFL+ELECT` for F32; split concurrent same-dir TMA & warp SMEM across `0x20000` (B300) / `0x10000` (SM120); avoid odd `15×2^17` B300 strides. |
 | **URF, `CREDUX`, L2, MPS & PCIe NCCL** | URF quad law: `T_SM120=max(1,#q)`, `T_B300=max(2,#q)`; B300 `CREDUX` `8c UR/10c R` (`8.13× pJ_dyn`); B300 Dyn MPS `sum<=90%` (`80/10` `0` UVM freezes); SM120 `L2::128B` regresses `-17..-24%` on sparse MoE gathers. | On 4×SM120 PCIe Gen5 NCCL 2.30.7, use `NCCL_P2P_READ_ENABLE=1` (MoE A2A `86.7 GB/s`, Tree `25.3 GB/s`) or `NCCL_P2P_USE_CUDA_MEMCPY=1 + BUFFSIZE=16M` (AR `27.4 GB/s`); NEVER combine both (`ncclInternalError`). |
+
+## 11. RD13 certified TMA, barrier, `USETMAXREG` & special-register laws
+
+| area | verified B300 (`sm_103a`) & SM120 (`sm_120a`) silicon law | engineering rule |
+|---|---|---|
+| **TMA `G2S` port, queue & `GATHER4`** | B300 `G2S = 125.9 B/cy/SM` (`4:1` `G2S:S2G`, `1 row/cy × min(box_w, 128 B)`); `TMA2D = 128` slots, `GATHER4 = 120–122` slots (`SYNCS = 0` slots on both chips; SM120 `14+1` skid, `G4>=256 B` & `3D+` drop 1). B300 `G4_L64` saves `-22.4% pJ/B` @ `32 B` & is `#1` @ `64 B` (`3,179 GB/s`); `L2_256B` collapses `-24.1%`. | Use `GATHER4_L2_64B` for `32–64 B` & `NONE` for `128 B` on B300 (`LDGSTS` @ `32 B` on SM120, where `L2::64B` adds `+5.77% pJ/B`). Prefer `boxDim[0] >= 128 B` on B300 (`23.90 TB/s` `100%` OOB; `4D im2col` hits `1.000 cy/px` `< 64 B`). |
+| **TMA P0 traps & B300 `W128`** | `boxDim[1]!=1 → 715`; `UTMASTG` `r<0/x<0 → 715` (`r>=NROWS → 0`); `<128 B` SMEM `→ 716`; `0x080` absolute-SMEM swizzle phase-shift = `100%` silent corruption; `expect_tx >= 2^20 → 719`. `W128` is live on B300 (`18,941 GB/s` L2) and traps `715` on SM120 (`SCATTER4` & `UTMAPF.G4` live on both). | Align swizzled SMEM to full period (`256 B` `32B/ATOM_64B`, `512 B` `64B/ATOM_32B/FLIP_8B`, `1024 B` `128B`); keep `expect_tx < 2^20`; size B300 `W128` to `(128+4·wHalo)·max(C, swz_span)`. |
+| **`USETMAXREG` spin leak & `504` cap** | Ungated `USETMAXREG.TRY_ALLOC` spins every `~31–35c` (`~12–14c` fail resolve, no `45c/64c` backoff), leaking **`+21.1–29.6 W`** B300 / **`+32.5–44.1 W`** SM120 (`+13.8/+32.5 W` under active FFMA). B300 `inc_net = 22 + ceil(Δ/32)` (`dec=53c`); SM120 `37 + ceil(Δ/32)` (`dec=60c`). `3-WG CTAPOOL = 504` cap. | Gate every consumer `setmaxnreg.inc` behind producer `setmaxnreg.dec` via a non-`0` `bar.arrive/sync` (BAR `1..15`), and enforce `3-WG` reg sums `<= 504` (`3×168`). |
+| **`BAR 0`, `BAR.RED.POPC`, `CS2R.64` & `S2R`** | Mixed partial-count + full-CTA `BAR 0` traps `715`; `BAR.RED.POPC` is a discrete 4-warp SMSP staircase (`ceil(W/4)`, `4.86–5.33× pJ_dyn` SM120 / `-108 W` B300 vs SW); `BAR.SYNC` beats `mbarrier` `3.6–5.8× pJ_tot`. `CS2R.64` is symmetric `lo=6/hi=6` (`2.0/SM` B300); `CS2UR` is SM120-only (`S>=6` into `UMOV`/`MOV R,UR`). | Reserve `BAR 0` for `__syncthreads()`; size WGs in multiples of 4 warps; enforce `S>=6` on BOTH `CS2R.64` halves (`Rd`/`Rd+1`); never emit `CS2UR` on B300; remember `S2R` per-lane (`32c` B300 / `27c` SM120) caps at `0.500/SM` on MIO/LSU (serialized with `LDS`), and `S2UR` adds `+9..10c`. |
+| **Real B300 `tcgen05` & `LTC64B` payoffs** | `relinquish_alloc_permit` unlocks `1→4/2 CTAs/SM` (`+32–48%`, `617 TF` BF16 / `1,029–1,057 TF` FP8); `bit-17` (`0x20000`) + `2× STSM.x2` / `8 B 2× STS.64` wins `+48–81%` (`-15..-38% pJ/B`); `LDG.E.LTC64B` wins `+45–50%` open-row (`-27..-29% pJ/B`) & `-137..-143 W` random on `8 GiB` Cold-HBM3e. | Emit `UVIRTCOUNT.DEALLOC.SMPOOL` whenever `ncols <= 256`; split concurrent epilogues across `0x20000` with `2× STSM.x2` (8 consumer warps) or `st.volatile` `8 B 2× STS.64`; use `ld.global.cg.L2::64B` on B300 `<= 64 B` PagedKV/MoE gathers. |

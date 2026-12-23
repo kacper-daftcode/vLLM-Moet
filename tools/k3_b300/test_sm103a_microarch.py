@@ -1425,6 +1425,160 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertEqual(kr_mf.findings[0].law_id, "MUFU_PACKED_NON_EX2_TRAP715")
         self.assertEqual(kr_mf.findings[0].severity, "error")
 
+    def test_rd13_cs2r64_cs2ur_bar0_usetmaxnreg_504_tma_and_relinquish(self) -> None:
+        # 1. CS2R.64 symmetric lo=6 / hi=6 stall floor (S=5 stale on BOTH Rd and Rd+1; S=6 & CS2R.32 S=4 clean)
+        for reg_read, want_half in (("R4", "lo"), ("R5", "hi")):
+            bad_cs2r = "\n".join([
+                f".entry cs2r64_s5_{want_half}_bad",
+                "    [B------:R-:W-:-:S05] CS2R R4, SR_CLOCKLO ;",
+                f"    [B------:R-:W-:-:S02] MOV R6, {reg_read} ;",
+                "    [B------:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ])
+            kr_c = sa.audit_sass_text(bad_cs2r).kernels[0]
+            self.assertEqual(kr_c.cs2r64_stall_lt6_hazards, 1)
+            self.assertEqual(kr_c.findings[0].law_id, "CS2R64_STALL_LT6")
+            self.assertEqual(kr_c.findings[0].severity, "error")
+            self.assertIn(want_half, kr_c.findings[0].message)
+
+        ok_cs2r = "\n".join([
+            ".entry cs2r64_s6_and_cs2r32_s4_ok",
+            "    [B------:R-:W-:-:S06] CS2R R4, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S02] IADD3 R6, R4, R5, RZ ;",
+            "    [B------:R-:W-:-:S04] CS2R.32 R8, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S02] MOV R9, R8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_cs2r).kernels[0].findings), 0)
+
+        # 2. CS2UR (0x8cb) is SM120-only and absent on B300 -> error
+        bad_cs2ur = "\n".join([
+            ".entry b300_cs2ur_absent_bad",
+            "    [B------:R-:W-:-:S06] CS2UR.32 UR4, SR_CLOCKLO ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_u = sa.audit_sass_text(bad_cs2ur).kernels[0]
+        self.assertEqual(kr_u.cs2ur_b300_traps, 1)
+        self.assertEqual(kr_u.findings[0].law_id, "B300_CS2UR_ABSENT_TRAP")
+        self.assertEqual(kr_u.findings[0].severity, "error")
+
+        # 3. Mixed partial-count BAR 0 + full-CTA BAR 0 -> Trap 715; BAR 1 + BAR 0 -> clean
+        bad_bar0 = "\n".join([
+            ".entry bar0_mixed_partial_bad",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0, 0x80 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_b0 = sa.audit_sass_text(bad_bar0).kernels[0]
+        self.assertEqual(kr_b0.bar0_partial_count_traps, 1)
+        self.assertEqual(kr_b0.findings[0].law_id, "BAR0_PARTIAL_COUNT_TRAP715")
+        self.assertEqual(kr_b0.findings[0].severity, "error")
+
+        ok_bar1 = "\n".join([
+            ".entry bar1_subgroup_ok",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x1, 0x80 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_bar1).kernels[0].findings), 0)
+
+        # 4. Ungated USETMAXREG.TRY_ALLOC spin-wait warning & 3-WG CTAPOOL = 504 cap error
+        bad_spin = "\n".join([
+            ".entry usetmaxnreg_ungated_spin_bad",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "L_spin: [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x68 ;",
+            "    [B------:R-:W-:-:S05] @!UP0 BRA L_spin ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_sp = sa.audit_sass_text(bad_spin).kernels[0]
+        self.assertEqual(kr_sp.usetmaxnreg_ungated_spins, 1)
+        self.assertTrue(any(f.law_id == "USETMAXREG_UNGATED_SPIN" for f in kr_sp.findings))
+
+        ok_gated_spin = "\n".join([
+            ".entry usetmaxnreg_gated_spin_ok",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x0 ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x2, 0x180 ;",
+            "L_spin: [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x68 ;",
+            "    [B------:R-:W-:-:S05] @!UP0 BRA L_spin ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(sa.audit_sass_text(ok_gated_spin).kernels[0].usetmaxnreg_ungated_spins, 0)
+
+        bad_504 = "\n".join([
+            ".entry three_wg_512_deadlock_bad",
+            "    [B------:R-:W-:-:S02] USETMAXREG.DEALLOC.CTAPOOL 0xa0 ;",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x2, 0x180 ;",
+            "    [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xb0 ;",
+            "    [B------:R-:W-:-:S02] USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0xb0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_504 = sa.audit_sass_text(bad_504).kernels[0]
+        self.assertEqual(kr_504.three_wg_ctapool_504_violations, 1)
+        self.assertTrue(any(f.law_id == "THREE_WG_CTAPOOL_504_CAP" and f.severity == "error" for f in kr_504.findings))
+
+        ok_504 = bad_504.replace("0xa0", "0x90").replace("0xb0", "0xb4")  # 144 + 180 + 180 = 504 exact!
+        self.assertEqual(sa.audit_sass_text(ok_504).kernels[0].three_wg_ctapool_504_violations, 0)
+
+        # 5. TMA 128 B align (rc=716), 0x080 phase-shift, 20-bit expect_tx (rc=719), UTMASTG neg coord (rc=715), W128 sparse-stride
+        bad_tma = "\n".join([
+            ".entry rd13_tma_traps_bad",
+            "    [B------:R-:W-:-:S02] UTMALDG.2D [UR4+0x40], desc[UR6], UR8 ;",
+            "    [B------:R-:W-:-:S02] UTMALDG.2D [UR4+0x480], desc[UR6], UR8 ;",
+            "    [B------:R-:W-:-:S02] UMOV UR10, 0x100000 ;",
+            "    [B------:R-:W-:-:S02] SYNCS.ARRIVE.TRANS64.A1T0 [UR8], UR10 ;",
+            "    [B------:R-:W-:-:S02] UMOV UR12, -1 ;",
+            "    [B------:R-:W-:-:S02] UTMASTG.2D.SCATTER4 [UR4+0x400], desc[UR6], UR12 ;",
+            "    [B------:R-:W-:-:S02] UTMALDG.3D.W128 [UR4+0x0], desc[UR6], UR8 ;",
+            "    [B------:R-:W-:-:S02] UTMALDG.3D.W128 [UR4+0x2000], desc[UR6], UR8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_t = sa.audit_sass_text(bad_tma).kernels[0]
+        laws_t = {f.law_id for f in kr_t.findings}
+        self.assertEqual(kr_t.tma_smem_align_128b_traps, 1)
+        self.assertEqual(kr_t.tma_swizzle_0x080_warnings, 1)
+        self.assertEqual(kr_t.mbar_expect_tx_20bit_traps, 1)
+        self.assertEqual(kr_t.tma_neg_coord_store_traps, 1)
+        self.assertEqual(kr_t.utmaldg_w128_sparse_stride_warns, 1)
+        self.assertTrue(
+            {
+                "TMA_SMEM_ALIGN_128B_TRAP716",
+                "TMA_SWIZZLE_0X080_PHASE_TRAP",
+                "TMA_MBAR_EXPECT_TX_20BIT_TRAP719",
+                "TMA_UTMASTG_NEG_COORD_TRAP715",
+                "UTMALDG_3D_W128_SPARSE_STRIDE",
+            }.issubset(laws_t)
+        )
+
+        # 6. tcgen05.alloc ncols <= 256 missing UVIRTCOUNT.DEALLOC.SMPOOL warning vs clean relinquish
+        bad_rel = "\n".join([
+            ".entry tcgen05_no_relinquish_warn",
+            "    [B------:R-:W-:-:S02] UMOV UR8, 0x80 ;",
+            "    [B------:R-:W-:-:S02] @UP0 UTCATOMSWS.FIND_AND_SET.ALIGN UR4, [R6], UR8 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_r = sa.audit_sass_text(bad_rel).kernels[0]
+        self.assertEqual(kr_r.tcgen05_missing_relinquish_warns, 1)
+        self.assertEqual(kr_r.findings[0].law_id, "TCGEN05_MISSING_RELINQUISH_ALLOC_PERMIT")
+
+        ok_rel = "\n".join([
+            ".entry tcgen05_with_relinquish_ok",
+            "    [B------:R-:W-:-:S02] UMOV UR8, 0x80 ;",
+            "    [B------:R-:W-:-:S02] @UP0 UTCATOMSWS.FIND_AND_SET.ALIGN UR4, [R6], UR8 ;",
+            "    [B------:R-:W-:-:S02] @UP0 UVIRTCOUNT.DEALLOC.SMPOOL 0x80 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_rel).kernels[0].findings), 0)
+
 
 class TestTcgen05Formats(unittest.TestCase):
     """Validates B300 tcgen05 runtime idesc bitfields, E3M4 clamp, and NVINT4 guardrails."""

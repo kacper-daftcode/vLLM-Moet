@@ -66,11 +66,18 @@ template <bool EXTRA_NA = false>
 struct LdgMixedCacheDecodeSchedule : kernels::dsv41_fp8::Dsv41MixedCacheDecodeResources {
   using Plan = kernels::dsv41_fp8::Dsv41MixedCacheDecodeResources;
   static constexpr bool RAW_PIPELINE = true;
+  // RD13 P0 (II-6): Blackwell 3-WG CTAPOOL enforces a hard hardware ceiling of 504 regs/thread-sum
+  // (3 x 168 = 504; any 3-WG sum > 504 such as (160, 176, 176) = 512 silently deadlocks TRY_ALLOC forever!).
   // The launch allocates 168 registers per thread (384 threads, __launch_bounds__(384, 1)): the roles' sum must fit that
   // pool or the math group's setmaxnreg.inc blocks forever; the host checks the allocation (kRegPool).
+  // Note: the math warpgroup's setmaxnreg.inc must remain barrier-gated behind producer setmaxnreg.dec
+  // (gather_registers_ldg / convert_registers) to avoid RD13's +32.5-44.1 W SM120 / +21.1-29.6 W B300 spin-wait leak.
+  static constexpr int kMax3WgCtaPoolRegSum = 504;  // hard Blackwell 3-WG CTAPOOL cap (3 x 168)
   static constexpr int LDG_GATHER_REGS = 144;  // the convert function (112) + a tile's loads in flight
   static constexpr int LAUNCH_REGS = 168;
   static constexpr int kRegPool = BLOCK_THREADS * LAUNCH_REGS;
+  static_assert(MATH_REGS + CONVERT_REGS + LDG_GATHER_REGS <= kMax3WgCtaPoolRegSum,
+                "RD13 P0: 3-WG CTAPOOL hardware cap is 504 regs/thread-sum (3 x 168); >504 deadlocks TRY_ALLOC");
   static_assert(GROUP_THREADS * (MATH_REGS + CONVERT_REGS + LDG_GATHER_REGS) <= kRegPool);
   __device__ static void gather_registers_ldg() {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(LDG_GATHER_REGS));

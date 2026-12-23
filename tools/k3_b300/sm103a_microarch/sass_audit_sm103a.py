@@ -129,6 +129,27 @@ against the silicon-verified B300 microarchitecture laws:
       staging sharing physical `bit 17 / 128 KiB` (`0x20000`) on B300 (SM120 `64 KiB` cure fails flat).
   43. `MUFU_PACKED_NON_EX2_TRAP715`: P0 (RD11) flags all 14 non-`EX2` packed `MUFU.{F16x2,BF16x2}`
       opcodes that trap `CUDA 715` on live B300 silicon.
+  44. `CS2R64_STALL_LT6`: P0 (RD13) enforces symmetric `lo=6 / hi=6` stall floor after 64-bit `CS2R`
+      (no `.32`) to any reader of `Rd` OR `Rd+1` (`S=1..5` reads STALE on BOTH halves on B300 & SM120!).
+  45. `B300_CS2UR_ABSENT_TRAP`: P0 (RD13) rejects `CS2UR` (`0x8cb`), which is SM120-only and absent
+      from the B300 `sm_103a` ISA (`Trap 715`).
+  46. `BAR0_PARTIAL_COUNT_TRAP715`: P0 (RD13) flags mixed partial-count `BAR.{SYNC,RED} 0, <count>`
+      and full-CTA `BAR.{SYNC,RED} 0` (`__syncthreads()`) in the same kernel (`CUDA 715` on B300 & SM120;
+      reserve `BAR 0` strictly for full-CTA sync and use `BAR 1..15` for subgroups).
+  47. `USETMAXREG_UNGATED_SPIN` & `THREE_WG_CTAPOOL_504_CAP`: P0 (RD13) flags ungated
+      `USETMAXREG.TRY_ALLOC` spin-wait loops (`+21.1-29.6 W` B300 / `+32.5-44.1 W` SM120; cure with
+      non-`0` `bar.arrive/sync`) and 3-WG CTAPOOL sums exceeding the hard `504` (`3x168`) hardware cap.
+  48. `TMA_SMEM_ALIGN_128B_TRAP716` & `TMA_SWIZZLE_0X080_PHASE_TRAP`: P0 (RD13) enforces `128 B`
+      SMEM alignment (`rc=716` even under `SWZ_NONE`) and warns on `0x080`-phase offsets (`100%`
+      silent corruption under non-NONE swizzles; require `256/512/1024 B` period alignment).
+  49. `TMA_MBAR_EXPECT_TX_20BIT_TRAP719` & `TMA_UTMASTG_NEG_COORD_TRAP715`: P0 (RD13) rejects
+      `mbarrier.expect_tx >= 2^20` (`1,048,576 B -> rc=719`) and negative `UTMASTG` coordinates
+      (`r<0` or `x<0 -> rc=715`, whereas `r>=NROWS -> rc=0`).
+  50. `UTMALDG_3D_W128_SPARSE_STRIDE`: P1 (RD13) guards B300-exclusive `UTMALDG.3D.W128` SMEM
+      staging against `C_bytes < swz_span` sparse-stride doubling (`8,192 B` @ `C=32 B, SWZ_64B`;
+      `16,384 B` @ `C=64 B, SWZ_128B`) and `0x080` alignment.
+  51. `TCGEN05_MISSING_RELINQUISH_ALLOC_PERMIT`: P1 (RD13) advises emitting `UVIRTCOUNT.DEALLOC.SMPOOL`
+      (`tcgen05.relinquish_alloc_permit`) on `tcgen05.alloc` kernels with `ncols <= 256` (`+32-48%` TF).
 
 CLI usage:
     python3 tools/k3_b300/sm103a_microarch/sass_audit_sm103a.py <file.sass|file.cubin> [--json] [--strict] [--rlvr-deterministic]
@@ -211,6 +232,11 @@ B300_MUFU_NON_EX2_OPS: frozenset[str] = frozenset(
     {"COS", "SIN", "LG2", "RCP", "RSQ", "SQRT", "TANH"}
 )
 B300_SB_MAX_PENDING: int = 54
+BLACKWELL_3WG_CTAPOOL_MAX_REGS: int = 504
+BLACKWELL_MBAR_EXPECT_TX_LIMIT: int = 1 << 20
+TMA_SMEM_OPS: frozenset[str] = frozenset({"UTMALDG", "UTMASTG", "UTMAREDG", "UBLKCP"})
+_INT_IMM_RE = re.compile(r"^(-?0x[0-9a-fA-F]+|-?\d+)$")
+_NEG_COORD_TOKEN_RE = re.compile(r"^-(?:0x[0-9a-fA-F]+|[1-9]\d*)$")
 
 _VEC_REG_SRC_RE = re.compile(r"^[~|-]*(R\d+)(?:\.[A-Za-z0-9_]+)*\|?$")
 _PRED_TOK_RE = re.compile(r"^!?U?(?:P\d+|PT)$", re.IGNORECASE)
@@ -339,6 +365,17 @@ class KernelAuditResult:
     atoms_popc_cliff_ops: int = 0
     tma_smem_bit17_conflicts: int = 0
     mufu_packed_non_ex2_traps: int = 0
+    cs2r64_stall_lt6_hazards: int = 0
+    cs2ur_b300_traps: int = 0
+    bar0_partial_count_traps: int = 0
+    usetmaxnreg_ungated_spins: int = 0
+    three_wg_ctapool_504_violations: int = 0
+    tma_smem_align_128b_traps: int = 0
+    tma_swizzle_0x080_warnings: int = 0
+    mbar_expect_tx_20bit_traps: int = 0
+    tma_neg_coord_store_traps: int = 0
+    utmaldg_w128_sparse_stride_warns: int = 0
+    tcgen05_missing_relinquish_warns: int = 0
 
     @property
     def error_count(self) -> int:
@@ -752,7 +789,12 @@ def _parse_gpr_dst_and_srcs(
             r_num = int(r_name[1:])
             if bool(mods & {"128", "U128", "B128"}) or (base == "LDTM" and "X4" in mods):
                 width = 4
-            elif base in PACKED_FP32_OPS or "WIDE" in mods or bool(mods & {"64", "U64", "B64"}):
+            elif (
+                base in PACKED_FP32_OPS
+                or "WIDE" in mods
+                or bool(mods & {"64", "U64", "B64"})
+                or (base == "CS2R" and "32" not in mods)
+            ):
                 width = 2
             else:
                 width = 1
@@ -892,6 +934,80 @@ def _tcgen05_ur_up_requirements(pred: str, rest: str) -> list[tuple[str, str]]:
         u = int(tm.group(1)[2:])
         _add(f"UR{u}", "tmem")
     return list(reqs.items())
+
+
+def _parse_all_gpr_srcs(op_upper: str, rest: str) -> set[str]:
+    """Return all scalar GPRs (`R0`, `R1`, ...) read as source operands (including stores/SETP/brackets)."""
+    op_parts = op_upper.split(".")
+    base = op_parts[0]
+    mods = set(op_parts[1:])
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if not ops:
+        return set()
+
+    has_gpr_dst = not (
+        base in NO_GPR_DST_OPS
+        or base.endswith("SETP")
+        or (base.startswith("U") and base != "UR2R")
+    )
+    i_start = 0
+    while i_start < len(ops) and _PRED_TOK_RE.match(ops[i_start]):
+        i_start += 1
+    src_start = i_start + 1 if (has_gpr_dst and i_start < len(ops) and _VEC_REG_SRC_RE.match(ops[i_start])) else i_start
+
+    srcs: set[str] = set()
+    for tok in ops[src_start:]:
+        for rm in re.finditer(r"(?<![A-Za-z0-9_])(R\d+)(?:\.(64))?\b", tok):
+            r_name = rm.group(1)
+            r_num = int(r_name[1:])
+            srcs.add(r_name)
+            if rm.group(2) == "64":
+                srcs.add(f"R{r_num + 1}")
+        # Multi-reg store payload (e.g. STS.64 [R0], R4 reads R4 & R5)
+        if base in ("STS", "STG", "STL", "ST") and "[" not in tok:
+            sm = _VEC_REG_SRC_RE.match(tok)
+            if sm and sm.group(1) != "RZ":
+                rn = int(sm.group(1)[1:])
+                w = 4 if bool(mods & {"128", "U128", "B128", "256"}) else (2 if bool(mods & {"64", "U64", "B64"}) else 1)
+                for off in range(w):
+                    srcs.add(f"R{rn + off}")
+    return srcs
+
+
+def _parse_int_imm(tok: str) -> int | None:
+    t = tok.strip()
+    if _INT_IMM_RE.fullmatch(t):
+        return int(t, 0)
+    return None
+
+
+def _parse_bar_id_and_count(op_upper: str, rest: str) -> tuple[int | None, bool]:
+    """Return `(bar_id, has_explicit_count)` for `BAR.SYNC*` / `BAR.RED*` instructions."""
+    parts = op_upper.split(".")
+    if not parts or parts[0] != "BAR":
+        return None, False
+    sub = parts[1] if len(parts) > 1 else ""
+    if sub not in ("SYNC", "RED"):
+        return None, False
+    ops = [p.strip() for p in rest.split(",") if p.strip()]
+    if not ops:
+        return None, False
+    # BAR.RED.<OP> [Rd,] [Pdst,] bar_id [, count], pred_src
+    # BAR.SYNC[.DEFER_BLOCKING] bar_id [, count]
+    if sub == "SYNC":
+        bar_id = _parse_int_imm(ops[0])
+        return bar_id, (len(ops) >= 2)
+    # BAR.RED.*: drop leading destination register/predicate operands and trailing predicate source
+    idx = 0
+    while idx < len(ops) and (
+        _VEC_REG_SRC_RE.match(ops[idx]) or ops[idx].upper() == "RZ" or _PRED_TOK_RE.match(ops[idx])
+    ):
+        idx += 1
+    bar_id = _parse_int_imm(ops[idx]) if idx < len(ops) else None
+    rem = ops[idx + 1 :]
+    # Trailing operand(s) that are predicate tokens (`P0`, `!P0`, `PT`) are reduction inputs, not counts
+    count_toks = [t for t in rem if not _PRED_TOK_RE.match(t)]
+    return bar_id, (len(count_toks) >= 1)
 
 
 def _format_loc(insn: dict[str, Any]) -> str:
@@ -1072,6 +1188,29 @@ def audit_parsed_entry(
     loop_warp_sts_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
     loop_warp_lds_offs: dict[tuple[int, int], list[tuple[int, int]]] = collections.defaultdict(list)
 
+    # RD13 trackers (Laws 44-51)
+    cs2r64_stall_lt6_hazards = 0
+    cs2r64_defs: dict[str, tuple[int, int, str]] = {}  # reg -> (prod_idx, accum_stall, "lo"|"hi")
+    reg_consts: dict[str, int] = {}
+    cs2ur_b300_traps = 0
+    bar0_full_idx: int | None = None
+    bar0_partial_indices: list[int] = []
+    bar0_partial_count_traps = 0
+    saw_pc_gate_for_usetmaxnreg = False
+    saw_bar0_before_usetmaxnreg = False
+    usetmaxnreg_ungated_spins = 0
+    usetmaxnreg_role_counts: list[tuple[int, int]] = []
+    three_wg_ctapool_504_violations = 0
+    tma_smem_align_128b_traps = 0
+    tma_swizzle_0x080_warnings = 0
+    mbar_expect_tx_20bit_traps = 0
+    tma_neg_coord_store_traps = 0
+    utmaldg_w128_offsets: list[tuple[int, int | None]] = []
+    utmaldg_w128_sparse_stride_warns = 0
+    tcgen05_alloc_ncols: list[tuple[int, int]] = []
+    saw_relinquish_alloc_permit = False
+    tcgen05_missing_relinquish_warns = 0
+
     ex2_indices: list[int] = []
     loop_hw_cycles = 0
 
@@ -1104,29 +1243,39 @@ def audit_parsed_entry(
             umemsets_unviewed_idx = None
             utccp_uncommitted_idx = None
             two_cta_mma_uncommitted_idx = None
+            cs2r64_defs.clear()
+            reg_consts.clear()
             # Preserve A-Collector tracking within the same innermost loop, reset across unrelated BBs.
             if i == 0 or innermost_loop[i] is None or innermost_loop[i] != innermost_loop[i - 1]:
                 a_keep_active = False
                 commit_after_keep_idx = None
 
-        # Track UMOV/LDCU/USHF/ULOP3 uniform register constants & L2 cache-hint descriptors.
+        # Track UMOV/MOV/LDCU/USHF/ULOP3 register constants & L2 cache-hint descriptors.
         if base == "UMOV":
-            um_m = re.match(r"^(UR\d+)\s*,\s*(0x[0-9a-fA-F]+)", rest.strip(), re.IGNORECASE)
+            um_m = re.match(r"^(UR\d+)\s*,\s*(-?0x[0-9a-fA-F]+|-?\d+)\s*$", rest.strip(), re.IGNORECASE)
             if um_m:
                 ur_dst = um_m.group(1).upper()
-                imm_hex = um_m.group(2)
-                ureg_consts[ur_dst] = int(imm_hex, 16)
+                imm_str = um_m.group(2)
+                ureg_consts[ur_dst] = int(imm_str, 0)
                 ur_num = int(ur_dst[2:])
-                if _POLICY_HI_IMM_RE.match(imm_hex) and (ur_num % 2 == 1):
+                if _POLICY_HI_IMM_RE.match(imm_str) and (ur_num % 2 == 1):
                     policy_hi_candidates.add(ur_dst)
                     base_ur = f"UR{ur_num - 1}"
-                    if len(imm_hex) >= 10:  # e.g. 0x16f00000 directly in high UR
+                    if len(imm_str) >= 10:  # e.g. 0x16f00000 directly in high UR
                         explicit_policy_desc_bases.add(base_ur)
                         default_stream_desc_bases.discard(base_ur)
             else:
                 dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
                 if dst_m:
                     ureg_consts.pop(dst_m.group(1).upper(), None)
+        elif base == "MOV":
+            mv_m = re.match(r"^(R\d+)\s*,\s*(-?0x[0-9a-fA-F]+|-?\d+)\s*$", rest.strip(), re.IGNORECASE)
+            if mv_m:
+                reg_consts[mv_m.group(1).upper()] = int(mv_m.group(2), 0)
+            else:
+                dst_m = re.match(r"^(R\d+)\b", rest.strip(), re.IGNORECASE)
+                if dst_m:
+                    reg_consts.pop(dst_m.group(1).upper(), None)
         elif base == "LDCU":
             dst_m = re.match(r"^(UR\d+)\b", rest.strip(), re.IGNORECASE)
             if dst_m:
@@ -2190,6 +2339,281 @@ def audit_parsed_entry(
                 elif base in ("LDS", "LDSM"):
                     loop_warp_lds_offs[inner].append((i, imm_off))
 
+        # Law 44 (RD13 P0): CS2R.64 symmetric lo=6 / hi=6 stall floor (both Rd & Rd+1 read STALE at S=1..5!)
+        if base in ("BAR", "BSYNC"):
+            cs2r64_defs.clear()
+        else:
+            if cs2r64_defs and insn["has_ctrl"]:
+                all_srcs = _parse_all_gpr_srcs(op_upper, rest)
+                for sr in sorted(all_srcs):
+                    if sr in cs2r64_defs:
+                        prod_idx, acc_st, half_tag = cs2r64_defs[sr]
+                        if acc_st < 6:
+                            cs2r64_stall_lt6_hazards += 1
+                            p_ins = insns[prod_idx]
+                            findings.append(
+                                AuditFinding(
+                                    law_id="CS2R64_STALL_LT6",
+                                    severity="error",
+                                    entry=entry_name,
+                                    insn_index=i,
+                                    location=_format_loc(insn),
+                                    opcode=f"{p_ins['op']} -> {op}",
+                                    message=(
+                                        f"RD13 P0: {op} reads 64-bit CS2R {half_tag} half `{sr}` after "
+                                        f"{acc_st}c (< 6c floor; from {p_ins['op']} at {_format_loc(p_ins)}). "
+                                        "CS2R.64 is symmetric lo=6 / hi=6 on BOTH B300 & SM120 — both Rd and "
+                                        "Rd+1 read STALE at S=1..5 across MOV/IADD3/LOP3; require S >= 6."
+                                    ),
+                                )
+                            )
+            dst_gprs_cur, _ = _parse_gpr_dst_and_srcs(op_upper, rest)
+            for dg in dst_gprs_cur:
+                cs2r64_defs.pop(dg, None)
+                if base != "MOV":
+                    reg_consts.pop(dg, None)
+            if base == "CS2R" and "32" not in op_mods_u:
+                ops_c = [p.strip() for p in rest.split(",") if p.strip()]
+                if ops_c:
+                    dm_c = _VEC_REG_SRC_RE.match(ops_c[0])
+                    if dm_c and dm_c.group(1) != "RZ":
+                        rn_c = int(dm_c.group(1)[1:])
+                        cs2r64_defs[f"R{rn_c}"] = (i, 0, "lo")
+                        cs2r64_defs[f"R{rn_c + 1}"] = (i, 0, "hi")
+            if cs2r64_defs:
+                step_st = max(1, int(insn["stall"])) if insn["has_ctrl"] else 1
+                cs2r64_defs = {
+                    rk: (p_i, a_s + step_st, ht)
+                    for rk, (p_i, a_s, ht) in cs2r64_defs.items()
+                    if (a_s + step_st) < 6
+                }
+
+        # Law 45 (RD13 P0): CS2UR (0x8cb) is SM120-only and absent from B300 sm_103a ISA (Trap 715)
+        if base == "CS2UR":
+            cs2ur_b300_traps += 1
+            findings.append(
+                AuditFinding(
+                    law_id="B300_CS2UR_ABSENT_TRAP",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=i,
+                    location=_format_loc(insn),
+                    opcode=op,
+                    message=(
+                        f"RD13 P0: {op} (0x8cb) is SM120-only and ABSENT from B300 (sm_103a) ISA "
+                        "(traps CUDA 715); use CS2R.32/CS2R.64 (2.000 wops/cy/SM, zero 2-reg tax on B300)."
+                    ),
+                )
+            )
+
+        # Law 46 (RD13 P0) & Law 47 barrier-gate tracking: BAR 0 partial-count trap 715
+        if base == "BAR":
+            bar_id, has_cnt = _parse_bar_id_and_count(op_upper, rest)
+            if bar_id == 0:
+                if has_cnt:
+                    bar0_partial_indices.append(i)
+                else:
+                    if bar0_full_idx is None:
+                        bar0_full_idx = i
+                    # Full-CTA BAR 0 (__syncthreads) does NOT gate consumer TRY_ALLOC behind producer DEALLOC!
+                    saw_pc_gate_for_usetmaxnreg = False
+                    saw_bar0_before_usetmaxnreg = True
+            elif bar_id is not None and bar_id != 0:
+                saw_pc_gate_for_usetmaxnreg = True
+                saw_bar0_before_usetmaxnreg = False
+            elif op_upper.startswith(("BAR.ARV", "BAR.ARRIVE")):
+                b_ops = [p.strip() for p in rest.split(",") if p.strip()]
+                b_id_arv = _parse_int_imm(b_ops[0]) if b_ops else None
+                if b_id_arv is not None and b_id_arv != 0:
+                    saw_pc_gate_for_usetmaxnreg = True
+                    saw_bar0_before_usetmaxnreg = False
+        elif base == "SYNCS":
+            saw_pc_gate_for_usetmaxnreg = True
+            saw_bar0_before_usetmaxnreg = False
+
+        # Law 47 (RD13 P0): Ungated USETMAXREG.TRY_ALLOC spin-wait (+21-44 W) & 3-WG CTAPOOL = 504 cap
+        if base == "USETMAXREG":
+            umr_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            reg_cnt_imm: int | None = None
+            has_up_dst = False
+            for tok in umr_ops:
+                if re.fullmatch(r"UP\d+", tok.upper()):
+                    has_up_dst = True
+                iv = _parse_int_imm(tok)
+                if iv is not None:
+                    reg_cnt_imm = iv
+            if reg_cnt_imm is not None and reg_cnt_imm > 0:
+                usetmaxnreg_role_counts.append((i, reg_cnt_imm))
+            is_try_alloc = ("TRY_ALLOC" in op_upper) or (
+                "ALLOC" in op_mods_u and "DEALLOC" not in op_mods_u
+            )
+            if is_try_alloc:
+                # Detect spin-wait loop (`UPx` + `@!UPx BRA` / `BRA.U !UPx`) OR post-BAR.SYNC-0 ungated TRY_ALLOC
+                has_spin_bra = False
+                for j in range(i + 1, min(n, i + 5)):
+                    j_op = insns[j]["op"].upper()
+                    j_pred = insns[j]["pred"].upper()
+                    j_rest = insns[j]["rest"].upper()
+                    if j_op.startswith("BRA") and (
+                        "!UP" in j_pred or "!UP" in j_rest or "@!UP" in j_pred
+                    ):
+                        has_spin_bra = True
+                        break
+                if (has_spin_bra or has_up_dst or saw_bar0_before_usetmaxnreg) and not saw_pc_gate_for_usetmaxnreg:
+                    usetmaxnreg_ungated_spins += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="USETMAXREG_UNGATED_SPIN",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=op,
+                            message=(
+                                f"RD13 P0: Ungated {op} spin-wait reachable without a preceding non-0 "
+                                "BAR/SYNCS producer-consumer gate; failed TRY_ALLOC spins every ~31-35c "
+                                "leaking +21.1-29.6 W (+13.8 W active FFMA) on B300 and +32.5-44.1 W on "
+                                "SM120 — gate consumer setmaxnreg.inc behind producer bar.arrive / bar.sync (ID 1..15)."
+                            ),
+                        )
+                    )
+
+        # Law 48 (RD13 P0): TMA 128 B SMEM alignment (rc=716) & 0x080 swizzle phase-shift (100% silent corruption)
+        if base in TMA_SMEM_OPS:
+            sm_m_all = _SMEM_IMM_OFF_RE.search(rest)
+            imm_tma_off = int(sm_m_all.group(1), 16) if sm_m_all else None
+            if imm_tma_off is not None:
+                if (imm_tma_off % 128) != 0:
+                    tma_smem_align_128b_traps += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="TMA_SMEM_ALIGN_128B_TRAP716",
+                            severity="error",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=op,
+                            message=(
+                                f"RD13 P0: {op} SMEM offset 0x{imm_tma_off:x} violates 128 B alignment — "
+                                "traps CUDA_ERROR_MISALIGNED_ADDRESS (rc=716) even under SWZ_NONE across "
+                                "UTMALDG.2D, GATHER4, UTMASTG.2D, and SCATTER4."
+                            ),
+                        )
+                    )
+                elif (imm_tma_off & 0x80) != 0:
+                    tma_swizzle_0x080_warnings += 1
+                    findings.append(
+                        AuditFinding(
+                            law_id="TMA_SWIZZLE_0X080_PHASE_TRAP",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=i,
+                            location=_format_loc(insn),
+                            opcode=op,
+                            message=(
+                                f"RD13 P0: {op} static SMEM offset 0x{imm_tma_off:x} carries 0x080 phase "
+                                "offset — safe ONLY under SWZ_NONE; causes 100% silent data corruption "
+                                "(zero rc=716 trap!) under any non-NONE swizzle. Align to full period: "
+                                "256 B (SWZ_32B/ATOM_64B), 512 B (SWZ_64B/ATOM_32B/FLIP_8B), 1024 B (SWZ_128B)."
+                            ),
+                        )
+                    )
+            if base == "UTMALDG" and "W128" in op_mods_u:
+                utmaldg_w128_offsets.append((i, imm_tma_off))
+
+        # Law 49a (RD13 P0): 20-bit mbarrier.expect_tx overflow (>= 2^20 = 1,048,576 B -> rc=719)
+        if base == "SYNCS" and ("TRANS64" in op_mods_u or "EXPECT_TX" in op_upper):
+            tx_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            tx_bad_val: int | None = None
+            for tok in tx_ops:
+                if "[" in tok:
+                    continue
+                iv = _parse_int_imm(tok)
+                if iv is not None and iv >= BLACKWELL_MBAR_EXPECT_TX_LIMIT:
+                    tx_bad_val = iv
+                    break
+                tu = tok.upper()
+                if tu in ureg_consts and ureg_consts[tu] >= BLACKWELL_MBAR_EXPECT_TX_LIMIT:
+                    tx_bad_val = ureg_consts[tu]
+                    break
+                if tu in reg_consts and reg_consts[tu] >= BLACKWELL_MBAR_EXPECT_TX_LIMIT:
+                    tx_bad_val = reg_consts[tu]
+                    break
+            if tx_bad_val is not None:
+                mbar_expect_tx_20bit_traps += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="TMA_MBAR_EXPECT_TX_20BIT_TRAP719",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"RD13 P0: {op} passes tx_bytes={tx_bad_val} (0x{tx_bad_val:x} >= 2^20 = "
+                            "1,048,576 B); Blackwell's 20-bit mbarrier.expect_tx deterministically traps "
+                            "CUDA_ERROR_LAUNCH_FAILED (rc=719) — cap single call <= 1,048,575 B & cumulative <= 2^20 B."
+                        ),
+                    )
+                )
+
+        # Law 49b (RD13 P0): UTMASTG negative coordinate (r<0 / x<0 -> rc=715, whereas r>=NROWS -> rc=0)
+        if base == "UTMASTG":
+            st_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            neg_coord_tok: str | None = None
+            for tok in st_ops:
+                if "[" in tok or tok.upper().startswith("DESC"):
+                    continue
+                if _NEG_COORD_TOKEN_RE.fullmatch(tok):
+                    neg_coord_tok = tok
+                    break
+                tu = tok.upper()
+                for cmap in (ureg_consts, reg_consts):
+                    if tu in cmap:
+                        v = cmap[tu]
+                        if v < 0 or (0x80000000 <= v <= 0xFFFFFFFF):
+                            neg_coord_tok = f"{tok}={v}"
+                            break
+                if neg_coord_tok is not None:
+                    break
+            if neg_coord_tok is not None:
+                tma_neg_coord_store_traps += 1
+                findings.append(
+                    AuditFinding(
+                        law_id="TMA_UTMASTG_NEG_COORD_TRAP715",
+                        severity="error",
+                        entry=entry_name,
+                        insn_index=i,
+                        location=_format_loc(insn),
+                        opcode=op,
+                        message=(
+                            f"RD13 P0: {op} passes negative coordinate `{neg_coord_tok}`; negative-OOB "
+                            "UTMASTG/SCATTER4 traps CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715) on B300 & SM120 "
+                            "(whereas positive r >= NROWS silently drops with rc=0) — clamp coords >= 0."
+                        ),
+                    )
+                )
+
+        # Law 51 (RD13 P1): Track tcgen05.alloc (UTCATOMSWS) ncols <= 256 & UVIRTCOUNT.DEALLOC.SMPOOL
+        if base == "UVIRTCOUNT" and ({"DEALLOC", "SMPOOL"} & op_mods_u):
+            saw_relinquish_alloc_permit = True
+        elif base == "UTCATOMSWS":
+            al_ops = [p.strip() for p in rest.split(",") if p.strip()]
+            ncols_val: int | None = None
+            for tok in al_ops[1:]:
+                if "[" in tok:
+                    continue
+                iv = _parse_int_imm(tok)
+                if iv is not None:
+                    ncols_val = iv
+                    break
+                tu = tok.upper()
+                if tu in ureg_consts:
+                    ncols_val = ureg_consts[tu]
+                    break
+            if ncols_val is not None and 0 < ncols_val <= 256:
+                tcgen05_alloc_ncols.append((i, ncols_val))
+
     if shfl_bfly_fmnmx > 0 and credux_max_f32 == 0:
         findings.append(
             AuditFinding(
@@ -2660,6 +3084,124 @@ def audit_parsed_entry(
                     )
                     break
 
+    # Law 46 (RD13 P0): Mixed partial-count BAR 0 + full-CTA BAR 0 Trap 715
+    if bar0_full_idx is not None and bar0_partial_indices:
+        for b_idx in bar0_partial_indices:
+            bar0_partial_count_traps += 1
+            b_ins = insns[b_idx]
+            findings.append(
+                AuditFinding(
+                    law_id="BAR0_PARTIAL_COUNT_TRAP715",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=b_idx,
+                    location=_format_loc(b_ins),
+                    opcode=b_ins["op"],
+                    message=(
+                        f"RD13 P0: Kernel mixes partial-count {b_ins['op']} (BAR 0) with full-CTA "
+                        f"BAR 0 (__syncthreads at {_format_loc(insns[bar0_full_idx])}); triggers "
+                        "CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715) on B300 & SM120 whenever subgroups "
+                        "exit asynchronously. Reserve BAR 0 exclusively for __syncthreads() and use BAR 1..15."
+                    ),
+                )
+            )
+
+    # Law 47b (RD13 P0): 3-WG CTAPOOL = 504 hard hardware cap
+    if len(usetmaxnreg_role_counts) == 3:
+        reg_sum = sum(c for _, c in usetmaxnreg_role_counts)
+        if reg_sum > BLACKWELL_3WG_CTAPOOL_MAX_REGS:
+            three_wg_ctapool_504_violations += 1
+            u3_idx = usetmaxnreg_role_counts[-1][0]
+            u3_ins = insns[u3_idx]
+            counts_s = "+".join(str(c) for _, c in usetmaxnreg_role_counts)
+            findings.append(
+                AuditFinding(
+                    law_id="THREE_WG_CTAPOOL_504_CAP",
+                    severity="error",
+                    entry=entry_name,
+                    insn_index=u3_idx,
+                    location=_format_loc(u3_ins),
+                    opcode=u3_ins["op"],
+                    message=(
+                        f"RD13 P0 (II-6): 3-WG USETMAXREG role sum {counts_s} = {reg_sum} exceeds "
+                        f"Blackwell's hard 3-WG CTAPOOL ceiling of {BLACKWELL_3WG_CTAPOOL_MAX_REGS} "
+                        "(3x168); any sum > 504 (e.g. 160+176+176=512) silently spins TRY_ALLOC forever!"
+                    ),
+                )
+            )
+
+    # Law 50 (RD13 P1): B300 UTMALDG.3D.W128 sparse-stride & 1024 B alignment check
+    if utmaldg_w128_offsets:
+        w128_non_none = [(idx, off) for idx, off in utmaldg_w128_offsets if off is not None]
+        flagged_w128 = False
+        for k in range(1, len(w128_non_none)):
+            prev_off = w128_non_none[k - 1][1]
+            cur_idx, cur_off = w128_non_none[k]
+            delta = abs(cur_off - prev_off)
+            if 0 < delta < 16384:
+                utmaldg_w128_sparse_stride_warns += 1
+                w_ins = insns[cur_idx]
+                findings.append(
+                    AuditFinding(
+                        law_id="UTMALDG_3D_W128_SPARSE_STRIDE",
+                        severity="warn",
+                        entry=entry_name,
+                        insn_index=cur_idx,
+                        location=_format_loc(w_ins),
+                        opcode=w_ins["op"],
+                        message=(
+                            f"RD13 P1: Consecutive UTMALDG.3D.W128 SMEM stage stride is {delta} B (< 16,384 B); "
+                            "verify C_bytes >= swz_span or allocate 2x sparse-stride SMEM (8,192 B @ C=32 B, "
+                            "SWZ_64B; 16,384 B @ C=64 B, SWZ_128B) and size expect_tx to (128 + 4*wHalo)*C_bytes."
+                        ),
+                    )
+                )
+                flagged_w128 = True
+                break
+        if not flagged_w128:
+            for cur_idx, cur_off in w128_non_none:
+                if (cur_off % 1024) != 0:
+                    utmaldg_w128_sparse_stride_warns += 1
+                    w_ins = insns[cur_idx]
+                    findings.append(
+                        AuditFinding(
+                            law_id="UTMALDG_3D_W128_SPARSE_STRIDE",
+                            severity="warn",
+                            entry=entry_name,
+                            insn_index=cur_idx,
+                            location=_format_loc(w_ins),
+                            opcode=w_ins["op"],
+                            message=(
+                                f"RD13 P1: UTMALDG.3D.W128 SMEM offset 0x{cur_off:x} is not 1,024 B aligned "
+                                "(SWZ_128B full swizzle period); verify alignment and sparse-stride footprint "
+                                "(128 + 4*wHalo)*max(C_bytes, swz_span)."
+                            ),
+                        )
+                    )
+                    break
+
+    # Law 51 (RD13 P1): Mandatory tcgen05.relinquish_alloc_permit for ncols <= 256
+    if tcgen05_alloc_ncols and not saw_relinquish_alloc_permit:
+        al_idx, ncols_v = tcgen05_alloc_ncols[0]
+        al_ins = insns[al_idx]
+        tcgen05_missing_relinquish_warns += 1
+        findings.append(
+            AuditFinding(
+                law_id="TCGEN05_MISSING_RELINQUISH_ALLOC_PERMIT",
+                severity="warn",
+                entry=entry_name,
+                insn_index=al_idx,
+                location=_format_loc(al_ins),
+                opcode=al_ins["op"],
+                message=(
+                    f"RD13 P1: tcgen05.alloc ({al_ins['op']}) requests ncols={ncols_v} <= 256 without "
+                    "emitting UVIRTCOUNT.DEALLOC.SMPOOL (tcgen05.relinquish_alloc_permit); relinquishing "
+                    "the permit unlocks floor(512/ncols) CTAs/SM (1->4 @ 128 cols, 1->2 @ 256 cols) for "
+                    "+32%..+48% BF16/FP8 GEMM throughput (617 TF BF16 / 1,029-1,057 TF FP8)."
+                ),
+            )
+        )
+
     # Compute MUFU.EX2 burst hardware cycles per EX2 op
     hw_cyc_per_ex2 = 0.0
     if ex2_indices:
@@ -2760,6 +3302,17 @@ def audit_parsed_entry(
         atoms_popc_cliff_ops=atoms_popc_cliff_ops,
         tma_smem_bit17_conflicts=tma_smem_bit17_conflicts,
         mufu_packed_non_ex2_traps=mufu_packed_non_ex2_traps,
+        cs2r64_stall_lt6_hazards=cs2r64_stall_lt6_hazards,
+        cs2ur_b300_traps=cs2ur_b300_traps,
+        bar0_partial_count_traps=bar0_partial_count_traps,
+        usetmaxnreg_ungated_spins=usetmaxnreg_ungated_spins,
+        three_wg_ctapool_504_violations=three_wg_ctapool_504_violations,
+        tma_smem_align_128b_traps=tma_smem_align_128b_traps,
+        tma_swizzle_0x080_warnings=tma_swizzle_0x080_warnings,
+        mbar_expect_tx_20bit_traps=mbar_expect_tx_20bit_traps,
+        tma_neg_coord_store_traps=tma_neg_coord_store_traps,
+        utmaldg_w128_sparse_stride_warns=utmaldg_w128_sparse_stride_warns,
+        tcgen05_missing_relinquish_warns=tcgen05_missing_relinquish_warns,
     )
 
 

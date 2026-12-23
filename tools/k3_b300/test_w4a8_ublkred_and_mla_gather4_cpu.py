@@ -99,7 +99,7 @@ class TestW4A8UblkredShapeAdmissionPolicyCPU(unittest.TestCase):
 
 
 class TestMlaTmaGather4GateCPU(unittest.TestCase):
-    def test_default_off_and_512b_gate_with_ldg_sts_fallback(self) -> None:
+    def test_default_off_and_rd13_b300_gather4_policy_with_ldg_sts_fallback(self) -> None:
         dec_off = pol.decide_mla_tma_gather4(row_bytes=512, sm_arch=103, env={})
         self.assertFalse(dec_off.enabled)
         self.assertEqual(dec_off.backend, "ldg_sts_fallback")
@@ -107,22 +107,41 @@ class TestMlaTmaGather4GateCPU(unittest.TestCase):
 
         opt_in = {pol.ENV_B300_MLA_TMA_GATHER4: "1"}
 
-        # Below 512 B -> always falls back cleanly to LDG+STS
-        for narrow in (64, 128, 256, 384, 496):
-            dec_narrow = pol.decide_mla_tma_gather4(row_bytes=narrow, sm_arch=103, env=opt_in)
-            self.assertFalse(dec_narrow.enabled)
-            self.assertEqual(dec_narrow.backend, "ldg_sts_fallback")
+        # RD13 HH-B300-1a: 32 B & 64 B select B300 GATHER4_L2_64B shrink inversion (-22.4% pJ/B @ 32B, #1 @ 64B)
+        for narrow_l64 in (32, 64):
+            dec_l64 = pol.decide_mla_tma_gather4(row_bytes=narrow_l64, sm_arch=103, env=opt_in)
+            self.assertTrue(dec_l64.enabled)
+            self.assertEqual(dec_l64.backend, "tma_gather4_l2_64b")
 
-        # >= 512 B (512 B MLA latent row, or multiples of 512 B) on sm_103a -> TMA GATHER4
-        for wide in (512, 1024):
+        # RD13: 128 B uses GATHER4_NONE (forbids L2_256B's -24.1% collapse even if prefer_l2_256b=True!)
+        dec_128 = pol.decide_mla_tma_gather4(
+            row_bytes=128, sm_arch=103, prefer_l2_256b=True, env=opt_in
+        )
+        self.assertTrue(dec_128.enabled)
+        self.assertEqual(dec_128.backend, "tma_gather4_l2_none")
+
+        # >= 256 B (256, 384, 512, 1024 B) on sm_103a -> NONE by default (Cold-HBM3e), L2_256B only when opted in
+        for wide in (256, 384, 512, 1024):
             dec_wide = pol.decide_mla_tma_gather4(row_bytes=wide, sm_arch=103, env=opt_in)
             self.assertTrue(dec_wide.enabled)
-            self.assertEqual(dec_wide.backend, "tma_gather4_l2_256b")
+            self.assertEqual(dec_wide.backend, "tma_gather4_l2_none")
+            dec_wide_256 = pol.decide_mla_tma_gather4(
+                row_bytes=wide, sm_arch=103, prefer_l2_256b=True, env=opt_in
+            )
+            self.assertTrue(dec_wide_256.enabled)
+            self.assertEqual(dec_wide_256.backend, "tma_gather4_l2_256b")
 
-        # Non-B300 falls back to LDG+STS; unaligned / non-positive rejected invalid
-        dec_sm100 = pol.decide_mla_tma_gather4(row_bytes=512, sm_arch=100, env=opt_in)
-        self.assertFalse(dec_sm100.enabled)
-        self.assertEqual(dec_sm100.backend, "ldg_sts_fallback")
+        # Unaligned/unsupported row widths fall back cleanly to LDG+STS
+        for odd_w in (16, 48, 96, 192, 496):
+            dec_fb = pol.decide_mla_tma_gather4(row_bytes=odd_w, sm_arch=103, env=opt_in)
+            self.assertFalse(dec_fb.enabled)
+            self.assertEqual(dec_fb.backend, "ldg_sts_fallback")
+
+        # Non-B300 (including SM120 where 32 B L2::64B inflates +5.77% pJ/B!) falls back to LDG+STS
+        for other_arch in (100, 120):
+            dec_other = pol.decide_mla_tma_gather4(row_bytes=64, sm_arch=other_arch, env=opt_in)
+            self.assertFalse(dec_other.enabled)
+            self.assertEqual(dec_other.backend, "ldg_sts_fallback")
 
         for bad_row in (0, -512, 20, 500):
             dec_bad = pol.decide_mla_tma_gather4(row_bytes=bad_row, sm_arch=103, env=opt_in)
@@ -150,7 +169,11 @@ class TestStaticHeaderRd7AndSassAuditComplianceCPU(unittest.TestCase):
         mla_src = _MLA_HDR.read_text(encoding="utf-8")
         self.assertIn("kB300TmaGather4MinRowBytes", mla_src)
         self.assertIn("kB300MlaGather4Stages = 4", mla_src)
+        self.assertIn("CU_TENSOR_MAP_L2_PROMOTION_L2_64B", mla_src)
+        self.assertIn("CU_TENSOR_MAP_L2_PROMOTION_NONE", mla_src)
         self.assertIn("CU_TENSOR_MAP_L2_PROMOTION_L2_256B", mla_src)
+        self.assertIn("kBlackwellMbarExpectTxLimit", mla_src)
+        self.assertIn("bdim[1] != 1u", mla_src)
         self.assertIn("cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4", mla_src)
         self.assertIn("fence.proxy.async.shared::cta;", mla_src)
 

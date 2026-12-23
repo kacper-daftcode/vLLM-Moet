@@ -2159,6 +2159,19 @@ template <int N>
 __device__ __forceinline__ void setmaxnreg_inc() { asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(N)); }
 template <int N>
 __device__ __forceinline__ void setmaxnreg_dec() { asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(N)); }
+// RD13 P0: named barrier helpers (barrier ID != 0; BAR 0 is reserved exclusively for full-CTA __syncthreads())
+// to gate consumer setmaxnreg.inc behind producer setmaxnreg.dec and eliminate ungated TRY_ALLOC spin-wait
+// power leaks (+32.5-44.1 W SM120 / +21.1-29.6 W B300).
+template <int BAR_ID, int NTHREADS>
+__device__ __forceinline__ void bar_arrive_named() {
+  static_assert(BAR_ID >= 1 && BAR_ID <= 15, "RD13 P0: reserve BAR 0 for full-CTA __syncthreads(); use BAR 1..15");
+  asm volatile("bar.arrive %0, %1;\n" ::"n"(BAR_ID), "n"(NTHREADS) : "memory");
+}
+template <int BAR_ID, int NTHREADS>
+__device__ __forceinline__ void bar_sync_named() {
+  static_assert(BAR_ID >= 1 && BAR_ID <= 15, "RD13 P0: reserve BAR 0 for full-CTA __syncthreads(); use BAR 1..15");
+  asm volatile("bar.sync %0, %1;\n" ::"n"(BAR_ID), "n"(NTHREADS) : "memory");
+}
 // mbarrier wait with a suspend-time hint: the thread sleeps until the phase completes (or the hint expires) instead of spinning
 // on try_wait - the v9 / v10a producers spin on `empty` most of the time and take issue slots from the consumers (ncu: branch_resolving
 // 0.75-1.2 warps per issue cycle, m8 50 % issue-busy). The hint is CUTLASS's ClusterBarrier::wait value (10 ms).
@@ -2304,7 +2317,12 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
 
   if (warp >= NCW) {
     // ================================================================================ the producer warpgroup (warps 8-11)
-    if constexpr (MINB >= 2) setmaxnreg_dec<kWgRegsProducer>();
+    if constexpr (MINB >= 2) {
+      setmaxnreg_dec<kWgRegsProducer>();
+      // RD13 P0: release-signal consumers on non-0 named barrier 2 only AFTER DEALLOC completes,
+      // eliminating ungated consumer USETMAXREG.TRY_ALLOC spin-wait (+32.5-44.1 W SM120 leak).
+      bar_arrive_named<2, kWgThreads>();
+    }
     const int role = warp - NCW;  // 0 / 1: A m-tiles (2 role, 2 role + 1) + scale rows 32 role..; 2 / 3: B projection role - 2
     const uint32_t wproj_b = (uint32_t)kN * (K / 32) * 16;
     const uint32_t sproj_b = (uint32_t)kN * (K / 32);
@@ -2476,7 +2494,12 @@ __global__ void __launch_bounds__(kWgThreads, MINB) fc1_kernel_wg(Fc1Args a) {
   }
 
   // ================================================================================ the consumer warpgroups (warps 0-7): v8's compute + epilogue
-  if constexpr (MINB >= 2) setmaxnreg_inc<kWgRegsConsumer>();
+  if constexpr (MINB >= 2) {
+    // RD13 P0: hardware-clock-gated wait on named barrier 2 until producer DEALLOC completes
+    // (0 failed USETMAXREG.TRY_ALLOC spin iterations; cures +32.5-44.1 W SM120 spin-wait leak).
+    bar_sync_named<2, kWgThreads>();
+    setmaxnreg_inc<kWgRegsConsumer>();
+  }
   const int q = lane >> 2, c = lane & 3;
   RingPos pos;
   int k = 0;

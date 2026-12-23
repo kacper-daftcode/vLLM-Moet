@@ -25,7 +25,8 @@ B300_W4A8_UBLKRED_K_ALIGN = 128
 B300_W4A8_UBLKRED_MIN_BATCH = 1
 B300_W4A8_UBLKRED_MAX_BATCH = 32
 
-B300_TMA_GATHER4_MIN_ROW_BYTES = 512
+B300_TMA_GATHER4_MIN_ROW_BYTES = 32
+B300_TMA_GATHER4_L2_256B_MIN_ROW_BYTES = 256
 B300_MLA_GATHER4_STAGES = 4
 
 
@@ -47,10 +48,10 @@ class W4A8UblkredDecision:
 
 @dataclass(frozen=True)
 class MlaGather4Decision:
-    """Fail-closed dispatch decision for B300 4-stage L2_256B MLA TMA GATHER4."""
+    """Fail-closed dispatch decision for B300 4-stage MLA TMA GATHER4 (RD13 HH-B300 policy)."""
 
     enabled: bool
-    backend: str  # "tma_gather4_l2_256b" | "ldg_sts_fallback" | "rejected_invalid"
+    backend: str  # "tma_gather4_l2_64b" | "tma_gather4_l2_none" | "tma_gather4_l2_256b" | "ldg_sts_fallback" | "rejected_invalid"
     reason: str
     row_bytes: int
     sm_arch: int
@@ -198,12 +199,19 @@ def decide_mla_tma_gather4(
     *,
     row_bytes: int,
     sm_arch: int = B300_SM_ARCH,
+    prefer_l2_256b: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> MlaGather4Decision:
-    """Fail-closed policy gate for B300 4-stage L2_256B `512 B` Sparse MLA TMA GATHER4.
+    """Fail-closed RD13 policy gate for B300 4-stage Sparse MLA TMA GATHER4.
 
     Default OFF unless `VLLM_MOET_B300_MLA_TMA_GATHER4=1`.
-    Below `512 B`, always falls back to `LDG+STS`; at `>= 512 B` on `sm_103a`, selects `TMA GATHER4`.
+    On `sm_103a`:
+      - `32 B` / `64 B`: `tma_gather4_l2_64b` (`CU_TENSOR_MAP_L2_PROMOTION_L2_64B`; `-22.36% pJ/B`
+        @ `32 B`, `#1` on chip `3,178.8 GB/s, 237.63 pJ/B` @ `64 B`).
+      - `128 B`: `tma_gather4_l2_none` (`6,236.0 GB/s`; forbids `L2_256B`'s `-24.07%` cliff!).
+      - `>= 256 B` (multiples of `128 B`): `tma_gather4_l2_none` (`7,080.9 GB/s` Cold-HBM3e @ `512 B`)
+        or `tma_gather4_l2_256b` when `prefer_l2_256b=True` (`L2_256B` strictly gated `>= 256 B`).
+      - Non-`sm_103a` or unaligned widths fall back cleanly to `LDG+STS`.
     """
     if row_bytes <= 0 or (row_bytes % 16) != 0:
         return MlaGather4Decision(
@@ -221,29 +229,53 @@ def decide_mla_tma_gather4(
             row_bytes=row_bytes,
             sm_arch=sm_arch,
         )
-    if int(sm_arch) < B300_SM_ARCH:
+    if int(sm_arch) != B300_SM_ARCH:
         return MlaGather4Decision(
             enabled=False,
             backend="ldg_sts_fallback",
-            reason=f"unsupported_arch sm_{sm_arch} (requires sm_103a; fall back to LDG+STS)",
+            reason=f"unsupported_arch sm_{sm_arch} (B300 GATHER4 policy is sm_103a-only; fall back to LDG+STS)",
             row_bytes=row_bytes,
             sm_arch=sm_arch,
         )
-    if row_bytes < B300_TMA_GATHER4_MIN_ROW_BYTES or (row_bytes % B300_TMA_GATHER4_MIN_ROW_BYTES) != 0:
+    if row_bytes in (32, 64):
         return MlaGather4Decision(
-            enabled=False,
-            backend="ldg_sts_fallback",
-            reason=(
-                f"row_bytes={row_bytes} below/unaligned to {B300_TMA_GATHER4_MIN_ROW_BYTES} B "
-                "TMA GATHER4 parity gate; fall back to LDG+STS"
-            ),
+            enabled=True,
+            backend="tma_gather4_l2_64b",
+            reason="ok_sm103a_mla_tma_gather4_l2_64b",
+            row_bytes=row_bytes,
+            sm_arch=sm_arch,
+        )
+    if row_bytes == 128:
+        return MlaGather4Decision(
+            enabled=True,
+            backend="tma_gather4_l2_none",
+            reason="ok_sm103a_mla_tma_gather4_128b_none",
+            row_bytes=row_bytes,
+            sm_arch=sm_arch,
+        )
+    if row_bytes >= B300_TMA_GATHER4_L2_256B_MIN_ROW_BYTES and (row_bytes % 128) == 0:
+        if prefer_l2_256b:
+            return MlaGather4Decision(
+                enabled=True,
+                backend="tma_gather4_l2_256b",
+                reason="ok_sm103a_mla_tma_gather4_l2_256b",
+                row_bytes=row_bytes,
+                sm_arch=sm_arch,
+            )
+        return MlaGather4Decision(
+            enabled=True,
+            backend="tma_gather4_l2_none",
+            reason="ok_sm103a_mla_tma_gather4_none",
             row_bytes=row_bytes,
             sm_arch=sm_arch,
         )
     return MlaGather4Decision(
-        enabled=True,
-        backend="tma_gather4_l2_256b",
-        reason="ok_sm103a_mla_tma_gather4_512b",
+        enabled=False,
+        backend="ldg_sts_fallback",
+        reason=(
+            f"row_bytes={row_bytes} unsupported by B300 TMA GATHER4 policy "
+            "(supported: 32, 64, 128, or >= 256 B multiples of 128 B); fall back to LDG+STS"
+        ),
         row_bytes=row_bytes,
         sm_arch=sm_arch,
     )

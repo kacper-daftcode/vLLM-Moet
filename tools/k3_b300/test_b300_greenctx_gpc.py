@@ -298,6 +298,90 @@ class TestB300GreenCtxAndL2Policy(unittest.TestCase):
             )
         self.assertIn("ncclInternalError", str(ctx_crash.exception))
 
+    def test_rd13_swizzle_0x080_g2s_port_gather4_expect_tx_and_w128(self) -> None:
+        # 1. RD13 certified constants (4:1 G2S:S2G = 125.9 B/cy/SM, 120-122 GATHER4 slots, 20-bit expect_tx, 504 cap)
+        self.assertAlmostEqual(bg.B300_TMA_G2S_BYTES_PER_CY_SM, 125.9)
+        self.assertEqual(bg.B300_TMA_GATHER4_QUEUE_SLOTS, (120, 122))
+        self.assertEqual(bg.SM120_TMA_QUEUE_PHYSICAL_SLOTS, 14)
+        self.assertEqual(bg.BLACKWELL_MBAR_EXPECT_TX_LIMIT, 1 << 20)
+        self.assertEqual(bg.BLACKWELL_3WG_CTAPOOL_MAX_REG_SUM, 504)
+
+        # 2. 0x080 absolute-SMEM swizzle period alignment validator (256/512/1024 B) & 128 B rc=716
+        self.assertEqual(bg.validate_tma_swizzle_alignment(0x480, "SWIZZLE_NONE"), 128)
+        with self.assertRaises(ValueError) as ctx_716:
+            bg.validate_tma_swizzle_alignment(0x440, "SWIZZLE_NONE")
+        self.assertIn("716", str(ctx_716.exception))
+
+        for mode, period in (
+            ("SWIZZLE_32B", 256),
+            ("SWIZZLE_128B_ATOM_64B", 256),
+            ("SWIZZLE_64B", 512),
+            ("SWIZZLE_128B_ATOM_32B", 512),
+            ("SWIZZLE_128B_ATOM_32B_FLIP_8B", 512),
+            ("SWIZZLE_128B", 1024),
+        ):
+            self.assertEqual(bg.validate_tma_swizzle_alignment(period * 2, mode), period)
+            with self.assertRaises(ValueError) as ctx_080:
+                bg.validate_tma_swizzle_alignment(0x480, mode)
+            self.assertIn("0x080", str(ctx_080.exception))
+
+        # 3. 20-bit mbarrier.expect_tx limit (< 2^20 single-call, <= 2^20 cumulative)
+        self.assertEqual(bg.validate_mbar_expect_tx((1 << 20) - 1), (1 << 20) - 1)
+        self.assertEqual(
+            bg.validate_mbar_expect_tx(8192, cumulative_outstanding_bytes=128 * 8192), 8192
+        )
+        with self.assertRaises(ValueError) as ctx_tx1:
+            bg.validate_mbar_expect_tx(1 << 20)
+        self.assertIn("719", str(ctx_tx1.exception))
+        with self.assertRaises(ValueError) as ctx_tx_cum:
+            bg.validate_mbar_expect_tx(8192, cumulative_outstanding_bytes=129 * 8192)
+        self.assertIn("719", str(ctx_tx_cum.exception))
+
+        # 4. GATHER4/SCATTER4 descriptor guards (boxDim[1]==1, r<0 store trap 715)
+        bg.validate_tma_gather4_descriptor(
+            box_dim_1=1, coord_row=0, coord_col=0, direction="store", smem_phys_addr=0x400, swizzle_mode="SWIZZLE_128B"
+        )
+        with self.assertRaises(ValueError) as ctx_bdim:
+            bg.validate_tma_gather4_descriptor(box_dim_1=2)
+        self.assertIn("715", str(ctx_bdim.exception))
+        with self.assertRaises(ValueError) as ctx_neg:
+            bg.validate_tma_gather4_descriptor(box_dim_1=1, coord_row=-1, direction="store")
+        self.assertIn("715", str(ctx_neg.exception))
+
+        # 5. B300 GATHER4_L2_64B shrink inversion vs SM120 32 B L2::64B (+5.77% pJ/B) trap
+        g4_b300_64 = bg.recommend_tma_l2_promotion(inner_box_bytes=64, compute_capability=(10, 3), gather4=True)
+        self.assertEqual(g4_b300_64.l2_promotion_enum, bg.CU_TENSOR_MAP_L2_PROMOTION_L2_64B)
+        g4_b300_128 = bg.recommend_tma_l2_promotion(inner_box_bytes=128, compute_capability=(10, 3), gather4=True)
+        self.assertEqual(g4_b300_128.l2_promotion_enum, bg.CU_TENSOR_MAP_L2_PROMOTION_NONE)
+        self.assertIn("-24.07%", g4_b300_128.guidance)
+        g4_sm120_32 = bg.recommend_tma_l2_promotion(inner_box_bytes=32, compute_capability=(12, 0), gather4=True)
+        self.assertEqual(g4_sm120_32.l2_promotion_enum, bg.CU_TENSOR_MAP_L2_PROMOTION_NONE)
+        self.assertIn("+5.77%", g4_sm120_32.guidance)
+        self.assertIn("+21.71%", g4_sm120_32.guidance)
+
+        # 6. Live B300 UTMALDG.3D.W128 halo & sparse-stride footprint formula (rejects SM120 rc=715!)
+        fp_dense = bg.compute_b300_w128_footprint(128, w_halo=2, swizzle_mode="SWIZZLE_128B")
+        self.assertEqual(fp_dense.total_pixels, 136)
+        self.assertEqual(fp_dense.expect_tx_bytes, 136 * 128)
+        self.assertEqual(fp_dense.smem_bytes, 136 * 128)
+        self.assertFalse(fp_dense.sparse_stride_doubled)
+        self.assertEqual(bg.b300_w128_halo_pixel_index(1, 2), 134)
+        self.assertEqual(bg.b300_w128_halo_source_w(16, 1, 2), 16 + 96 + 1)
+
+        # Sparse-stride P0 doubling: C=32 B, SWZ_64B -> 8,192 B; C=64 B, SWZ_128B -> 16,384 B
+        fp_s32 = bg.compute_b300_w128_footprint(32, w_halo=0, swizzle_mode="SWIZZLE_64B")
+        self.assertTrue(fp_s32.sparse_stride_doubled)
+        self.assertEqual(fp_s32.expect_tx_bytes, 4096)
+        self.assertEqual(fp_s32.smem_bytes, 8192)
+        fp_s64 = bg.compute_b300_w128_footprint(64, w_halo=0, swizzle_mode="SWIZZLE_128B")
+        self.assertTrue(fp_s64.sparse_stride_doubled)
+        self.assertEqual(fp_s64.expect_tx_bytes, 8192)
+        self.assertEqual(fp_s64.smem_bytes, 16384)
+
+        with self.assertRaises(ValueError) as ctx_w128_sm120:
+            bg.compute_b300_w128_footprint(64, w_halo=0, compute_capability=(12, 0))
+        self.assertIn("715", str(ctx_w128_sm120.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

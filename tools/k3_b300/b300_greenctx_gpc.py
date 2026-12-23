@@ -67,10 +67,19 @@ B300_DYN_MPS_MAX_SUM_PCT = 90
 B300_CLUSTER_DOMAINS: tuple[int, ...] = (18, 18, 18, 18, 2, 2, 20, 20, 20, 10, 2)
 SM120_CLUSTER_DOMAINS: tuple[int, ...] = (14, 14, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16)
 
-# RD11 Front AA TMA_1D descriptor queue depth & L2 return bandwidth
-B300_TMA_1D_QUEUE_SLOTS = 128          # STAGES=16..32 wins +45.7%..+96.3% over STAGES=8
-SM120_TMA_1D_QUEUE_SLOTS = 15          # 8+7 slots (15->16 vertical issue cliff)
-B300_L2_RETURN_BYTES_PER_CY_SM = 128   # 4x SM120 (32 B/cy/SM)
+# RD11/RD13 Front AA & Front HH TMA descriptor queue depth, G2S:S2G port & mbarrier limits
+# Note (RD13 HH-SM120-2b / HH-B300-1b): SYNCS.ARRIVE.TRANS64 consumes 0 TMA queue slots on BOTH chips!
+B300_TMA_1D_QUEUE_SLOTS = 128            # TMA2D exact 128 slots (128->129); STAGES=16..32 wins +45.7..+96.3%
+B300_TMA_GATHER4_QUEUE_SLOTS = (120, 122)  # RD13 HH-B300-1b: GATHER4 cliffs 6-8 slots earlier (480-488 rows/SM)
+SM120_TMA_1D_QUEUE_SLOTS = 15            # 14 physical entries (8 active + 6 FIFO) + 1 issue skid latch (15 unr / 14 loop)
+SM120_TMA_QUEUE_PHYSICAL_SLOTS = 14      # GATHER4 >= 256 B & 3D+ drop 1 slot (13 loop / 14 unr)
+B300_L2_RETURN_BYTES_PER_CY_SM = 128     # 4x SM120 (32 B/cy/SM)
+B300_TMA_G2S_BYTES_PER_CY_SM = 125.9     # RD13 HH-B300-3c: 4x SM120, 4:1 G2S:S2G (1 row/cy x min(box_w, 128 B))
+B300_TMA_S2G_BYTES_PER_CY_SM = 31.88     # B300 1-SM TMA S2G port across IF=4..24
+SM120_TMA_G2S_BYTES_PER_CY_SM = 31.8     # SM120 1-SM G2S == S2G == 31.8 B/cy/SM
+BLACKWELL_MBAR_EXPECT_TX_LIMIT = 1 << 20         # 1,048,576 B: single-call >= 2^20 traps rc=719 (RD13 HH-B300-2b)
+BLACKWELL_MBAR_EXPECT_TX_MAX_BYTES = (1 << 20) - 1  # 1,048,575 B legal single-call max
+BLACKWELL_3WG_CTAPOOL_MAX_REG_SUM = 504          # RD13 II-6: hard 3-WG CTAPOOL cap (3x168; >504 deadlocks TRY_ALLOC!)
 
 # RD11 P0 Two-Layer GreenCtx Escape & DevGraph TailLaunch drain race guardrail summary:
 #   - Layer 1 (CDP2 uncurable): cudaLaunchDevice escapes CUgreenCtx onto all SMs on SM120 & B300.
@@ -152,6 +161,30 @@ TMA_SWIZZLE_VALID_DIRECTIONS: dict[str, frozenset[str]] = {
     # Asymmetric mirror traps (identical on sm_103a and sm_120a, traps CUDA 715 on forbidden directions):
     "SWIZZLE_128B_ATOM_32B_FLIP_8B": frozenset({"load", "prefetch"}),
     "SWIZZLE_128B_ATOM_64B": frozenset({"store", "reduce", "prefetch"}),
+}
+
+# RD13 P0 (HH-SM120-4b / HH-B300-3a): full absolute-SMEM swizzle period alignment.
+# Any non-NONE swizzle at 0x080 phase (128 B aligned but not full period) causes 100% silent
+# data corruption with ZERO CUDA 716 trap! All modes (incl. NONE) require >= 128 B (rc=716).
+TMA_SWIZZLE_REQUIRED_ALIGNMENT_BYTES: dict[str, int] = {
+    "SWIZZLE_NONE": 128,
+    "SWIZZLE_32B": 256,
+    "SWIZZLE_64B": 512,
+    "SWIZZLE_128B": 1024,
+    "SWIZZLE_128B_ATOM_32B": 512,
+    "SWIZZLE_128B_ATOM_32B_FLIP_8B": 512,
+    "SWIZZLE_128B_ATOM_64B": 256,
+}
+
+# Swizzle span width in bytes (used by RD13 B300 UTMALDG.3D.W128 sparse-stride footprint law)
+TMA_SWIZZLE_SPAN_BYTES: dict[str, int] = {
+    "SWIZZLE_NONE": 16,
+    "SWIZZLE_32B": 32,
+    "SWIZZLE_64B": 64,
+    "SWIZZLE_128B": 128,
+    "SWIZZLE_128B_ATOM_32B": 128,
+    "SWIZZLE_128B_ATOM_32B_FLIP_8B": 128,
+    "SWIZZLE_128B_ATOM_64B": 128,
 }
 
 
@@ -247,6 +280,23 @@ class TmaL2PromotionAdvice:
     inner_box_width_ok: bool
     utmapf_queue_bytes: int
     l2_hot_bdp_bytes_per_sm: int
+    guidance: str
+
+
+@dataclass(frozen=True)
+class W128Footprint:
+    """Certified RD13 B300 `UTMALDG.3D.W128` transfer, SMEM & right-halo footprint (`HH-B300-2a`)."""
+
+    c_bytes: int
+    w_halo: int
+    swizzle_mode: str
+    swizzle_span_bytes: int
+    total_pixels: int
+    expect_tx_bytes: int
+    smem_stride_bytes: int
+    smem_bytes: int
+    sparse_stride_doubled: bool
+    required_smem_align_bytes: int
     guidance: str
 
 
@@ -751,25 +801,30 @@ def recommend_ldg_l2_hint(
                 hint, sass_mod = "L2::64B", "LTC64B"
                 benefit = (
                     "B300 L2::64B cuts silent 128B L2::NONE over-fetch in half: saves -112.6..-153.6 W "
-                    "GPU / -59.1..-79.0 W HBM3e (+2.0% BW on 4 GiB BF16 EmbeddingBag), shatters open-row "
-                    "Priv_Str128B by +47.39% BW / -33.27% pJ/B, and cuts sparse pJ/B -13.3%..-17.3%."
+                    "GPU / -59.1..-79.0 W HBM3e (+2.0% BW on 4 GiB BF16 EmbeddingBag); RD13 8 GiB Cold-HBM3e "
+                    "PagedKV/FP8-MoE gains +45.3%..+49.7% open-row BW (-27.4%..-29.2% pJ/B) and -137.4..-142.6 W "
+                    "(-13.7%..-14.2% pJ/B) cross-row random (or use B300 GATHER4_L2_64B: #1 @ 64 B, 3,178.8 GB/s)."
                 )
             else:
                 hint, sass_mod = "L2::128B", "LTC128B"
                 benefit = (
-                    "B300 >=128B sparse row matches native 128B default (LTC128B is a 1.00x no-op on B300; "
-                    "avoid L2::256B -37% sparse cliff)."
+                    "B300 >=128B sparse row matches native 128B default (LTC128B is a 1.000x NULL on B300; "
+                    "avoid L2::256B -24%..-37% sparse cliff)."
                 )
         else:
             if row_bytes <= 32:
                 hint, sass_mod = "L2::NONE", ""
                 benefit = (
                     "SM120 L2::NONE fetches a single 32B GDDR7 sector with zero over-fetch "
-                    "(WARNING: L2::128B on sparse random MoE/KV gathers regresses -17.3%..-24.0% BW / +20.7%..+32.5% pJ/B!)."
+                    "(WARNING RD13: on SM120 32 B GATHER4, L2::64B doubles MemU 48.2->95.9% and inflates "
+                    "pJ/B +5.77%, while L2::128B regresses -7.74%..-24.0% BW / +21.71%..+32.5% pJ/B!)."
                 )
             elif row_bytes <= 64:
                 hint, sass_mod = "L2::64B", "LTC64B"
-                benefit = "SM120 L2::64B fetches 64B cleanly without crossing into unused upper sectors."
+                benefit = (
+                    "SM120 L2::64B fetches 64B cleanly for 64B sparse rows (WARNING: NEVER apply "
+                    "L2::64B to SM120 32 B GATHER4 where it doubles MemU and inflates +5.77% pJ/B!)."
+                )
             else:
                 hint, sass_mod = "L2::128B", "LTC128B"
                 benefit = (
@@ -816,8 +871,9 @@ def recommend_tma_l2_promotion(
     partial_x_oob: bool = False,
     inner_box_bytes: int = 128,
     compute_capability: tuple[int, int] = (10, 3),
+    gather4: bool = False,
 ) -> TmaL2PromotionAdvice:
-    """Return architecture-specific `CUtensorMapL2promotion` and box-width advice (Note #022)."""
+    """Return architecture-specific `CUtensorMapL2promotion` and box-width advice (Note #022 & RD13 HH)."""
     if inner_box_bytes <= 0:
         raise ValueError(f"inner_box_bytes must be positive, got {inner_box_bytes}")
     is_b300 = compute_capability == (10, 3)
@@ -825,7 +881,51 @@ def recommend_tma_l2_promotion(
     utmapf_q = B300_UTMAPF_QUEUE_BYTES if is_b300 else SM120_UTMAPF_QUEUE_BYTES
     bdp = B300_L2_HOT_TMA_BDP_BYTES_PER_SM if is_b300 else SM120_UTMAPF_QUEUE_BYTES
 
-    if partial_x_oob:
+    if gather4:
+        if is_b300:
+            if inner_box_bytes <= 64:
+                enum_val = CU_TENSOR_MAP_L2_PROMOTION_L2_64B
+                enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_64B"
+                guide = (
+                    "RD13 B300 GATHER4_L2_64B shrink inversion (120-122 GATHER4 slots/SM, SYNCS=0): "
+                    "32 B hits 1,589.4 GB/s (-178.9 W / -22.36% pJ/B vs NONE); 64 B hits 3,178.8 GB/s, "
+                    "237.63 pJ/B (#1 sparse engine on B300). NEVER use L2_256B on <= 128 B (-24.07% cliff!)."
+                )
+            elif inner_box_bytes <= 128:
+                enum_val = CU_TENSOR_MAP_L2_PROMOTION_NONE
+                enum_name = "CU_TENSOR_MAP_L2_PROMOTION_NONE"
+                guide = (
+                    "RD13 B300 128 B GATHER4: use L2_NONE (6,236.0 GB/s, 162.67 pJ/B Cold-HBM3e; "
+                    "15,503.3 GB/s batched L2 = +62.95% vs 4x TMA_2D; 120-122 slots/SM). "
+                    "STRICTLY FORBID L2_256B (-24.07% BW collapse, +26.24%..+30.89% pJ/B!)."
+                )
+            else:
+                enum_val = CU_TENSOR_MAP_L2_PROMOTION_NONE
+                enum_name = "CU_TENSOR_MAP_L2_PROMOTION_NONE"
+                guide = (
+                    "RD13 B300 >= 256 B GATHER4: L2_NONE hits 7,080.9 GB/s, 148.58 pJ/B Cold-HBM3e "
+                    "(thr=0x0) at 120-122 GATHER4 slots/SM; L2_256B is strictly gated to >= 256 B rows."
+                )
+        else:
+            enum_val = CU_TENSOR_MAP_L2_PROMOTION_NONE
+            enum_name = "CU_TENSOR_MAP_L2_PROMOTION_NONE"
+            if inner_box_bytes <= 32:
+                guide = (
+                    "RD13 SM120 32 B GATHER4: keep L2_NONE (482.8 GB/s = 15.09 Greq/s; still loses to "
+                    "LDGSTS 618.7 GB/s — prefer LDGSTS/LDG_CG at 32 B). WARNING: L2::64B doubles MemU "
+                    "(48.2%->95.9%) and inflates +5.77% pJ/B; L2::128B degrades -7.74% BW / +21.71% pJ/B!"
+                )
+            else:
+                slot_note = (
+                    " (drops 1 SM120 queue slot at >= 256 B: 13 loop / 14 unr vs 14 loop / 15 unr)"
+                    if inner_box_bytes >= 256
+                    else " (14 physical + 1 skid slot; SYNCS=0)"
+                )
+                guide = (
+                    f"RD13 SM120 {inner_box_bytes} B GATHER4: use L2_NONE (1,775.5 GB/s @ 128 B, "
+                    f"1,960.5 GB/s @ 512 B Cold-GDDR7; 5,668.4 GB/s L2 @ 128 B = 3.45x 4x TMA2D){slot_note}."
+                )
+    elif partial_x_oob:
         if is_b300:
             enum_val = CU_TENSOR_MAP_L2_PROMOTION_L2_64B
             enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_64B"
@@ -846,23 +946,26 @@ def recommend_tma_l2_promotion(
             enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_128B"
             guide = (
                 "B300 full-tile TMA: L2_128B matches native 128B default without L2_256B over-fetch; "
-                "keep >= 192 KB/SM (12x16 KB) in flight for 31.66 TB/s L2-hot TMA BDP (128-slot TMA_1D "
-                "engine: STAGES=16..32 gains +45.7%..+96.3% over STAGES=8; 128 B/cy/SM L2 return) and "
-                "pace UTMAPF bursts within 192 KiB/SM (UTMAPF fills home-die L2 only)."
+                "RD13 1-SM G2S port is 125.9 B/cy/SM (4:1 G2S:S2G, 1 row/cy x min(box_w, 128 B)); "
+                "prefer boxDim[0] >= 128 B (+4.6% Cold-HBM3e vs 64 B, 23.90 TB/s / 24.44 pJ/B 100% OOB); "
+                "keep >= 192 KB/SM in flight (TMA2D=128 slots, GATHER4=120-122 slots, SYNCS=0) and "
+                "pace UTMAPF within 192 KiB/SM (home-die L2 only)."
             )
         else:
             enum_val = CU_TENSOR_MAP_L2_PROMOTION_L2_128B
             enum_name = "CU_TENSOR_MAP_L2_PROMOTION_L2_128B"
             guide = (
                 "SM120 full-tile TMA: L2_128B reaches peak GDDR7 BW on regular/transposed tiles "
-                "(2.10x on TMA_2D Trans32x8; avoid L2_128B on sparse zero-reuse gathers); keep TMA_1D "
-                "within SM120's 8+7 queue slots and pace UTMAPF within 128 KiB/SM."
+                "(2.10x on TMA_2D Trans32x8; avoid L2_128B on sparse zero-reuse gathers); G2S=S2G=31.8 B/cy; "
+                "14 physical + 1 skid queue slots (SYNCS=0; 3D+ & GATHER4>=256B drop 1 slot); "
+                "pace UTMAPF within 128 KiB/SM."
             )
 
-    if not width_ok:
+    if not width_ok and not (gather4 and is_b300 and inner_box_bytes == 32):
         guide += (
             f" WARNING: inner_box_bytes={inner_box_bytes} < 64 B triggers the exact 0.500x "
-            "1 row/tick TMA address-generator ceiling on both B300 and SM120; widen inner box >= 64 B."
+            "1 row/tick TMA address-generator ceiling (and 1.000 cy/px 4D im2col wall) on both B300 "
+            "and SM120; widen inner box >= 64 B (>= 128 B on B300 for full 125.9 B/cy/SM G2S port)."
         )
 
     return TmaL2PromotionAdvice(
@@ -876,6 +979,15 @@ def recommend_tma_l2_promotion(
     )
 
 
+def _normalize_tma_swizzle_mode(swizzle_mode: str) -> str:
+    swz = swizzle_mode.strip().upper()
+    if swz.startswith("CU_TENSOR_MAP_"):
+        swz = swz[len("CU_TENSOR_MAP_") :]
+    if swz not in TMA_SWIZZLE_VALID_DIRECTIONS:
+        raise ValueError(f"Unknown TMA swizzle mode: {swizzle_mode!r}")
+    return swz
+
+
 def validate_tma_swizzle_direction(swizzle_mode: str, direction: str) -> str:
     """Fail-closed validator for Blackwell's asymmetric mirror swizzle `CUDA 715` traps (Note #022).
 
@@ -884,11 +996,7 @@ def validate_tma_swizzle_direction(swizzle_mode: str, direction: str) -> str:
       - `SWIZZLE_128B_ATOM_32B_FLIP_8B` passes Load/Prefetch and hard-traps `CUDA 715` on Store/Reduce.
       - `SWIZZLE_128B_ATOM_64B` passes Store/Reduce/Prefetch and hard-traps `CUDA 715` on Load.
     """
-    swz = swizzle_mode.strip().upper()
-    if swz.startswith("CU_TENSOR_MAP_"):
-        swz = swz[len("CU_TENSOR_MAP_") :]
-    if swz not in TMA_SWIZZLE_VALID_DIRECTIONS:
-        raise ValueError(f"Unknown TMA swizzle mode: {swizzle_mode!r}")
+    swz = _normalize_tma_swizzle_mode(swizzle_mode)
     dir_norm = direction.strip().lower()
     if dir_norm not in ("load", "store", "reduce", "prefetch"):
         raise ValueError(f"Unknown TMA direction: {direction!r} (expected load/store/reduce/prefetch)")
@@ -900,6 +1008,177 @@ def validate_tma_swizzle_direction(swizzle_mode: str, direction: str) -> str:
             f"(allowed directions: {sorted(allowed)})."
         )
     return swz
+
+
+def validate_tma_swizzle_alignment(smem_phys_addr: int, swizzle_mode: str) -> int:
+    """Fail-closed RD13 validator for Blackwell's `128 B` (`rc=716`) & `0x080` swizzle phase traps.
+
+    RD13 Front HH (`HH-SM120-2f`, `HH-SM120-4b`, `HH-B300-3a`) proved:
+      - Every TMA engine (`UTMALDG.2D`, `GATHER4`, `UTMASTG.2D`, `SCATTER4`) traps `rc=716`
+        (`CUDA_ERROR_MISALIGNED_ADDRESS`) if `smem_phys_addr % 128 != 0`, even under `SWIZZLE_NONE`.
+      - All 6 non-NONE swizzle modes compute swizzle XOR from the ABSOLUTE SMEM address: a single
+        `8 B` `__shared__ uint64_t mbar` placed before `extern __shared__ __align__(128)` shifts
+        the buffer base to `0x080` (passes with ZERO `716` trap, causing `100%` silent data
+        corruption!). Enforce full swizzle-period alignment:
+          * `256 B`: `SWIZZLE_32B`, `SWIZZLE_128B_ATOM_64B`
+          * `512 B`: `SWIZZLE_64B`, `SWIZZLE_128B_ATOM_32B`, `SWIZZLE_128B_ATOM_32B_FLIP_8B`
+          * `1024 B`: `SWIZZLE_128B`
+      - Bonus (`FLIP_8B`): `ldmatrix` on odd rows requires `& ~15U` masking (else `rc=716`,
+        returning `{hi8, lo8}` swapped).
+    """
+    swz = _normalize_tma_swizzle_mode(swizzle_mode)
+    if smem_phys_addr < 0:
+        raise ValueError(f"smem_phys_addr must be non-negative, got {smem_phys_addr}")
+    if (smem_phys_addr % 128) != 0:
+        raise ValueError(
+            f"Misaligned TMA SMEM address 0x{smem_phys_addr:x} (not 128 B aligned): "
+            f"traps CUDA_ERROR_MISALIGNED_ADDRESS (rc=716) even under SWIZZLE_NONE."
+        )
+    req_align = TMA_SWIZZLE_REQUIRED_ALIGNMENT_BYTES[swz]
+    if (smem_phys_addr % req_align) != 0:
+        raise ValueError(
+            f"RD13 P0 0x080 absolute-SMEM swizzle phase-shift trap: address 0x{smem_phys_addr:x} "
+            f"is 128 B aligned but NOT {req_align} B aligned for {swz} — hardware throws ZERO "
+            f"rc=716 trap and silently corrupts 100% of data! Align SMEM base to {req_align} B "
+            f"(place mbarriers AFTER swizzled buffers or pad to {req_align} B)."
+        )
+    return req_align
+
+
+def validate_mbar_expect_tx(
+    tx_bytes: int,
+    *,
+    cumulative_outstanding_bytes: int | None = None,
+) -> int:
+    """Fail-closed RD13 guard for Blackwell's 20-bit `mbarrier.expect_tx` overflow (`rc=719`).
+
+    RD13 `HH-B300-2b`: single-call `mbarrier.expect_tx(>= 2^20 = 1,048,576 B)` deterministically
+    traps `CUDA_ERROR_LAUNCH_FAILED (rc=719)` (`1,048,575 B` passes); cumulative separate calls
+    pass up to `2^20` (signed 21-bit internal `tx-count` `[-2^20, 2^20-1]`) and trap `rc=719`
+    above `2^20` (`N=129 x 8,192 B`).
+    """
+    if tx_bytes <= 0:
+        raise ValueError(f"mbarrier.expect_tx tx_bytes must be positive, got {tx_bytes}")
+    if tx_bytes >= BLACKWELL_MBAR_EXPECT_TX_LIMIT:
+        raise ValueError(
+            f"RD13 P0 20-bit mbarrier.expect_tx overflow: single-call tx_bytes={tx_bytes} "
+            f"(>= 2^20 = {BLACKWELL_MBAR_EXPECT_TX_LIMIT} B) deterministically traps "
+            f"CUDA_ERROR_LAUNCH_FAILED (rc=719); cap single call <= {BLACKWELL_MBAR_EXPECT_TX_MAX_BYTES} B."
+        )
+    if cumulative_outstanding_bytes is not None:
+        if cumulative_outstanding_bytes <= 0:
+            raise ValueError(
+                f"cumulative_outstanding_bytes must be positive, got {cumulative_outstanding_bytes}"
+            )
+        if cumulative_outstanding_bytes > BLACKWELL_MBAR_EXPECT_TX_LIMIT:
+            raise ValueError(
+                f"RD13 P0 cumulative mbarrier.expect_tx overflow: outstanding={cumulative_outstanding_bytes} B "
+                f"(> 2^20 = {BLACKWELL_MBAR_EXPECT_TX_LIMIT} B signed 21-bit tx-count limit, e.g. "
+                f"N=129 x 8,192 B) deterministically traps CUDA_ERROR_LAUNCH_FAILED (rc=719)."
+            )
+    return int(tx_bytes)
+
+
+def validate_tma_gather4_descriptor(
+    *,
+    box_dim_1: int,
+    coord_row: int = 0,
+    coord_col: int = 0,
+    direction: str = "load",
+    smem_phys_addr: int = 0,
+    swizzle_mode: str = "SWIZZLE_NONE",
+) -> None:
+    """Fail-closed RD13 validator for `GATHER4`/`SCATTER4` `boxDim[1]==1`, `r<0` store & alignment."""
+    if box_dim_1 != 1:
+        raise ValueError(
+            f"RD13 P0 GATHER4/SCATTER4 hardware trap: boxDim[1]={box_dim_1} != 1 "
+            "(cuTensorMapEncodeTiled silently returns CUDA_SUCCESS, but runtime traps rc=715 "
+            "on both sm_103a and sm_120a!)."
+        )
+    dir_norm = direction.strip().lower()
+    validate_tma_swizzle_direction(swizzle_mode, dir_norm)
+    validate_tma_swizzle_alignment(smem_phys_addr, swizzle_mode)
+    if dir_norm == "store" and (coord_row < 0 or coord_col < 0):
+        raise ValueError(
+            f"RD13 P0 negative-OOB UTMASTG/SCATTER4 trap: coord=({coord_col}, {coord_row}) < 0 "
+            "traps CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715) on SM120 & B300 "
+            "(whereas positive r >= NROWS silently drops with rc=0!)."
+        )
+
+
+def b300_w128_halo_pixel_index(h: int, k: int) -> int:
+    """Return SMEM pixel slot for B300 `UTMALDG.3D.W128` right-halo `(h, k)` (`128 + 4*h + k`)."""
+    if h < 0 or not (0 <= k < 4):
+        raise ValueError(f"Expected h >= 0 and 0 <= k < 4, got h={h}, k={k}")
+    return 128 + 4 * h + k
+
+
+def b300_w128_halo_source_w(w_offset: int, h: int, k: int) -> int:
+    """Return source `W` coordinate for B300 `UTMALDG.3D.W128` right-halo `(h, k)` (`wOffset + 32*(k+1) + h`)."""
+    if h < 0 or not (0 <= k < 4):
+        raise ValueError(f"Expected h >= 0 and 0 <= k < 4, got h={h}, k={k}")
+    return w_offset + 32 * (k + 1) + h
+
+
+def compute_b300_w128_footprint(
+    c_bytes: int,
+    w_halo: int = 0,
+    *,
+    swizzle_mode: str = "SWIZZLE_128B",
+    compute_capability: tuple[int, int] = (10, 3),
+) -> W128Footprint:
+    """Compute exact RD13 B300-exclusive `UTMALDG.3D.W128` transfer, halo & sparse-stride footprint.
+
+    RD13 `HH-B300-2a` & `HH-SM120-1d`:
+      - SM120 (`sm_120a`): `UTMALDG.3D.W128` (`0x3b4, bit 82=0`) decodes as `INVALID2` and
+        hard-traps `CUDA_ERROR_ILLEGAL_INSTRUCTION (rc=715)` — rejected fail-closed!
+      - B300 (`sm_103a`): LIVE (`18,940.6 GB/s / 39.74 pJ/B` L2, `7,224.9 GB/s / 148.30 pJ/B`
+        Cold-HBM3e). Ignores `pixelsPerColumn`, transfers `(128 + 4 * wHalo) * C_bytes` (`expect_tx`),
+        writes 4x32 interleaved right-halo at `px = 128 + 4*h + k` from `wOffset + 32*(k+1) + h`,
+        and doubles SMEM stride to `swz_span` whenever `C_bytes < swz_span` (`8,192 B` @ `C=32 B,
+        SWZ_64B`; `16,384 B` @ `C=64 B, SWZ_128B`).
+    """
+    if compute_capability != (10, 3):
+        raise ValueError(
+            f"RD13 P0: UTMALDG.3D.W128 is B300 (sm_103a)-exclusive; on CC {compute_capability} "
+            "(e.g. SM120) bit 82=0 decodes as UTMALDG.3D.INVALID2 and traps rc=715!"
+        )
+    if c_bytes <= 0 or (c_bytes % 16) != 0:
+        raise ValueError(f"c_bytes must be a positive multiple of 16, got {c_bytes}")
+    if w_halo < 0:
+        raise ValueError(f"w_halo must be non-negative, got {w_halo}")
+    swz = validate_tma_swizzle_direction(swizzle_mode, "load")
+    swz_span = TMA_SWIZZLE_SPAN_BYTES[swz]
+    req_align = TMA_SWIZZLE_REQUIRED_ALIGNMENT_BYTES[swz]
+    total_px = 128 + 4 * w_halo
+    expect_tx = total_px * c_bytes
+    validate_mbar_expect_tx(expect_tx)
+    sparse_doubled = c_bytes < swz_span
+    smem_stride = max(c_bytes, swz_span)
+    smem_bytes = total_px * smem_stride
+    guide = (
+        f"B300 UTMALDG.3D.W128: expect_tx={expect_tx} B ((128 + 4*{w_halo})*{c_bytes}), "
+        f"SMEM={smem_bytes} B (align >= {req_align} B for {swz}); "
+        "right-halo px=128+4*h+k reads wOffset+32*(k+1)+h."
+    )
+    if sparse_doubled:
+        guide += (
+            f" WARNING (P0 sparse-stride): C_bytes={c_bytes} < {swz} span={swz_span} B "
+            f"expands SMEM footprint to {smem_bytes} B (stride={smem_stride} B/px)!"
+        )
+    return W128Footprint(
+        c_bytes=c_bytes,
+        w_halo=w_halo,
+        swizzle_mode=swz,
+        swizzle_span_bytes=swz_span,
+        total_pixels=total_px,
+        expect_tx_bytes=expect_tx,
+        smem_stride_bytes=smem_stride,
+        smem_bytes=smem_bytes,
+        sparse_stride_doubled=sparse_doubled,
+        required_smem_align_bytes=req_align,
+        guidance=guide,
+    )
 
 
 def max_active_clusters_for_domains(
@@ -996,9 +1275,15 @@ __all__ = [
     "B300_TC_STRETCHER_RATIO",
     "B300_TMA_1D_QUEUE_SLOTS",
     "B300_TMA_CE_PARITY_MIN_BYTES_PER_SM",
+    "B300_TMA_G2S_BYTES_PER_CY_SM",
+    "B300_TMA_GATHER4_QUEUE_SLOTS",
+    "B300_TMA_S2G_BYTES_PER_CY_SM",
     "B300_UTMAPF_QUEUE_BYTES",
     "B300_ZERO_LEAK_MAGIC_SPLITS",
     "B300ClusterGridVerdict",
+    "BLACKWELL_3WG_CTAPOOL_MAX_REG_SUM",
+    "BLACKWELL_MBAR_EXPECT_TX_LIMIT",
+    "BLACKWELL_MBAR_EXPECT_TX_MAX_BYTES",
     "CUDA_DEVICE_MAX_CONNECTIONS_RECOMMENDED",
     "CU_DEV_SM_RESOURCE_SPLIT_DEFAULT",
     "CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING",
@@ -1022,14 +1307,22 @@ __all__ = [
     "SM120_PARETO_MPS_PAIR",
     "SM120_SM_COUNT",
     "SM120_TMA_1D_QUEUE_SLOTS",
+    "SM120_TMA_G2S_BYTES_PER_CY_SM",
+    "SM120_TMA_QUEUE_PHYSICAL_SLOTS",
     "SM120_UTMAPF_QUEUE_BYTES",
     "Sm120MpsVerdict",
+    "TMA_SWIZZLE_REQUIRED_ALIGNMENT_BYTES",
+    "TMA_SWIZZLE_SPAN_BYTES",
     "TMA_SWIZZLE_VALID_DIRECTIONS",
     "TmaL2PromotionAdvice",
     "VALID_WORKLOAD_KINDS",
+    "W128Footprint",
     "b300_smid_to_die",
     "b300_smid_to_gpc",
+    "b300_w128_halo_pixel_index",
+    "b300_w128_halo_source_w",
     "classify_ce_l2_impact",
+    "compute_b300_w128_footprint",
     "max_active_clusters_for_domains",
     "quantize_b300_l2_persist_ways",
     "recommend_ldg_l2_hint",
@@ -1039,7 +1332,10 @@ __all__ = [
     "select_b300_zero_leak_split",
     "validate_b300_cluster_grid",
     "validate_b300_greenctx_split",
+    "validate_mbar_expect_tx",
     "validate_sm120_mps_pct",
     "validate_sm120_nccl_pcie_env",
+    "validate_tma_gather4_descriptor",
+    "validate_tma_swizzle_alignment",
     "validate_tma_swizzle_direction",
 ]

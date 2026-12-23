@@ -13,18 +13,22 @@
 //      - `kB300OptimalClusterDim = 2`: intra-TPC Cluster=2 peaks at 12,197 GB/s effective
 //        TMA multicast & 35.5 GB/s/SM DSMEM ring; Cluster>=4 hits a hard 9,532 GB/s
 //        (66.2 GB/s/SM) GPC NoC wall (-22% multicast, -47% DSMEM).
-//      - `kB300TmaGather4MinRowBytes = 512`: below 512B (128B/256B), LDG+STS beats TMA GATHER4
-//        by 1.30-1.59x; at >=512B (DeepSeek MLA), tuned 4-stage L2_256B TMA GATHER4 ties
-//        LDG+STS (1.000x, 5,699-5,962 GB/s) at 0% consumer-warp cost.
+//      - `kB300TmaGather4MinRowBytes = 32` (RD13 HH-B300-1a): B300 GATHER4 with `L2_64B`
+//        wins at `32 B` (`1,589.4 GB/s`, `-178.9 W / -22.36% pJ/B`) and is `#1` on chip at
+//        `64 B` (`3,178.8 GB/s, 237.63 pJ/B`); `128 B` uses `L2_NONE` (`6,236.0 GB/s,
+//        162.67 pJ/B`, forbidding `L2_256B`'s `-24.07%` cliff!); `L2_256B` is strictly gated
+//        to `>= 256 B` (`kB300TmaGather4L2_256BMinRowBytes = 256`; `512 B` cold-HBM3e
+//        `GATHER4_NONE` reaches `7,080.9 GB/s, 148.58 pJ/B`).
 #pragma once
 
 #include <cstdint>
 
 namespace moet_b300 {
 
-constexpr int   kB300OptimalClusterDim       = 2;      // Intra-TPC sweet spot (12,197 GB/s multicast)
-constexpr float kB300GpcNoCMulticastWallGBs  = 66.2f;  // Per-SM hard ceiling for Cluster >= 4
-constexpr int   kB300TmaGather4MinRowBytes   = 512;    // Minimum row width for TMA GATHER4 parity
+constexpr int   kB300OptimalClusterDim           = 2;      // Intra-TPC sweet spot (12,197 GB/s multicast)
+constexpr float kB300GpcNoCMulticastWallGBs      = 66.2f;  // Per-SM hard ceiling for Cluster >= 4
+constexpr int   kB300TmaGather4MinRowBytes       = 32;     // RD13: 32-64 B L2_64B, 128 B NONE, >=256 B NONE/L2_256B
+constexpr int   kB300TmaGather4L2_256BMinRowBytes = 256;   // Strict floor for L2_256B (<=128 B collapses -24.1%!)
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1030)
 

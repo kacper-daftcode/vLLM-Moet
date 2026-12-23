@@ -123,21 +123,35 @@ static PairStats run_abba(FnA&& fnA, FnB&& fnB, uint4* d_flush, size_t flush_vec
 
 static bool verify_policy_gates() {
     using namespace moet_b300;
-    const auto d128 = evaluate_mla_tma_gather4_policy(128, 103);
+    const auto d16 = evaluate_mla_tma_gather4_policy(16, 103);
+    const auto d32 = evaluate_mla_tma_gather4_policy(32, 103);
+    const auto d64 = evaluate_mla_tma_gather4_policy(64, 103);
+    const auto d128 = evaluate_mla_tma_gather4_policy(128, 103, /*prefer_l2_256b=*/true);
     const auto d256 = evaluate_mla_tma_gather4_policy(256, 103);
     const auto d512 = evaluate_mla_tma_gather4_policy(512, 103);
+    const auto d512_l256 = evaluate_mla_tma_gather4_policy(512, 103, /*prefer_l2_256b=*/true);
     const auto d512_sm100 = evaluate_mla_tma_gather4_policy(512, 100);
+    const auto d32_sm120 = evaluate_mla_tma_gather4_policy(32, 120);
     const auto dbad = evaluate_mla_tma_gather4_policy(20, 103);
 
     bool ok = true;
-    ok &= (!d128.use_tma_gather4) && (d128.backend == MlaGather4Backend::kFallbackLdgSts);
-    ok &= (!d256.use_tma_gather4) && (d256.backend == MlaGather4Backend::kFallbackLdgSts);
-    ok &= d512.use_tma_gather4 && (d512.backend == MlaGather4Backend::kTmaGather4L2_256B);
+    ok &= (!d16.use_tma_gather4) && (d16.backend == MlaGather4Backend::kFallbackLdgSts);
+    ok &= d32.use_tma_gather4 && (d32.backend == MlaGather4Backend::kTmaGather4L2_64B);
+    ok &= d64.use_tma_gather4 && (d64.backend == MlaGather4Backend::kTmaGather4L2_64B);
+    ok &= d128.use_tma_gather4 && (d128.backend == MlaGather4Backend::kTmaGather4L2_None);
+    ok &= d256.use_tma_gather4 && (d256.backend == MlaGather4Backend::kTmaGather4L2_None);
+    ok &= d512.use_tma_gather4 && (d512.backend == MlaGather4Backend::kTmaGather4L2_None);
+    ok &= d512_l256.use_tma_gather4 && (d512_l256.backend == MlaGather4Backend::kTmaGather4L2_256B);
     ok &= (!d512_sm100.use_tma_gather4) && (d512_sm100.backend == MlaGather4Backend::kFallbackLdgSts);
+    ok &= (!d32_sm120.use_tma_gather4) && (d32_sm120.backend == MlaGather4Backend::kFallbackLdgSts);
     ok &= (!dbad.use_tma_gather4) && (dbad.backend == MlaGather4Backend::kRejectedInvalid);
-    printf("[POLICY] row128_fallback=%d row256_fallback=%d row512_tma=%d sm100_fallback=%d ok=%d\n",
-           int(!d128.use_tma_gather4), int(!d256.use_tma_gather4),
-           int(d512.use_tma_gather4), int(!d512_sm100.use_tma_gather4), int(ok));
+    ok &= is_valid_mbar_expect_tx((1u << 20) - 1u) && !is_valid_mbar_expect_tx(1u << 20);
+    printf("[POLICY] row32_l64=%d row64_l64=%d row128_none=%d row512_none=%d sm100_fb=%d sm120_fb=%d ok=%d\n",
+           int(d32.backend == MlaGather4Backend::kTmaGather4L2_64B),
+           int(d64.backend == MlaGather4Backend::kTmaGather4L2_64B),
+           int(d128.backend == MlaGather4Backend::kTmaGather4L2_None),
+           int(d512.backend == MlaGather4Backend::kTmaGather4L2_None),
+           int(!d512_sm100.use_tma_gather4), int(!d32_sm120.use_tma_gather4), int(ok));
     return ok;
 }
 
@@ -185,8 +199,8 @@ int main(int argc, char** argv) {
     CUtensorMap tm{};
     CHECK_CU(make_mla_gather4_512b_tmap(&tm, dPool, static_cast<uint64_t>(n_rows_pool)));
 
-    // Verify < 512 B fallback path dispatches cleanly without touching TMA
-    CHECK_CUDA(launch_mla_gather4_sm103a<0>(256, n_ctas, dPool, &tm, dIdx, dOutA, rows_per_cta));
+    // Verify LDG+STS fallback path when tmap is omitted at 256 B
+    CHECK_CUDA(launch_mla_gather4_sm103a<0>(256, n_ctas, dPool, nullptr, dIdx, dOutA, rows_per_cta));
     CHECK_CUDA(cudaDeviceSynchronize());
 
     // Bit-exact verification at 512 B (ALU_ITERS = 0 and ALU_ITERS = 32)
