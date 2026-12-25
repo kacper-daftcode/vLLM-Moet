@@ -2,9 +2,15 @@
 #include <cuda_fp16.h>
 #include <cuda.h>
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <mutex>
 #include <unordered_map>
 #include <string>
+#include <vector>
+#include <fstream>
+#include <sstream>
+#include <cctype>
 #include <cstdlib>
 #include <cstdio>
 #include <cstdint>
@@ -462,7 +468,9 @@ void wide_build_slots_mixed_kernel(
         stab[8u * nc + su]         = __ldg(ptab + 8u * Eu + src_e);
     };
 
-    for (int e = tid; e < E; e += nt) eb_sm[e] = expert_bits[e];
+    if (n_cap_b > 0 && expert_bits != nullptr) {
+        for (int e = tid; e < E; e += nt) eb_sm[e] = expert_bits[e];
+    }
     for (int i = tid; i < E * W; i += nt) mask[i] = 0u;
     __syncthreads();
 
@@ -488,7 +496,7 @@ void wide_build_slots_mixed_kernel(
         int va = 0, vb = 0;
         if (e < E) {
             const int ns = nsl[e];
-            if ((int)eb_sm[e] == bits_b) vb = ns;
+            if (n_cap_b > 0 && (int)eb_sm[e] == bits_b) vb = ns;
             else va = ns;
         }
         int sa = va, sb = vb;
@@ -544,7 +552,7 @@ void wide_build_slots_mixed_kernel(
     for (int e = tid; e < E; e += nt) {
         const int ns = nsl[e];
         if (ns == 0) continue;
-        const bool is_b = ((int)eb_sm[e] == bits_b);
+        const bool is_b = (n_cap_b > 0 && (int)eb_sm[e] == bits_b);
         const int s0 = is_b ? (n_cap_a + base_b[e]) : base_a[e];
         const int s_lim = is_b ? (n_cap_a + n_cap_b) : n_cap_a;
         for (int j = 0; j < ns; ++j) {
@@ -781,6 +789,7 @@ DrvApi& drv() { static DrvApi api; return api; }
 struct CubinPair {
     CUmodule m_up = nullptr, m_dn = nullptr;
     CUfunction up = nullptr, dn = nullptr;
+    unsigned up_threads = 512u, dn_threads = 512u;
     bool ok = false;
 };
 
@@ -799,74 +808,383 @@ struct WideSync {
     bool ok = false;
 };
 
+// Minimal zero-dependency JSON parser for manifest.json in VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR.
+struct JsonVal {
+    enum Type { kNull, kBool, kInt, kDouble, kStr, kArr, kObj } type = kNull;
+    int64_t iv = 0;
+    double dv = 0.0;
+    bool bv = false;
+    std::string sv;
+    std::vector<JsonVal> av;
+    std::unordered_map<std::string, JsonVal> ov;
+};
+
+struct JsonParser {
+    const std::string& s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    }
+
+    bool parse_str(std::string& out) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= s.size()) return false;
+                char e = s[pos++];
+                switch (e) {
+                    case '"': case '\\': case '/': out.push_back(e); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u':
+                        if (pos + 4 > s.size()) return false;
+                        pos += 4;
+                        out.push_back('?');
+                        break;
+                    default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_val(JsonVal& out) {
+        skip_ws();
+        if (pos >= s.size()) return false;
+        char c = s[pos];
+        if (c == '"') {
+            out.type = JsonVal::kStr;
+            return parse_str(out.sv);
+        }
+        if (c == '{') {
+            out.type = JsonVal::kObj;
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
+            while (pos < s.size()) {
+                std::string k;
+                if (!parse_str(k)) return false;
+                skip_ws();
+                if (pos >= s.size() || s[pos] != ':') return false;
+                ++pos;
+                JsonVal v;
+                if (!parse_val(v)) return false;
+                out.ov[std::move(k)] = std::move(v);
+                skip_ws();
+                if (pos >= s.size()) return false;
+                if (s[pos] == '}') { ++pos; return true; }
+                if (s[pos] != ',') return false;
+                ++pos;
+            }
+            return false;
+        }
+        if (c == '[') {
+            out.type = JsonVal::kArr;
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
+            while (pos < s.size()) {
+                JsonVal v;
+                if (!parse_val(v)) return false;
+                out.av.push_back(std::move(v));
+                skip_ws();
+                if (pos >= s.size()) return false;
+                if (s[pos] == ']') { ++pos; return true; }
+                if (s[pos] != ',') return false;
+                ++pos;
+            }
+            return false;
+        }
+        if (c == 't' && s.compare(pos, 4, "true") == 0) {
+            out.type = JsonVal::kBool; out.bv = true; pos += 4; return true;
+        }
+        if (c == 'f' && s.compare(pos, 5, "false") == 0) {
+            out.type = JsonVal::kBool; out.bv = false; pos += 5; return true;
+        }
+        if (c == 'n' && s.compare(pos, 4, "null") == 0) {
+            out.type = JsonVal::kNull; pos += 4; return true;
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            size_t start = pos;
+            if (s[pos] == '-') ++pos;
+            if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+            while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+            bool is_float = false;
+            if (pos < s.size() && s[pos] == '.') {
+                is_float = true; ++pos;
+                if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+                while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+            }
+            if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+                is_float = true; ++pos;
+                if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+                if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+                while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+            }
+            std::string num = s.substr(start, pos - start);
+            if (is_float) {
+                out.type = JsonVal::kDouble;
+                out.dv = std::strtod(num.c_str(), nullptr);
+                out.iv = static_cast<int64_t>(out.dv);
+            } else {
+                out.type = JsonVal::kInt;
+                out.iv = std::strtoll(num.c_str(), nullptr, 10);
+                out.dv = static_cast<double>(out.iv);
+            }
+            return true;
+        }
+        return false;
+    }
+};
+
+struct ManifestCanon {
+    std::string cubin;
+    std::string entry;
+    unsigned block_threads = 512u;
+    unsigned smem_bytes = 0u;
+    int bits = 0;
+    int k = 0;
+    int n = 0;
+    std::string mode;
+    std::string dir;
+    std::string l2_policy;
+};
+
+struct DirManifest {
+    bool present = false;
+    bool valid = false;
+    time_t mtime = 0;
+    off_t size = 0;
+    std::unordered_map<std::string, ManifestCanon> by_key;
+};
+
+struct PairSpec {
+    std::string up_fn;
+    std::string up_sym;
+    unsigned up_threads = 512u;
+    std::string dn_fn;
+    std::string dn_sym;
+    unsigned dn_threads = 512u;
+};
+
+static inline bool file_readable_nonempty(const std::string& path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return false;
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    return access(path.c_str(), R_OK) == 0;
+}
+
+static inline std::string get_cubin_dir() {
+    const char* dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR");
+    if (!dir || !*dir) dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_M8_CUBIN_DIR");
+    return (dir && *dir) ? std::string(dir) : std::string();
+}
+
+static inline std::string get_l2_policy() {
+    const char* pol = std::getenv("VLLM_MOE_W2_EXL3_L2_POLICY");
+    return (pol && *pol) ? std::string(pol) : std::string("evict_first");
+}
+
+static inline std::string make_manifest_key(
+    const std::string& mode, const std::string& dir, int bits, int k, int n, const std::string& l2_policy
+) {
+    return mode + "|" + dir + "|" + std::to_string(bits) + "|" + std::to_string(k)
+         + "|" + std::to_string(n) + "|" + l2_policy;
+}
+
 std::mutex g_mu;
-std::unordered_map<uint64_t, CubinPair> g_pairs;
-std::unordered_map<uint64_t, CubinPair> g_wide_pairs;
+std::unordered_map<std::string, DirManifest> g_manifests;
+std::unordered_map<std::string, CubinPair> g_pairs;
+std::unordered_map<std::string, CubinPair> g_wide_pairs;
 std::unordered_map<int, DevScratch> g_scratch;
 std::unordered_map<int, WideSync> g_wide_sync;
 
-CubinPair* get_pair(int dev, int bits, int H, int I) {
-    uint64_t key = ((uint64_t)dev << 48) | ((uint64_t)bits << 32) | ((uint64_t)H << 16) | (uint64_t)I;
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_pairs.find(key);
-    if (it != g_pairs.end()) return it->second.ok ? &it->second : nullptr;
-
-    CubinPair& p = g_pairs[key];
-    if (!drv().ok) return nullptr;
-    const char* dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR");
-    if (!dir || !*dir) dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_M8_CUBIN_DIR");
-    if (!dir || !*dir) return nullptr;
-    const char* st = std::getenv("VLLM_MOE_W2_EXL3_X4C_STRUCT");
-    std::string tag = (st && std::string(st) == "x4cf") ? "m16x4cf" : "m16x4c";
-    std::string up_fn, dn_fn;
-    if (H == 6144 && I == 512) {
-        up_fn = std::string(dir) + "/uk" + std::to_string(bits) + "_" + tag + "_k6144_n512.cubin";
-        dn_fn = std::string(dir) + "/dk" + std::to_string(bits) + "_" + tag + "_k512_n6144.cubin";
-    } else if (H == 6144 && I == 2048) {
-        up_fn = std::string(dir) + "/uk" + std::to_string(bits) + "_" + tag + "_k6144.cubin";
-        dn_fn = std::string(dir) + "/dk" + std::to_string(bits) + "_" + tag + "_n6144.cubin";
-    } else {
-        return nullptr;
+static const DirManifest& load_dir_manifest_locked(const std::string& cubin_dir) {
+    const std::string mpath = cubin_dir + "/manifest.json";
+    struct stat st{};
+    const bool exists = (stat(mpath.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+    auto it = g_manifests.find(cubin_dir);
+    if (it != g_manifests.end()) {
+        if (!exists && !it->second.present) return it->second;
+        if (exists && it->second.present && it->second.mtime == st.st_mtime && it->second.size == st.st_size) {
+            return it->second;
+        }
     }
-    std::string up_sym = "exl3_wave_uk" + std::to_string(bits) + "cb2";
-    std::string dn_sym = "exl3_wave_dk" + std::to_string(bits) + "cb2";
-    if (drv().load(&p.m_up, up_fn.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().getfn(&p.up, p.m_up, up_sym.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().load(&p.m_dn, dn_fn.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().getfn(&p.dn, p.m_dn, dn_sym.c_str()) != CUDA_SUCCESS) return nullptr;
+
+    DirManifest dm;
+    dm.present = exists;
+    if (!exists) {
+        g_manifests[cubin_dir] = std::move(dm);
+        return g_manifests[cubin_dir];
+    }
+    dm.mtime = st.st_mtime;
+    dm.size = st.st_size;
+
+    std::ifstream ifs(mpath);
+    if (!ifs) {
+        g_manifests[cubin_dir] = std::move(dm);
+        return g_manifests[cubin_dir];
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    std::string raw = oss.str();
+
+    JsonParser parser{raw, 0};
+    JsonVal root;
+    if (!parser.parse_val(root) || root.type != JsonVal::kObj) {
+        g_manifests[cubin_dir] = std::move(dm);
+        return g_manifests[cubin_dir];
+    }
+    auto cit = root.ov.find("canons");
+    if (cit == root.ov.end() || cit->second.type != JsonVal::kArr) {
+        g_manifests[cubin_dir] = std::move(dm);
+        return g_manifests[cubin_dir];
+    }
+
+    auto get_str = [](const JsonVal& obj, const char* key, std::string& dst) -> bool {
+        auto f = obj.ov.find(key);
+        if (f == obj.ov.end() || f->second.type != JsonVal::kStr) return false;
+        dst = f->second.sv;
+        return true;
+    };
+    auto get_int = [](const JsonVal& obj, const char* key, int& dst) -> bool {
+        auto f = obj.ov.find(key);
+        if (f == obj.ov.end() || f->second.type != JsonVal::kInt) return false;
+        dst = static_cast<int>(f->second.iv);
+        return true;
+    };
+
+    for (const auto& elem : cit->second.av) {
+        if (elem.type != JsonVal::kObj) continue;
+        ManifestCanon c;
+        int bt = 0, sm = 0;
+        if (!get_str(elem, "cubin", c.cubin)) continue;
+        if (!get_str(elem, "entry", c.entry)) continue;
+        if (!get_str(elem, "mode", c.mode)) continue;
+        if (!get_int(elem, "bits", c.bits)) continue;
+        if (!get_int(elem, "k", c.k)) continue;
+        if (!get_int(elem, "n", c.n)) continue;
+        get_str(elem, "dir", c.dir);
+        if (!get_str(elem, "l2_policy", c.l2_policy) || c.l2_policy.empty()) {
+            c.l2_policy = "evict_first";
+        }
+        if (get_int(elem, "block_threads", bt) && bt > 0) c.block_threads = static_cast<unsigned>(bt);
+        if (get_int(elem, "smem_bytes", sm) && sm >= 0) c.smem_bytes = static_cast<unsigned>(sm);
+        std::string key = make_manifest_key(c.mode, c.dir, c.bits, c.k, c.n, c.l2_policy);
+        dm.by_key[std::move(key)] = std::move(c);
+    }
+    dm.valid = true;
+    g_manifests[cubin_dir] = std::move(dm);
+    return g_manifests[cubin_dir];
+}
+
+static bool resolve_pair_spec_locked(bool is_wide, int bits, int H, int I, PairSpec& out) {
+    if (bits < 3 || bits > 6) return false;
+    if (H <= 0 || I <= 0 || (H % 128) != 0 || (I % 128) != 0) return false;
+    const std::string cubin_dir = get_cubin_dir();
+    if (cubin_dir.empty()) return false;
+
+    const std::string l2_policy = get_l2_policy();
+    const DirManifest& dm = load_dir_manifest_locked(cubin_dir);
+    if (dm.present) {
+        if (!dm.valid) return false;
+        const std::string mode = is_wide ? "moe-m8" : "moe-x4c";
+        const std::string uk = make_manifest_key(mode, "up", bits, H, I, l2_policy);
+        const std::string dk = make_manifest_key(mode, "dn", bits, I, H, l2_policy);
+        auto uit = dm.by_key.find(uk);
+        auto dit = dm.by_key.find(dk);
+        if (uit != dm.by_key.end() && dit != dm.by_key.end()) {
+            out.up_fn = cubin_dir + "/" + uit->second.cubin;
+            out.up_sym = uit->second.entry;
+            out.up_threads = uit->second.block_threads ? uit->second.block_threads : 512u;
+            out.dn_fn = cubin_dir + "/" + dit->second.cubin;
+            out.dn_sym = dit->second.entry;
+            out.dn_threads = dit->second.block_threads
+                ? dit->second.block_threads
+                : (is_wide ? ((I <= 512) ? 256u : 512u) : 512u);
+            return file_readable_nonempty(out.up_fn) && file_readable_nonempty(out.dn_fn);
+        }
+    }
+
+    // Legacy GLM-5.3 filename fallback when manifest.json is absent or shape is legacy (e.g. I=2048).
+    if (H != 6144 || (I != 256 && I != 512 && I != 2048)) return false;
+    if (is_wide) {
+        if (I == 256) {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_m8w_k6144_n256.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_m8g_k256_n6144.cubin";
+        } else if (I == 512) {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_m8w_k6144_n512.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_m8g_k512_n6144.cubin";
+        } else {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_m8w_k6144.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_m8g_n6144.cubin";
+        }
+        out.up_threads = 512u;
+        out.dn_threads = (I <= 512) ? 256u : 512u;
+    } else {
+        const char* st = std::getenv("VLLM_MOE_W2_EXL3_X4C_STRUCT");
+        const std::string tag = (st && std::string(st) == "x4cf") ? "m16x4cf" : "m16x4c";
+        if (I == 256) {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_" + tag + "_k6144_n256.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_" + tag + "_k256_n6144.cubin";
+        } else if (I == 512) {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_" + tag + "_k6144_n512.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_" + tag + "_k512_n6144.cubin";
+        } else {
+            out.up_fn = cubin_dir + "/uk" + std::to_string(bits) + "_" + tag + "_k6144.cubin";
+            out.dn_fn = cubin_dir + "/dk" + std::to_string(bits) + "_" + tag + "_n6144.cubin";
+        }
+        out.up_threads = 512u;
+        out.dn_threads = 512u;
+    }
+    out.up_sym = "exl3_wave_uk" + std::to_string(bits) + "cb2";
+    out.dn_sym = "exl3_wave_dk" + std::to_string(bits) + "cb2";
+    return file_readable_nonempty(out.up_fn) && file_readable_nonempty(out.dn_fn);
+}
+
+static CubinPair* load_pair_impl(
+    std::unordered_map<std::string, CubinPair>& cache, bool is_wide, int dev, int bits, int H, int I
+) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    PairSpec spec;
+    if (!resolve_pair_spec_locked(is_wide, bits, H, I, spec)) return nullptr;
+
+    const std::string key = std::to_string(dev) + "|" + std::to_string(bits) + "|"
+                          + std::to_string(H) + "|" + std::to_string(I) + "|"
+                          + spec.up_fn + "|" + spec.up_sym + "|"
+                          + spec.dn_fn + "|" + spec.dn_sym;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second.ok ? &it->second : nullptr;
+
+    CubinPair& p = cache[key];
+    if (!drv().ok) return nullptr;
+    if (drv().load(&p.m_up, spec.up_fn.c_str()) != CUDA_SUCCESS) return nullptr;
+    if (drv().getfn(&p.up, p.m_up, spec.up_sym.c_str()) != CUDA_SUCCESS) return nullptr;
+    if (drv().load(&p.m_dn, spec.dn_fn.c_str()) != CUDA_SUCCESS) return nullptr;
+    if (drv().getfn(&p.dn, p.m_dn, spec.dn_sym.c_str()) != CUDA_SUCCESS) return nullptr;
+    p.up_threads = spec.up_threads;
+    p.dn_threads = spec.dn_threads;
     p.ok = true;
     return &p;
 }
 
-CubinPair* get_wide_pair(int dev, int bits, int H, int I) {
-    uint64_t key = ((uint64_t)dev << 48) | ((uint64_t)bits << 32) | ((uint64_t)H << 16) | (uint64_t)I;
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto it = g_wide_pairs.find(key);
-    if (it != g_wide_pairs.end()) return it->second.ok ? &it->second : nullptr;
+CubinPair* get_pair(int dev, int bits, int H, int I) {
+    return load_pair_impl(g_pairs, false, dev, bits, H, I);
+}
 
-    CubinPair& p = g_wide_pairs[key];
-    if (!drv().ok) return nullptr;
-    const char* dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR");
-    if (!dir || !*dir) dir = std::getenv("VLLM_MOE_W2_EXL3_WAVE_M8_CUBIN_DIR");
-    if (!dir || !*dir) return nullptr;
-    std::string up_fn, dn_fn;
-    if (H == 6144 && I == 512) {
-        up_fn = std::string(dir) + "/uk" + std::to_string(bits) + "_m8w_k6144_n512.cubin";
-        dn_fn = std::string(dir) + "/dk" + std::to_string(bits) + "_m8g_k512_n6144.cubin";
-    } else if (H == 6144 && I == 2048) {
-        up_fn = std::string(dir) + "/uk" + std::to_string(bits) + "_m8w_k6144.cubin";
-        dn_fn = std::string(dir) + "/dk" + std::to_string(bits) + "_m8g_n6144.cubin";
-    } else {
-        return nullptr;
-    }
-    std::string up_sym = "exl3_wave_uk" + std::to_string(bits) + "cb2";
-    std::string dn_sym = "exl3_wave_dk" + std::to_string(bits) + "cb2";
-    if (drv().load(&p.m_up, up_fn.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().getfn(&p.up, p.m_up, up_sym.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().load(&p.m_dn, dn_fn.c_str()) != CUDA_SUCCESS) return nullptr;
-    if (drv().getfn(&p.dn, p.m_dn, dn_sym.c_str()) != CUDA_SUCCESS) return nullptr;
-    p.ok = true;
-    return &p;
+CubinPair* get_wide_pair(int dev, int bits, int H, int I) {
+    return load_pair_impl(g_wide_pairs, true, dev, bits, H, I);
 }
 
 WideSync* get_wide_sync(int dev) {
@@ -978,7 +1296,7 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             half* cu_a = cu_p;
             const int* rm_a = rmap;
             void* args[] = { (void*)&u_tr_a, (void*)&a_a, (void*)&cu_a, (void*)&rm_a };
-            if (drv().launch(pair_a->up, (unsigned)(2 * c_a) * up_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_a->up, (unsigned)(2 * c_a) * up_groups, 1, 1, pair_a->up_threads, 1, 1, 0,
                              (CUstream)stream, args, nullptr) != CUDA_SUCCESS) return -4;
         }
         if (c_b > 0) {
@@ -987,7 +1305,7 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             half* cu_b = cu_p + 2 * (size_t)c_a * cu_up_stride;
             const int* rm_b = rmap + (size_t)c_a * 64;
             void* args[] = { (void*)&u_tr_b, (void*)&a_b, (void*)&cu_b, (void*)&rm_b };
-            if (drv().launch(pair_b->up, (unsigned)(2 * c_b) * up_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_b->up, (unsigned)(2 * c_b) * up_groups, 1, 1, pair_b->up_threads, 1, 1, 0,
                              (CUstream)stream, args, nullptr) != CUDA_SUCCESS) return -4;
         }
         {
@@ -1001,7 +1319,7 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             half* cd_a = cd_p;
             const int* rm_a = rmap;
             void* args[] = { (void*)&d_tr_a, (void*)&di_a, (void*)&cd_a, (void*)&rm_a };
-            if (drv().launch(pair_a->dn, (unsigned)c_a * dn_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_a->dn, (unsigned)c_a * dn_groups, 1, 1, pair_a->dn_threads, 1, 1, 0,
                              (CUstream)stream, args, nullptr) != CUDA_SUCCESS) return -5;
         }
         if (c_b > 0) {
@@ -1010,7 +1328,7 @@ extern "C" int exl3_x4c_layer_mixed_fast_c(
             half* cd_b = cd_p + (size_t)c_a * cd_dn_stride;
             const int* rm_b = rmap + (size_t)c_a * 64;
             void* args[] = { (void*)&d_tr_b, (void*)&di_b, (void*)&cd_b, (void*)&rm_b };
-            if (drv().launch(pair_b->dn, (unsigned)c_b * dn_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_b->dn, (unsigned)c_b * dn_groups, 1, 1, pair_b->dn_threads, 1, 1, 0,
                              (CUstream)stream, args, nullptr) != CUDA_SUCCESS) return -5;
         }
         if (use_det) {
@@ -1051,6 +1369,21 @@ extern "C" int exl3_x4c_layer_fast_c(
         a_ptr, cu_ptr, di_ptr, cd_ptr,
         T, H, I, n, 0, bits, bits, chunk, act_limit, y_is_zeroed, max_k_per_tok
     );
+}
+
+// Pure host availability queries (manifest.json + legacy fallback, zero GPU side effects).
+extern "C" int exl3_wide_available_c(int dev, int bits, int H, int I) {
+    (void)dev;
+    std::lock_guard<std::mutex> lk(g_mu);
+    PairSpec spec;
+    return resolve_pair_spec_locked(true, bits, H, I, spec) ? 1 : 0;
+}
+
+extern "C" int exl3_x4c_available_c(int dev, int bits, int H, int I) {
+    (void)dev;
+    std::lock_guard<std::mutex> lk(g_mu);
+    PairSpec spec;
+    return resolve_pair_spec_locked(false, bits, H, I, spec) ? 1 : 0;
 }
 
 // Preload cubins & create per-device aux stream/events BEFORE CUDA Graph capture.
@@ -1153,22 +1486,22 @@ extern "C" int exl3_wide_layer_mixed_c(
             cudaEventRecord(ws->ev_fork_up, stream);
             cudaStreamWaitEvent(ws->aux, ws->ev_fork_up, 0);
             void* args_a[] = { (void*)&u_tr_a, (void*)&a_a, (void*)&cu_a, (void*)&rm_a };
-            if (drv().launch(pair_a->up, (unsigned)(2 * n_cap_a) * up_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_a->up, (unsigned)(2 * n_cap_a) * up_groups, 1, 1, pair_a->up_threads, 1, 1, 0,
                              (CUstream)stream, args_a, nullptr) != CUDA_SUCCESS) return -4;
             void* args_b[] = { (void*)&u_tr_b, (void*)&a_b, (void*)&cu_b, (void*)&rm_b };
-            if (drv().launch(pair_b->up, (unsigned)(2 * n_cap_b) * up_groups, 1, 1, 512, 1, 1, 0,
+            if (drv().launch(pair_b->up, (unsigned)(2 * n_cap_b) * up_groups, 1, 1, pair_b->up_threads, 1, 1, 0,
                              (CUstream)ws->aux, args_b, nullptr) != CUDA_SUCCESS) return -4;
             cudaEventRecord(ws->ev_join_up, ws->aux);
             cudaStreamWaitEvent(stream, ws->ev_join_up, 0);
         } else {
             if (n_cap_a > 0) {
                 void* args_a[] = { (void*)&u_tr_a, (void*)&a_a, (void*)&cu_a, (void*)&rm_a };
-                if (drv().launch(pair_a->up, (unsigned)(2 * n_cap_a) * up_groups, 1, 1, 512, 1, 1, 0,
+                if (drv().launch(pair_a->up, (unsigned)(2 * n_cap_a) * up_groups, 1, 1, pair_a->up_threads, 1, 1, 0,
                                  (CUstream)stream, args_a, nullptr) != CUDA_SUCCESS) return -4;
             }
             if (n_cap_b > 0) {
                 void* args_b[] = { (void*)&u_tr_b, (void*)&a_b, (void*)&cu_b, (void*)&rm_b };
-                if (drv().launch(pair_b->up, (unsigned)(2 * n_cap_b) * up_groups, 1, 1, 512, 1, 1, 0,
+                if (drv().launch(pair_b->up, (unsigned)(2 * n_cap_b) * up_groups, 1, 1, pair_b->up_threads, 1, 1, 0,
                                  (CUstream)stream, args_b, nullptr) != CUDA_SUCCESS) return -4;
             }
         }
@@ -1186,7 +1519,9 @@ extern "C" int exl3_wide_layer_mixed_c(
     // Launch 4a / 4b: down canons (Region A = bits_a, Region B = bits_b)
     {
         const unsigned dn_groups = (unsigned)(H / 32);
-        const unsigned dn_block = (I == 512) ? 256u : 512u;
+        const unsigned dn_fallback = (I <= 512) ? 256u : 512u;
+        const unsigned dn_block_a = (pair_a && pair_a->dn_threads) ? pair_a->dn_threads : dn_fallback;
+        const unsigned dn_block_b = (pair_b && pair_b->dn_threads) ? pair_b->dn_threads : dn_fallback;
 
         const uintptr_t* d_tr_a = dn_tr;
         const half* di_a = d_in;
@@ -1202,22 +1537,22 @@ extern "C" int exl3_wide_layer_mixed_c(
             cudaEventRecord(ws->ev_fork_dn, stream);
             cudaStreamWaitEvent(ws->aux, ws->ev_fork_dn, 0);
             void* args_a[] = { (void*)&d_tr_a, (void*)&di_a, (void*)&cd_a, (void*)&rm_a };
-            if (drv().launch(pair_a->dn, (unsigned)n_cap_a * dn_groups, 1, 1, dn_block, 1, 1, 0,
+            if (drv().launch(pair_a->dn, (unsigned)n_cap_a * dn_groups, 1, 1, dn_block_a, 1, 1, 0,
                              (CUstream)stream, args_a, nullptr) != CUDA_SUCCESS) return -5;
             void* args_b[] = { (void*)&d_tr_b, (void*)&di_b, (void*)&cd_b, (void*)&rm_b };
-            if (drv().launch(pair_b->dn, (unsigned)n_cap_b * dn_groups, 1, 1, dn_block, 1, 1, 0,
+            if (drv().launch(pair_b->dn, (unsigned)n_cap_b * dn_groups, 1, 1, dn_block_b, 1, 1, 0,
                              (CUstream)ws->aux, args_b, nullptr) != CUDA_SUCCESS) return -5;
             cudaEventRecord(ws->ev_join_dn, ws->aux);
             cudaStreamWaitEvent(stream, ws->ev_join_dn, 0);
         } else {
             if (n_cap_a > 0) {
                 void* args_a[] = { (void*)&d_tr_a, (void*)&di_a, (void*)&cd_a, (void*)&rm_a };
-                if (drv().launch(pair_a->dn, (unsigned)n_cap_a * dn_groups, 1, 1, dn_block, 1, 1, 0,
+                if (drv().launch(pair_a->dn, (unsigned)n_cap_a * dn_groups, 1, 1, dn_block_a, 1, 1, 0,
                                  (CUstream)stream, args_a, nullptr) != CUDA_SUCCESS) return -5;
             }
             if (n_cap_b > 0) {
                 void* args_b[] = { (void*)&d_tr_b, (void*)&di_b, (void*)&cd_b, (void*)&rm_b };
-                if (drv().launch(pair_b->dn, (unsigned)n_cap_b * dn_groups, 1, 1, dn_block, 1, 1, 0,
+                if (drv().launch(pair_b->dn, (unsigned)n_cap_b * dn_groups, 1, 1, dn_block_b, 1, 1, 0,
                                  (CUstream)stream, args_b, nullptr) != CUDA_SUCCESS) return -5;
             }
         }

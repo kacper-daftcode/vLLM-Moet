@@ -58,6 +58,7 @@ from tools.glm54_sm120.exl3_glm54_plugin import (
     compact_weight_l2_policy,
     resolve_physical_layer_from_prefix,
     slot_l2_policy,
+    validate_cubin_manifest,
     validate_integer_k,
     validate_trellis_shape_k,
     validate_wide_max_rows,
@@ -1283,7 +1284,13 @@ def test_topology_vram_and_kv_capacity_calculator():
 # 6. Exl3Arena Loop Weight-Sharing, Fractional-K Rejection & Recipes
 # ==============================================================================
 
-def _write_mini_safetensors_exl3(ckpt_dir: Path, layers: dict[int, list[int]], H: int = 128, I: int = 128):
+def _write_mini_safetensors_exl3(
+    ckpt_dir: Path,
+    layers: dict[int, list[int]],
+    H: int = 128,
+    I: int = 128,
+    prefix: str = "model.layers.",
+):
     """Create a tiny valid MUL1 EXL3 safetensors checkpoint for CPU unit tests."""
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     wm: dict[str, str] = {}
@@ -1291,7 +1298,7 @@ def _write_mini_safetensors_exl3(ckpt_dir: Path, layers: dict[int, list[int]], H
         shard_name = f"layer-{L:03d}.safetensors"
         tensors: dict[str, np.ndarray] = {}
         for e, k in enumerate(expert_bits):
-            p = f"model.layers.{L}.mlp.experts.{e}."
+            p = f"{prefix}{L}.mlp.experts.{e}."
             for pr, (in_d, out_d) in (
                 ("gate_proj", (H, I)),
                 ("up_proj", (H, I)),
@@ -1420,6 +1427,249 @@ def test_exl3_fractional_k_fail_closed_and_wide_envelope():
     assert validate_wide_max_rows(max_num_seqs=21, spec_k=5, wide_max_rows=256) == 252
     with pytest.raises(ValueError, match="WIDE_MAX_ROWS"):
         validate_wide_max_rows(max_num_seqs=32, spec_k=7, wide_max_rows=256)
+
+
+def test_exl3_ckpt_glm54_language_model_prefix_discovery_and_store(tmp_path: Path):
+    """Verify Exl3Checkpoint & Exl3LayerStore auto-detect BOTH GLM-5.4
+    `model.language_model.layers.` and legacy GLM-5.3 `model.layers.` prefixes."""
+    # 1. GLM-5.4 VLM checkpoint layout (`model.language_model.layers.{L}.mlp.experts...`)
+    ckpt54_dir = tmp_path / "glm54_exl3"
+    _write_mini_safetensors_exl3(
+        ckpt54_dir,
+        {3: [5, 5, 5, 5], 26: [3, 4, 3, 4], 50: [4, 5, 4, 5]},
+        H=128,
+        I=128,
+        prefix="model.language_model.layers.",
+    )
+    ck54 = Exl3Checkpoint(str(ckpt54_dir))
+    try:
+        assert ck54.layers() == [3, 26, 50]
+        assert ck54._layer_prefix == "model.language_model.layers."
+        assert ck54.layer_prefix(26) == "model.language_model.layers."
+        assert ck54.layer_meta(3)["bits_set"] == (5,)
+        assert ck54.layer_meta(26)["bits_set"] == (3, 4)
+        assert ck54.layer_meta(50)["bits_set"] == (4, 5)
+        ck54.check_mul1(26, 0)
+        ex = ck54.expert_numpy(50, 1)
+        assert ex["bits"] == 5 and ex["g"].shape == (8, 8, 80)
+        assert len(ck54.layer_spans(26)) == 1
+
+        # Loop weight-sharing through Exl3LoopTier works seamlessly on GLM-5.4 prefix
+        tier = Exl3LoopTier(ck54, device="cpu", tp=1, rank=0, slab_mb=16)
+        st_c0, _ = tier.bind_slot(26)
+        st_c1, _ = tier.bind_slot(54)
+        assert st_c0 is st_c1
+        assert st_c0.bits_set == (3, 4)
+        st_l3 = tier.add_layer(3)
+        assert st_l3.bits_set == (5,) and not st_l3.is_mixed
+    finally:
+        ck54.close()
+
+    # 2. Legacy GLM-5.3 layout (`model.layers.{L}.mlp.experts...`) stays 100% compatible
+    ckpt53_dir = tmp_path / "glm53_exl3"
+    _write_mini_safetensors_exl3(ckpt53_dir, {3: [3, 4, 3, 4]}, H=128, I=128, prefix="model.layers.")
+    ck53 = Exl3Checkpoint(str(ckpt53_dir))
+    try:
+        assert ck53.layers() == [3]
+        assert ck53._layer_prefix == "model.layers."
+        assert ck53.layer_meta(3)["bits"] == 34
+    finally:
+        ck53.close()
+
+
+def test_exl3_manifest_28_canon_coverage_sha256_and_tier_routing(tmp_path: Path, monkeypatch):
+    """Verify 28-canon GLM-5.4 manifest coverage (K=3/4/5 x TP4/TP8), SHA-256 fail-closed
+    startup validation, and uniform-K + mixed-K routing via fast_lib."""
+    import hashlib
+    from tools.glm53_sm120 import exl3_tier as tier_mod
+    from tools.glm54_sm120.kernels.gen_glm54_exl3_sass import GLM54_PRESETS
+
+    # 1. Preset matrix has exact 28 canons covering K=3/4/5 x TP4(N=512)/TP8(N=256)
+    assert len(GLM54_PRESETS) == 28
+    key_set = {
+        (s["mode"], s.get("dir", ""), s["bits"], s["k"], s.get("n", 0), s.get("l2_policy", "evict_first"))
+        for s in GLM54_PRESETS
+    }
+    for n_dim in (256, 512):
+        for k_bits in (3, 4, 5):
+            assert ("moe-m8", "up", k_bits, 6144, n_dim, "evict_first") in key_set
+            assert ("moe-m8", "dn", k_bits, n_dim, 6144, "evict_first") in key_set
+        for k_bits in (3, 4):
+            assert ("moe-x4c", "up", k_bits, 6144, n_dim, "evict_first") in key_set
+            assert ("moe-x4c", "dn", k_bits, n_dim, 6144, "evict_first") in key_set
+    # Cycle-0 compact l2norm pair + 6 dense-splitk K=6/7 canons
+    assert ("moe-m8", "up", 4, 6144, 512, "evict_normal") in key_set
+    assert ("moe-m8", "dn", 4, 512, 6144, "evict_normal") in key_set
+    assert sum(1 for s in GLM54_PRESETS if s["mode"] == "dense-splitk") == 6
+
+    # 2. Validate built 28-canon manifest.json SHA-256 on disk when present
+    built_exl3_dir = REPO_ROOT / "tools" / "glm54_sm120" / "kernels" / "build" / "exl3_sass"
+    if (built_exl3_dir / "manifest.json").is_file():
+        m_real = validate_cubin_manifest(built_exl3_dir)
+        assert m_real is not None and len(m_real["canons"]) == 28
+        for c in m_real["canons"]:
+            if c["mode"] == "moe-m8" and c["dir"] == "dn":
+                assert c["block_threads"] == 256
+
+    # 3. Synthetic manifest.json SHA-256 startup validation & tamper fail-closed
+    mdir = tmp_path / "cubins"
+    mdir.mkdir()
+    payload = b"\x7fELF-fake-sm120-cubin"
+    sha = hashlib.sha256(payload).hexdigest()
+    (mdir / "c_up.cubin").write_bytes(payload)
+    (mdir / "c_dn.cubin").write_bytes(payload)
+    manifest_obj = {
+        "schema_version": 1,
+        "arch": "sm_120a",
+        "canons": [
+            {
+                "cubin": "c_up.cubin", "entry": "e_up", "block_threads": 512,
+                "k": 128, "n": 128, "bits": 5, "mode": "moe-m8", "dir": "up",
+                "l2_policy": "evict_first", "sha256": sha,
+            },
+            {
+                "cubin": "c_dn.cubin", "entry": "e_dn", "block_threads": 256,
+                "k": 128, "n": 128, "bits": 5, "mode": "moe-m8", "dir": "dn",
+                "l2_policy": "evict_first", "sha256": sha,
+            },
+        ],
+    }
+    (mdir / "manifest.json").write_text(json.dumps(manifest_obj), encoding="utf-8")
+    (mdir / "SHA256SUMS").write_text(f"{sha}  c_up.cubin\n{sha}  c_dn.cubin\n", encoding="utf-8")
+    assert validate_cubin_manifest(mdir) is not None
+
+    # Tampering a single byte must fail closed on startup
+    (mdir / "c_dn.cubin").write_bytes(payload + b"X")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        validate_cubin_manifest(mdir)
+    (mdir / "c_dn.cubin").write_bytes(payload)
+
+    # 4. Exl3Tier queries fast_lib availability first and routes BOTH uniform-K (n_cap_b=0)
+    #    and mixed-K layers through exl3_wide_mixed_init_c + exl3_wide_layer_mixed_c
+    ckpt_dir = tmp_path / "uni_and_mix"
+    _write_mini_safetensors_exl3(
+        ckpt_dir,
+        {3: [5, 5, 5, 5], 26: [4, 5, 4, 5]},
+        H=128,
+        I=128,
+        prefix="model.language_model.layers.",
+    )
+    init_calls: list[tuple[int, int, int, int]] = []
+    wide_calls: list[tuple[int, int, int, int]] = []
+
+    class _FakeFastLib:
+        def exl3_wide_available_c(self, dev, b, h, i):
+            return 1 if b in (4, 5) else 0
+
+        def exl3_x4c_available_c(self, dev, b, h, i):
+            return 1 if b in (3, 4) else 0
+
+        def exl3_wide_mixed_init_c(self, dev, b, h, i):
+            init_calls.append((dev, b, h, i))
+            return 0
+
+        def exl3_wide_layer_mixed_c(self, *args):
+            # args[21..24] = bits_a, bits_b, n_cap_a, n_cap_b
+            wide_calls.append((args[21], args[22], args[23], args[24]))
+            return 0
+
+        def exl3_x4c_layer_mixed_fast_c(self, *args):
+            return 0
+
+    class _FakeExtNoCanons:
+        def exl3_wave_wide_available(self, b, h, i, guarded):
+            return False
+
+        def exl3_wave_x4c_available(self, b, h, i):
+            return False
+
+        def exl3_wave_wide_describe(self):
+            return "none"
+
+    monkeypatch.setenv("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR", str(mdir))
+    monkeypatch.setattr(tier_mod, "_get_x4c_fast_lib", lambda: _FakeFastLib())
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev=None: SimpleNamespace(cuda_stream=0)
+    )
+
+    # Uniform K=5 (L3) + Mixed K=4/5 (L26) must succeed even though ext reports False!
+    exec_tier = tier_mod.Exl3Tier(
+        str(ckpt_dir), layers=(3, 26), device="cpu", tp=1, rank=0, topk=2,
+        max_rows=8, prefill="x4c", ext=_FakeExtNoCanons(),
+    )
+    assert (0, 5, 128, 128) in init_calls
+    assert (0, 4, 128, 128) in init_calls
+    assert exec_tier._use_fast_wide[3] is True
+    assert exec_tier._use_fast_wide[26] is True
+    # x4c_ok uses fast_lib.exl3_x4c_available_c (K=5 unavailable -> False)
+    assert exec_tier.x4c_ok(3) is False
+    assert exec_tier.x4c_ok(26) is False
+
+    x_in = torch.zeros((2, 128), dtype=torch.half)
+    ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    exec_tier.forward_topk(3, x_in, ids, wts)
+    exec_tier.forward_topk(26, x_in, ids, wts)
+    # L3 uniform-K routed through exl3_wide_layer_mixed_c with n_cap_b == 0
+    assert wide_calls[0][0] == 5 and wide_calls[0][1] == 0 and wide_calls[0][2] > 0 and wide_calls[0][3] == 0
+    # L26 mixed-K routed with both n_cap_a > 0 and n_cap_b > 0
+    assert wide_calls[1][0] == 4 and wide_calls[1][1] == 5 and wide_calls[1][2] > 0 and wide_calls[1][3] > 0
+
+    # Exl3LoopTier also calls fast_lib.exl3_wide_mixed_init_c for uniform-K layers!
+    init_calls.clear()
+    loop_tier = Exl3LoopTier(str(ckpt_dir), device="cpu", tp=1, rank=0, slab_mb=0)
+    loop_tier.add_layer(3)
+    mock_exec = SimpleNamespace(
+        layers=[], stores={}, reach={}, own={}, _use_fast_wide={},
+        ext=_FakeExtNoCanons(), _work_dirty=False,
+    )
+    loop_tier.attach_exec_tier(mock_exec)
+    assert (0, 5, 128, 128) in init_calls
+    assert mock_exec._use_fast_wide[3] is True
+
+
+def test_exl3_l78_mxfp8_skip_when_absent_from_ckpt(tmp_path: Path):
+    """Verify EXL3 routing skips MTP L78 when `78 not in ckpt.layers()` or
+    `draft_mode == 'mxfp8'` while keeping Cycle-1 slot 78 (physical L50) in EXL3."""
+    # Checkpoint with trunk layers only (26 & 50) — NO physical layer 78 (draft_mode=mxfp8)
+    ckpt_no78 = tmp_path / "exl3_no_l78"
+    _write_mini_safetensors_exl3(
+        ckpt_no78,
+        {26: [3, 4, 3, 4], 50: [4, 4, 4, 4]},
+        H=128,
+        I=128,
+        prefix="model.language_model.layers.",
+    )
+    tier = Exl3LoopTier(str(ckpt_no78), device="cpu", tp=1, rank=0, slab_mb=0)
+    assert tier.has_layer(50) is True
+    assert tier.has_layer(78) is False
+    # Slot 78 without mtp tag is Cycle-1 of physical L50 -> MUST still route to EXL3!
+    assert tier.should_route_exl3("language_model.model.layers.78.mlp.experts") is True
+    # MTP L78 prefixes resolve to phys=78 (absent from ckpt) -> MUST skip EXL3!
+    assert tier.should_route_exl3("model.layers.78.mtp_block.mlp.experts") is False
+    assert tier.should_route_exl3("model.layers.106.mlp.experts") is False
+
+    cfg_auto = Exl3Glm54QuantConfig(exl3_dir=str(ckpt_no78))
+    assert cfg_auto.route_module("language_model.model.layers.26.mlp.experts") == "exl3_moe"
+    assert cfg_auto.route_module("language_model.model.layers.78.mlp.experts") == "exl3_moe"
+    assert cfg_auto.route_module("model.layers.78.mtp_block.mlp.experts") == "modelopt_mxfp8"
+    assert cfg_auto.route_module("model.layers.106.mlp.experts") == "modelopt_mxfp8"
+
+    # Checkpoint WITH physical L78: draft_mode='auto' routes L78 to EXL3; draft_mode='mxfp8' keeps L78 in MXFP8
+    ckpt_with78 = tmp_path / "exl3_with_l78"
+    _write_mini_safetensors_exl3(
+        ckpt_with78,
+        {50: [4, 4, 4, 4], 78: [4, 4, 4, 4]},
+        H=128,
+        I=128,
+        prefix="model.language_model.layers.",
+    )
+    cfg_with78 = Exl3Glm54QuantConfig(exl3_dir=str(ckpt_with78), draft_mode="auto")
+    assert cfg_with78.route_module("model.layers.78.mtp_block.mlp.experts") == "exl3_moe"
+
+    cfg_draft_mxfp8 = Exl3Glm54QuantConfig(exl3_dir=str(ckpt_with78), draft_mode="mxfp8")
+    assert cfg_draft_mxfp8.route_module("model.layers.78.mtp_block.mlp.experts") == "modelopt_mxfp8"
+    assert cfg_draft_mxfp8.route_module("language_model.model.layers.78.mlp.experts") == "exl3_moe"
 
 
 def test_quantize_glm54_exl3_loop_aware_recipes_and_hessian_plan():

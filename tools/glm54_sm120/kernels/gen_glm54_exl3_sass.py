@@ -6,7 +6,7 @@ Generates, verifies (`CUBIT_VERIFY=1 CUBIT_VERIFY_FLOW=1`), and assembles produc
 direct-SASS canons for every GLM-5.4 weight-streaming shape on Blackwell GB202 (RTX PRO 6000 / 5090):
 
   1. Routed MoE Decode Guarded Wave Canons (`--mode moe-m8`, M=8, .regcount 64, 0 spills):
-       - TP8 routed MoE: `K=6144, N=256` (up/gate) & `K=256, N=6144` (down), `K_bits in {3, 4}`
+       - TP8 routed MoE: `K=6144, N=256` (up/gate) & `K=256, N=6144` (down), `K_bits in {3, 4, 5}`
        - TP4 routed MoE: `K=6144, N=512` (up/gate) & `K=512, N=6144` (down), `K_bits in {3, 4, 5}`
        - Configurable L2 policy switch:
            * `--l2-policy evict_first`  (Prelude / Cycle-1 / Coda): `UR6:UR7 = 0x12f00000` on
@@ -1499,11 +1499,13 @@ def generate_moe_x4c(
 # GLM-5.4 Full Production Preset Matrix
 # ============================================================================
 GLM54_PRESETS: list[dict[str, Any]] = [
-    # 1. TP8 routed MoE decode M=8 (K in {3, 4}, L2::evict_first + Cycle-0 evict_normal)
+    # 1. TP8 routed MoE decode M=8 (K in {3, 4, 5}, L2::evict_first)
     {"mode": "moe-m8", "dir": "up", "bits": 3, "k": 6144, "n": 256,  "l2_policy": "evict_first"},
     {"mode": "moe-m8", "dir": "dn", "bits": 3, "k": 256,  "n": 6144, "l2_policy": "evict_first"},
     {"mode": "moe-m8", "dir": "up", "bits": 4, "k": 6144, "n": 256,  "l2_policy": "evict_first"},
     {"mode": "moe-m8", "dir": "dn", "bits": 4, "k": 256,  "n": 6144, "l2_policy": "evict_first"},
+    {"mode": "moe-m8", "dir": "up", "bits": 5, "k": 6144, "n": 256,  "l2_policy": "evict_first"},
+    {"mode": "moe-m8", "dir": "dn", "bits": 5, "k": 256,  "n": 6144, "l2_policy": "evict_first"},
     # 2. TP4 routed MoE decode M=8 (K in {3, 4, 5}, L2::evict_first AND Cycle-0 evict_normal!)
     {"mode": "moe-m8", "dir": "up", "bits": 3, "k": 6144, "n": 512,  "l2_policy": "evict_first"},
     {"mode": "moe-m8", "dir": "dn", "bits": 3, "k": 512,  "n": 6144, "l2_policy": "evict_first"},
@@ -1514,6 +1516,10 @@ GLM54_PRESETS: list[dict[str, Any]] = [
     {"mode": "moe-m8", "dir": "up", "bits": 5, "k": 6144, "n": 512,  "l2_policy": "evict_first"},
     {"mode": "moe-m8", "dir": "dn", "bits": 5, "k": 512,  "n": 6144, "l2_policy": "evict_first"},
     # 3. TP4 & TP8 routed MoE prefill x4c M=64 (K in {3, 4})
+    {"mode": "moe-x4c", "dir": "up", "bits": 3, "k": 6144, "n": 512,  "l2_policy": "evict_first"},
+    {"mode": "moe-x4c", "dir": "dn", "bits": 3, "k": 512,  "n": 6144, "l2_policy": "evict_first"},
+    {"mode": "moe-x4c", "dir": "up", "bits": 3, "k": 6144, "n": 256,  "l2_policy": "evict_first"},
+    {"mode": "moe-x4c", "dir": "dn", "bits": 3, "k": 256,  "n": 6144, "l2_policy": "evict_first"},
     {"mode": "moe-x4c", "dir": "up", "bits": 4, "k": 6144, "n": 512,  "l2_policy": "evict_first"},
     {"mode": "moe-x4c", "dir": "dn", "bits": 4, "k": 512,  "n": 6144, "l2_policy": "evict_first"},
     {"mode": "moe-x4c", "dir": "up", "bits": 4, "k": 6144, "n": 256,  "l2_policy": "evict_first"},

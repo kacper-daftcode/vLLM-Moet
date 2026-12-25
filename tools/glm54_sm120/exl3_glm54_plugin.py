@@ -30,10 +30,14 @@ Key GLM-5.4 architectural properties handled cleanly:
 """
 from __future__ import annotations
 
+import ctypes
 import dataclasses
+import hashlib
+import json
 import math
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 try:
@@ -241,6 +245,103 @@ def resolve_physical_layer_from_prefix(prefix: str) -> tuple[int, int, bool]:
     return slot, effective_to_physical(slot), False
 
 
+def _resolve_cubin_dir(cubin_dir: str | os.PathLike[str] | None = None) -> Path | None:
+    raw = (
+        str(cubin_dir)
+        if cubin_dir is not None
+        else (
+            os.environ.get("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR", "").strip()
+            or os.environ.get("VLLM_MOE_W2_EXL3_WAVE_M8_CUBIN_DIR", "").strip()
+        )
+    )
+    return Path(raw) if raw else None
+
+
+def validate_cubin_manifest(
+    cubin_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """Validate `manifest.json` (and optional `SHA256SUMS`) SHA-256 digests fail-closed.
+
+    Returns the parsed manifest dict when `<cubin_dir>/manifest.json` exists and every
+    listed `.cubin` matches its recorded SHA-256 digest; returns `None` when `cubin_dir`
+    is unset or has no `manifest.json` (legacy GLM-5.3 directory layout).
+    """
+    cdir = _resolve_cubin_dir(cubin_dir)
+    if cdir is None:
+        return None
+    manifest_p = cdir / "manifest.json"
+    if not manifest_p.is_file():
+        return None
+
+    try:
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"EXL3 cubin manifest is corrupt JSON at {manifest_p}: {exc}"
+        ) from exc
+
+    canons = manifest.get("canons") if isinstance(manifest, dict) else None
+    if not isinstance(canons, list) or not canons:
+        raise RuntimeError(
+            f"EXL3 cubin manifest {manifest_p} missing non-empty 'canons' list"
+        )
+
+    sha_sums_map: dict[str, str] | None = None
+    sha_p = cdir / "SHA256SUMS"
+    if sha_p.is_file():
+        sha_sums_map = {}
+        for ln in sha_p.read_text(encoding="utf-8").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            parts = s.split()
+            if len(parts) != 2:
+                raise RuntimeError(f"Malformed SHA256SUMS line in {sha_p}: {ln!r}")
+            sha_sums_map[parts[1]] = parts[0].lower()
+
+    required_keys = {
+        "cubin",
+        "entry",
+        "block_threads",
+        "k",
+        "n",
+        "bits",
+        "mode",
+        "l2_policy",
+        "sha256",
+    }
+    for c in canons:
+        if not isinstance(c, dict):
+            raise RuntimeError(f"Invalid canon entry in {manifest_p}: {c!r}")
+        missing = required_keys - set(c.keys())
+        if missing:
+            raise RuntimeError(
+                f"EXL3 manifest entry {c.get('entry')!r} in {manifest_p} missing keys: "
+                f"{sorted(missing)}"
+            )
+        cubin_name = str(c["cubin"])
+        cubin_p = cdir / cubin_name
+        if not cubin_p.is_file():
+            raise RuntimeError(
+                f"EXL3 manifest {manifest_p} references missing cubin: {cubin_p}"
+            )
+        expected = str(c["sha256"]).strip().lower()
+        actual = hashlib.sha256(cubin_p.read_bytes()).hexdigest().lower()
+        if actual != expected:
+            raise RuntimeError(
+                f"EXL3 cubin SHA-256 mismatch for {cubin_p}: "
+                f"manifest={expected}, actual={actual}"
+            )
+        if sha_sums_map is not None:
+            sum_expected = sha_sums_map.get(cubin_name)
+            if sum_expected != actual:
+                raise RuntimeError(
+                    f"EXL3 SHA256SUMS mismatch for {cubin_p}: "
+                    f"SHA256SUMS={sum_expected!r}, actual={actual}"
+                )
+    return manifest
+
+
 def _import_exl3_tier_symbols() -> tuple[Any, Any, Any]:
     """Import `(Exl3Tier, load_ext, _get_x4c_fast_lib)` from `exl3_tier`."""
     try:
@@ -296,6 +397,24 @@ class Exl3LoopTier:
         self.slot_to_phys: dict[int, int] = {}
         self.slot_policies: dict[int, SlotL2Policy] = {}
         self._exec_tier: Any = exec_tier
+        self._manifest: dict[str, Any] | None = validate_cubin_manifest()
+
+    def has_layer(self, phys_layer: int) -> bool:
+        """Return True if `phys_layer` is present in the EXL3 checkpoint."""
+        return int(phys_layer) in self.ckpt.layers()
+
+    def should_route_exl3(self, prefix: str) -> bool:
+        """Return True if `prefix` should route to EXL3 routed experts.
+
+        Skips EXL3 routing on MTP `L78` whenever `phys not in self.ckpt.layers()`
+        so `draft_mode == "mxfp8"` keeps L78 in MXFP8 seamlessly.
+        """
+        if "mlp.experts" not in prefix:
+            return False
+        slot, phys, is_mtp = resolve_physical_layer_from_prefix(prefix)
+        if (is_mtp or phys == GLM54_PHYSICAL_LAYERS) and not self.has_layer(phys):
+            return False
+        return True
 
     def add_layer(self, phys_layer: int) -> Any:
         """Idempotently load physical layer `phys_layer` into the shared `Exl3Arena`."""
@@ -343,32 +462,77 @@ class Exl3LoopTier:
         ext = getattr(exec_tier, "ext", None)
         bits_set = getattr(st, "bits_set", (st.bits,))
         is_mixed = bool(getattr(st, "is_mixed", False))
-        if ext is not None and hasattr(ext, "exl3_wave_wide_available"):
+        dev_idx = self.device.index or 0
+
+        fast_lib = None
+        if ext is not None or self._manifest is not None or _resolve_cubin_dir() is not None:
+            try:
+                _, _, get_fast_lib = _import_exl3_tier_symbols()
+                fast_lib = get_fast_lib()
+            except Exception:  # noqa: BLE001
+                fast_lib = None
+
+        has_fast_av = fast_lib is not None and hasattr(fast_lib, "exl3_wide_available_c")
+        has_ext_av = ext is not None and hasattr(ext, "exl3_wave_wide_available")
+        has_manifest = self._manifest is not None or (
+            (_resolve_cubin_dir() is not None)
+            and (_resolve_cubin_dir() / "manifest.json").is_file()  # type: ignore[operator]
+        )
+
+        all_fast_ok = False
+        all_ext_ok = False
+        if has_fast_av or has_ext_av:
+            all_fast_ok = True
+            all_ext_ok = True
             for b in bits_set:
-                if not ext.exl3_wave_wide_available(b, st.H, st.I, True):
+                f_ok = (
+                    bool(fast_lib.exl3_wide_available_c(int(dev_idx), int(b), int(st.H), int(st.I)))
+                    if has_fast_av
+                    else False
+                )
+                e_ok = (
+                    bool(ext.exl3_wave_wide_available(b, st.H, st.I, True))
+                    if (has_ext_av and (not f_ok or not has_manifest))
+                    else False
+                )
+                if not f_ok:
+                    all_fast_ok = False
+                if not e_ok:
+                    all_ext_ok = False
+                if not (f_ok or e_ok):
                     raise RuntimeError(
                         f"EXL3 physical layer {phys}: missing guarded SM120 wide canon pair "
                         f"for K={b} H={st.H} I={st.I} in "
                         f"VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
                         f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')!r}"
                     )
-        if is_mixed and ext is not None:
-            _, _, get_fast_lib = _import_exl3_tier_symbols()
-            fast_lib = get_fast_lib()
+
+        use_fast_wide = (
+            (is_mixed and (ext is not None or fast_lib is not None))
+            or (
+                fast_lib is not None
+                and hasattr(fast_lib, "exl3_wide_layer_mixed_c")
+                and all_fast_ok
+                and (has_manifest or not all_ext_ok)
+            )
+        )
+        if use_fast_wide:
             if fast_lib is None or not hasattr(fast_lib, "exl3_wide_layer_mixed_c"):
                 raise RuntimeError(
-                    f"EXL3 physical layer {phys}: mixed per-expert K={bits_set} requires "
+                    f"EXL3 physical layer {phys}: K={bits_set} requires "
                     "VLLM_TQ_EXL3_X4C_FAST_SO built with exl3_wide_layer_mixed_c + "
                     "exl3_x4c_layer_mixed_fast_c"
                 )
-            dev_idx = self.device.index or 0
-            for b in bits_set:
-                rc = fast_lib.exl3_wide_mixed_init_c(dev_idx, int(b), int(st.H), int(st.I))
-                if rc != 0:
-                    raise RuntimeError(
-                        f"EXL3 physical layer {phys}: exl3_wide_mixed_init_c"
-                        f"(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
-                    )
+            if hasattr(fast_lib, "exl3_wide_mixed_init_c") and (
+                self.device.type == "cuda" or not isinstance(fast_lib, ctypes.CDLL)
+            ):
+                for b in bits_set:
+                    rc = fast_lib.exl3_wide_mixed_init_c(int(dev_idx), int(b), int(st.H), int(st.I))
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"EXL3 physical layer {phys}: exl3_wide_mixed_init_c"
+                            f"(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
+                        )
         if getattr(exec_tier, "layers", None):
             if (st.H, st.I, st.E) != (exec_tier.H, exec_tier.I, exec_tier.E):
                 raise ValueError(
@@ -383,10 +547,13 @@ class Exl3LoopTier:
         exec_tier.own[phys] = (
             None if len(st.owned) == st.E else st.owned_mask().to(torch.float32)
         )
+        if hasattr(exec_tier, "_use_fast_wide") and isinstance(exec_tier._use_fast_wide, dict):
+            exec_tier._use_fast_wide[phys] = use_fast_wide
         exec_tier._work_dirty = True
 
     def ensure_exec_tier(self, *, topk: int | None = None) -> Any:
         """Lazily initialize the backing `Exl3Tier` sharing our `Exl3Arena` and stores."""
+        self._manifest = validate_cubin_manifest()
         if self._exec_tier is not None:
             for phys, st in self.stores.items():
                 self._register_store_on_exec_tier(self._exec_tier, phys, st)
@@ -463,6 +630,7 @@ class Exl3Glm54QuantConfig:
         default_bits: int = 4,
         allowed_bits: tuple[int, ...] = (3, 4, 5, 6),
         non_routed_quant: str = "modelopt_mxfp8",
+        draft_mode: str = "auto",
         slab_mb: int = DEFAULT_SLAB_MB,
         wide_max_rows: int = DEFAULT_WIDE_MAX_ROWS,
         modules_to_not_convert: list[str] | None = None,
@@ -473,9 +641,17 @@ class Exl3Glm54QuantConfig:
             validate_integer_k(b, context="allowed_bits") for b in allowed_bits
         )
         self.non_routed_quant = str(non_routed_quant)
+        dm = str(draft_mode).strip().lower()
+        if dm not in ("auto", "mxfp8", "exl3"):
+            raise ValueError(
+                f"Unsupported draft_mode={draft_mode!r}; expected 'auto', 'mxfp8', or 'exl3'"
+            )
+        self.draft_mode = dm
         self.slab_mb = int(slab_mb)
         self.wide_max_rows = int(wide_max_rows)
         self.modules_to_not_convert = list(modules_to_not_convert or [])
+        self._ckpt_layers_cache: frozenset[int] | None = None
+        self._ckpt_layers_checked: bool = False
 
     @classmethod
     def get_name(cls) -> str:
@@ -530,6 +706,10 @@ class Exl3Glm54QuantConfig:
             default_bits=default_bits,
             allowed_bits=tuple(raw_allowed),
             non_routed_quant=config.get("non_routed_quant", "modelopt_mxfp8"),
+            draft_mode=config.get(
+                "draft_mode",
+                os.environ.get("VLLM_MOET_EXL3_DRAFT_MODE", "auto"),
+            ),
             slab_mb=int(
                 config.get(
                     "slab_mb",
@@ -547,6 +727,20 @@ class Exl3Glm54QuantConfig:
             modules_to_not_convert=excluded,
         )
 
+    def available_exl3_layers(self) -> frozenset[int] | None:
+        """Header-only index of physical layers present in `self.exl3_dir` (cached)."""
+        if self._ckpt_layers_checked:
+            return self._ckpt_layers_cache
+        self._ckpt_layers_checked = True
+        idx_path = os.path.join(self.exl3_dir, "model.safetensors.index.json")
+        if Exl3Checkpoint is not None and self.exl3_dir and os.path.isfile(idx_path):
+            ck = Exl3Checkpoint(self.exl3_dir)
+            try:
+                self._ckpt_layers_cache = frozenset(ck.layers())
+            finally:
+                ck.close()
+        return self._ckpt_layers_cache
+
     def is_routed_moe_prefix(self, prefix: str) -> bool:
         return "mlp.experts" in prefix
 
@@ -556,9 +750,34 @@ class Exl3Glm54QuantConfig:
             for ex in self.modules_to_not_convert
         )
 
-    def route_module(self, prefix: str) -> str:
-        """Return which backend serves `prefix`: 'exl3_moe', 'bf16', or 'mxfp8'."""
+    def route_module(
+        self,
+        prefix: str,
+        *,
+        ckpt_layers: set[int] | frozenset[int] | None = None,
+    ) -> str:
+        """Return which backend serves `prefix`: 'exl3_moe', 'bf16', or 'modelopt_mxfp8'.
+
+        When `prefix` targets MTP `L78` (`phys == 78` / `is_mtp`) and either
+        `draft_mode == "mxfp8"` or `78` is absent from the EXL3 checkpoint layers,
+        EXL3 routing is skipped so L78 remains in MXFP8 seamlessly.
+        """
         if self.is_routed_moe_prefix(prefix):
+            try:
+                _, phys, is_mtp = resolve_physical_layer_from_prefix(prefix)
+            except ValueError:
+                phys, is_mtp = -1, False
+            if is_mtp or phys == GLM54_PHYSICAL_LAYERS:
+                if self.draft_mode == "mxfp8":
+                    return self.non_routed_quant
+                if self.draft_mode == "auto":
+                    avail = (
+                        ckpt_layers
+                        if ckpt_layers is not None
+                        else self.available_exl3_layers()
+                    )
+                    if avail is not None and phys not in avail:
+                        return self.non_routed_quant
             return "exl3_moe"
         if self.is_excluded(prefix) or "visual." in prefix or "loop_damp_gates" in prefix:
             return "bf16"
@@ -666,7 +885,12 @@ def register_vllm_exl3_plugin() -> bool:
             return self._loop_tier
 
         def get_quant_method(self, layer: torch.nn.Module, prefix: str):
-            route = self.inner.route_module(prefix)
+            ckpt_layers = (
+                frozenset(self._loop_tier.ckpt.layers())
+                if self._loop_tier is not None
+                else self.inner.available_exl3_layers()
+            )
+            route = self.inner.route_module(prefix, ckpt_layers=ckpt_layers)
             if route == "exl3_moe":
                 from vllm.model_executor.layers.fused_moe import (  # type: ignore[import-not-found]
                     FusedMoEMethodBase,
@@ -676,6 +900,12 @@ def register_vllm_exl3_plugin() -> bool:
                 )
 
                 slot, phys, is_mtp = resolve_physical_layer_from_prefix(prefix)
+                if (
+                    (is_mtp or phys == GLM54_PHYSICAL_LAYERS)
+                    and ckpt_layers is not None
+                    and phys not in ckpt_layers
+                ):
+                    return self._mxfp8.get_quant_method(layer, prefix)
                 pol = slot_l2_policy(slot, is_mtp=is_mtp)
                 parent_cfg = self
 

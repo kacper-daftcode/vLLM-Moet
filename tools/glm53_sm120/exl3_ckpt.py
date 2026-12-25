@@ -11,7 +11,7 @@ about K is configured externally.
 Checkpoint layout (written by exllamav3 or `build_exl3_mixed_ckpt.py`):
     model.safetensors.index.json   weight_map: tensor name -> shard file
     *.safetensors
-    model.layers.{L}.mlp.experts.{E}.{gate_proj,up_proj,down_proj}.{trellis,suh,svh,mul1}
+    model.{layers,language_model.layers}.{L}.mlp.experts.{E}.{gate_proj,up_proj,down_proj}.{trellis,suh,svh,mul1}
       trellis int16 [in/16][out/16][16*K]   suh fp16 [in]   svh fp16 [out]   mul1 int32 = 0x83DCD12D
 
 What the decode-wave / x4c canons need: the trellis exactly as stored, viewed as uint32 words, at an
@@ -46,7 +46,10 @@ import numpy as np
 MUL1 = 0x83DCD12D
 PROJ = ("gate_proj", "up_proj", "down_proj")
 PTAB_ROWS = ("g.trellis", "u.trellis", "g.suh", "u.suh", "g.svh", "u.svh", "d.trellis", "d.suh", "d.svh")
-_NAME = re.compile(r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(trellis|suh|svh|mul1)$")
+_NAME = re.compile(
+    r"^model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(gate_proj|up_proj|down_proj)\.(trellis|suh|svh|mul1)$"
+)
 _DT = {"I16": np.int16, "F16": np.float16, "I32": np.int32}
 
 
@@ -70,16 +73,35 @@ class Exl3Checkpoint:
             wm = json.load(f)["weight_map"]
         self._shard_of: dict[int, str | None] = {}
         self._shards_of: dict[int, set[str]] = {}
+        self._prefix_of: dict[int, str] = {}
+        prefix_counts: dict[str, int] = {}
         per: dict[int, set[int]] = {}
         for name, shard in wm.items():
             m = _NAME.match(name)
             if not m:
                 continue
             L, e = int(m.group(1)), int(m.group(2))
+            pfx = (
+                "model.language_model.layers."
+                if name.startswith("model.language_model.layers.")
+                else "model.layers."
+            )
+            if L in self._prefix_of:
+                assert self._prefix_of[L] == pfx, (
+                    f"layer {L}: conflicting tensor prefixes {self._prefix_of[L]!r} vs {pfx!r}"
+                )
+            else:
+                self._prefix_of[L] = pfx
+            prefix_counts[pfx] = prefix_counts.get(pfx, 0) + 1
             per.setdefault(L, set()).add(e)
             self._shards_of.setdefault(L, set()).add(shard)
             if self._shard_of.setdefault(L, shard) != shard:
                 self._shard_of[L] = None
+        self._layer_prefix: str = (
+            max(prefix_counts.items(), key=lambda kv: kv[1])[0]
+            if prefix_counts
+            else "model.layers."
+        )
         self._wm = wm
         self.num_experts = {L: len(v) for L, v in per.items()}
         for L, v in per.items():
@@ -92,6 +114,16 @@ class Exl3Checkpoint:
     # ---- index ----
     def layers(self):
         return sorted(self.num_experts)
+
+    def layer_prefix(self, layer: int) -> str:
+        """Return checkpoint tensor prefix for `layer` ('model.layers.' or 'model.language_model.layers.')."""
+        pof = getattr(self, "_prefix_of", None)
+        if pof and layer in pof:
+            return pof[layer]
+        return getattr(self, "_layer_prefix", "model.layers.")
+
+    def _experts_prefix(self, layer: int) -> str:
+        return f"{self.layer_prefix(layer)}{layer}.mlp.experts."
 
     def _header(self, shard: str):
         with self._lock:
@@ -113,7 +145,7 @@ class Exl3Checkpoint:
         """Geometry and per-expert K widths of a layer from safetensors headers."""
         if layer not in self._meta:
             E = self.num_experts[layer]
-            p = f"model.layers.{layer}.mlp.experts."
+            p = self._experts_prefix(layer)
             g0 = self.tensor(f"{p}0.gate_proj.trellis")[4]
             H, I = g0[0] * 16, g0[1] * 16
             expert_bits: list[int] = []
@@ -181,7 +213,7 @@ class Exl3Checkpoint:
         return a.reshape(shape) if shape else a
 
     def check_mul1(self, layer: int, e: int):
-        p = f"model.layers.{layer}.mlp.experts.{e}."
+        p = f"{self._experts_prefix(layer)}{e}."
         for pr in PROJ:
             v = int(self.view(p + pr + ".mul1").astype(np.uint32).reshape(-1)[0])
             if v != MUL1:
@@ -195,7 +227,7 @@ class Exl3Checkpoint:
         n = m["I"] // tp
         assert m["I"] % tp == 0 and n % 128 == 0, f"I/tp = {m['I']}/{tp} must be a multiple of 128"
         ts, sl = slice(rank * n // 16, (rank + 1) * n // 16), slice(rank * n, (rank + 1) * n)
-        p = f"model.layers.{layer}.mlp.experts.{e}."
+        p = f"{self._experts_prefix(layer)}{e}."
         v = self.view
         return dict(
             bits=m["expert_bits"][e],
@@ -210,7 +242,7 @@ class Exl3Checkpoint:
     def layer_spans(self, layer: int) -> list[tuple[str, int, int]]:
         """-> list of (shard, lo, hi) byte spans touched by this layer's routed-expert tensors."""
         m = self.layer_meta(layer)
-        p = f"model.layers.{layer}.mlp.experts."
+        p = self._experts_prefix(layer)
         spans: dict[str, list[int]] = {}
         for e in range(m["E"]):
             for pr in PROJ:
@@ -446,7 +478,12 @@ class Exl3LayerStore:
 
         cuda = dev.type == "cuda"
         ts, sl = slice(rank * I // 16, (rank + 1) * I // 16), slice(rank * I, (rank + 1) * I)
-        p = f"model.layers.{layer}.mlp.experts."
+        layer_pfx = (
+            ckpt.layer_prefix(layer)
+            if hasattr(ckpt, "layer_prefix")
+            else getattr(ckpt, "_layer_prefix", "model.layers.")
+        )
+        p = f"{layer_pfx}{layer}.mlp.experts."
         v = ckpt.view
         tl = threading.local()
 

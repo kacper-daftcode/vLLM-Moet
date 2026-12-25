@@ -11,7 +11,7 @@ Checks performed (FAILS CLOSED on any violation):
        - `glm54_loop_boundary_sm120`: ALL kernels strictly <= 64 registers
        - `glm54_dualbank_mla_sm120`: compact NVFP4 & Trellis-KV SMEM strictly < 48 KiB (2 CTAs/SM)
        - `glm54_dsa_indexer_topk_sm120`: SMEM strictly < 48 KiB (2 CTAs/SM)
-  2. `cuobjdump -sass` instruction-level silicon-law audit (ALL 3 CUDA cubins + ALL 22 EXL3 cubins):
+  2. `cuobjdump -sass` instruction-level silicon-law audit (ALL 3 CUDA cubins + ALL 28 EXL3 cubins):
        - FORBIDS: `LDL`, `STL`, `ATOMS.CAST.SPIN`, `CCTL.E.RML2`, `CCTL.IVALL`, `FFMA2`,
          `MATCH.ANY`, `STG.E.EF`
        - REQUIRES:
@@ -213,8 +213,8 @@ def _audit_exl3_remediations(kernels_dir: Path, exl3_dir: Path, failures: list[s
         return
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
     canons = manifest.get("canons", [])
-    if len(canons) != 22:
-        failures.append(f"[P0-4] manifest.json expected 22 canons, got {len(canons)}")
+    if len(canons) != 28:
+        failures.append(f"[P0-4] manifest.json expected 28 canons, got {len(canons)}")
     sha_map: dict[str, str] = {}
     for ln in sha_p.read_text(encoding="utf-8").splitlines():
         if ln.strip():
@@ -243,10 +243,17 @@ def _audit_exl3_remediations(kernels_dir: Path, exl3_dir: Path, failures: list[s
     moe_up_dumps = [p for p in moe_m8_dumps if "_uk" in p.name]
     moe_dn_dumps = [p for p in moe_m8_dumps if "_dk" in p.name]
     k3_dumps = sorted(exl3_dir.glob("glm54_moe_[ud]k3_m8g_*.cuobjdump.sass"))
-    if len(moe_m8_dumps) != 12 or len(moe_up_dumps) != 6 or len(moe_dn_dumps) != 6 or len(k3_dumps) != 4:
+    x4c_dumps = sorted(exl3_dir.glob("glm54_moe_x4c_*.cuobjdump.sass"))
+    if (
+        len(moe_m8_dumps) != 14
+        or len(moe_up_dumps) != 7
+        or len(moe_dn_dumps) != 7
+        or len(k3_dumps) != 4
+        or len(x4c_dumps) != 8
+    ):
         failures.append(
-            f"[EXL3-COUNT] Unexpected moe-m8 counts: total={len(moe_m8_dumps)} up={len(moe_up_dumps)} "
-            f"dn={len(moe_dn_dumps)} k3={len(k3_dumps)}"
+            f"[EXL3-COUNT] Unexpected moe counts: moe_m8={len(moe_m8_dumps)} up={len(moe_up_dumps)} "
+            f"dn={len(moe_dn_dumps)} k3={len(k3_dumps)} x4c={len(x4c_dumps)}"
         )
 
     # P0-1: R15 != R18 in all 12 moe-m8 epilogues (and R1 != R2 in all 12 guards)

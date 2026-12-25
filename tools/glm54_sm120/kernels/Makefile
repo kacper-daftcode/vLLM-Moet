@@ -66,7 +66,7 @@ $(BUILD_DIR)/lib%.so: %.cu | $(BUILD_DIR)
 	$(DOCKER_RUN) nvcc $(NVCC_FLAGS) -Xcompiler -fPIC -shared $< -o build/lib$*.so
 
 exl3: | $(BUILD_DIR)
-	@echo "[CUBIT SM120 EXL3 SASS] Generating & CUBIT_VERIFY all 22 GLM-5.4 canons"
+	@echo "[CUBIT SM120 EXL3 SASS] Generating & CUBIT_VERIFY all 28 GLM-5.4 canons"
 	python3 $(KERNELS_DIR)/gen_glm54_exl3_sass.py --preset all --assemble --out-dir $(EXL3_DIR)
 
 sass: cuda shared exl3

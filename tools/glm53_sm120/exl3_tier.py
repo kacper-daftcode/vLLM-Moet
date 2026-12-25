@@ -26,6 +26,7 @@ Routes of `forward_topk` (rows T of one MoE layer call):
 """
 from __future__ import annotations
 
+import ctypes
 import importlib
 import os
 import sys
@@ -148,8 +149,28 @@ def _get_x4c_fast_lib():
             lib.exl3_x4c_set_vmm_wb_c.argtypes = [ctypes.c_int]
             lib.exl3_x4c_set_vmm_wb_c.restype = None
 
+        if hasattr(lib, "exl3_wide_available_c"):
+            lib.exl3_wide_available_c.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.exl3_wide_available_c.restype = ctypes.c_int
+
+        if hasattr(lib, "exl3_x4c_available_c"):
+            lib.exl3_x4c_available_c.argtypes = [
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.exl3_x4c_available_c.restype = ctypes.c_int
+
         _X4C_FAST_LIB = lib
     return _X4C_FAST_LIB
+
+
+def _cubin_dir_has_manifest() -> bool:
+    d = (
+        os.environ.get("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR", "").strip()
+        or os.environ.get("VLLM_MOE_W2_EXL3_WAVE_M8_CUBIN_DIR", "").strip()
+    )
+    return bool(d and os.path.isfile(os.path.join(d, "manifest.json")))
 
 
 try:
@@ -268,6 +289,7 @@ class Exl3Tier:
         self.stores: dict[int, Exl3LayerStore] = {}
         self.own: dict[int, torch.Tensor | None] = {}
         self.reach: dict[int, int] = {}
+        self._use_fast_wide: dict[int, bool] = {}
         self.H = self.I = self.E = 0
         self.n_cap = 0
         self._gen = None
@@ -277,6 +299,38 @@ class Exl3Tier:
             self.add_layer(int(li))
         if self.layers:
             self._ensure_work()
+
+    def _fast_wide_available(self, bits: int, H: int, I: int) -> bool:
+        fast_lib = _get_x4c_fast_lib()
+        if fast_lib is None or not hasattr(fast_lib, "exl3_wide_available_c"):
+            return False
+        dev_idx = self.dev.index or 0
+        return bool(fast_lib.exl3_wide_available_c(int(dev_idx), int(bits), int(H), int(I)))
+
+    def _fast_x4c_available(self, bits: int, H: int, I: int) -> bool:
+        fast_lib = _get_x4c_fast_lib()
+        if fast_lib is None or not hasattr(fast_lib, "exl3_x4c_available_c"):
+            return False
+        dev_idx = self.dev.index or 0
+        return bool(fast_lib.exl3_x4c_available_c(int(dev_idx), int(bits), int(H), int(I)))
+
+    def _should_use_fast_wide(self, li: int, st) -> bool:
+        if li in self._use_fast_wide:
+            return self._use_fast_wide[li]
+        if bool(getattr(st, "is_mixed", False)):
+            return True
+        fast_lib = _get_x4c_fast_lib()
+        if fast_lib is None or not hasattr(fast_lib, "exl3_wide_layer_mixed_c"):
+            return False
+        bits_set = getattr(st, "bits_set", (st.bits,))
+        if not all(self._fast_wide_available(int(b), int(st.H), int(st.I)) for b in bits_set):
+            return False
+        if _cubin_dir_has_manifest():
+            return True
+        ext_av = getattr(self.ext, "exl3_wave_wide_available", None)
+        if ext_av is None:
+            return True
+        return not all(bool(ext_av(b, st.H, st.I, True)) for b in bits_set)
 
     def add_layer(self, li: int) -> None:
         if li in self.stores:
@@ -289,30 +343,57 @@ class Exl3Tier:
         )
         bits_set = getattr(st, "bits_set", (st.bits,))
         is_mixed = bool(getattr(st, "is_mixed", False))
+        fast_lib = _get_x4c_fast_lib()
+        ext_av = getattr(self.ext, "exl3_wave_wide_available", None)
 
+        all_fast_ok = True
+        all_ext_ok = True
         for b in bits_set:
-            if not self.ext.exl3_wave_wide_available(b, st.H, st.I, True):
+            f_ok = self._fast_wide_available(int(b), int(st.H), int(st.I))
+            e_ok = bool(ext_av(b, st.H, st.I, True)) if (not f_ok and ext_av is not None) else (
+                bool(ext_av(b, st.H, st.I, True)) if (ext_av is not None and not _cubin_dir_has_manifest()) else False
+            )
+            if not f_ok:
+                all_fast_ok = False
+            if not e_ok:
+                all_ext_ok = False
+            if not (f_ok or e_ok):
+                desc = (
+                    self.ext.exl3_wave_wide_describe().strip()
+                    if (self.ext is not None and hasattr(self.ext, "exl3_wave_wide_describe"))
+                    else ""
+                )
                 raise RuntimeError(
                     f"layer {li}: no guarded wide canon pair for K={b} H={st.H} I={st.I} "
-                    f"(uk{b}_m8w_k6144{'_n512' if st.I == 512 else ''} + dk{b}_m8g_"
-                    f"{'k512_' if st.I == 512 else ''}n6144 in VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
-                    f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')}): "
-                    + self.ext.exl3_wave_wide_describe().strip())
+                    f"(manifest.json or uk{b}_m8w_k6144{'_n' + str(st.I) if st.I != 2048 else ''} + "
+                    f"dk{b}_m8g_{'k' + str(st.I) + '_' if st.I != 2048 else ''}n6144 in "
+                    f"VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
+                    f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')}): " + desc
+                )
 
-        if is_mixed:
-            fast_lib = _get_x4c_fast_lib()
+        use_fast_wide = is_mixed or (
+            fast_lib is not None
+            and hasattr(fast_lib, "exl3_wide_layer_mixed_c")
+            and all_fast_ok
+            and (_cubin_dir_has_manifest() or not all_ext_ok)
+        )
+        if use_fast_wide:
             if fast_lib is None or not hasattr(fast_lib, "exl3_wide_layer_mixed_c"):
                 raise RuntimeError(
-                    f"layer {li}: mixed per-expert K={bits_set} requires VLLM_TQ_EXL3_X4C_FAST_SO "
+                    f"layer {li}: K={bits_set} requires VLLM_TQ_EXL3_X4C_FAST_SO "
                     "built with exl3_wide_layer_mixed_c + exl3_x4c_layer_mixed_fast_c"
                 )
-            dev_idx = self.dev.index or 0
-            for b in bits_set:
-                rc = fast_lib.exl3_wide_mixed_init_c(dev_idx, int(b), int(st.H), int(st.I))
-                if rc != 0:
-                    raise RuntimeError(
-                        f"layer {li}: exl3_wide_mixed_init_c(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
-                    )
+            if hasattr(fast_lib, "exl3_wide_mixed_init_c") and (
+                self.dev.type == "cuda" or not isinstance(fast_lib, ctypes.CDLL)
+            ):
+                dev_idx = self.dev.index or 0
+                for b in bits_set:
+                    rc = fast_lib.exl3_wide_mixed_init_c(dev_idx, int(b), int(st.H), int(st.I))
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"layer {li}: exl3_wide_mixed_init_c(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
+                        )
+        self._use_fast_wide[li] = use_fast_wide
 
         if self.layers:
             assert (st.H, st.I, st.E) == (self.H, self.I, self.E), "one geometry per tier"
@@ -357,7 +438,8 @@ class Exl3Tier:
         n = max(sum(self._layer_wide_caps(li, self.max_rows)) for li in self.layers)
         if n <= self.n_cap:
             return
-        assert not torch.cuda.is_current_stream_capturing(), "tier work buffers must exist before graph capture"
+        if self.dev.type == "cuda" and torch.cuda.is_available():
+            assert not torch.cuda.is_current_stream_capturing(), "tier work buffers must exist before graph capture"
         self.n_cap = n
         dv, hv = self.dev, torch.half
         self.rm = torch.full((n, 8), -1, dtype=torch.int32, device=dv)
@@ -472,14 +554,18 @@ class Exl3Tier:
 
     def x4c_ok(self, li: int) -> bool:
         st = self.stores[li]
+        bits_set = getattr(st, "bits_set", (st.bits,))
+        fl = _get_x4c_fast_lib()
+        if getattr(st, "is_mixed", False):
+            if fl is None or not hasattr(fl, "exl3_x4c_layer_mixed_fast_c"):
+                return False
+        if fl is not None and hasattr(fl, "exl3_x4c_available_c"):
+            dev_idx = self.dev.index or 0
+            if all(bool(fl.exl3_x4c_available_c(int(dev_idx), int(b), int(st.H), int(st.I))) for b in bits_set):
+                return True
         av = getattr(self.ext, "exl3_wave_x4c_available", None)
         if av is None:
             return False
-        bits_set = getattr(st, "bits_set", (st.bits,))
-        if getattr(st, "is_mixed", False):
-            fl = _get_x4c_fast_lib()
-            if fl is None or not hasattr(fl, "exl3_x4c_layer_mixed_fast_c"):
-                return False
         return all(bool(av(b, st.H, st.I)) for b in bits_set)
 
     def prefill_route(self, li: int, rows: int | None = None) -> str:
@@ -534,25 +620,38 @@ class Exl3Tier:
             idb = self.idb[:T]
             idb.copy_(ids)
 
-        if getattr(st, "is_mixed", False):
-            ba, bb = st.bits_set
-            na, nb = self._layer_wide_caps(li, T)
+        is_mixed = bool(getattr(st, "is_mixed", False))
+        if is_mixed or self._should_use_fast_wide(li, st):
+            bits_set = getattr(st, "bits_set", (st.bits,))
+            if is_mixed:
+                ba, bb = bits_set
+                na, nb = self._layer_wide_caps(li, T)
+                anc_a, anc_b = int(st.anchors[ba]), int(st.anchors[bb])
+            else:
+                ba = int(bits_set[0])
+                bb = 0
+                na = slot_cap(T, self.topk, self.reach[li])
+                nb = 0
+                anchors = getattr(st, "anchors", None)
+                anc_a = int(anchors[ba]) if (isinstance(anchors, dict) and ba in anchors) else int(st.anchor)
+                anc_b = anc_a
             fast_lib = _get_x4c_fast_lib()
+            ebits_ptr = st.expert_bits_dev.data_ptr() if getattr(st, "expert_bits_dev", None) is not None else 0
             rc = fast_lib.exl3_wide_layer_mixed_c(
                 self.dev.index or 0,
                 torch.cuda.current_stream(self.dev).cuda_stream,
                 xh.data_ptr(), out.data_ptr(),
                 idb.data_ptr(), wz.data_ptr(),
-                st.ptab.data_ptr(), st.expert_bits_dev.data_ptr(),
+                st.ptab.data_ptr(), ebits_ptr,
                 self.rm.data_ptr(), self.rw.data_ptr(), self.st.data_ptr(), self.nl.data_ptr(),
                 self.a_had.data_ptr(), self.c_up.data_ptr(), self.d_in.data_ptr(), self.c_down.data_ptr(),
                 int(T), int(self.topk), int(st.E), int(self.H), int(self.I),
                 int(ba), int(bb), int(na), int(nb),
-                int(st.anchors[ba]), int(st.anchors[bb]),
+                anc_a, anc_b,
                 1 if idb.dtype == torch.int32 else 0,
                 1 if wz.dtype == torch.half else 0,
                 1,
-                int(self.mixed_wide_par),
+                int(self.mixed_wide_par) if is_mixed else 0,
                 float(self.act_limit),
             )
             if rc != 0:
@@ -579,8 +678,9 @@ class Exl3Tier:
             else:
                 wz = self._weights(li, topk_ids, topk_weights, mask, self.wz[:T])
             return self._wide(li, x, topk_ids, wz)
-        assert not torch.cuda.is_current_stream_capturing(), \
-            f"{T} rows inside CUDA-graph capture: the capture envelope must end at max_rows = {self.max_rows}"
+        if self.dev.type == "cuda" and torch.cuda.is_available():
+            assert not torch.cuda.is_current_stream_capturing(), \
+                f"{T} rows inside CUDA-graph capture: the capture envelope must end at max_rows = {self.max_rows}"
         route = self.prefill_route(li, T)
         _use_fast_x4c = (route == "x4c" and _get_x4c_fast_lib() is not None)
         y = torch.empty((T, self.H), dtype=torch.float32, device=self.dev) if _use_fast_x4c else torch.zeros((T, self.H), dtype=torch.float32, device=self.dev)
