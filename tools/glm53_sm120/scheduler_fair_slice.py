@@ -439,6 +439,7 @@ class Scheduler(SchedulerInterface):
         self._tq_fs_last_d = 0.0  # share mode: the last measured decode step, seconds
         self._tq_fs_last_done = 0.0  # when the last batch was processed
         self._tq_fs_dsteps = 1 << 30  # decode steps scheduled since the last prefill step
+        self._tq_fs_pstep_seq = 0  # prefill step counter for SRPT anti-starvation
         # for the log line: prefill steps, their seconds, decode steps, their seconds, time of the last line
         self._tq_fs_stat = [0, 0.0, 0, 0.0, time.monotonic()]
         if _TQ_FS_MSG:
@@ -451,7 +452,7 @@ class Scheduler(SchedulerInterface):
             )
         elif _TQ_FS_ON:
             logger.info(
-                "TQ_FAIR slice: %s: prefill steps of %d tokens (shared by the long prefills), decode steps "
+                "TQ_FAIR slice: %s: prefill steps of %d tokens (SRPT+anti-starve 1/8, zero-copy prefill re-entry), decode steps "
                 "take at most %d prompt tokens%s",
                 f"VLLM_TQ_FAIR_PREFILL_SHARE={_TQ_FS_SHARE:g}"
                 if _TQ_FS_MODE == "share"
@@ -563,11 +564,13 @@ class Scheduler(SchedulerInterface):
             _lp_threshold = min(_lp_threshold, _TQ_LP_DYN_T)
 
         # TQ_FAIR slice: in a shared engine, is this a decode step (the long prefills wait) or a prefill step
-        # (they share one slice)? All three locals stay False / 0 when the policy is off; a lone request is
-        # scheduled as above.
+        # (SRPT single-slice with anti-starvation)? All locals stay False / None / 0 when the policy is off;
+        # a lone request is scheduled as above.
         _tq_fs_dec = False  # a decoding request is in the running queue
         _tq_fs_defer = False  # this is a decode step
         _tq_fs_short_left = 0  # decode step: prompt tokens it may still take
+        _tq_fs_long_alloc: dict[str, int] | None = None  # prefill step: req_id -> slice cap
+        _tq_fs_wait_left = 0  # prefill step: prompt tokens WAITING may still take
         if self._tq_fs_on and token_budget > 0:
             _tq_fs_dec = any(not r.is_prefill_chunk for r in self.running)
             # shared: also with a request that is blocked for now (its KV is being loaded by a connector,
@@ -579,7 +582,8 @@ class Scheduler(SchedulerInterface):
                 + len(self.skipped_waiting)
                 - self.num_waiting_for_streaming_input
             ) > 1:
-                _tq_fs_defer, _lp_threshold = self._tq_fs_decide()
+                _tq_fs_defer, _tq_fs_long_alloc, _tq_fs_wait_left = self._tq_fs_decide()
+                _lp_threshold = 0
                 _tq_fs_short_left = _TQ_FS_SHORT
 
         # Encoder-related.
@@ -652,7 +656,18 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
-            if 0 < _lp_threshold < num_new_tokens:  # TQ_FAIR
+            if (
+                _tq_fs_long_alloc is not None
+                and request.is_prefill_chunk
+                and num_new_tokens > _TQ_FS_SHORT
+            ):
+                _tq_alloc = _tq_fs_long_alloc.get(request.request_id, 0)
+                if _tq_alloc <= 0:
+                    req_index += 1
+                    continue
+                if num_new_tokens > _tq_alloc:
+                    num_new_tokens = _tq_alloc
+            elif 0 < _lp_threshold < num_new_tokens:  # TQ_FAIR
                 num_new_tokens = _lp_threshold
             num_new_tokens = min(num_new_tokens, token_budget)
 
@@ -1014,6 +1029,13 @@ class Scheduler(SchedulerInterface):
                         if _tq_fs_short_left <= 0:
                             break
                         threshold = _tq_fs_short_left
+                    elif _tq_fs_long_alloc is not None and not pad_spec_decode:
+                        # TQ_FAIR slice: on a prefill step, WAITING gets either the leftover
+                        # slice budget (if running long prefills didn't fill it) or the
+                        # reserved short allowance so a burst in WAITING cannot blow up the step.
+                        if _tq_fs_wait_left <= 0:
+                            break
+                        threshold = _tq_fs_wait_left
                     if 0 < threshold < num_new_tokens:
                         num_new_tokens = threshold
 
@@ -1177,6 +1199,8 @@ class Scheduler(SchedulerInterface):
                 token_budget -= num_new_tokens
                 if _tq_fs_defer and not pad_spec_decode:  # TQ_FAIR slice
                     _tq_fs_short_left -= num_new_tokens
+                elif _tq_fs_long_alloc is not None and not pad_spec_decode:
+                    _tq_fs_wait_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
@@ -1339,19 +1363,22 @@ class Scheduler(SchedulerInterface):
         return scheduler_output
 
     # ---- TQ_FAIR slice ----
-    def _tq_fs_decide(self) -> tuple[bool, int]:
+    def _tq_fs_decide(self) -> tuple[bool, dict[str, int] | None, int]:
         """Called once per schedule() of a shared engine (more than one request).
-        -> (True, 0) = a decode step; (False, chunk cap per request) = a prefill step."""
-        n_long = 0  # running prefills that do not fit a decode step
+        -> (True, None, 0) = a decode step;
+        -> (False, long_alloc, wait_left) = a prefill step allocating one slice by SRPT
+           (shortest remaining prefill first, FCFS tie-break, oldest-first every 8th
+           contended prefill step for anti-starvation)."""
+        long_reqs: list[tuple[int, int, str]] = []  # (need, running_idx, req_id)
         other = 0  # tokens this step owes to the decoding requests and to the short prefills
         ready = False  # a decoding request can take a step now (the RUNNING loop's own tests)
-        for r in self.running:
+        for idx, r in enumerate(self.running):
             need = (
                 r.num_tokens_with_spec + r.num_output_placeholders - r.num_computed_tokens
             )
             if r.is_prefill_chunk:
                 if need > _TQ_FS_SHORT:
-                    n_long += 1
+                    long_reqs.append((need, idx, r.request_id))
                 else:
                     other += need
             else:
@@ -1402,10 +1429,32 @@ class Scheduler(SchedulerInterface):
                 room -= _TQ_FS_SHORT
             if room <= _TQ_FS_SHORT:
                 room = _TQ_FS_CHUNK
-            return False, max(1, min(_TQ_FS_CHUNK, room) // max(1, n_long))
+            slice_budget = min(_TQ_FS_CHUNK, room)
+            long_alloc: dict[str, int] = {}
+            rem = slice_budget
+            if long_reqs:
+                if len(long_reqs) > 1:
+                    if self._tq_fs_pstep_seq % 8 == 7:
+                        # Anti-starvation: 1 in 8 contended prefill steps serves the oldest long prefill first.
+                        ordered = [long_reqs[0]] + sorted(long_reqs[1:])
+                    else:
+                        ordered = sorted(long_reqs)
+                    self._tq_fs_pstep_seq += 1
+                else:
+                    ordered = long_reqs
+                for need, _, rid in ordered:
+                    if rem <= 0:
+                        break
+                    take = min(need, rem)
+                    long_alloc[rid] = take
+                    rem -= take
+            wait_left = (
+                max(_TQ_FS_SHORT, rem) if _TQ_FS_SHORT > 0 else slice_budget
+            )
+            return False, long_alloc, wait_left
         # a decode step: no chunk cap of its own (the long prefills are left out, the waiting queue
         # takes at most the short allowance, a short prefill is at most that long)
-        return True, 0
+        return True, None, 0
 
     def _tq_fs_note(
         self,
@@ -1639,16 +1688,18 @@ class Scheduler(SchedulerInterface):
                 new_token_ids.append(token_ids)
             if idx >= num_running_reqs:
                 resumed_req_ids.add(req_id)
+            num_out = req.num_output_tokens + req.num_output_placeholders
             if not self.use_v2_model_runner:  # noqa: SIM102
-                if req_id not in self.prev_step_scheduled_req_ids:
+                if (
+                    req_id not in self.prev_step_scheduled_req_ids
+                    and (num_out > 0 or not self._tq_fs_on)
+                ):
                     all_token_ids[req_id] = req.all_token_ids.copy()
             new_block_ids.append(
                 req_to_new_blocks[req_id].get_block_ids(allow_none=True)
             )
             num_computed_tokens.append(req.num_computed_tokens)
-            num_output_tokens.append(
-                req.num_output_tokens + req.num_output_placeholders
-            )
+            num_output_tokens.append(num_out)
 
         return CachedRequestData(
             req_ids=req_ids,
