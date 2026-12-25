@@ -40,6 +40,7 @@ IMAGES=(
   "dsv41-hybrid-znver4-r39|vllm-moet-sm120:dsv41-nightly-df3bd094-r39-hyb-engram|Dockerfile.sm120-dsv41-nightly (CPU_TIER+ENGRAM_V2)"
   "glm53-base-2026.09.19-rc2|glm53-stack:2026.09.19-rc2|preserved base for Dockerfile.sm120-glm53"
   "glm53-exl3-r2|vllm-moet-sm120:glm53-exl3-r2|Dockerfile.sm120-glm53"
+  "glm54-nvfp4-r1|vllm-moet-sm120:glm54-nvfp4-r1|Dockerfile.sm120-glm54 + sasskit Gate 0+1+3 l2ef mxfp8_gemm_cutlass_sm120.so"
   "k31-hybrid-r18|vllm-moet-sm120:k31-hybrid-r18|docker/sm120/k31_hybrid/Dockerfile.r18"
   "qwen4-exl3-tkv-r2|vllm-moet-sm120:qwen4-exl3-tkv-r2|Dockerfile.sm120-qwen4"
   "qwen38-20073-r2|vllm-moet-sm120:qwen38-20073-r2|Dockerfile.sm120-qwen38"
