@@ -17,13 +17,15 @@
 #
 # Build (repo root):
 #   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm54 -t vllm-moet-sm120:glm54 .
-# Serve (8x RTX PRO 6000 Re-entrant PP2 cut=42, DFlash2, NVFP4 KV):
-#   GPUS=0,1,2,3,4,5,6,7 MODE=pp2_reent WEIGHT_FORMAT=exl3_mixed KV_DTYPE=nvfp4_ds_mla \
+# Serve (8x RTX PRO 6000 TP=8 default, NVFP4 KV, DFlash2):
+#   GPUS=0,1,2,3,4,5,6,7 MODE=tp8 WEIGHT_FORMAT=exl3_mixed KV_DTYPE=nvfp4_ds_mla \
 #     SPEC=dflash2 MODEL_DIR=/srv/models/GLM-5.4-EXL3-4.50bpw \
 #     IMAGE=vllm-moet-sm120:glm54 docker/sm120/run-glm54-sm120.sh
 
 ARG BASE_IMAGE=vllm/vllm-openai:glm54
 FROM ${BASE_IMAGE}
+
+SHELL ["/bin/bash", "-c"]
 
 ARG FD_ARCHIVE_URL=https://github.com/kacper-daftcode/flying-dutchman/archive
 ARG FD_REF=v1.5.0-glm53
@@ -48,7 +50,10 @@ RUN python3 -c "import io, os, tarfile, urllib.request; url='${FD_ARCHIVE_URL}/$
 # 2. Build libexl3_x4c_fast.so (uncompressed fatbin for sasskit/cubit compatibility)
 COPY tools/glm53_sm120/exl3_x4c_fast.cu /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu
 RUN mkdir -p /opt/x4c-fast \
-    && nvcc -O3 -arch=sm_120 -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++17 \
+    && set -euo pipefail \
+    && CU13_INC="$(python3 -c 'import os, site, sysconfig; cands = [os.path.join(p, "nvidia", "cu13", "include") for p in (*site.getsitepackages(), sysconfig.get_paths().get("purelib", ""), sysconfig.get_paths().get("platlib", "")) if p]; print(next((c for c in cands if os.path.isdir(c)), ""))')" \
+    && if [ -n "${CU13_INC}" ]; then export CPATH="${CU13_INC}${CPATH:+:${CPATH}}"; fi \
+    && nvcc -O3 -arch=sm_120 -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++20 --use_fast_math \
        /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu -ldl \
        -o /opt/x4c-fast/libexl3_x4c_fast.so \
     && ls -lh /opt/x4c-fast/libexl3_x4c_fast.so
@@ -57,11 +62,13 @@ RUN mkdir -p /opt/x4c-fast \
 COPY tools/glm54_sm120/ /opt/vllm-moet/tools/glm54_sm120/
 RUN mkdir -p /opt/vllm-moet/glm54_sm120/lib \
     && set -euo pipefail \
+    && CU13_INC="$(python3 -c 'import os, site, sysconfig; cands = [os.path.join(p, "nvidia", "cu13", "include") for p in (*site.getsitepackages(), sysconfig.get_paths().get("purelib", ""), sysconfig.get_paths().get("platlib", "")) if p]; print(next((c for c in cands if os.path.isdir(c)), ""))')" \
+    && if [ -n "${CU13_INC}" ]; then export CPATH="${CU13_INC}${CPATH:+:${CPATH}}"; fi \
     && for kname in glm54_dualbank_mla_sm120 glm54_loop_boundary_sm120 glm54_dsa_indexer_topk_sm120; do \
          src="/opt/vllm-moet/tools/glm54_sm120/kernels/${kname}.cu"; \
          if [ -f "$src" ]; then \
            echo "[glm54-sm120] compiling $src"; \
-           nvcc -O3 -arch=sm_120a -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++17 \
+           nvcc -O3 -arch=sm_120a -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++20 --use_fast_math \
              "$src" -ldl -o "/opt/vllm-moet/glm54_sm120/lib/lib${kname}.so"; \
          elif [ "${REQUIRE_GLM54_KERNELS}" = "1" ]; then \
            echo "ERROR: required GLM-5.4 kernel missing: $src" >&2; \
@@ -88,8 +95,11 @@ COPY tools/glm53_sm120/exl3_ckpt.py tools/glm53_sm120/exl3_tier.py /opt/exl3/
 COPY tools/glm53_sm120/exl3_ckpt.py tools/glm53_sm120/exl3_tier.py /opt/vllm-moet/tools/glm53_sm120/
 COPY kernels/cubins-sm120/exl3-ws8-v3/*.cubin /opt/exl3/cubins/
 COPY kernels/cubins-sm120/exl3-m8-l2ef/*.cubin /opt/exl3/cubins/
-RUN if [ "${GEN_GLM54_EXL3_CUBINS}" = "1" ] && [ -f /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py ]; then \
-      python3 /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py --out-dir /opt/exl3/cubins; \
+RUN if [ "${GEN_GLM54_EXL3_CUBINS}" = "1" ]; then \
+      set -euo pipefail \
+      && command -v cubit >/dev/null 2>&1 || { echo "ERROR: GEN_GLM54_EXL3_CUBINS=1 requires 'cubit' on PATH (fail-closed)" >&2; exit 1; } \
+      && [ -f /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py ] || { echo "ERROR: gen_glm54_exl3_sass.py missing" >&2; exit 1; } \
+      && python3 /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py --preset all --assemble --out-dir /opt/exl3/cubins; \
     fi
 
 # 6. Dynamic site-packages discovery + anchored PR #77220 SM120 patcher (--apply + --check)
@@ -97,16 +107,21 @@ RUN set -euo pipefail \
     && VLLM_ROOT="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent)')" \
     && SITE_PKGS="$(dirname "$VLLM_ROOT")" \
     && echo "[glm54-sm120] discovered VLLM_ROOT=${VLLM_ROOT} SITE_PKGS=${SITE_PKGS}" \
-    && printf '/opt/vllm-moet\n/opt/exl3\n/opt/exl3ext\n' > "${SITE_PKGS}/vllm_moet_glm54_sm120.pth" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --apply --vllm-root "${VLLM_ROOT}" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --check --vllm-root "${VLLM_ROOT}" \
-    && python3 -c "from tools.glm54_sm120.exl3_glm54_plugin import register_vllm_exl3_plugin; assert register_vllm_exl3_plugin(), 'exl3 plugin failed'; print('GLM54-SM120-PATCH-AND-PLUGIN-OK')"
+    && printf '/opt/vllm-moet\n/opt/exl3\n/opt/exl3ext\nimport tools.glm54_sm120.exl3_glm54_plugin\n' > "${SITE_PKGS}/vllm_moet_glm54_sm120.pth" \
+    && python3 -c "from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS, get_quantization_config; assert 'exl3' in QUANTIZATION_METHODS, 'exl3 missing from QUANTIZATION_METHODS'; assert get_quantization_config('exl3').get_name() == 'exl3'; print('GLM54-SM120-PATCH-AND-PLUGIN-OK')"
 
 # 7. Optional sasskit SM120 RD10-RD13 certification step
 RUN if [ "${RUN_SASSKIT_AUDIT}" = "1" ]; then \
-      python3 -c "import io, os, tarfile, urllib.request; data=urllib.request.urlopen('${SASSKIT_ARCHIVE_URL}', timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/sasskit_src'); top=os.listdir('/tmp/sasskit_src')[0]; os.rename(os.path.join('/tmp/sasskit_src', top), '/opt/sasskit')" \
+      set -euo pipefail \
+      && python3 -c "import io, os, tarfile, urllib.request; data=urllib.request.urlopen('${SASSKIT_ARCHIVE_URL}', timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/sasskit_src'); top=os.listdir('/tmp/sasskit_src')[0]; os.rename(os.path.join('/tmp/sasskit_src', top), '/opt/sasskit')" \
       && pip install --no-cache-dir --no-build-isolation /opt/sasskit \
-      && sasskit audit --arch sm_120 /opt/x4c-fast/libexl3_x4c_fast.so /opt/exl3/cubins/*.cubin /opt/vllm-moet/glm54_sm120/lib/*.so \
+      && for f in /opt/x4c-fast/libexl3_x4c_fast.so /opt/exl3/cubins/*.cubin /opt/vllm-moet/glm54_sm120/lib/*.so; do \
+           [ -f "$f" ] || continue; \
+           echo "[glm54-sm120] sasskit audit --arch sm_120 $f"; \
+           sasskit audit --arch sm_120 "$f"; \
+         done \
       && rm -rf /tmp/sasskit_src; \
     fi
 

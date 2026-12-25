@@ -3,28 +3,30 @@
 # Reference doc: docs/glm54-sm120.md | Image: Dockerfile.sm120-glm54
 #
 # Supported topologies (MODE):
-#   dp2_tp4    (4 cards per replica; run 2 isolated instances on an 8-card host):
-#              TP=4, PP=1, DCP=2, IPC=private, FAIR_CHUNK=512, X4C_CHUNK=128
-#   pp2_reent  (8 cards, recommended): Re-entrant Loop-PP2 (cut=42), TP=4, PP=2, DCP=1,
-#              0 duplicated physical layers (78 total), 0 duplicated Cycle-0 KV,
-#              0 Top-K relays, 0 DFlash2 aux relays, FAIR_CHUNK=1024, X4C_CHUNK=188
+#   tp8        (8 cards, default): Pure TP=8, PP=1, DCP=1, 0 duplicated physical layers,
+#              runs out-of-the-box on upstream PR #77220, FAIR_CHUNK=1024
 #   pp2_stock  (8 cards): Upstream PR #77220 PP2 (VLLM_PP_LAYER_PARTITION=54,52), TP=4, PP=2, DCP=1
-#   tp8        (8 cards): Pure TP=8, PP=1, DCP=1, FAIR_CHUNK=1024
+#   dp2_tp4    (4 cards per replica; run 2 isolated instances on an 8-card host):
+#              TP=4, PP=1, DCP=1 (SM120 backend requires DCP=1), IPC=private, FAIR_CHUNK=512, X4C_CHUNK=128
+#   pp2_reent  (8 cards, experimental — fail-closed unless ALLOW_EXPERIMENTAL_REENTRANT_PP2=1):
+#              Re-entrant Loop-PP2 (cut=42) planner/spec awaiting vLLM V1 cyclic PP runner hook
 #
 # Required:
 #   MODEL_DIR        model directory (for WEIGHT_FORMAT=exl3_mixed: unified dir with base/+exl3/
 #                    or base dir with EXL3_CKPT_DIR)
-#   GPUS             4 (dp2_tp4) or 8 (pp2_reent|pp2_stock|tp8) explicit card indices or UUIDs;
+#   GPUS             4 (dp2_tp4) or 8 (tp8|pp2_stock|pp2_reent) explicit card indices or UUIDs;
 #                    'all' is refused fail-closed.
 #
 # Key optional knobs:
-#   MODE             dp2_tp4 | pp2_reent | pp2_stock | tp8 (auto: 4c -> dp2_tp4, 8c -> pp2_reent)
-#   WEIGHT_FORMAT    nvfp4 | exl3_mixed | mxfp4 (default: exl3_mixed)
-#   KV_DTYPE         nvfp4_ds_mla | trellis_mla | fp8_ds_mla (default: nvfp4_ds_mla)
+#   MODE             tp8 | pp2_stock | dp2_tp4 | pp2_reent (auto: 4c -> dp2_tp4, 8c -> tp8)
+#   WEIGHT_FORMAT    exl3_mixed | nvfp4 | mxfp4 (default: exl3_mixed; nvfp4/mxfp4 auto-select from config.json)
+#   QUANT_OVERRIDE   optional explicit --quantization override (empty = exl3 for exl3_mixed, auto for nvfp4/mxfp4)
+#   KV_DTYPE         nvfp4_ds_mla | fp8_ds_mla | trellis_mla (default: nvfp4_ds_mla; trellis_mla fail-closed unless ALLOW_EXPERIMENTAL_TRELLIS_MLA=1)
 #   SPEC             dflash2 | mtp3 | none (default: dflash2)
 #   DFLASH_MODEL     draft model path/id when SPEC=dflash2 (default: Inferact/GLM-5.4-DFlash2)
-#   DFLASH_K         DFlash2 speculative tokens K (default: 7 for non-EXL3 or 5/7 within WIDE_MAX_ROWS)
-#   DFLASH_ALLOW_MM_DECODE  1 = allow DFlash2 speculation during text decode after image prefill (default: 1)
+#   DFLASH_K         DFlash2 speculative tokens K (default: 7; config-time override via VLLM_MOET_GLM54_DFLASH_K)
+#   REASONING_PARSER reasoning parser name or 'none' (default: glm47)
+#   TOOL_CALL_PARSER tool call parser name or 'none' (default: glm47, enables --enable-auto-tool-choice)
 #   WIDE_MAX_ROWS    EXL3 CUDA-graph WIDE row envelope (default: 256; checked fail-closed)
 #   MAX_SEQS         max concurrent sequences (default: 16 for dflash2+exl3_mixed, 32 otherwise)
 #   KV_OFFLOAD_GB    integer GiB, 0 = off, or 'auto' (default: auto)
@@ -32,7 +34,7 @@
 #   HOST_2M_PTE      off | vmm (uvm is refused fail-closed due to DMA regression)
 #   FAIR_SHARE       "" = off; 0.05..0.95 = TQ_FAIR SRPT+anti-starve slice share (default: 0.5)
 #   FAIR_CHUNK       prefill slice tokens (default: 512 on 4c, 1024 on 8c; >= 512 required for EXL3 x4c-ws8-v3)
-#   IDX_SPLIT        "" = off; min context tokens for 21/21 trunk indexer TP/DCP split (default: 32768)
+#   IDX_SPLIT        "" = off; min context tokens for 21/21 trunk indexer TP split (default: 32768)
 #   EXL3_SLAB_MB     power-of-2 Exl3Arena slab size in MiB (default: 128)
 #   VMM_COMPRESS     0 | 1 SM120 GDDR7 VMM compression for EXL3 x4c scratch (default: 0)
 #   RUST_FRONTEND    0 | 1 set VLLM_USE_RUST_FRONTEND (default: 1 for multimodal VL serving)
@@ -43,6 +45,8 @@ set -euo pipefail
 : "${GPUS:?GPUS (4 or 8 free card indices/UUIDs) is required: there is no default}"
 
 DRY="${DRY:-0}"
+ALLOW_EXPERIMENTAL_REENTRANT_PP2="${ALLOW_EXPERIMENTAL_REENTRANT_PP2:-0}"
+ALLOW_EXPERIMENTAL_TRELLIS_MLA="${ALLOW_EXPERIMENTAL_TRELLIS_MLA:-0}"
 [[ "$GPUS" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || {
   echo "GPUS must be comma-separated indices or UUIDs, got $GPUS" >&2
   exit 1
@@ -59,7 +63,7 @@ MODE="${MODE:-}"
 if [[ -z "$MODE" ]]; then
   case "$CARDS" in
     4) MODE="dp2_tp4" ;;
-    8) MODE="pp2_reent" ;;
+    8) MODE="tp8" ;;
     *)
       echo "GPUS must list 4 or 8 cards when MODE is unset, got $CARDS ($GPUS)" >&2
       exit 1
@@ -70,49 +74,65 @@ fi
 case "$MODE" in
   dp2_tp4)
     [[ "$CARDS" == "4" ]] || { echo "MODE=dp2_tp4 requires exactly 4 cards per replica, got $CARDS ($GPUS)" >&2; exit 1; }
-    TP=4; PP=1; DCP=2; PART=""; REENT_PP2=0; PP2_CUT=42
+    TP=4; PP=1; DCP="${DCP:-1}"; PART=""; REENT_PP2=0; PP2_CUT=""
     D_NAME="glm54-sm120-dp4c"; D_UTIL="0.96"; D_MML="524288"
     D_BATCHED="4096"; D_X4C_CHUNK="128"; D_FAIR_CHUNK="512"
     D_IPC="private"; D_SHM="16g"
     ;;
   pp2_reent)
     [[ "$CARDS" == "8" ]] || { echo "MODE=pp2_reent requires exactly 8 cards, got $CARDS ($GPUS)" >&2; exit 1; }
-    TP=4; PP=2; DCP=1; PART=""; REENT_PP2=1; PP2_CUT="${PP2_CUT:-42}"
+    if [[ "$ALLOW_EXPERIMENTAL_REENTRANT_PP2" != "1" ]]; then
+      echo "REFUSED (fail-closed): MODE=pp2_reent requires the vLLM V1 cyclic PP runner hook (tools/glm54_sm120/reentrant_pp2.py is the verified planner/spec awaiting V1 cyclic PP runner integration). Use MODE=tp8 (default, zero duplication) or MODE=pp2_stock (54,52), or set ALLOW_EXPERIMENTAL_REENTRANT_PP2=1 to override." >&2
+      exit 1
+    fi
+    TP=4; PP=2; DCP="${DCP:-1}"; PART=""; REENT_PP2=1; PP2_CUT="${PP2_CUT:-42}"
     D_NAME="glm54-sm120-pp2-reent"; D_UTIL="0.94"; D_MML="1048576"
     D_BATCHED="4096"; D_X4C_CHUNK="188"; D_FAIR_CHUNK="1024"
     D_IPC="host"; D_SHM="32g"
     ;;
   pp2_stock)
     [[ "$CARDS" == "8" ]] || { echo "MODE=pp2_stock requires exactly 8 cards, got $CARDS ($GPUS)" >&2; exit 1; }
-    TP=4; PP=2; DCP=1; PART="54,52"; REENT_PP2=0; PP2_CUT=""
+    TP=4; PP=2; DCP="${DCP:-1}"; PART="54,52"; REENT_PP2=0; PP2_CUT=""
     D_NAME="glm54-sm120-pp2-stock"; D_UTIL="0.92"; D_MML="786432"
     D_BATCHED="4096"; D_X4C_CHUNK="188"; D_FAIR_CHUNK="1024"
     D_IPC="host"; D_SHM="32g"
     ;;
   tp8)
     [[ "$CARDS" == "8" ]] || { echo "MODE=tp8 requires exactly 8 cards, got $CARDS ($GPUS)" >&2; exit 1; }
-    TP=8; PP=1; DCP=1; PART=""; REENT_PP2=0; PP2_CUT=""
+    TP=8; PP=1; DCP="${DCP:-1}"; PART=""; REENT_PP2=0; PP2_CUT=""
     D_NAME="glm54-sm120-tp8"; D_UTIL="0.94"; D_MML="1048576"
     D_BATCHED="4096"; D_X4C_CHUNK="188"; D_FAIR_CHUNK="1024"
     D_IPC="host"; D_SHM="32g"
     ;;
   *)
-    echo "MODE must be dp2_tp4, pp2_reent, pp2_stock, or tp8; got $MODE" >&2
+    echo "MODE must be tp8, pp2_stock, dp2_tp4, or pp2_reent; got $MODE" >&2
     exit 1
     ;;
 esac
+
+# Fail-closed DCP > 1 guard for FLASHINFER_MLA_SPARSE_SM120
+[[ "$DCP" =~ ^[1-9][0-9]*$ ]] || { echo "DCP must be a positive integer, got $DCP" >&2; exit 1; }
+if (( DCP > 1 )); then
+  echo "REFUSED (fail-closed): FLASHINFER_MLA_SPARSE_SM120 does not support decode_context_parallel_size=$DCP > 1 (use DCP=1)" >&2
+  exit 1
+fi
 
 WEIGHT_FORMAT="${WEIGHT_FORMAT:-exl3_mixed}"
 case "$WEIGHT_FORMAT" in
   nvfp4|exl3_mixed|mxfp4) ;;
   *) echo "WEIGHT_FORMAT must be nvfp4, exl3_mixed, or mxfp4; got $WEIGHT_FORMAT" >&2; exit 1 ;;
 esac
+QUANT_OVERRIDE="${QUANT_OVERRIDE:-}"
 
 KV_DTYPE="${KV_DTYPE:-nvfp4_ds_mla}"
 case "$KV_DTYPE" in
   nvfp4_ds_mla|trellis_mla|fp8_ds_mla) ;;
   *) echo "KV_DTYPE must be nvfp4_ds_mla, trellis_mla, or fp8_ds_mla; got $KV_DTYPE" >&2; exit 1 ;;
 esac
+if [[ "$KV_DTYPE" == "trellis_mla" && "$ALLOW_EXPERIMENTAL_TRELLIS_MLA" != "1" ]]; then
+  echo "REFUSED (fail-closed): KV_DTYPE=trellis_mla is experimental until vLLM's KV encoder + CacheDType registration are wired. Use KV_DTYPE=nvfp4_ds_mla or fp8_ds_mla, or set ALLOW_EXPERIMENTAL_TRELLIS_MLA=1 to override." >&2
+  exit 1
+fi
 
 SPEC="${SPEC:-dflash2}"
 case "$SPEC" in
@@ -166,7 +186,8 @@ EXL3_SLAB_MB="${EXL3_SLAB_MB:-128}"
 WIDE_MAX_ROWS="${WIDE_MAX_ROWS:-256}"
 DFLASH_MODEL="${DFLASH_MODEL:-Inferact/GLM-5.4-DFlash2}"
 DFLASH_K="${DFLASH_K:-7}"
-DFLASH_ALLOW_MM_DECODE="${DFLASH_ALLOW_MM_DECODE:-1}"
+REASONING_PARSER="${REASONING_PARSER:-glm47}"
+TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-glm47}"
 DUALBANK_FUSED="${DUALBANK_FUSED:-1}"
 FUSED_BOUNDARY="${FUSED_BOUNDARY:-0}"
 RUST_FRONTEND="${RUST_FRONTEND:-1}"
@@ -209,8 +230,8 @@ if (( EXL3_SLAB_MB > 0 && (EXL3_SLAB_MB & (EXL3_SLAB_MB - 1)) != 0 )); then
   echo "EXL3_SLAB_MB must be 0 or a positive power of 2, got $EXL3_SLAB_MB" >&2
   exit 1
 fi
-case "$GPU_CHECK$OFFLOAD_SINGLE_BUF$OFFLOAD_EXCLUDE_SWA$VMM_COMPRESS$DFLASH_ALLOW_MM_DECODE$DUALBANK_FUSED$FUSED_BOUNDARY$RUST_FRONTEND$ALLOW_SMALL_FAIR_CHUNK$DETACH$DRY" in
-  [01][01][01][01][01][01][01][01][01][01][01]) ;;
+case "$GPU_CHECK$OFFLOAD_SINGLE_BUF$OFFLOAD_EXCLUDE_SWA$VMM_COMPRESS$DUALBANK_FUSED$FUSED_BOUNDARY$RUST_FRONTEND$ALLOW_SMALL_FAIR_CHUNK$ALLOW_EXPERIMENTAL_REENTRANT_PP2$ALLOW_EXPERIMENTAL_TRELLIS_MLA$DETACH$DRY" in
+  [01][01][01][01][01][01][01][01][01][01][01][01]) ;;
   *) echo "boolean knobs must be 0 or 1" >&2; exit 1 ;;
 esac
 case "$IPC" in host|private) ;; *) echo "IPC must be host or private, got $IPC" >&2; exit 1 ;; esac
@@ -365,7 +386,6 @@ fi
 if [[ "$SPEC" == "dflash2" ]]; then
   DOCKER_CMD+=(
     -e VLLM_MOET_GLM54_DFLASH_K="$DFLASH_K"
-    -e VLLM_MOET_DFLASH_ALLOW_MM_DECODE="$DFLASH_ALLOW_MM_DECODE"
   )
 fi
 
@@ -392,12 +412,17 @@ if [[ -n "$EXTRA_DOCKER_ARGS" ]]; then
   DOCKER_CMD+=("${EXTRA_D_ARR[@]}")
 fi
 
-# vLLM arguments
-case "$WEIGHT_FORMAT" in
-  exl3_mixed) QUANT_FLAG="exl3" ;;
-  nvfp4)      QUANT_FLAG="modelopt_fp4" ;;
-  mxfp4)      QUANT_FLAG="mxfp4" ;;
-esac
+# vLLM arguments:
+# - exl3_mixed selects `--quantization exl3` unless QUANT_OVERRIDE is set.
+# - nvfp4 / mxfp4 omit `--quantization` by default so vLLM auto-selects
+#   ModelOptMxFp8Config from config.json (handling hybrid MXFP8+NVFP4 checkpoints
+#   like Inferact/GLM-5.4-NVFP4 and hybrid MXFP8+MXFP4 checkpoints cleanly).
+QUANT_FLAG=""
+if [[ -n "$QUANT_OVERRIDE" ]]; then
+  QUANT_FLAG="$QUANT_OVERRIDE"
+elif [[ "$WEIGHT_FORMAT" == "exl3_mixed" ]]; then
+  QUANT_FLAG="exl3"
+fi
 
 VLLM_ARGS=(
   --model /model
@@ -406,7 +431,9 @@ VLLM_ARGS=(
   --pipeline-parallel-size "$PP"
   --decode-context-parallel-size "$DCP"
   --attention-backend FLASHINFER_MLA_SPARSE_SM120
-  --quantization "$QUANT_FLAG"
+)
+[[ -n "$QUANT_FLAG" ]] && VLLM_ARGS+=(--quantization "$QUANT_FLAG")
+VLLM_ARGS+=(
   --kv-cache-dtype "$KV_DTYPE"
   --gpu-memory-utilization "$GPU_UTIL"
   --max-model-len "$MAX_MODEL_LEN"
@@ -414,6 +441,13 @@ VLLM_ARGS=(
   --max-num-batched-tokens "$BATCHED"
   --async-scheduling
 )
+
+if [[ -n "$REASONING_PARSER" && "$REASONING_PARSER" != "none" ]]; then
+  VLLM_ARGS+=(--reasoning-parser "$REASONING_PARSER")
+fi
+if [[ -n "$TOOL_CALL_PARSER" && "$TOOL_CALL_PARSER" != "none" ]]; then
+  VLLM_ARGS+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_CALL_PARSER")
+fi
 
 if [[ "$SPEC" == "dflash2" ]]; then
   DRAFT_TP=1
@@ -442,7 +476,7 @@ fi
 
 DOCKER_CMD+=("$IMAGE" "${VLLM_ARGS[@]}")
 
-echo "[glm54-sm120] mode=$MODE TP=$TP PP=$PP DCP=$DCP reent_pp2=$REENT_PP2(cut=${PP2_CUT:-none}) weights=$WEIGHT_FORMAT kv=$KV_DTYPE spec=$SPEC(K=$SPEC_K) max_seqs=$MAX_SEQS wide_cap=$WIDE_MAX_ROWS mml=$MAX_MODEL_LEN idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) kv_offload=${KV_OFFLOAD_GB}GiB(single=$OFFLOAD_SINGLE_BUF,excl_swa=$OFFLOAD_EXCLUDE_SWA,host_2m=$HOST_2M_PTE) bind=$BIND:$PORT"
+echo "[glm54-sm120] mode=$MODE TP=$TP PP=$PP DCP=$DCP reent_pp2=$REENT_PP2(cut=${PP2_CUT:-none}) weights=$WEIGHT_FORMAT quant=${QUANT_FLAG:-auto} kv=$KV_DTYPE spec=$SPEC(K=$SPEC_K) reasoning=$REASONING_PARSER tools=$TOOL_CALL_PARSER max_seqs=$MAX_SEQS wide_cap=$WIDE_MAX_ROWS mml=$MAX_MODEL_LEN idx_split=${IDX_SPLIT:-off} fair=${FAIR_SHARE:-off}(chunk=${FAIR_CHUNK:-default}) kv_offload=${KV_OFFLOAD_GB}GiB(single=$OFFLOAD_SINGLE_BUF,excl_swa=$OFFLOAD_EXCLUDE_SWA,host_2m=$HOST_2M_PTE) bind=$BIND:$PORT"
 if [[ "$DRY" == "1" ]]; then
   printf '%q ' "${DOCKER_CMD[@]}"
   echo

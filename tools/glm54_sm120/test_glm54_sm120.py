@@ -28,6 +28,7 @@ Validates all 7 domains without requiring a GPU:
 from __future__ import annotations
 
 import ast
+import ctypes
 import json
 import math
 import os
@@ -99,14 +100,7 @@ def _discover_pr77220_overlay() -> Path | None:
 
 def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
     """Populate `root` with syntactically valid Python files containing the exact
-    verbatim upstream anchors of all 16 files patched by `patch_glm54_sm120.py`."""
-    # Map each target file to a clean minimal Python module holding its exact anchors.
-    by_file: dict[str, list[str]] = {}
-    for fp in patcher.ALL_PATCHES:
-        by_file.setdefault(fp.rel_path, [])
-        for h in fp.hunks:
-            by_file[fp.rel_path].append(h.old)
-
+    verbatim upstream anchors of all 18 files patched by `patch_glm54_sm120.py`."""
     # Construct valid, AST-parseable Python modules embedding every exact hunk verbatim.
     modules: dict[str, str] = {
         "transformers_utils/model_arch_config_convertor.py": (
@@ -129,7 +123,41 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
         "model_executor/layers/fused_moe/oracle/mxfp8.py": (
             "def select_mxfp8_moe_backend(config):\n"
             + patcher.TRAP1_MOE_ORACLE.hunks[0].old
-            + '    raise ValueError("none")\n'
+        ),
+        "model_executor/layers/quantization/modelopt.py": (
+            "from typing import Any, cast\n"
+            "class ModelOptQuantConfigBase:\n"
+            "    @classmethod\n"
+            "    def from_config(cls, config):\n"
+            "        return config\n\n"
+            "class ModelOptMxFp8Config(ModelOptQuantConfigBase):\n"
+            "    @classmethod\n"
+            "    def from_config(cls, config: dict[str, Any]):\n"
+            + patcher.TRAP1_MODELOPT_MXFP8.hunks[0].old
+            + "            excluded = config.get('ignored_layers') or []\n"
+            "            config = {\n"
+            "                'quant_method': 'modelopt',\n"
+            "                'quantization': {\n"
+            "                    'quant_algo': 'MXFP8',\n"
+            "                    'kv_cache_quant_algo': config.get('kv_cache_quant_algo'),\n"
+            "                    'exclude_modules': excluded,\n"
+            "                    'moe_quant_algo': moe_quant_algo,\n"
+            "                },\n"
+            "            }\n"
+            "        return cast('ModelOptMxFp8Config', super().from_config(config))\n"
+        ),
+        "models/glm_loop/common/mxfp8.py": (
+            "from collections.abc import Iterable\n"
+            "import torch\n\n"
+            "def remap_mxfp8_scales(weights: Iterable[tuple[str, torch.Tensor]], quant_config):\n"
+            + patcher.TRAP1_GLM_LOOP_MXFP8.hunks[0].old
+            + "    for name, tensor in weights:\n"
+            "        if name.endswith('weight_scale_inv') and tensor.dtype == torch.uint8:\n"
+            "            if modelopt:\n"
+            "                name = name.removesuffix('_inv')\n"
+            "            else:\n"
+            "                tensor = tensor.view(torch.float8_e8m0fnu)\n"
+            "        yield name, tensor\n"
         ),
         "model_executor/models/config.py": (
             "def verify_and_update_config(vllm_config, requested_cache_dtype, reject, cache_config, current_platform, AttentionBackendEnum):\n"
@@ -149,35 +177,52 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
             + "        return None\n"
         ),
         "v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py": (
+            "from typing import Any, cast\n"
             "import torch\n"
             + patcher.TRAP2_FLASHINFER_SM120_IMPL.hunks[0].old
             + "\nclass FlashInferMLASparseSM120Impl:\n"
             + patcher.TRAP2_FLASHINFER_SM120_IMPL.hunks[1].old
             + patcher.TRAP2_FLASHINFER_SM120_IMPL.hunks[2].old
+            + patcher.TRAP2_FLASHINFER_SM120_IMPL.hunks[3].old
+            + "\n    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):\n"
+            "        num_actual_toks = q.shape[0]\n"
+            "        topk_indices = self.topk_indices_buffer[:num_actual_toks]\n"
+            + patcher.TRAP2_FLASHINFER_SM120_IMPL.hunks[4].old
+            + "        return kv_rows, None\n"
         ),
         "models/glm_loop/nvidia/attention.py": (
             "import torch\n"
+            "class FlashInferCutedslMxfp8LinearKernel: pass\n"
+            "class FlashInferCutlassMxfp8LinearKernel: pass\n"
+            "_MXFP8_INPUT_KERNELS = (\n"
+            "    FlashInferCutedslMxfp8LinearKernel,\n"
+            "    FlashInferCutlassMxfp8LinearKernel,\n"
+            ")\n"
             + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[0].old
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[1].old
-            + "\n"
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[2].old
             + "\nclass GlmLoopAttention:\n"
             "    def init_fused_prologue(self):\n"
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[3].old
+            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[1].old
             + "        return None\n"
             "    def _sparse_indexer_and_attn(self, mqa_q, ql_nope, num_actual, kv_cache, attn_metadata, output, generic_kvp):\n"
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[4].old
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[5].old
+            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[2].old
+            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[3].old
             + "            return\n"
             "    def _later_cycle_attn(self, rope_into, mqa_q, ql_nope, num_actual, source_kv_cache, source_metadata, source_layer, kv_cache, attn_metadata, output):\n"
-            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[6].old
+            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[4].old
+            + "            return None\n"
+            + patcher.TRAP2_GLM_LOOP_ATTENTION.hunks[5].old
             + "            return num_actual\n"
         ),
         "models/glm_loop/nvidia/model.py": (
-            "from typing import cast\nimport torch\n"
-            "class _GlmLoopState: pass\n"
-            "class GlmLoopModel:\n"
+            "from dataclasses import dataclass\n"
+            "from typing import cast\n"
+            "import torch\n\n"
             + patcher.TRAP2_GLM_LOOP_MODEL.hunks[0].old
+            + "\nclass GlmLoopModel:\n"
+            "    def _enter_region(self, slot, hidden_states, residual, state, mlp_reduced=False, layout=None, norm=None):\n"
+            + patcher.TRAP2_GLM_LOOP_MODEL.hunks[1].old
+            + "\n"
+            + patcher.TRAP2_GLM_LOOP_MODEL.hunks[2].old
         ),
         "v1/attention/backends/mla/indexer.py": (
             "def get_max_prefill_buffer_size(vllm_config):\n"
@@ -201,6 +246,17 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
             + patcher.TRAP3_SPARSE_INDEXER.hunks[2].old
             + "        self, x):\n        return x\n"
         ),
+        "model_executor/layers/indexer_topk.py": (
+            "import torch\n"
+            + patcher.TRAP3_INDEXER_TOPK.hunks[0].old
+            + "\nclass SparseIndexerTopk:\n"
+            "    def forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens):\n"
+            + patcher.TRAP3_INDEXER_TOPK.hunks[1].old
+            + "        return backend\n"
+            "    def forward(self, logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len):\n"
+            + patcher.TRAP3_INDEXER_TOPK.hunks[2].old
+            + "        return backend\n"
+        ),
         "v1/core/sched/scheduler.py": (
             "import time\n"
             "def init_logger(n): return None\n"
@@ -223,12 +279,8 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
             + "        scheduler_output = None\n"
             "        total_num_scheduled_tokens = 0\n"
             + patcher.TRAP4_SCHEDULER.hunks[6].old
-            + "    def _make_cached_request_data(self, running_reqs):\n"
-            "        num_computed_tokens, num_output_tokens = [], []\n"
-            "        for req in running_reqs:\n"
-            + patcher.TRAP4_SCHEDULER.hunks[7].old
             + "    def update_from_output(self, scheduler_output):\n"
-            + patcher.TRAP4_SCHEDULER.hunks[8].old
+            + patcher.TRAP4_SCHEDULER.hunks[7].old
         ),
         "v1/kv_offload/cpu/gpu_worker.py": (
             "import time\nimport torch\n"
@@ -244,40 +296,44 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
         "distributed/kv_transfer/kv_connector/v1/offloading/config.py": (
             "class SlidingWindowManager:\n    class Params:\n        sliding_window: int = 128\n"
             + patcher.TRAP5_OFFLOAD_CONFIG.hunks[0].old
-            + "    return ()\n"
+            + "    return ()\n\n"
+            "def compute_worker_bytes(kv_cache_config, parallel_config, kv_cache_groups_tp_replicas):\n"
+            "    selected_groups = tuple(\n"
+            "        (gid, kv_cache_config.kv_cache_groups[gid])\n"
+            "        for gid in get_offloading_group_ids(kv_cache_config)\n"
+            "    )\n"
+            "    worker_kv_bytes_per_block = 0\n"
+            "    kv_tp_replicas = kv_cache_config.kv_tp_replicas\n"
+            + patcher.TRAP5_OFFLOAD_CONFIG.hunks[1].old
+            + "        total_gpu_kv_bytes = kv_cache_config.kv_cache_tensors[0].size\n"
+            "        worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks\n"
+            "    elif kv_cache_config.num_blocks > 0:\n"
+            "        worker_kv_bytes_per_block = sum(\n"
+            "            group.page_size_bytes for _, group in selected_groups\n"
+            "        )\n"
+            "        kv_tp_replicas = kv_cache_groups_tp_replicas(\n"
+            "            [group for _, group in selected_groups],\n"
+            "            parallel_config.tensor_parallel_size,\n"
+            "            parallel_config.decode_context_parallel_size,\n"
+            "        )\n"
+            "    return worker_kv_bytes_per_block, kv_tp_replicas\n"
         ),
-        "v1/worker/gpu/spec_decode/dflash/cudagraph.py": (
-            "from collections.abc import Callable\nfrom typing import Any\n"
-            "class CUDAGraphMode: pass\n"
-            "class DFlashCudaGraphManager:\n"
-            "    def capture(\n        self,\n"
-            + patcher.TRAP6_DFLASH_CUDAGRAPH.hunks[0].old
-            + "    ):\n"
-            "        def create(num_reqs, num_tokens, attn_metadata):\n"
-            + patcher.TRAP6_DFLASH_CUDAGRAPH.hunks[1].old
-            + "                return None\n            return forward\n"
+        "config/speculative.py": (
+            "class SpeculativeConfig:\n"
+            "    def __init__(self, method=None, num_speculative_tokens=None):\n"
+            "        self.method = method\n"
+            "        self.num_speculative_tokens = num_speculative_tokens\n"
+            "    def _post_init(self, config_cls, get_speculator_config_class):\n"
+            + patcher.TRAP6_SPECULATIVE_CONFIG.hunks[0].old
+            + "        return config_cls\n"
         ),
         "v1/worker/gpu/spec_decode/dflash/speculator.py": (
-            "from typing import Any\nimport torch\n"
-            "class DFlashSpeculatorConfig: pass\n"
-            "class DFlashCudaGraphManager:\n    def __init__(self, *a, **k): pass\n"
-            "class DFlashSpeculator:\n"
-            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[0].old
-            + "    def __init__(self, speculative_config, cudagraph_mode):\n"
-            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[1].old
-            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[2].old
-            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[3].old
-            + "        return None\n"
-            "    def propose(self, input_batch, dp_sync_state, dummy_run, mm_inputs, num_speculative_tokens):\n"
-            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[4].old
-            + "        return num_query_tokens\n"
-        ),
-        "v1/worker/gpu/spec_decode/dflash2/speculator.py": (
             "import torch\n"
-            "class DFlashSpeculator: pass\n"
-            + patcher.TRAP6_DFLASH2_SPECULATOR.hunks[0].old
-            + patcher.TRAP6_DFLASH2_SPECULATOR.hunks[1].old
-            + "        return anchor_token_ids\n"
+            "class DFlashSpeculatorConfig: pass\n"
+            "class DFlashSpeculator:\n"
+            "    def __init__(self, speculative_config):\n"
+            "        self.supports_mm_inputs = False\n"
+            + patcher.TRAP6_DFLASH_SPECULATOR.hunks[0].old
         ),
     }
 
@@ -290,15 +346,15 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
 
 
 # ==============================================================================
-# 1. Patcher Anchor & Idempotency Tests (upstream PR #77220 + all 16 files)
+# 1. Patcher Anchor & Idempotency Tests (upstream PR #77220 + all 18 files)
 # ==============================================================================
 
-def test_patcher_all_16_files_check_apply_idempotent(tmp_path: Path):
+def test_patcher_all_18_files_check_apply_idempotent(tmp_path: Path):
     vllm_root = tmp_path / "vllm"
     _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
 
     res_check = patcher.run_patcher(vllm_root, apply=False)
-    assert len(res_check) == 16
+    assert len(res_check) == 18
     assert all(v == "would-patch" for v in res_check.values())
 
     res_apply = patcher.run_patcher(vllm_root, apply=True)
@@ -311,6 +367,14 @@ def test_patcher_all_16_files_check_apply_idempotent(tmp_path: Path):
     # Idempotent re-apply must not duplicate hunks
     res_apply2 = patcher.run_patcher(vllm_root, apply=True)
     assert all(v == "already-patched" for v in res_apply2.values())
+
+    # P1-03: verify dead no-op zero_copy_prefill_reentry hunk was removed
+    assert not any(
+        "zero_copy" in h.name for h in patcher.TRAP4_SCHEDULER.hunks
+    )
+    # P1-06: verify B12xMxfp8LinearKernel is NOT added to _MXFP8_INPUT_KERNELS
+    attn_src = (vllm_root / "models/glm_loop/nvidia/attention.py").read_text()
+    assert "B12xMxfp8LinearKernel" not in attn_src
 
 
 def test_patcher_against_real_upstream_pr77220_overlay(tmp_path: Path):
@@ -356,24 +420,34 @@ def test_patched_offload_uvm_refusal_and_swa128_exclusion(tmp_path: Path, monkey
     _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
     patcher.run_patcher(vllm_root, apply=True, groups=("kv_offload",))
 
-    # Execute patched SWA-128 exclusion logic
+    # Execute patched SWA-128 exclusion + P1-07 worker_kv_bytes_per_block logic
     ns: dict = {}
     exec((vllm_root / "distributed/kv_transfer/kv_connector/v1/offloading/config.py").read_text(), ns)
     SWP = ns["SlidingWindowManager"].Params
-    full_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SimpleNamespace()))
-    swa128_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SWP()))
+    full_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SimpleNamespace()), page_size_bytes=4096)
+    swa128_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SWP()), page_size_bytes=1024)
     swa128_grp.manager_config.params.sliding_window = 128
-    swa2048_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SWP()))
+    swa2048_grp = SimpleNamespace(manager_config=SimpleNamespace(params=SWP()), page_size_bytes=2048)
     swa2048_grp.manager_config.params.sliding_window = 2048
     kv_cfg = SimpleNamespace(
         hisparse_host_num_blocks=None,
         prefix_cacheable_group_ids=(0, 1, 2),
         kv_cache_groups=[full_grp, swa128_grp, swa2048_grp],
+        num_blocks=10,
+        kv_cache_tensors=[SimpleNamespace(size=10 * (4096 + 1024 + 2048))],
+        kv_tp_replicas=4,
     )
+    par_cfg = SimpleNamespace(tensor_parallel_size=4, decode_context_parallel_size=1)
     monkeypatch.setenv("VLLM_MOET_OFFLOAD_EXCLUDE_SWA", "1")
     assert ns["get_offloading_group_ids"](kv_cfg) == (0, 2)
+    # P1-07: excluded SWA-128 group must NOT inflate worker_kv_bytes_per_block!
+    bpb_excl, rep_excl = ns["compute_worker_bytes"](kv_cfg, par_cfg, lambda grps, tp, dcp: tp)
+    assert bpb_excl == 4096 + 2048 and rep_excl == 4
+
     monkeypatch.setenv("VLLM_MOET_OFFLOAD_EXCLUDE_SWA", "0")
     assert ns["get_offloading_group_ids"](kv_cfg) == (0, 1, 2)
+    bpb_all, _ = ns["compute_worker_bytes"](kv_cfg, par_cfg, lambda grps, tp, dcp: tp)
+    assert bpb_all == 4096 + 1024 + 2048
 
     # Execute patched _tq_resolve_host_2m_mode directly
     gw_src = (vllm_root / "v1/kv_offload/cpu/gpu_worker.py").read_text()
@@ -388,12 +462,12 @@ def test_patched_offload_uvm_refusal_and_swa128_exclusion(tmp_path: Path, monkey
         gw_ns["_tq_resolve_host_2m_mode"]()
 
 
-def test_patched_mxfp8_convertor_and_marlin_moe_guard_runtime(tmp_path: Path, monkeypatch):
+def test_patched_mxfp8_convertor_hybrid_nvfp4_scales_and_marlin_guard(tmp_path: Path, monkeypatch):
     vllm_root = tmp_path / "vllm"
     _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
     patcher.run_patcher(vllm_root, apply=True, groups=("mxfp8",))
 
-    # Test MXFP8 convertor on SM120 vs SM100
+    # 1. Test MXFP8 convertor on SM120 vs SM100
     conv_src = (vllm_root / "transformers_utils/model_arch_config_convertor.py").read_text()
     for cap, expected_qm in ((120, "mxfp8"), (100, "fp8")):
         fake_plat = SimpleNamespace(
@@ -418,25 +492,66 @@ def test_patched_mxfp8_convertor_and_marlin_moe_guard_runtime(tmp_path: Path, mo
         monkeypatch.setenv("VLLM_MOET_GLM54_FORCE_FP8_CONVERT", "0")
         assert _TestConv().get_quantization_config()["quant_method"] == expected_qm
 
-    # Test Marlin W8A16 MoE guard on SM120
+    # 2. P2-02: Marlin guard must `continue` past MARLIN to try later non-Marlin backends,
+    #    raising RuntimeError ONLY if no non-Marlin backend succeeds!
     ora_src = (vllm_root / "model_executor/layers/fused_moe/oracle/mxfp8.py").read_text().replace(
         "from vllm.platforms import current_platform as _moet_plat",
         "_moet_plat = _FAKE_PLAT",
     )
-    fake_backend = SimpleNamespace(MARLIN="marlin")
+    fake_backend = SimpleNamespace(MARLIN="marlin", TRITON_MXFP8="triton_mxfp8")
     ns_ora = {
         "_FAKE_PLAT": SimpleNamespace(is_cuda=lambda: True, is_device_capability_family=lambda f: f == 120),
         "Fp8MoeBackend": fake_backend,
-        "_SUPPORTED_BACKENDS": (fake_backend.MARLIN,),
+        "_SUPPORTED_BACKENDS": (fake_backend.MARLIN, fake_backend.TRITON_MXFP8),
         "prioritize_humming": lambda b: b,
         "_select_kernel_cls": lambda b, c: object,
     }
     exec(ora_src, ns_ora)
     monkeypatch.setenv("VLLM_MOET_GLM54_ALLOW_MARLIN_MOE", "0")
+    # Later non-Marlin backend available -> picks TRITON_MXFP8 cleanly!
+    assert ns_ora["select_mxfp8_moe_backend"](None)[0] == "triton_mxfp8"
+    # Only MARLIN available -> raises RuntimeError!
+    ns_ora["_SUPPORTED_BACKENDS"] = (fake_backend.MARLIN,)
     with pytest.raises(RuntimeError, match="Refusing silent W8A16 Marlin"):
         ns_ora["select_mxfp8_moe_backend"](None)
     monkeypatch.setenv("VLLM_MOET_GLM54_ALLOW_MARLIN_MOE", "1")
     assert ns_ora["select_mxfp8_moe_backend"](None)[0] == "marlin"
+
+    # 3. P0-04: ModelOptMxFp8Config.from_config on Inferact/GLM-5.4-NVFP4 hybrid checkpoints
+    mo_ns: dict = {}
+    exec((vllm_root / "model_executor/layers/quantization/modelopt.py").read_text(), mo_ns)
+    MO = mo_ns["ModelOptMxFp8Config"]
+    res_wbs = MO.from_config({
+        "quant_method": "mxfp8",
+        "weight_block_size": [1, 32],
+        "moe_quant_algo": "NVFP4",
+    })
+    assert res_wbs["quantization"]["moe_quant_algo"] == "NVFP4"
+    res_layers = MO.from_config({
+        "quant_method": "mxfp8",
+        "moe_quant_algo": "NVFP4",
+        "moe_nvfp4_layers": list(range(3, 78)),
+    })
+    assert res_layers["quantization"]["moe_quant_algo"] == "NVFP4"
+    with pytest.raises(ValueError, match="Unsupported MXFP8"):
+        MO.from_config({
+            "quant_method": "mxfp8",
+            "weight_block_size": [1, 32],
+            "moe_quant_algo": "NVFP4",
+            "group_size": 32,
+        })
+
+    # 4. P0-05: remap_mxfp8_scales accepts both "modelopt_mxfp8" and "exl3"
+    sc_ns: dict = {}
+    exec((vllm_root / "models/glm_loop/common/mxfp8.py").read_text(), sc_ns)
+    raw = [("model.layers.0.self_attn.q_b_proj.weight_scale_inv", torch.ones(4, dtype=torch.uint8))]
+    for qname in ("modelopt_mxfp8", "exl3"):
+        out = list(sc_ns["remap_mxfp8_scales"](raw, SimpleNamespace(get_name=lambda _q=qname: _q)))
+        assert out[0][0] == "model.layers.0.self_attn.q_b_proj.weight_scale"
+        assert out[0][1].dtype == torch.uint8
+    out_fp8 = list(sc_ns["remap_mxfp8_scales"](raw, SimpleNamespace(get_name=lambda: "fp8")))
+    assert out_fp8[0][0].endswith("weight_scale_inv")
+    assert out_fp8[0][1].dtype == torch.float8_e8m0fnu
 
 
 def test_patched_tq_fair_srpt_and_1_of_8_anti_starvation(tmp_path: Path, monkeypatch):
@@ -483,48 +598,381 @@ def test_patched_tq_fair_srpt_and_1_of_8_anti_starvation(tmp_path: Path, monkeyp
     assert winners == ["req_short"] * 7 + ["req_old"]
 
 
-def test_patched_dflash2_mm_decode_passthrough_and_wide_guard(tmp_path: Path, monkeypatch):
+def test_patched_dflash2_config_time_k_and_wide_guard(tmp_path: Path, monkeypatch):
     vllm_root = tmp_path / "vllm"
     _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
     patcher.run_patcher(vllm_root, apply=True, groups=("dflash2",))
 
+    # P0-11: Config-time VLLM_MOET_GLM54_DFLASH_K override in SpeculativeConfig
+    sc_ns: dict = {}
+    exec((vllm_root / "config/speculative.py").read_text(), sc_ns)
+    SC = sc_ns["SpeculativeConfig"]
+
+    class _FakeCfgCls:
+        @staticmethod
+        def configure(spec):
+            if spec.method is None:
+                spec.method = "dflash"
+            if spec.num_speculative_tokens is None:
+                spec.num_speculative_tokens = 7
+
+    monkeypatch.setenv("VLLM_MOET_GLM54_DFLASH_K", "5")
+    s1 = SC(method="dflash", num_speculative_tokens=7)
+    s1._post_init(_FakeCfgCls, lambda _s: _FakeCfgCls)
+    assert s1.num_speculative_tokens == 5
+
+    # Inferred dflash method also gets config-time K=5
+    s2 = SC(method=None, num_speculative_tokens=None)
+    s2._post_init(_FakeCfgCls, lambda _s: _FakeCfgCls)
+    assert s2.method == "dflash" and s2.num_speculative_tokens == 5
+
+    # Non-dflash (mtp) stays untouched
+    s3 = SC(method="mtp", num_speculative_tokens=3)
+    s3._post_init(_FakeCfgCls, lambda _s: _FakeCfgCls)
+    assert s3.num_speculative_tokens == 3
+
+    # Invalid K <= 0 fails closed
+    monkeypatch.setenv("VLLM_MOET_GLM54_DFLASH_K", "0")
+    with pytest.raises(ValueError, match="VLLM_MOET_GLM54_DFLASH_K"):
+        SC(method="dflash", num_speculative_tokens=7)._post_init(_FakeCfgCls, lambda _s: _FakeCfgCls)
+
+    # P1-02: No synchronous GPU .any(), no stale MM passthrough, WIDE_MAX_ROWS guard active
+    spec_src = (vllm_root / "v1/worker/gpu/spec_decode/dflash/speculator.py").read_text()
+    assert ".any()" not in spec_src
+    assert "VLLM_MOET_DFLASH_ALLOW_MM_DECODE" not in spec_src
+
     ns: dict = {}
-    exec((vllm_root / "v1/worker/gpu/spec_decode/dflash/speculator.py").read_text(), ns)
+    exec(spec_src, ns)
     DF = ns["DFlashSpeculator"]
     SpecCfg = ns["DFlashSpeculatorConfig"]
 
     def _make_df(max_reqs: int, k: int, wide_cap: str = "256"):
-        monkeypatch.setenv("VLLM_MOET_DFLASH_ALLOW_MM_DECODE", "1")
-        monkeypatch.setenv("VLLM_MOET_GLM54_DFLASH_K", str(k))
         monkeypatch.setenv("VLLM_MOET_EXL3_WIDE_MAX_ROWS", wide_cap)
         obj = DF.__new__(DF)
-        obj._dynamic_query_width = True
-        obj.context_kv_only = False
-        obj.vllm_config = SimpleNamespace()
-        obj.device = torch.device("cpu")
         obj.max_num_reqs = max_reqs
-        obj.num_speculative_steps = 7
+        obj.num_speculative_steps = k
         sc = SpecCfg()
         sc.sample_from_anchor = False
-        sc.num_query_tokens = 8
-        DF.__init__(obj, SimpleNamespace(speculator_config=sc), None)
+        sc.num_query_tokens = k + 1
+        DF.__init__(obj, SimpleNamespace(speculator_config=sc))
         return obj
 
-    # Valid envelope: 16 * (1 + 7) * 2 = 256 <= 256
+    # Valid envelope: 16 * (1 + 7) * 2 = 256 <= 256, and supports_mm_inputs stays False
     df = _make_df(max_reqs=16, k=7, wide_cap="256")
-    assert df.supports_mm_inputs is True
-    # Active vision prefill -> num_speculative_tokens forced to 0 (1 query row/req)
-    ib = SimpleNamespace(num_reqs=4, num_tokens=128)
-    mm_active = ([torch.zeros(1, 8)], torch.tensor([False, True, False]))
-    assert df.propose(ib, None, False, mm_active, 7) == 4 * 1
-    # Text-only decode after screenshot (no active MM tokens) -> speculates full K=7 (8 query rows/req)!
-    mm_inactive = ([torch.zeros(1, 8)], torch.tensor([False, False, False]))
-    assert df.propose(ib, None, False, mm_inactive, 7) == 4 * 8
-    assert df.propose(ib, None, False, None, 5) == 4 * 6  # Dynamic-K = 5 -> 1+5=6 rows/req
+    assert df.supports_mm_inputs is False
+    assert df.num_query_per_req == 8
 
     # Overflow envelope: 32 * (1 + 7) * 2 = 512 > 256 -> fail-closed ValueError
     with pytest.raises(ValueError, match="WIDE_MAX_ROWS"):
         _make_df(max_reqs=32, k=7, wide_cap="256")
+
+
+def test_real_built_so_ctypes_symbols_and_exact_argtypes(tmp_path: Path, monkeypatch):
+    """CPU-only ctypes.CDLL verification against the REAL built SM120 .so libraries
+    proving 100% symbol existence, exact argtypes lengths (36, 15, 8), and OSError safety."""
+    build_dir = REPO_ROOT / "tools" / "glm54_sm120" / "kernels" / "build"
+    expected = (
+        ("libglm54_dualbank_mla_sm120.so", "glm54_launch_dualbank_mla_sm120", 36),
+        ("libglm54_loop_boundary_sm120.so", "glm54_launch_loop_gate_commit_rmsnorm_sm120", 15),
+        ("libglm54_dsa_indexer_topk_sm120.so", "glm54_launch_dsa_radix_topk2048_sm120", 8),
+    )
+    missing = [name for name, _, _ in expected if not (build_dir / name).is_file()]
+    if missing:
+        pytest.skip(f"built .so artifacts not present locally: {missing}")
+
+    # 1. Direct ctypes.CDLL symbol existence on all 3 compiled .so files
+    for so_name, sym_name, _ in expected:
+        lib = ctypes.CDLL(str(build_dir / so_name))
+        assert hasattr(lib, sym_name), f"{so_name} missing symbol {sym_name}"
+
+    # 2. Verify patched Python loaders bind exact argtypes (36, 15, 8) + c_int restype
+    vllm_root = tmp_path / "vllm"
+    _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
+    patcher.run_patcher(vllm_root, apply=True, groups=("mla_sm120", "idx_split"))
+
+    # Dual-bank MLA loader (36 args)
+    mla_src = (vllm_root / "v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py").read_text()
+    mla_src = mla_src.replace(
+        "from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (\n"
+        "    FlashInferMLASparseMetadata,\n"
+        "    _get_workspace_buffer,\n"
+        ")\n"
+        "from vllm.v1.attention.backends.mla.flashmla_sparse import SparseMLABank\n",
+        "FlashInferMLASparseMetadata = object\n_get_workspace_buffer = lambda d: None\nSparseMLABank = lambda **k: k\nAttentionLayer = object\n",
+    )
+    monkeypatch.setenv("VLLM_MOET_GLM54_DUALBANK_FUSED", "1")
+    monkeypatch.setenv("VLLM_MOET_GLM54_DUALBANK_SO", str(build_dir / "libglm54_dualbank_mla_sm120.so"))
+    mla_ns: dict = {}
+    exec(mla_src, mla_ns)
+    fn_mla = mla_ns["_load_glm54_dualbank_lib"]()
+    assert fn_mla is not None
+    assert len(fn_mla.argtypes) == 36
+    assert fn_mla.restype is ctypes.c_int
+
+    # Loop boundary loader (15 args)
+    mod_src = (vllm_root / "models/glm_loop/nvidia/model.py").read_text()
+    monkeypatch.setenv("VLLM_MOET_GLM54_FUSED_BOUNDARY", "1")
+    monkeypatch.setenv("VLLM_MOET_GLM54_BOUNDARY_SO", str(build_dir / "libglm54_loop_boundary_sm120.so"))
+    mod_ns: dict = {}
+    exec(mod_src, mod_ns)
+    fn_bnd = mod_ns["_load_glm54_boundary_lib"]()
+    assert fn_bnd is not None
+    assert len(fn_bnd.argtypes) == 15
+    assert fn_bnd.restype is ctypes.c_int
+
+    # DSA indexer Top-K loader (8 args)
+    topk_src = (vllm_root / "model_executor/layers/indexer_topk.py").read_text()
+    monkeypatch.setenv("VLLM_MOET_GLM54_TOPK_FUSED", "1")
+    monkeypatch.setenv("VLLM_MOET_GLM54_TOPK_SO", str(build_dir / "libglm54_dsa_indexer_topk_sm120.so"))
+    topk_ns: dict = {}
+    exec(topk_src, topk_ns)
+    fn_topk = topk_ns["_load_glm54_topk_lib"]()
+    assert fn_topk is not None
+    assert len(fn_topk.argtypes) == 8
+    assert fn_topk.restype is ctypes.c_int
+
+    # 3. Verify graceful try/except OSError fallback on corrupt .so files
+    bad_so = tmp_path / "corrupt.so"
+    bad_so.write_bytes(b"not-an-elf-binary")
+    for ns_mod, fn_name, env_var, flag_var in (
+        (mla_ns, "_load_glm54_dualbank_lib", "VLLM_MOET_GLM54_DUALBANK_SO", "_MOET_DUALBANK_CHECKED"),
+        (mod_ns, "_load_glm54_boundary_lib", "VLLM_MOET_GLM54_BOUNDARY_SO", "_MOET_BOUNDARY_CHECKED"),
+        (topk_ns, "_load_glm54_topk_lib", "VLLM_MOET_GLM54_TOPK_SO", "_MOET_TOPK_CHECKED"),
+    ):
+        monkeypatch.setenv(env_var, str(bad_so))
+        ns_mod[flag_var] = False
+        assert ns_mod[fn_name]() is None
+
+
+def test_patched_sm120_mla_36arg_dualbank_singlebank_and_dcp_guard(tmp_path: Path, monkeypatch):
+    """Verify P0-01 (36-arg dual-bank), P0-08 (single-bank forward_mqa window_size=0),
+    and P0-09 (DCP > 1 fail-closed in both backend and impl)."""
+    vllm_root = tmp_path / "vllm"
+    _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
+    patcher.run_patcher(vllm_root, apply=True, groups=("mla_sm120",))
+
+    # P0-09a: FlashInferMLASparseSM120Backend.supports_combination rejects DCP > 1
+    be_src = (vllm_root / "v1/attention/backends/mla/flashinfer_mla_sparse.py").read_text()
+    be_ns: dict = {
+        "get_current_vllm_config": lambda: SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=2)
+        )
+    }
+    exec(be_src, be_ns)
+    err = be_ns["FlashInferMLASparseSM120Backend"].supports_combination("nvfp4_ds_mla")
+    assert err is not None and "decode_context_parallel_size=2" in err
+
+    be_ns["get_current_vllm_config"] = lambda: SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    assert be_ns["FlashInferMLASparseSM120Backend"].supports_combination("nvfp4_ds_mla") is None
+    assert be_ns["FlashInferMLASparseSM120Backend"].supports_combination("trellis_mla") is None
+
+    # P0-09b + P0-01 + P0-08: FlashInferMLASparseSM120Impl
+    mla_src = (vllm_root / "v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py").read_text()
+    mla_src = mla_src.replace(
+        "from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (\n"
+        "    FlashInferMLASparseMetadata,\n"
+        "    _get_workspace_buffer,\n"
+        ")\n"
+        "from vllm.v1.attention.backends.mla.flashmla_sparse import SparseMLABank\n",
+        "FlashInferMLASparseMetadata = object\n_get_workspace_buffer = lambda d: None\nSparseMLABank = lambda **k: k\nAttentionLayer = object\n",
+    )
+    mla_ns: dict = {
+        "AttentionType": SimpleNamespace(DECODER="decoder"),
+        "get_current_vllm_config": lambda: SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=2)
+        ),
+        "flat_kv_row_view": lambda kv, bs: (kv.reshape(-1, kv.shape[-1]), bs),
+    }
+    exec(mla_src, mla_ns)
+    Impl = mla_ns["FlashInferMLASparseSM120Impl"]
+
+    with pytest.raises(NotImplementedError, match="decode_context_parallel_size=2"):
+        Impl(16, 576, 0.1, 1, None, 128, "nvfp4_ds_mla", None, "decoder", None)
+
+    # Now instantiate with DCP=1 and capture exact 36-arg calls
+    mla_ns["get_current_vllm_config"] = lambda: SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    calls: list[tuple] = []
+
+    def _fake_launch(*args):
+        calls.append(args)
+        return 0
+
+    mla_ns["_load_glm54_dualbank_lib"] = lambda: _fake_launch
+    impl = Impl(16, 576, 0.125, 1, None, 128, "nvfp4_ds_mla", None, "decoder", None)
+    impl.kv_cache_dtype = "nvfp4_ds_mla"
+    impl.kv_lora_rank = 512
+    impl.scale = 0.125
+    impl.topk_indices_buffer = torch.zeros((4, 2048), dtype=torch.int32)
+
+    q = torch.randn((4, 16, 576), dtype=torch.bfloat16)
+    kv_p = torch.zeros((2, 64, 352), dtype=torch.uint8)
+    kv_w = torch.zeros((2, 64, 352), dtype=torch.uint8)
+    md = SimpleNamespace(
+        block_size=64,
+        block_table=torch.zeros((4, 2), dtype=torch.int32),
+        req_id_per_token=torch.arange(4, dtype=torch.int32),
+    )
+    seq_pos_1d = torch.tensor([10, 60, 180, 255], dtype=torch.int32)
+
+    # 1. Dual-bank (window_size=128, kv_format=0, global_scale=-1.0, page_shift=6, Split-K buffers cached)
+    out_db = impl.forward_dual_bank(q, kv_p, impl.topk_indices_buffer, md, kv_w, None, md, seq_pos_1d=seq_pos_1d, window_size=128)
+    assert out_db is not None and out_db.shape == (4, 16, 512)
+    assert len(calls) == 1 and len(calls[0]) == 36
+    c = calls[0]
+    assert c[0] == 0            # kv_format = 0 (nvfp4_ds_mla)
+    assert c[2] == -1.0         # nvfp4_latent_global_scale = -1.0
+    assert c[3] == 16           # h_local = 16
+    assert c[4] == 4            # num_splits = 4 for num_tokens=4
+    assert c[19] == seq_pos_1d.data_ptr()  # seq_pos_1d
+    assert c[20] == 128         # window_size = 128
+    assert c[30] != 0 and c[31] != 0       # cached partial_o, partial_lse
+    assert c[33] == 6           # page_shift = 64.bit_length() - 1 = 6
+
+    # 2. P0-08: Single-bank forward_mqa (window_size=0, seq_pos_1d=0)
+    out_sb, _ = impl.forward_mqa(q, kv_p, md, None)
+    assert out_sb is not None and out_sb.shape == (4, 16, 512)
+    assert len(calls) == 2 and len(calls[1]) == 36
+    c1 = calls[1]
+    assert c1[0] == 0 and c1[17] == 0 and c1[19] == 0 and c1[20] == 0
+
+    # 3. Trellis KV (kv_format=1) requires 4096-entry FP16 LUT
+    impl.kv_cache_dtype = "trellis_mla"
+    assert impl.forward_dual_bank(q, kv_p, impl.topk_indices_buffer, md, kv_w, None, md, seq_pos_1d=seq_pos_1d, window_size=128) is None
+    impl._trellis_lut = torch.zeros(4096, dtype=torch.float16)
+    kv_t = torch.zeros((2, 64, 400), dtype=torch.uint8)
+    out_tr = impl.forward_dual_bank(q, kv_t, impl.topk_indices_buffer, md, kv_t, None, md, seq_pos_1d=seq_pos_1d, window_size=128)
+    assert out_tr is not None and calls[-1][0] == 1 and calls[-1][25] == impl._trellis_lut.data_ptr()
+
+    # 4. fp8_ds_mla returns None cleanly (defers to FlashInfer FP8 path)
+    impl.kv_cache_dtype = "fp8_ds_mla"
+    assert impl.forward_dual_bank(q, kv_p, impl.topk_indices_buffer, md, kv_w, None, md, seq_pos_1d=seq_pos_1d, window_size=128) is None
+
+    # 5. Fail-closed RuntimeError if nvfp4_ds_mla cannot launch in single-bank forward_mqa
+    impl.kv_cache_dtype = "nvfp4_ds_mla"
+    mla_ns["_load_glm54_dualbank_lib"] = lambda: None
+    with pytest.raises(RuntimeError, match="refusing fallback to fp8_ds_mla"):
+        impl.forward_mqa(q, kv_p, md, None)
+
+
+def test_patched_loop_boundary_15arg_and_indexer_topk_8arg_dispatch(tmp_path: Path):
+    """Verify P0-02 (exact 15-arg loop boundary ABI) and P1-01 (exact 8-arg radix top-k ABI)."""
+    vllm_root = tmp_path / "vllm"
+    _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
+    patcher.run_patcher(vllm_root, apply=True, groups=("mla_sm120", "idx_split"))
+
+    # 1. Verify P0-02 15-arg loop boundary signature order
+    mod_ns: dict = {}
+    exec((vllm_root / "models/glm_loop/nvidia/model.py").read_text(), mod_ns)
+    assert len(mod_ns["_MOET_BOUNDARY_ARGTYPES"]) == 15
+    assert mod_ns["_MOET_BOUNDARY_ARGTYPES"][:3] == (ctypes.c_int, ctypes.c_int, ctypes.c_int)
+    assert mod_ns["_MOET_BOUNDARY_ARGTYPES"][12] is ctypes.c_int
+    assert mod_ns["_MOET_BOUNDARY_ARGTYPES"][13] is ctypes.c_float
+    assert mod_ns["_MOET_BOUNDARY_ARGTYPES"][14] is ctypes.c_void_p
+
+    # 2. Verify P1-01 8-arg DSA radix topk2048 signature order
+    topk_ns: dict = {
+        "envs": SimpleNamespace(VLLM_BATCH_INVARIANT=False),
+        "current_platform": SimpleNamespace(is_device_capability_family=lambda f: f == 120),
+        "logger": SimpleNamespace(info_once=lambda *a, **k: None),
+    }
+    exec((vllm_root / "model_executor/layers/indexer_topk.py").read_text(), topk_ns)
+    assert len(topk_ns["_MOET_TOPK_ARGTYPES"]) == 8
+    assert topk_ns["_MOET_TOPK_ARGTYPES"] == (
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    )
+    # CPU tensor cleanly returns False without launching CUDA kernel
+    assert topk_ns["_try_glm54_radix_topk2048"](
+        torch.zeros((2, 4096), dtype=torch.float32),
+        torch.tensor([4096, 4096], dtype=torch.int32),
+        torch.zeros((2, 2048), dtype=torch.int32),
+        2048,
+    ) is False
+
+
+def test_patched_idxsplit_prefill_compressed_row_ends_no_oob(tmp_path: Path, monkeypatch):
+    """Verify P0-10: _tq_idxsplit_prefill passes (zeros, cu_ke - cu_ks) to
+    ops.top_k_per_row_prefill and row_starts=None to _merge_dcp_topk_global."""
+    vllm_root = tmp_path / "vllm"
+    _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
+    patcher.run_patcher(vllm_root, apply=True, groups=("idx_split",))
+
+    src = (vllm_root / "model_executor/layers/sparse_attn_indexer.py").read_text().replace(
+        "from vllm.distributed.parallel_state import get_tp_group as _tq_get_tp_group",
+        "_tq_get_tp_group = lambda: None",
+    )
+    topk_calls: list[tuple] = []
+    dcp_calls: list[dict] = []
+
+    fake_ops = SimpleNamespace(
+        cp_gather_indexer_k_quant_cache=lambda *a, **k: None,
+        top_k_per_row_prefill=lambda logits, starts, ends, out, n, s0, s1, k: topk_calls.append(
+            (starts.clone(), ends.clone(), logits.shape[1])
+        ),
+    )
+    ns: dict = {
+        "ops": fake_ops,
+        "fp8_fp4_mqa_logits": lambda q, k, w, ks, ke, max_k: torch.zeros((ks.numel(), max_k), dtype=torch.float32),
+        "_merge_dcp_topk_global": lambda *a, **kw: dcp_calls.append(kw),
+        "current_platform": SimpleNamespace(is_cuda=lambda: False),
+        "logger": SimpleNamespace(warning=lambda *a, **k: None),
+    }
+    exec(src, ns)
+
+    # Mock all_gather so we can execute _tq_idxsplit_prefill end-to-end on CPU
+    ns["_tq_idxsplit_all_gather"] = lambda st, recv, send, per: None
+    state = ns["_TqIdxSplit"](
+        depth=16, check=0, bands=False,
+        tp=SimpleNamespace(world_size=4, rank_in_group=0, device_group=None),
+        pynccl=None, dcp_world=2, dcp_rank=0,
+    )
+    # Multi-request batch where request 1 starts at cu_ks=100 (previously OOB past max_seqlen_k=64!)
+    chunk = SimpleNamespace(
+        skip_kv_gather=False,
+        total_seq_lens=200,
+        local_total_seq_lens=100,
+        max_local_total_seq_lens=100,
+        num_reqs=2,
+        token_start=0,
+        token_end=4,
+        block_table=None,
+        local_cu_seq_lens=None,
+        cu_seqlen_ks=torch.tensor([0, 0, 100, 100], dtype=torch.int32),
+        cu_seqlen_ke=torch.tensor([32, 33, 140, 141], dtype=torch.int32),
+        max_seqlen_k=64,
+    )
+    done = ns["_tq_idxsplit_prefill"](
+        state,
+        "language_model.model.layers.26.self_attn.indexer.k_cache",
+        [chunk],
+        None,
+        torch.zeros((4, 32, 128), dtype=torch.float32),
+        None,
+        torch.zeros((4, 32), dtype=torch.float32),
+        torch.zeros((100, 128), dtype=torch.float32),
+        torch.zeros((100, 1), dtype=torch.float32),
+        torch.full((4, 16), -1, dtype=torch.int32),
+        16,
+        False,
+        dcp_world_size=2,
+        dcp_rank=0,
+    )
+    assert done == {id(chunk)}
+    assert len(topk_calls) == 1
+    starts, ends, width = topk_calls[0]
+    assert torch.equal(starts, torch.zeros_like(ends))
+    assert (ends <= width).all()
+    assert len(dcp_calls) == 1 and dcp_calls[0]["row_starts"] is None
 
 
 # ==============================================================================
@@ -888,11 +1336,38 @@ def test_exl3_arena_loop_weight_sharing_and_dual_l2_policy(tmp_path: Path):
     assert pol_c0.region == "cycle0" and pol_c0.l2_hint == "retain"
     assert pol_c1.region == "cycle1" and pol_c1.l2_hint == "evict_first"
 
-    # Prefix resolution checks
+    # Prefix resolution checks (including slot 78 = Cycle-1 L50 NOT misclassified as MTP!)
     assert resolve_physical_layer_from_prefix("language_model.model.layers.54.mlp.experts") == (54, 26, False)
+    assert resolve_physical_layer_from_prefix("language_model.model.layers.78.mlp.experts") == (78, 50, False)
     assert resolve_physical_layer_from_prefix("language_model.model.layers.82.mlp.experts") == (82, 54, False)
     assert resolve_physical_layer_from_prefix("model.layers.78.mtp_block.mlp.experts") == (78, 78, True)
+    assert resolve_physical_layer_from_prefix("model.layers.106.mlp.experts") == (106, 78, True)
     assert slot_l2_policy(82).region == "coda" and slot_l2_policy(82).l2_hint == "evict_first"
+
+    # override_quantization_method + Exl3LoopTier.forward_topk via attached exec_tier
+    assert Exl3Glm54QuantConfig.override_quantization_method({"quant_method": "mxfp8"}, "exl3") == "exl3"
+    assert Exl3Glm54QuantConfig.override_quantization_method({"quant_method": "mxfp8"}, "fp8") is None
+
+    dispatched: list[tuple[int, tuple[int, ...]]] = []
+
+    class _MockExecTier:
+        def __init__(self):
+            self.layers = []
+            self.stores = {}
+            self.reach = {}
+            self.own = {}
+            self.ext = None
+            self._work_dirty = False
+
+        def forward_topk(self, phys, x, topk_ids, topk_weights, mask=None):
+            dispatched.append((phys, tuple(x.shape)))
+            return torch.zeros_like(x, dtype=torch.float32)
+
+    tier.attach_exec_tier(_MockExecTier())
+    x_bf16 = torch.randn((2, 128), dtype=torch.bfloat16)
+    out = tier.forward_topk(26, x_bf16, torch.zeros((2, 2), dtype=torch.int32), torch.ones((2, 2)))
+    assert out.dtype == torch.bfloat16 and out.shape == (2, 128)
+    assert dispatched == [(26, (2, 128))]
 
 
 def test_exl3_fractional_k_fail_closed_and_wide_envelope():
@@ -962,10 +1437,12 @@ def test_quantize_glm54_exl3_loop_aware_recipes_and_hessian_plan():
 def _run_launcher(extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     for k in (
-        "MODE", "WEIGHT_FORMAT", "KV_DTYPE", "SPEC", "DFLASH_K", "MAX_SEQS",
-        "WIDE_MAX_ROWS", "HOST_2M_PTE", "VLLM_MOET_HOST_2M_PTE",
-        "NCCL_P2P_USE_CUDA_MEMCPY", "NCCL_P2P_READ_ENABLE",
-        "FAIR_SHARE", "FAIR_CHUNK", "EXL3_SLAB_MB", "EXL3_CKPT_DIR",
+        "MODE", "DCP", "WEIGHT_FORMAT", "QUANT_OVERRIDE", "KV_DTYPE", "SPEC",
+        "DFLASH_K", "MAX_SEQS", "WIDE_MAX_ROWS", "HOST_2M_PTE",
+        "VLLM_MOET_HOST_2M_PTE", "NCCL_P2P_USE_CUDA_MEMCPY",
+        "NCCL_P2P_READ_ENABLE", "FAIR_SHARE", "FAIR_CHUNK", "EXL3_SLAB_MB",
+        "EXL3_CKPT_DIR", "ALLOW_EXPERIMENTAL_REENTRANT_PP2",
+        "ALLOW_EXPERIMENTAL_TRELLIS_MLA", "REASONING_PARSER", "TOOL_CALL_PARSER",
     ):
         env.pop(k, None)
     env.update(
@@ -980,27 +1457,27 @@ def _run_launcher(extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]
 
 
 @pytest.mark.parametrize(
-    "mode,gpus,wf,kv,spec",
+    "mode,gpus,wf,kv,spec,extra",
     [
-        ("dp2_tp4", "0,1,2,3", "exl3_mixed", "nvfp4_ds_mla", "dflash2"),
-        ("dp2_tp4", "4,5,6,7", "exl3_mixed", "trellis_mla", "mtp3"),
-        ("pp2_reent", "0,1,2,3,4,5,6,7", "exl3_mixed", "nvfp4_ds_mla", "dflash2"),
-        ("pp2_reent", "0,1,2,3,4,5,6,7", "nvfp4", "fp8_ds_mla", "dflash2"),
-        ("pp2_stock", "0,1,2,3,4,5,6,7", "mxfp4", "nvfp4_ds_mla", "mtp3"),
-        ("tp8", "0,1,2,3,4,5,6,7", "nvfp4", "trellis_mla", "none"),
+        ("dp2_tp4", "0,1,2,3", "exl3_mixed", "nvfp4_ds_mla", "dflash2", {}),
+        ("dp2_tp4", "4,5,6,7", "exl3_mixed", "trellis_mla", "mtp3", {"ALLOW_EXPERIMENTAL_TRELLIS_MLA": "1"}),
+        ("pp2_reent", "0,1,2,3,4,5,6,7", "exl3_mixed", "nvfp4_ds_mla", "dflash2", {"ALLOW_EXPERIMENTAL_REENTRANT_PP2": "1"}),
+        ("pp2_reent", "0,1,2,3,4,5,6,7", "nvfp4", "fp8_ds_mla", "dflash2", {"ALLOW_EXPERIMENTAL_REENTRANT_PP2": "1"}),
+        ("pp2_stock", "0,1,2,3,4,5,6,7", "mxfp4", "nvfp4_ds_mla", "mtp3", {}),
+        ("tp8", "0,1,2,3,4,5,6,7", "nvfp4", "trellis_mla", "none", {"ALLOW_EXPERIMENTAL_TRELLIS_MLA": "1"}),
     ],
 )
-def test_launcher_dry_matrix(mode, gpus, wf, kv, spec):
-    r = _run_launcher(
-        {
-            "MODE": mode,
-            "GPUS": gpus,
-            "WEIGHT_FORMAT": wf,
-            "KV_DTYPE": kv,
-            "SPEC": spec,
-            "HOST_2M_PTE": "vmm",
-        }
-    )
+def test_launcher_dry_matrix(mode, gpus, wf, kv, spec, extra):
+    env_req = {
+        "MODE": mode,
+        "GPUS": gpus,
+        "WEIGHT_FORMAT": wf,
+        "KV_DTYPE": kv,
+        "SPEC": spec,
+        "HOST_2M_PTE": "vmm",
+    }
+    env_req.update(extra)
+    r = _run_launcher(env_req)
     assert r.returncode == 0, r.stderr
     header, cmdline = r.stdout.splitlines()[:2]
     argv = shlex.split(cmdline)
@@ -1009,18 +1486,41 @@ def test_launcher_dry_matrix(mode, gpus, wf, kv, spec):
     assert kv in argv
     assert "VLLM_MOET_HOST_2M_PTE=vmm" in argv
     assert "VLLM_MOET_OFFLOAD_EXCLUDE_SWA=1" in argv
+    # Reasoning & tool-call parsers default to glm47
+    assert "--reasoning-parser" in argv and argv[argv.index("--reasoning-parser") + 1] == "glm47"
+    assert "--enable-auto-tool-choice" in argv
+    assert "--tool-call-parser" in argv and argv[argv.index("--tool-call-parser") + 1] == "glm47"
+    # No forced --quantization modelopt_fp4 / mxfp4 on hybrid checkpoints; exl3_mixed sets --quantization exl3
+    if wf == "exl3_mixed":
+        assert "--quantization" in argv and argv[argv.index("--quantization") + 1] == "exl3"
+    else:
+        assert "--quantization" not in argv
+    # SM120 backend always uses DCP=1
+    assert "--decode-context-parallel-size" in argv
+    assert argv[argv.index("--decode-context-parallel-size") + 1] == "1"
     if mode == "pp2_reent":
         assert "VLLM_MOET_GLM54_REENTRANT_PP2=1" in argv
         assert "VLLM_MOET_GLM54_PP2_CUT=42" in argv
     elif mode == "pp2_stock":
         assert "VLLM_PP_LAYER_PARTITION=54,52" in argv
-    elif mode == "dp2_tp4":
-        assert "--decode-context-parallel-size" in argv
-        assert argv[argv.index("--decode-context-parallel-size") + 1] == "2"
 
 
 def test_launcher_fail_closed_guards():
-    # 1. NCCL P2P MEMCPY + READ refusal
+    # 0. 8-card auto default is MODE=tp8 (not experimental pp2_reent)
+    r_auto8 = _run_launcher({"GPUS": "0,1,2,3,4,5,6,7"})
+    assert r_auto8.returncode == 0 and "mode=tp8" in r_auto8.stdout.splitlines()[0]
+
+    # 1. Experimental pp2_reent and trellis_mla fail closed without opt-in flags
+    r_reent = _run_launcher({"MODE": "pp2_reent", "GPUS": "0,1,2,3,4,5,6,7"})
+    assert r_reent.returncode != 0 and "REFUSED" in r_reent.stderr
+    r_trellis = _run_launcher({"GPUS": "0,1,2,3", "KV_DTYPE": "trellis_mla"})
+    assert r_trellis.returncode != 0 and "REFUSED" in r_trellis.stderr
+
+    # 2. DCP > 1 fail-closed guard
+    r_dcp = _run_launcher({"MODE": "dp2_tp4", "GPUS": "0,1,2,3", "DCP": "2"})
+    assert r_dcp.returncode != 0 and "REFUSED" in r_dcp.stderr
+
+    # 3. NCCL P2P MEMCPY + READ refusal
     r_nccl = _run_launcher(
         {
             "GPUS": "0,1,2,3,4,5,6,7",
@@ -1030,12 +1530,12 @@ def test_launcher_fail_closed_guards():
     )
     assert r_nccl.returncode != 0 and "REFUSED" in r_nccl.stderr
 
-    # 2. HOST_2M_PTE=uvm refusal
+    # 4. HOST_2M_PTE=uvm refusal
     for env_key in ("HOST_2M_PTE", "VLLM_MOET_HOST_2M_PTE"):
         r_uvm = _run_launcher({"GPUS": "0,1,2,3", env_key: "uvm"})
         assert r_uvm.returncode != 0 and "REFUSED" in r_uvm.stderr
 
-    # 3. WIDE_MAX_ROWS overflow refusal (32 * (1+7) * 2 = 512 > 256)
+    # 5. WIDE_MAX_ROWS overflow refusal (32 * (1+7) * 2 = 512 > 256)
     r_wide = _run_launcher(
         {
             "GPUS": "0,1,2,3,4,5,6,7",
@@ -1048,12 +1548,12 @@ def test_launcher_fail_closed_guards():
     )
     assert r_wide.returncode != 0 and "WIDE_MAX_ROWS" in r_wide.stderr
 
-    # 4. GPUS=all refusal + wrong card count refusals
+    # 6. GPUS=all refusal + wrong card count refusals
     assert _run_launcher({"GPUS": "all"}).returncode != 0
-    assert _run_launcher({"MODE": "pp2_reent", "GPUS": "0,1,2,3"}).returncode != 0
+    assert _run_launcher({"MODE": "pp2_reent", "GPUS": "0,1,2,3", "ALLOW_EXPERIMENTAL_REENTRANT_PP2": "1"}).returncode != 0
     assert _run_launcher({"MODE": "dp2_tp4", "GPUS": "0,1,2,3,4,5,6,7"}).returncode != 0
 
-    # 5. FAIR_CHUNK < 512 under EXL3 refusal (protects x4c-ws8-v3)
+    # 7. FAIR_CHUNK < 512 under EXL3 refusal (protects x4c-ws8-v3)
     r_fc = _run_launcher(
         {
             "GPUS": "0,1,2,3",
@@ -1064,5 +1564,5 @@ def test_launcher_fail_closed_guards():
     )
     assert r_fc.returncode != 0 and "FAIR_CHUNK" in r_fc.stderr
 
-    # 6. Non-power-of-2 EXL3_SLAB_MB refusal
+    # 8. Non-power-of-2 EXL3_SLAB_MB refusal
     assert _run_launcher({"GPUS": "0,1,2,3", "EXL3_SLAB_MB": "100"}).returncode != 0

@@ -4,7 +4,8 @@
 
 Fixes all six verified SM120 integration traps in upstream PR #77220:
 
-  1. mxfp8      Native SM120 MXFP8 (QMMA.SF.16832) + Marlin MoE guard:
+  1. mxfp8      Native SM120 MXFP8 (QMMA.SF.16832), hybrid NVFP4/EXL3 loading &
+                Marlin MoE guard:
                 - `transformers_utils/model_arch_config_convertor.py`: skip the
                   `quant_method: "mxfp8" -> "fp8"` DeepGEMM rewrite on `sm_120` so
                   dense/MLA/shared MXFP8 weights load via `ModelOptMxFp8Config` +
@@ -12,37 +13,46 @@ Fixes all six verified SM120 integration traps in upstream PR #77220:
                   / `B12xMxfp8LinearKernel`.
                 - `model_executor/kernels/linear/__init__.py`: prioritize
                   `B12xMxfp8LinearKernel` ahead of `MarlinMxfp8LinearKernel`.
-                - `model_executor/layers/fused_moe/oracle/mxfp8.py`: guard against
-                  silent W8A16 `Fp8MoeBackend.MARLIN` fallback on `sm_120` unless
-                  explicitly enabled via `VLLM_MOET_GLM54_ALLOW_MARLIN_MOE=1`.
+                - `model_executor/layers/fused_moe/oracle/mxfp8.py`: skip silent
+                  W8A16 `Fp8MoeBackend.MARLIN` on `sm_120` (allowing later non-Marlin
+                  backends to run) and raise fail-closed only if no non-Marlin
+                  backend succeeds, unless `VLLM_MOET_GLM54_ALLOW_MARLIN_MOE=1`.
+                - `model_executor/layers/quantization/modelopt.py`: default
+                  `moe_quant_format="nvfp4-pack-quantized"` and `group_size=16`
+                  in `ModelOptMxFp8Config.from_config` for hybrid MXFP8+NVFP4
+                  checkpoints (`Inferact/GLM-5.4-NVFP4`).
+                - `models/glm_loop/common/mxfp8.py`: accept both `"modelopt_mxfp8"`
+                  and `"exl3"` in `remap_mxfp8_scales`.
 
-  2. mla_sm120  SM120 Dual-Bank Sparse MLA + KV Dtypes + Indexer:
+  2. mla_sm120  SM120 Dual-Bank & Single-Bank Sparse MLA + KV Dtypes + Indexer:
                 - `model_executor/models/config.py`: lift `FLASHINFER_MLA_SPARSE_SM120`
                   ban in `GlmLoopForCausalLMConfig`, auto-select it on `sm_120`, and
                   allow `fp8_ds_mla`, `nvfp4_ds_mla`, and `trellis_mla`.
                 - `v1/attention/backends/mla/flashinfer_mla_sparse.py` and
                   `v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py`: enable
                   `sliding_window != None`, `nvfp4_ds_mla` (352 B) and `trellis_mla`
-                  (400 B), `prepare_sparse_bank` / `forward_sparse_bank`, and
-                  single-launch fused dual-bank dispatch (`glm54_dualbank_mla_sm120`).
+                  (400 B), fail-closed `DCP > 1` guard, `prepare_sparse_bank` /
+                  `forward_sparse_bank`, and exact 36-arg `glm54_launch_dualbank_mla_sm120`
+                  wired into BOTH dual-bank `forward_dual_bank()` (`window_size=128`)
+                  and single-bank `forward_mqa()` (`window_size=0`).
                 - `models/glm_loop/nvidia/attention.py` and `model.py`: recognize
-                  `FlashInferMLASparseSM120Impl` + `B12xMxfp8LinearKernel`, wire
-                  single-launch dual-bank MLA and optional fused damp-gate boundary
-                  (`glm54_loop_boundary_sm120`).
+                  `FlashInferMLASparseSM120Impl`, wire single-launch dual-bank MLA
+                  and optional 15-arg fused damp-gate boundary
+                  (`glm54_launch_loop_gate_commit_rmsnorm_sm120`).
                 - `v1/attention/backends/mla/indexer.py`: enable SM120 flattened
                   device query lens and `VLLM_TQ_INDEXER_PREFILL_FACTOR` scaling.
 
-  3. idx_split  GLM-5.4 `IDX_SPLIT` 21/21 trunk coverage + MTP exclusion:
+  3. idx_split  GLM-5.4 `IDX_SPLIT` 21/21 trunk coverage + MTP exclusion + SM120 Top-K:
                 - `model_executor/layers/sparse_attn_indexer.py`: replace
                   `len(_tq_idxsplit_layers[buf.data_ptr()]) <= 1` with explicit MTP
-                  prefix exclusion (`".mtp_block." in prefix`) and a unified trunk
-                  self-check accumulator key so ALL 7 Cycle-0 loop indexers
-                  (`26, 30, 34, 38, 42, 46, 50`) execute `IDX_SPLIT` instead of
-                  silently bypassing, plus optional `glm54_dsa_indexer_topk_sm120`
-                  dispatch.
+                  prefix exclusion (`".mtp_block." in prefix`), unified trunk
+                  self-check accumulator key, and compressed-row `row_ends = cu_ke - cu_ks`
+                  bounds for `top_k_per_row_prefill` / `_merge_dcp_topk_global`.
+                - `model_executor/layers/indexer_topk.py`: wire exact 8-arg
+                  `glm54_launch_dsa_radix_topk2048_sm120` (`VLLM_MOET_GLM54_TOPK_SO`)
+                  into `SparseIndexerTopk` on `sm_120`.
 
-  4. tq_fair    Anchored Dec-16 `TQ_FAIR` scheduler (`SRPT + 1/8 anti-starve +
-                zero-copy prefill re-entry` on `num_output_tokens == 0`):
+  4. tq_fair    Anchored Dec-16 `TQ_FAIR` scheduler (`SRPT + 1/8 anti-starve`):
                 - `v1/core/sched/scheduler.py`: `VLLM_TQ_FAIR_PREFILL_SHARE`,
                   `VLLM_TQ_FAIR_PREFILL_CHUNK` (>= 512 keeps `x4c-ws8-v3` active),
                   and `VLLM_TQ_FAIR_SHORT_TOKENS`.
@@ -54,14 +64,14 @@ Fixes all six verified SM120 integration traps in upstream PR #77220:
                   rank-ordered `cudaHostRegister`.
                 - `distributed/kv_transfer/kv_connector/v1/offloading/config.py`:
                   SWA-128 Cycle-1 exclusion from CPU KV offload
-                  (`VLLM_MOET_OFFLOAD_EXCLUDE_SWA=1`).
+                  (`VLLM_MOET_OFFLOAD_EXCLUDE_SWA=1`) with accurate selected-group
+                  `worker_kv_bytes_per_block`.
 
-  6. dflash2    DFlash2 SM120 dynamic-K, multimodal decode passthrough, and
-                EXL3 `WIDE_MAX_ROWS` fail-closed guard:
-                - `v1/worker/gpu/spec_decode/dflash/{cudagraph,speculator}.py` and
-                  `v1/worker/gpu/spec_decode/dflash2/speculator.py`: dynamic-K
-                  (`VLLM_MOET_GLM54_DFLASH_K`), multimodal text-decode passthrough
-                  (`VLLM_MOET_DFLASH_ALLOW_MM_DECODE=1`), and fail-closed
+  6. dflash2    DFlash2 SM120 config-time K override & EXL3 `WIDE_MAX_ROWS` guard:
+                - `config/speculative.py`: config-time `VLLM_MOET_GLM54_DFLASH_K`
+                  override in `SpeculativeConfig` so all draft buffers,
+                  `CandidateSampler.num_steps`, and CUDA graphs agree 100%.
+                - `v1/worker/gpu/spec_decode/dflash/speculator.py`: fail-closed
                   `MAX_SEQS * (1 + K) * 2 <= WIDE_MAX_ROWS` envelope validation.
 
 Usage:
@@ -221,15 +231,14 @@ TRAP1_MOE_ORACLE = FilePatch(
                 "        except ValueError:\n"
                 "            continue\n"
                 "        return backend, experts_cls\n"
+                "\n"
+                '    raise ValueError("No MXFP8 MoE backends available.")\n'
             ),
             new=(
                 "    # Auto-select: pick the first supported backend.\n"
                 "    backends = prioritize_humming(list(_SUPPORTED_BACKENDS))\n"
+                "    _moet_skipped_marlin = False\n"
                 "    for backend in backends:\n"
-                "        try:\n"
-                "            experts_cls = _select_kernel_cls(backend, config)\n"
-                "        except ValueError:\n"
-                "            continue\n"
                 f"        # {MARKER_PREFIX}:mxfp8-marlin-moe-guard\n"
                 "        if backend == Fp8MoeBackend.MARLIN:\n"
                 "            import os as _moet_os\n"
@@ -241,13 +250,95 @@ TRAP1_MOE_ORACLE = FilePatch(
                 '                and _moet_os.environ.get("VLLM_MOET_GLM54_ALLOW_MARLIN_MOE", "0")\n'
                 '                != "1"\n'
                 "            ):\n"
-                "                raise RuntimeError(\n"
-                '                    "Refusing silent W8A16 Marlin MXFP8 MoE fallback on SM120. "\n'
-                '                    "Serve routed experts with EXL3 (--quantization exl3), "\n'
-                '                    "NVFP4, or MXFP4, or explicitly opt in with "\n'
-                '                    "VLLM_MOET_GLM54_ALLOW_MARLIN_MOE=1."\n'
-                "                )\n"
+                "                _moet_skipped_marlin = True\n"
+                "                continue\n"
+                "        try:\n"
+                "            experts_cls = _select_kernel_cls(backend, config)\n"
+                "        except ValueError:\n"
+                "            continue\n"
                 "        return backend, experts_cls\n"
+                "\n"
+                "    if _moet_skipped_marlin:\n"
+                "        raise RuntimeError(\n"
+                '            "Refusing silent W8A16 Marlin MXFP8 MoE fallback on SM120. "\n'
+                '            "Serve routed experts with EXL3 (--quantization exl3), "\n'
+                '            "NVFP4, or MXFP4, or explicitly opt in with "\n'
+                '            "VLLM_MOET_GLM54_ALLOW_MARLIN_MOE=1."\n'
+                "        )\n"
+                '    raise ValueError("No MXFP8 MoE backends available.")\n'
+            ),
+        ),
+    ),
+)
+
+TRAP1_MODELOPT_MXFP8 = FilePatch(
+    group="mxfp8",
+    rel_path="model_executor/layers/quantization/modelopt.py",
+    marker=f"{MARKER_PREFIX}:modelopt-mxfp8-nvfp4-hybrid",
+    hunks=(
+        Hunk(
+            name="default_nvfp4_format_and_group_size_for_hybrid_mxfp8_checkpoints",
+            old=(
+                '        if "quantization" not in config and not config.get("quant_algo"):\n'
+                '            moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None\n'
+                "            if moe_quant_algo is not None and (\n"
+                '                moe_quant_algo != "NVFP4"\n'
+                '                or config.get("moe_quant_format") != "nvfp4-pack-quantized"\n'
+                '                or config.get("group_size") != 16\n'
+                "            ):\n"
+                "                raise ValueError(\n"
+                '                    "Unsupported MXFP8 checkpoint MoE quantization: "\n'
+                "                    f\"moe_quant_algo={config.get('moe_quant_algo')!r}, \"\n"
+                "                    f\"moe_quant_format={config.get('moe_quant_format')!r}, \"\n"
+                "                    f\"group_size={config.get('group_size')!r}.\"\n"
+                "                )\n"
+            ),
+            new=(
+                '        if "quantization" not in config and not config.get("quant_algo"):\n'
+                f"            # {MARKER_PREFIX}:modelopt-mxfp8-nvfp4-hybrid\n"
+                '            moe_quant_algo = (config.get("moe_quant_algo") or "").upper() or None\n'
+                '            moe_quant_format = config.get("moe_quant_format")\n'
+                '            group_size = config.get("group_size")\n'
+                '            if moe_quant_algo == "NVFP4" and (\n'
+                '                list(config.get("weight_block_size") or ()) == [1, 32]\n'
+                '                or config.get("moe_nvfp4_layers") is not None\n'
+                "            ):\n"
+                "                if moe_quant_format is None:\n"
+                '                    moe_quant_format = "nvfp4-pack-quantized"\n'
+                "                if group_size is None:\n"
+                "                    group_size = 16\n"
+                "            if moe_quant_algo is not None and (\n"
+                '                moe_quant_algo != "NVFP4"\n'
+                '                or moe_quant_format != "nvfp4-pack-quantized"\n'
+                "                or group_size != 16\n"
+                "            ):\n"
+                "                raise ValueError(\n"
+                '                    "Unsupported MXFP8 checkpoint MoE quantization: "\n'
+                "                    f\"moe_quant_algo={config.get('moe_quant_algo')!r}, \"\n"
+                '                    f"moe_quant_format={moe_quant_format!r}, "\n'
+                '                    f"group_size={group_size!r}."\n'
+                "                )\n"
+            ),
+        ),
+    ),
+)
+
+TRAP1_GLM_LOOP_MXFP8 = FilePatch(
+    group="mxfp8",
+    rel_path="models/glm_loop/common/mxfp8.py",
+    marker=f"{MARKER_PREFIX}:glm-loop-mxfp8-scales-exl3",
+    hunks=(
+        Hunk(
+            name="accept_exl3_in_remap_mxfp8_scales",
+            old=(
+                '    modelopt = quant_config is not None and quant_config.get_name() == "modelopt_mxfp8"\n'
+            ),
+            new=(
+                f"    # {MARKER_PREFIX}:glm-loop-mxfp8-scales-exl3\n"
+                "    modelopt = quant_config is not None and quant_config.get_name() in (\n"
+                '        "modelopt_mxfp8",\n'
+                '        "exl3",\n'
+                "    )\n"
             ),
         ),
     ),
@@ -433,7 +524,7 @@ TRAP2_FLASHINFER_BACKEND = FilePatch(
             ),
         ),
         Hunk(
-            name="accept_nvfp4_and_trellis_in_sm120_supports_combination",
+            name="accept_nvfp4_and_trellis_and_reject_dcp_in_sm120_supports_combination",
             old=(
                 "        if kv_cache_dtype not in (\n"
                 "            None,\n"
@@ -443,6 +534,7 @@ TRAP2_FLASHINFER_BACKEND = FilePatch(
                 '            "fp8_ds_mla",\n'
                 "        ):\n"
                 '            return "kv_cache_dtype not supported"\n'
+                "        vllm_config = get_current_vllm_config()\n"
             ),
             new=(
                 "        if kv_cache_dtype not in (\n"
@@ -455,6 +547,15 @@ TRAP2_FLASHINFER_BACKEND = FilePatch(
                 '            "trellis_mla",\n'
                 "        ):\n"
                 '            return "kv_cache_dtype not supported"\n'
+                "        vllm_config = get_current_vllm_config()\n"
+                "        if (\n"
+                "            vllm_config.parallel_config is not None\n"
+                "            and vllm_config.parallel_config.decode_context_parallel_size > 1\n"
+                "        ):\n"
+                "            return (\n"
+                '                "FLASHINFER_MLA_SPARSE_SM120 does not support "\n'
+                '                f"decode_context_parallel_size={vllm_config.parallel_config.decode_context_parallel_size} > 1"\n'
+                "            )\n"
             ),
         ),
     ),
@@ -484,13 +585,52 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "\n"
                 f"# {MARKER_PREFIX}:sm120-dualbank-impl\n"
                 "_MOET_DUALBANK_LIB = None\n"
+                "_MOET_DUALBANK_FN = None\n"
                 "_MOET_DUALBANK_CHECKED = False\n"
+                "_MOET_DUALBANK_ARGTYPES = (\n"
+                "    _moet_ctypes.c_int,     # 1. kv_format (0=nvfp4_ds_mla, 1=trellis_mla)\n"
+                "    _moet_ctypes.c_int,     # 2. nvfp4_layout\n"
+                "    _moet_ctypes.c_float,   # 3. nvfp4_latent_global_scale (<=0 => auto)\n"
+                "    _moet_ctypes.c_int,     # 4. h_local (16=TP4, 8=TP8)\n"
+                "    _moet_ctypes.c_int,     # 5. num_splits (1, 2, 4, 8)\n"
+                "    _moet_ctypes.c_int,     # 6. dual_half_smem (0 or 1)\n"
+                "    _moet_ctypes.c_void_p,  # 7. q_ptr\n"
+                "    _moet_ctypes.c_int64,   # 8. q_stride_tok\n"
+                "    _moet_ctypes.c_int64,   # 9. q_stride_head\n"
+                "    _moet_ctypes.c_void_p,  # 10. prefix_kv_ptr\n"
+                "    _moet_ctypes.c_int64,   # 11. prefix_kv_row_stride\n"
+                "    _moet_ctypes.c_void_p,  # 12. prefix_logical_topk\n"
+                "    _moet_ctypes.c_int64,   # 13. prefix_topk_stride\n"
+                "    _moet_ctypes.c_int,     # 14. prefix_topk_len\n"
+                "    _moet_ctypes.c_void_p,  # 15. prefix_block_table\n"
+                "    _moet_ctypes.c_int64,   # 16. prefix_bt_stride\n"
+                "    _moet_ctypes.c_int,     # 17. prefix_max_blocks\n"
+                "    _moet_ctypes.c_void_p,  # 18. window_kv_ptr\n"
+                "    _moet_ctypes.c_int64,   # 19. window_kv_row_stride\n"
+                "    _moet_ctypes.c_void_p,  # 20. seq_pos_1d\n"
+                "    _moet_ctypes.c_int,     # 21. window_size (0=single-bank, 128=dual-bank)\n"
+                "    _moet_ctypes.c_void_p,  # 22. window_block_table\n"
+                "    _moet_ctypes.c_int64,   # 23. window_bt_stride\n"
+                "    _moet_ctypes.c_int,     # 24. window_max_blocks\n"
+                "    _moet_ctypes.c_void_p,  # 25. req_ids\n"
+                "    _moet_ctypes.c_void_p,  # 26. trellis_lut\n"
+                "    _moet_ctypes.c_void_p,  # 27. prefix_tmap_desc\n"
+                "    _moet_ctypes.c_void_p,  # 28. out_ptr\n"
+                "    _moet_ctypes.c_int64,   # 29. out_stride_tok\n"
+                "    _moet_ctypes.c_int64,   # 30. out_stride_head\n"
+                "    _moet_ctypes.c_void_p,  # 31. partial_o\n"
+                "    _moet_ctypes.c_void_p,  # 32. partial_lse\n"
+                "    _moet_ctypes.c_int,     # 33. num_tokens\n"
+                "    _moet_ctypes.c_int,     # 34. page_shift\n"
+                "    _moet_ctypes.c_float,   # 35. sm_scale\n"
+                "    _moet_ctypes.c_void_p,  # 36. stream\n"
+                ")\n"
                 "\n"
                 "\n"
                 "def _load_glm54_dualbank_lib():\n"
-                "    global _MOET_DUALBANK_LIB, _MOET_DUALBANK_CHECKED\n"
+                "    global _MOET_DUALBANK_LIB, _MOET_DUALBANK_FN, _MOET_DUALBANK_CHECKED\n"
                 "    if _MOET_DUALBANK_CHECKED:\n"
-                "        return _MOET_DUALBANK_LIB\n"
+                "        return _MOET_DUALBANK_FN\n"
                 "    _MOET_DUALBANK_CHECKED = True\n"
                 '    if _moet_os.environ.get("VLLM_MOET_GLM54_DUALBANK_FUSED", "1") == "0":\n'
                 "        return None\n"
@@ -500,10 +640,16 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "    )\n"
                 "    if so_path and _moet_os.path.isfile(so_path):\n"
                 "        try:\n"
-                "            _MOET_DUALBANK_LIB = _moet_ctypes.CDLL(so_path)\n"
-                "        except OSError:\n"
+                "            lib = _moet_ctypes.CDLL(so_path)\n"
+                "            fn = lib.glm54_launch_dualbank_mla_sm120\n"
+                "            fn.argtypes = list(_MOET_DUALBANK_ARGTYPES)\n"
+                "            fn.restype = _moet_ctypes.c_int\n"
+                "            _MOET_DUALBANK_LIB = lib\n"
+                "            _MOET_DUALBANK_FN = fn\n"
+                "        except (OSError, AttributeError):\n"
                 "            _MOET_DUALBANK_LIB = None\n"
-                "    return _MOET_DUALBANK_LIB\n"
+                "            _MOET_DUALBANK_FN = None\n"
+                "    return _MOET_DUALBANK_FN\n"
             ),
         ),
         Hunk(
@@ -593,6 +739,26 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
             ),
         ),
         Hunk(
+            name="fail_closed_dcp_gt_1_in_sm120_impl_init",
+            old=(
+                "        vllm_config = get_current_vllm_config()\n"
+                "        model_type = None\n"
+            ),
+            new=(
+                "        vllm_config = get_current_vllm_config()\n"
+                "        if (\n"
+                "            vllm_config.parallel_config is not None\n"
+                "            and vllm_config.parallel_config.decode_context_parallel_size > 1\n"
+                "        ):\n"
+                "            raise NotImplementedError(\n"
+                '                "FLASHINFER_MLA_SPARSE_SM120 does not support "\n'
+                '                f"decode_context_parallel_size={vllm_config.parallel_config.decode_context_parallel_size} > 1 "\n'
+                '                "(use DCP=1 to prevent silent attention corruption)."\n'
+                "            )\n"
+                "        model_type = None\n"
+            ),
+        ),
+        Hunk(
             name="add_sparse_bank_and_dualbank_dispatch_to_sm120_impl",
             old=(
                 "        self.supports_quant_query_input = False\n"
@@ -602,6 +768,9 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "        self.supports_quant_query_input = False\n"
                 "        self._workspace_buffer: torch.Tensor | None = None\n"
                 "        self.sliding_window = sliding_window\n"
+                "        self._dualbank_partial_o: torch.Tensor | None = None\n"
+                "        self._dualbank_partial_lse: torch.Tensor | None = None\n"
+                "        self._trellis_lut: torch.Tensor | None = None\n"
                 "\n"
                 "    def reserve_workspace(self) -> None:\n"
                 "        if self._workspace_buffer is None and torch.cuda.is_available():\n"
@@ -609,6 +778,215 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 '                "cuda", torch.accelerator.current_device_index()\n'
                 "            )\n"
                 "            self._workspace_buffer = _get_workspace_buffer(dev)\n"
+                "\n"
+                "    def _get_trellis_lut(self, device: torch.device) -> torch.Tensor | None:\n"
+                "        if self._trellis_lut is not None:\n"
+                "            if self._trellis_lut.device != device or self._trellis_lut.dtype != torch.float16:\n"
+                "                self._trellis_lut = self._trellis_lut.to(device=device, dtype=torch.float16).contiguous()\n"
+                "            return self._trellis_lut\n"
+                '        lut_path = _moet_os.environ.get("VLLM_MOET_GLM54_TRELLIS_LUT", "").strip()\n'
+                "        if not lut_path or not _moet_os.path.isfile(lut_path):\n"
+                "            return None\n"
+                "        try:\n"
+                '            if lut_path.endswith(".pt"):\n'
+                "                lut = torch.load(lut_path, map_location=device, weights_only=True)\n"
+                '            elif lut_path.endswith(".npy"):\n'
+                "                import numpy as _moet_np\n"
+                "\n"
+                "                lut = torch.from_numpy(_moet_np.load(lut_path))\n"
+                "            else:\n"
+                '                with open(lut_path, "rb") as fh:\n'
+                "                    raw = fh.read()\n"
+                "                lut = torch.frombuffer(bytearray(raw), dtype=torch.float16)\n"
+                "            lut = lut.to(device=device, dtype=torch.float16).reshape(-1).contiguous()\n"
+                "            if lut.numel() != 4096:\n"
+                "                return None\n"
+                "            self._trellis_lut = lut\n"
+                "            return self._trellis_lut\n"
+                "        except (OSError, ValueError, RuntimeError):\n"
+                "            return None\n"
+                "\n"
+                "    def _ensure_dualbank_splitk_buffers(\n"
+                "        self, num_splits: int, num_tokens: int, h_local: int, device: torch.device\n"
+                "    ) -> tuple[int, int]:\n"
+                "        if num_splits <= 1:\n"
+                "            return 0, 0\n"
+                "        need_o = num_splits * num_tokens * h_local * self.kv_lora_rank\n"
+                "        need_lse = num_splits * num_tokens * h_local\n"
+                "        if (\n"
+                "            self._dualbank_partial_o is None\n"
+                "            or self._dualbank_partial_o.device != device\n"
+                "            or self._dualbank_partial_o.numel() < need_o\n"
+                "        ):\n"
+                "            self._dualbank_partial_o = torch.empty(\n"
+                "                (need_o,), dtype=torch.float32, device=device\n"
+                "            )\n"
+                "        if (\n"
+                "            self._dualbank_partial_lse is None\n"
+                "            or self._dualbank_partial_lse.device != device\n"
+                "            or self._dualbank_partial_lse.numel() < need_lse\n"
+                "        ):\n"
+                "            self._dualbank_partial_lse = torch.empty(\n"
+                "                (need_lse,), dtype=torch.float32, device=device\n"
+                "            )\n"
+                "        return (\n"
+                "            self._dualbank_partial_o.data_ptr(),\n"
+                "            self._dualbank_partial_lse.data_ptr(),\n"
+                "        )\n"
+                "\n"
+                "    def _launch_glm54_mla_sm120(\n"
+                "        self,\n"
+                "        *,\n"
+                "        q: torch.Tensor,\n"
+                "        prefix_kv_cache: torch.Tensor,\n"
+                "        prefix_topk: torch.Tensor,\n"
+                "        prefix_metadata: FlashInferMLASparseMetadata,\n"
+                "        window_kv_cache: torch.Tensor | None,\n"
+                "        window_metadata: FlashInferMLASparseMetadata | None,\n"
+                "        seq_pos_1d: torch.Tensor | None,\n"
+                "        window_size: int,\n"
+                "    ) -> torch.Tensor | None:\n"
+                '        """Exact 36-arg C ABI launcher for glm54_launch_dualbank_mla_sm120.\n'
+                "\n"
+                "        Handles both Cycle-1 dual-bank (`window_size=128`) and single-bank\n"
+                "        (`window_size=0`, all 78 non-later-cycle layers) for `nvfp4_ds_mla`\n"
+                "        (`kv_format=0`) and `trellis_mla` (`kv_format=1`); returns `None` for\n"
+                '        `fp8_ds_mla`."""\n'
+                '        if self.kv_cache_dtype == "nvfp4_ds_mla":\n'
+                "            kv_format = 0\n"
+                '        elif self.kv_cache_dtype == "trellis_mla":\n'
+                "            kv_format = 1\n"
+                "        else:\n"
+                "            return None\n"
+                "        fn = _load_glm54_dualbank_lib()\n"
+                "        if fn is None:\n"
+                "            return None\n"
+                "        num_actual = int(q.shape[0])\n"
+                "        h_local = int(q.shape[1])\n"
+                "        if h_local not in (8, 16) or int(q.shape[-1]) != 576:\n"
+                "            return None\n"
+                "        block_size = int(prefix_metadata.block_size)\n"
+                "        if block_size <= 0 or (block_size & (block_size - 1)) != 0:\n"
+                "            return None\n"
+                "        page_shift = block_size.bit_length() - 1\n"
+                "        p_rows, p_stride_rows = flat_kv_row_view(\n"
+                "            prefix_kv_cache.view(torch.uint8), block_size\n"
+                "        )\n"
+                "        if p_stride_rows != block_size:\n"
+                "            return None\n"
+                "        p_row_stride = int(p_rows.stride(0) * p_rows.element_size())\n"
+                "        q_bf16 = (\n"
+                "            q\n"
+                "            if (q.dtype == torch.bfloat16 and q.stride(-1) == 1)\n"
+                "            else q.to(torch.bfloat16).contiguous()\n"
+                "        )\n"
+                "        p_topk = prefix_topk[:num_actual]\n"
+                "        if p_topk.dtype != torch.int32 or p_topk.stride(-1) != 1:\n"
+                "            p_topk = p_topk.to(torch.int32).contiguous()\n"
+                "        p_bt = prefix_metadata.block_table\n"
+                "        if p_bt.dtype != torch.int32 or p_bt.stride(-1) != 1:\n"
+                "            p_bt = p_bt.to(torch.int32).contiguous()\n"
+                "        req_ids = prefix_metadata.req_id_per_token[:num_actual]\n"
+                "        if req_ids.dtype != torch.int32 or not req_ids.is_contiguous():\n"
+                "            req_ids = req_ids.to(torch.int32).contiguous()\n"
+                "        w_ptr = 0\n"
+                "        w_row_stride = 0\n"
+                "        seq_pos_ptr = 0\n"
+                "        w_bt_ptr = 0\n"
+                "        w_bt_stride = 0\n"
+                "        w_max_blocks = 0\n"
+                "        if window_size > 0:\n"
+                "            if (\n"
+                "                window_kv_cache is None\n"
+                "                or window_metadata is None\n"
+                "                or seq_pos_1d is None\n"
+                "                or int(window_metadata.block_size) != block_size\n"
+                "            ):\n"
+                "                return None\n"
+                "            w_rows, w_stride_rows = flat_kv_row_view(\n"
+                "                window_kv_cache.view(torch.uint8), block_size\n"
+                "            )\n"
+                "            if w_stride_rows != block_size:\n"
+                "                return None\n"
+                "            w_bt = window_metadata.block_table\n"
+                "            if w_bt.dtype != torch.int32 or w_bt.stride(-1) != 1:\n"
+                "                w_bt = w_bt.to(torch.int32).contiguous()\n"
+                "            s_pos = seq_pos_1d[:num_actual]\n"
+                "            if s_pos.dtype != torch.int32 or not s_pos.is_contiguous():\n"
+                "                s_pos = s_pos.to(torch.int32).contiguous()\n"
+                "            w_ptr = w_rows.data_ptr()\n"
+                "            w_row_stride = int(w_rows.stride(0) * w_rows.element_size())\n"
+                "            seq_pos_ptr = s_pos.data_ptr()\n"
+                "            w_bt_ptr = w_bt.data_ptr()\n"
+                "            w_bt_stride = int(w_bt.stride(0))\n"
+                "            w_max_blocks = int(w_bt.shape[1])\n"
+                "        lut_ptr = 0\n"
+                "        if kv_format == 1:\n"
+                "            lut = self._get_trellis_lut(q_bf16.device)\n"
+                "            if lut is None:\n"
+                "                return None\n"
+                "            lut_ptr = lut.data_ptr()\n"
+                '        splits_env = _moet_os.environ.get("VLLM_MOET_GLM54_DUALBANK_SPLITS", "").strip()\n'
+                "        if splits_env:\n"
+                "            num_splits = int(splits_env)\n"
+                "            if num_splits not in (1, 2, 4, 8):\n"
+                "                return None\n"
+                "        else:\n"
+                "            num_splits = 4 if num_actual <= 4 else (2 if num_actual <= 16 else 1)\n"
+                '        nvfp4_layout = int(_moet_os.environ.get("VLLM_MOET_GLM54_NVFP4_LAYOUT", "0"))\n'
+                "        dual_half_smem = (\n"
+                '            1 if _moet_os.environ.get("VLLM_MOET_GLM54_DUAL_HALF_SMEM", "0") == "1" else 0\n'
+                "        )\n"
+                "        partial_o_ptr, partial_lse_ptr = self._ensure_dualbank_splitk_buffers(\n"
+                "            num_splits, num_actual, h_local, q_bf16.device\n"
+                "        )\n"
+                "        out = q_bf16.new_empty(\n"
+                "            (num_actual, h_local, self.kv_lora_rank), dtype=torch.bfloat16\n"
+                "        )\n"
+                "        stream_ptr = (\n"
+                "            torch.cuda.current_stream(q_bf16.device).cuda_stream\n"
+                "            if q_bf16.is_cuda\n"
+                "            else 0\n"
+                "        )\n"
+                "        rc = fn(\n"
+                "            kv_format,\n"
+                "            nvfp4_layout,\n"
+                "            -1.0,\n"
+                "            h_local,\n"
+                "            num_splits,\n"
+                "            dual_half_smem,\n"
+                "            q_bf16.data_ptr(),\n"
+                "            int(q_bf16.stride(0)),\n"
+                "            int(q_bf16.stride(1)),\n"
+                "            p_rows.data_ptr(),\n"
+                "            p_row_stride,\n"
+                "            p_topk.data_ptr(),\n"
+                "            int(p_topk.stride(0)),\n"
+                "            int(p_topk.shape[-1]),\n"
+                "            p_bt.data_ptr(),\n"
+                "            int(p_bt.stride(0)),\n"
+                "            int(p_bt.shape[1]),\n"
+                "            w_ptr,\n"
+                "            w_row_stride,\n"
+                "            seq_pos_ptr,\n"
+                "            int(window_size),\n"
+                "            w_bt_ptr,\n"
+                "            w_bt_stride,\n"
+                "            w_max_blocks,\n"
+                "            req_ids.data_ptr(),\n"
+                "            lut_ptr,\n"
+                "            0,\n"
+                "            out.data_ptr(),\n"
+                "            int(out.stride(0)),\n"
+                "            int(out.stride(1)),\n"
+                "            partial_o_ptr,\n"
+                "            partial_lse_ptr,\n"
+                "            num_actual,\n"
+                "            page_shift,\n"
+                "            float(self.scale),\n"
+                "            stream_ptr,\n"
+                "        )\n"
+                "        return out if rc == 0 else None\n"
                 "\n"
                 "    def prepare_sparse_bank(self, topk_width: int) -> SparseMLABank:\n"
                 "        return SparseMLABank(topk_width=topk_width)\n"
@@ -651,51 +1029,45 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "        prefix_topk: torch.Tensor,\n"
                 "        prefix_metadata: FlashInferMLASparseMetadata,\n"
                 "        window_kv_cache: torch.Tensor,\n"
-                "        window_ids: torch.Tensor,\n"
+                "        window_ids: torch.Tensor | None,\n"
                 "        window_metadata: FlashInferMLASparseMetadata,\n"
+                "        *,\n"
+                "        seq_pos_1d: torch.Tensor | None = None,\n"
+                "        window_size: int | None = None,\n"
                 "    ) -> torch.Tensor | None:\n"
                 '        """Single-launch SM120 fused dual-bank MLA (double-counting overlap)."""\n'
-                "        lib = _load_glm54_dualbank_lib()\n"
-                "        if lib is None or not hasattr(lib, 'glm54_dualbank_mla_sm120_launch'):\n"
+                '        if self.kv_cache_dtype == "fp8_ds_mla":\n'
                 "            return None\n"
-                "        num_actual = q.shape[0]\n"
-                "        p_rows, p_stride = flat_kv_row_view(\n"
-                "            prefix_kv_cache, prefix_metadata.block_size\n"
+                "        eff_window = (\n"
+                "            int(window_size)\n"
+                "            if window_size is not None\n"
+                "            else (int(window_ids.shape[-1]) if window_ids is not None else 128)\n"
                 "        )\n"
-                "        w_rows, w_stride = flat_kv_row_view(\n"
-                "            window_kv_cache, window_metadata.block_size\n"
+                "        if seq_pos_1d is None and eff_window > 0:\n"
+                "            if (\n"
+                "                getattr(window_metadata, 'req_id_per_token', None) is not None\n"
+                "                and getattr(window_metadata, 'query_start_loc', None) is not None\n"
+                "                and getattr(window_metadata, 'seq_lens', None) is not None\n"
+                "            ):\n"
+                "                num_actual = q.shape[0]\n"
+                "                rows = window_metadata.req_id_per_token[:num_actual].long()\n"
+                "                ends = window_metadata.query_start_loc[rows + 1]\n"
+                "                offsets = torch.arange(rows.numel(), device=rows.device)\n"
+                "                seq_pos_1d = (window_metadata.seq_lens[rows] - ends + offsets).to(\n"
+                "                    torch.int32\n"
+                "                )\n"
+                "            elif window_ids is not None:\n"
+                "                seq_pos_1d = window_ids[: q.shape[0], 0].to(torch.int32)\n"
+                "        return self._launch_glm54_mla_sm120(\n"
+                "            q=q,\n"
+                "            prefix_kv_cache=prefix_kv_cache,\n"
+                "            prefix_topk=prefix_topk,\n"
+                "            prefix_metadata=prefix_metadata,\n"
+                "            window_kv_cache=window_kv_cache,\n"
+                "            window_metadata=window_metadata,\n"
+                "            seq_pos_1d=seq_pos_1d,\n"
+                "            window_size=eff_window,\n"
                 "        )\n"
-                "        out = q.new_empty(\n"
-                "            (num_actual, q.shape[1], self.kv_lora_rank), dtype=torch.bfloat16\n"
-                "        )\n"
-                "        kv_fmt_id = (\n"
-                "            1\n"
-                '            if self.kv_cache_dtype == "nvfp4_ds_mla"\n'
-                "            else (2 if self.kv_cache_dtype == 'trellis_mla' else 0)\n"
-                "        )\n"
-                "        rc = lib.glm54_dualbank_mla_sm120_launch(\n"
-                "            _moet_ctypes.c_void_p(q.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(p_rows.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(prefix_topk.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(prefix_metadata.block_table.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(prefix_metadata.req_id_per_token.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(w_rows.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(window_ids.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(window_metadata.block_table.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(window_metadata.req_id_per_token.data_ptr()),\n"
-                "            _moet_ctypes.c_void_p(out.data_ptr()),\n"
-                "            _moet_ctypes.c_int(num_actual),\n"
-                "            _moet_ctypes.c_int(q.shape[1]),\n"
-                "            _moet_ctypes.c_int(prefix_topk.shape[-1]),\n"
-                "            _moet_ctypes.c_int(window_ids.shape[-1]),\n"
-                "            _moet_ctypes.c_int(prefix_metadata.block_size),\n"
-                "            _moet_ctypes.c_int(int(p_stride or prefix_metadata.block_size)),\n"
-                "            _moet_ctypes.c_int(int(w_stride or window_metadata.block_size)),\n"
-                "            _moet_ctypes.c_int(kv_fmt_id),\n"
-                "            _moet_ctypes.c_float(float(self.scale)),\n"
-                "            _moet_ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),\n"
-                "        )\n"
-                "        return out if rc == 0 else None\n"
                 "\n"
                 "    def _run_mqa_kernel_with_lse(\n"
                 "        self,\n"
@@ -744,6 +1116,38 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "        return out.squeeze(1), lse\n"
             ),
         ),
+        Hunk(
+            name="wire_single_bank_glm54_mla_in_forward_mqa",
+            old=(
+                "        kv_rows, block_stride_rows = flat_kv_row_view(\n"
+                "            kv_c_and_k_pe_cache, attn_metadata.block_size\n"
+                "        )\n"
+            ),
+            new=(
+                '        if self.kv_cache_dtype in ("nvfp4_ds_mla", "trellis_mla"):\n'
+                "            out = self._launch_glm54_mla_sm120(\n"
+                "                q=q,\n"
+                "                prefix_kv_cache=kv_c_and_k_pe_cache,\n"
+                "                prefix_topk=topk_indices,\n"
+                "                prefix_metadata=attn_metadata,\n"
+                "                window_kv_cache=None,\n"
+                "                window_metadata=None,\n"
+                "                seq_pos_1d=None,\n"
+                "                window_size=0,\n"
+                "            )\n"
+                "            if out is None:\n"
+                "                raise RuntimeError(\n"
+                '                    f"FLASHINFER_MLA_SPARSE_SM120 single-bank {self.kv_cache_dtype!r} "\n'
+                '                    "requires libglm54_dualbank_mla_sm120.so "\n'
+                '                    "(glm54_launch_dualbank_mla_sm120); refusing fallback to "\n'
+                '                    "fp8_ds_mla FlashInfer kernel."\n'
+                "                )\n"
+                "            return out, None\n"
+                "        kv_rows, block_stride_rows = flat_kv_row_view(\n"
+                "            kv_c_and_k_pe_cache, attn_metadata.block_size\n"
+                "        )\n"
+            ),
+        ),
     ),
 )
 
@@ -753,25 +1157,6 @@ TRAP2_GLM_LOOP_ATTENTION = FilePatch(
     marker=f"{MARKER_PREFIX}:glm-loop-attention-sm120",
     hunks=(
         Hunk(
-            name="import_sm120_impl_and_b12x_mxfp8",
-            old=(
-                "from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (\n"
-                "    FlashInferCutedslMxfp8LinearKernel,\n"
-                "    FlashInferCutlassMxfp8LinearKernel,\n"
-                ")\n"
-            ),
-            new=(
-                f"# {MARKER_PREFIX}:glm-loop-attention-sm120\n"
-                "from vllm.model_executor.kernels.linear.mxfp8.b12x import (\n"
-                "    B12xMxfp8LinearKernel,\n"
-                ")\n"
-                "from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (\n"
-                "    FlashInferCutedslMxfp8LinearKernel,\n"
-                "    FlashInferCutlassMxfp8LinearKernel,\n"
-                ")\n"
-            ),
-        ),
-        Hunk(
             name="import_flashinfer_mla_sparse_sm120_impl",
             old=(
                 "from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (\n"
@@ -779,6 +1164,7 @@ TRAP2_GLM_LOOP_ATTENTION = FilePatch(
                 ")\n"
             ),
             new=(
+                f"# {MARKER_PREFIX}:glm-loop-attention-sm120\n"
                 "from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (\n"
                 "    FlashInferMLASparseImpl,\n"
                 ")\n"
@@ -789,22 +1175,6 @@ TRAP2_GLM_LOOP_ATTENTION = FilePatch(
                 "_FLASHINFER_SPARSE_IMPLS = (\n"
                 "    FlashInferMLASparseImpl,\n"
                 "    FlashInferMLASparseSM120Impl,\n"
-                ")\n"
-            ),
-        ),
-        Hunk(
-            name="include_b12x_in_mxfp8_input_kernels",
-            old=(
-                "_MXFP8_INPUT_KERNELS = (\n"
-                "    FlashInferCutedslMxfp8LinearKernel,\n"
-                "    FlashInferCutlassMxfp8LinearKernel,\n"
-                ")\n"
-            ),
-            new=(
-                "_MXFP8_INPUT_KERNELS = (\n"
-                "    FlashInferCutedslMxfp8LinearKernel,\n"
-                "    FlashInferCutlassMxfp8LinearKernel,\n"
-                "    B12xMxfp8LinearKernel,\n"
                 ")\n"
             ),
         ),
@@ -865,6 +1235,23 @@ TRAP2_GLM_LOOP_ATTENTION = FilePatch(
             ),
         ),
         Hunk(
+            name="reserve_workspace_in_later_cycle_attn",
+            old=(
+                "        if attn_metadata is None:\n"
+                "            if isinstance(self.impl, FlashInferMLASparseImpl):\n"
+                "                # GlmLoop bypasses MLAAttention.forward during profile_run, so\n"
+                "                # pre-plan prims_ts / NVFP4 workspaces before CUDA graph capture.\n"
+                "                self.impl.reserve_workspace()\n"
+            ),
+            new=(
+                "        if attn_metadata is None:\n"
+                "            if isinstance(self.impl, _FLASHINFER_SPARSE_IMPLS):\n"
+                "                # GlmLoop bypasses MLAAttention.forward during profile_run, so\n"
+                "                # pre-plan prims_ts / NVFP4 workspaces before CUDA graph capture.\n"
+                "                self.impl.reserve_workspace()\n"
+            ),
+        ),
+        Hunk(
             name="wire_sm120_single_launch_dualbank_in_later_cycle_attn",
             old=(
                 "        if isinstance(self.impl, FlashInferMLASparseImpl):\n"
@@ -881,19 +1268,30 @@ TRAP2_GLM_LOOP_ATTENTION = FilePatch(
                 "                else (mqa_q[:num_actual] if mqa_q.shape[-1] == 576 else torch.cat((ql_nope[:num_actual], mqa_q[:num_actual]), dim=-1))\n"
                 "            )\n"
                 "            topk = self.impl.topk_indices_buffer[:num_actual]\n"
-                "            window_ids = self._step_window_indices(attn_metadata)\n"
-                "            latent = self.impl.forward_dual_bank(\n"
-                "                q,\n"
-                "                source_kv_cache,\n"
-                "                topk,\n"
-                "                source_metadata,\n"
-                "                kv_cache,\n"
-                "                window_ids,\n"
-                "                attn_metadata,\n"
-                "            )\n"
-                "            if latent is not None:\n"
+                '            if self.kv_cache_dtype in ("nvfp4_ds_mla", "trellis_mla"):\n'
+                "                seq_pos_1d = self._sequence_positions(attn_metadata)\n"
+                "                window_size = self.loop_window_offsets.numel()\n"
+                "                latent = self.impl.forward_dual_bank(\n"
+                "                    q,\n"
+                "                    source_kv_cache,\n"
+                "                    topk,\n"
+                "                    source_metadata,\n"
+                "                    kv_cache,\n"
+                "                    None,\n"
+                "                    attn_metadata,\n"
+                "                    seq_pos_1d=seq_pos_1d,\n"
+                "                    window_size=window_size,\n"
+                "                )\n"
+                "                if latent is None:\n"
+                "                    raise RuntimeError(\n"
+                '                        f"FLASHINFER_MLA_SPARSE_SM120 dual-bank {self.kv_cache_dtype!r} "\n'
+                '                        "requires libglm54_dualbank_mla_sm120.so "\n'
+                '                        "(glm54_launch_dualbank_mla_sm120); refusing fallback to "\n'
+                '                        "fp8_ds_mla FlashInfer kernel."\n'
+                "                    )\n"
                 "                self._project_values(latent, output, num_actual)\n"
                 "                return num_actual\n"
+                "            window_ids = self._step_window_indices(attn_metadata)\n"
                 "            prefix_out, prefix_lse = self.impl.forward_sparse_bank(\n"
                 "                self.loop_prefix_bank,\n"
                 "                q,\n"
@@ -933,7 +1331,199 @@ TRAP2_GLM_LOOP_MODEL = FilePatch(
     marker=f"{MARKER_PREFIX}:glm-loop-boundary-sm120",
     hunks=(
         Hunk(
-            name="hook_optional_sm120_fused_loop_boundary_kernel",
+            name="inject_sm120_boundary_c_abi_loader",
+            old=(
+                "@dataclass\n"
+                "class _GlmLoopState:\n"
+                "    cycle_input: torch.Tensor | None = None\n"
+                "    beta: torch.Tensor | None = None\n"
+            ),
+            new=(
+                "import ctypes as _moet_ctypes\n"
+                "import os as _moet_os\n"
+                "\n"
+                f"# {MARKER_PREFIX}:glm-loop-boundary-sm120\n"
+                "_MOET_BOUNDARY_LIB = None\n"
+                "_MOET_BOUNDARY_FN = None\n"
+                "_MOET_BOUNDARY_CHECKED = False\n"
+                "_MOET_BOUNDARY_ARGTYPES = (\n"
+                "    _moet_ctypes.c_int,     # 1. do_commit\n"
+                "    _moet_ctypes.c_int,     # 2. do_gate\n"
+                "    _moet_ctypes.c_int,     # 3. do_next_norm\n"
+                "    _moet_ctypes.c_void_p,  # 4. y_raw\n"
+                "    _moet_ctypes.c_void_p,  # 5. x_prev\n"
+                "    _moet_ctypes.c_void_p,  # 6. beta_prev\n"
+                "    _moet_ctypes.c_void_p,  # 7. gate_weight\n"
+                "    _moet_ctypes.c_void_p,  # 8. gate_bias\n"
+                "    _moet_ctypes.c_void_p,  # 9. next_norm_weight\n"
+                "    _moet_ctypes.c_void_p,  # 10. x_commit_out\n"
+                "    _moet_ctypes.c_void_p,  # 11. beta_next_out\n"
+                "    _moet_ctypes.c_void_p,  # 12. next_norm_out\n"
+                "    _moet_ctypes.c_int,     # 13. num_tokens\n"
+                "    _moet_ctypes.c_float,   # 14. next_norm_eps\n"
+                "    _moet_ctypes.c_void_p,  # 15. stream\n"
+                ")\n"
+                "\n"
+                "\n"
+                "def _load_glm54_boundary_lib():\n"
+                "    global _MOET_BOUNDARY_LIB, _MOET_BOUNDARY_FN, _MOET_BOUNDARY_CHECKED\n"
+                "    if _MOET_BOUNDARY_CHECKED:\n"
+                "        return _MOET_BOUNDARY_FN\n"
+                "    _MOET_BOUNDARY_CHECKED = True\n"
+                '    if _moet_os.environ.get("VLLM_MOET_GLM54_FUSED_BOUNDARY", "0") != "1":\n'
+                "        return None\n"
+                "    so_path = _moet_os.environ.get(\n"
+                '        "VLLM_MOET_GLM54_BOUNDARY_SO",\n'
+                '        "/opt/vllm-moet/glm54_sm120/lib/libglm54_loop_boundary_sm120.so",\n'
+                "    )\n"
+                "    if so_path and _moet_os.path.isfile(so_path):\n"
+                "        try:\n"
+                "            lib = _moet_ctypes.CDLL(so_path)\n"
+                "            fn = lib.glm54_launch_loop_gate_commit_rmsnorm_sm120\n"
+                "            fn.argtypes = list(_MOET_BOUNDARY_ARGTYPES)\n"
+                "            fn.restype = _moet_ctypes.c_int\n"
+                "            _MOET_BOUNDARY_LIB = lib\n"
+                "            _MOET_BOUNDARY_FN = fn\n"
+                "        except (OSError, AttributeError):\n"
+                "            _MOET_BOUNDARY_LIB = None\n"
+                "            _MOET_BOUNDARY_FN = None\n"
+                "    return _MOET_BOUNDARY_FN\n"
+                "\n"
+                "\n"
+                "@dataclass\n"
+                "class _GlmLoopState:\n"
+                "    cycle_input: torch.Tensor | None = None\n"
+                "    beta: torch.Tensor | None = None\n"
+            ),
+        ),
+        Hunk(
+            name="hook_optional_sm120_fused_loop_boundary_enter_region",
+            old=(
+                "        hidden_states = self._leave_region(\n"
+                "            slot, hidden_states, residual, state, mlp_reduced\n"
+                "        )\n"
+                "        if slot >= layout.first_coda_slot:\n"
+                "            return hidden_states, None, None\n"
+                "\n"
+                "        cycle = layout.cycle_index(slot)\n"
+                "        state.beta = compute_glm_loop_damp_beta(\n"
+                "            self.loop_damp_gates[cycle], hidden_states\n"
+                "        )\n"
+                "        # The next layer may update its residual in place; retain the cycle input.\n"
+                "        state.cycle_input = hidden_states\n"
+                "        hidden_states = hidden_states.clone()\n"
+                "        return hidden_states, None, None\n"
+            ),
+            new=(
+                "        _bfn = _load_glm54_boundary_lib()\n"
+                "        if _bfn is not None and hidden_states.is_cuda:\n"
+                "            _y_raw = hidden_states\n"
+                "            if residual is not None:\n"
+                "                if mlp_reduced:\n"
+                "                    _y_raw = _y_raw + residual\n"
+                "                else:\n"
+                "                    _y_raw = tensor_model_parallel_all_reduce(_y_raw) + residual\n"
+                "            if _y_raw.dtype == torch.bfloat16 and _y_raw.shape[-1] == 6144:\n"
+                "                _y_raw = _y_raw.contiguous()\n"
+                "                _ends_cycle = (\n"
+                "                    slot >= layout.first_coda_slot or layout.cycle_index(slot) > 0\n"
+                "                )\n"
+                "                _do_commit = (\n"
+                "                    1\n"
+                "                    if (_ends_cycle and state.cycle_input is not None and state.beta is not None)\n"
+                "                    else 0\n"
+                "                )\n"
+                "                _do_gate = 1 if slot < layout.first_coda_slot else 0\n"
+                "                _gate = self.loop_damp_gates[layout.cycle_index(slot)] if _do_gate else None\n"
+                "                _gate_ok = (\n"
+                "                    not _do_gate\n"
+                "                    or (\n"
+                "                        _gate is not None\n"
+                "                        and _gate.weight.dtype == torch.bfloat16\n"
+                "                        and _gate.bias is not None\n"
+                "                        and _gate.bias.dtype == torch.bfloat16\n"
+                "                    )\n"
+                "                )\n"
+                "                _commit_ok = (\n"
+                "                    not _do_commit\n"
+                "                    or (\n"
+                "                        cast(torch.Tensor, state.cycle_input).dtype == torch.bfloat16\n"
+                "                        and cast(torch.Tensor, state.beta).dtype == torch.bfloat16\n"
+                "                    )\n"
+                "                )\n"
+                "                if _gate_ok and _commit_ok:\n"
+                "                    _do_next_norm = (\n"
+                "                        1\n"
+                "                        if (\n"
+                "                            norm is not None\n"
+                "                            and getattr(norm, 'weight', None) is not None\n"
+                "                            and norm.weight.dtype == torch.bfloat16\n"
+                "                        )\n"
+                "                        else 0\n"
+                "                    )\n"
+                "                    _x_prev = (\n"
+                "                        cast(torch.Tensor, state.cycle_input).contiguous()\n"
+                "                        if _do_commit\n"
+                "                        else None\n"
+                "                    )\n"
+                "                    _beta_prev = (\n"
+                "                        cast(torch.Tensor, state.beta).contiguous()\n"
+                "                        if _do_commit\n"
+                "                        else None\n"
+                "                    )\n"
+                "                    _x_commit_out = torch.empty_like(_y_raw)\n"
+                "                    _beta_next_out = (\n"
+                "                        _y_raw.new_empty((_y_raw.shape[0], 1), dtype=torch.bfloat16)\n"
+                "                        if _do_gate\n"
+                "                        else None\n"
+                "                    )\n"
+                "                    _next_norm_out = (\n"
+                "                        torch.empty_like(_y_raw) if _do_next_norm else None\n"
+                "                    )\n"
+                "                    _nw = norm.weight.contiguous() if _do_next_norm else None\n"
+                "                    _gw = _gate.weight.contiguous() if _do_gate else None\n"
+                "                    _gb = _gate.bias.contiguous() if _do_gate else None\n"
+                "                    _rc = _bfn(\n"
+                "                        _do_commit,\n"
+                "                        _do_gate,\n"
+                "                        _do_next_norm,\n"
+                "                        _y_raw.data_ptr(),\n"
+                "                        _x_prev.data_ptr() if _x_prev is not None else 0,\n"
+                "                        _beta_prev.data_ptr() if _beta_prev is not None else 0,\n"
+                "                        _gw.data_ptr() if _gw is not None else 0,\n"
+                "                        _gb.data_ptr() if _gb is not None else 0,\n"
+                "                        _nw.data_ptr() if _nw is not None else 0,\n"
+                "                        _x_commit_out.data_ptr(),\n"
+                "                        _beta_next_out.data_ptr() if _beta_next_out is not None else 0,\n"
+                "                        _next_norm_out.data_ptr() if _next_norm_out is not None else 0,\n"
+                "                        int(_y_raw.shape[0]),\n"
+                "                        float(norm.variance_epsilon) if _do_next_norm else 0.0,\n"
+                "                        torch.cuda.current_stream(_y_raw.device).cuda_stream,\n"
+                "                    )\n"
+                "                    if _rc == 0:\n"
+                "                        if _do_gate:\n"
+                "                            state.beta = _beta_next_out\n"
+                "                            state.cycle_input = _x_commit_out\n"
+                "                            return _x_commit_out.clone(), None, _next_norm_out\n"
+                "                        return _x_commit_out, None, _next_norm_out\n"
+                "        hidden_states = self._leave_region(\n"
+                "            slot, hidden_states, residual, state, mlp_reduced\n"
+                "        )\n"
+                "        if slot >= layout.first_coda_slot:\n"
+                "            return hidden_states, None, None\n"
+                "\n"
+                "        cycle = layout.cycle_index(slot)\n"
+                "        state.beta = compute_glm_loop_damp_beta(\n"
+                "            self.loop_damp_gates[cycle], hidden_states\n"
+                "        )\n"
+                "        # The next layer may update its residual in place; retain the cycle input.\n"
+                "        state.cycle_input = hidden_states\n"
+                "        hidden_states = hidden_states.clone()\n"
+                "        return hidden_states, None, None\n"
+            ),
+        ),
+        Hunk(
+            name="hook_optional_sm120_fused_loop_boundary_commit_cycle",
             old=(
                 "    def _commit_cycle(\n"
                 "        self, cycle_output: torch.Tensor, state: _GlmLoopState\n"
@@ -943,40 +1533,43 @@ TRAP2_GLM_LOOP_MODEL = FilePatch(
                 "        return cycle_input + beta * (cycle_output - cycle_input)\n"
             ),
             new=(
-                f"    # {MARKER_PREFIX}:glm-loop-boundary-sm120\n"
                 "    def _commit_cycle(\n"
                 "        self, cycle_output: torch.Tensor, state: _GlmLoopState\n"
                 "    ) -> torch.Tensor:\n"
                 "        cycle_input = cast(torch.Tensor, state.cycle_input)\n"
                 "        beta = cast(torch.Tensor, state.beta)\n"
-                "        import ctypes as _moet_ctypes\n"
-                "        import os as _moet_os\n"
-                "\n"
-                '        if _moet_os.environ.get("VLLM_MOET_GLM54_FUSED_BOUNDARY", "0") == "1":\n'
-                "            so_path = _moet_os.environ.get(\n"
-                '                "VLLM_MOET_GLM54_BOUNDARY_SO",\n'
-                '                "/opt/vllm-moet/glm54_sm120/lib/libglm54_loop_boundary_sm120.so",\n'
+                "        _bfn = _load_glm54_boundary_lib()\n"
+                "        if (\n"
+                "            _bfn is not None\n"
+                "            and cycle_output.is_cuda\n"
+                "            and cycle_output.dtype == torch.bfloat16\n"
+                "            and cycle_input.dtype == torch.bfloat16\n"
+                "            and beta.dtype == torch.bfloat16\n"
+                "            and cycle_output.shape[-1] == 6144\n"
+                "        ):\n"
+                "            y_raw = cycle_output.contiguous()\n"
+                "            x_prev = cycle_input.contiguous()\n"
+                "            beta_prev = beta.contiguous()\n"
+                "            out = torch.empty_like(y_raw)\n"
+                "            rc = _bfn(\n"
+                "                1,\n"
+                "                0,\n"
+                "                0,\n"
+                "                y_raw.data_ptr(),\n"
+                "                x_prev.data_ptr(),\n"
+                "                beta_prev.data_ptr(),\n"
+                "                0,\n"
+                "                0,\n"
+                "                0,\n"
+                "                out.data_ptr(),\n"
+                "                0,\n"
+                "                0,\n"
+                "                int(y_raw.shape[0]),\n"
+                "                0.0,\n"
+                "                torch.cuda.current_stream(y_raw.device).cuda_stream,\n"
                 "            )\n"
-                "            if so_path and _moet_os.path.isfile(so_path) and cycle_input.is_cuda:\n"
-                "                lib = getattr(self, '_moet_boundary_lib', None)\n"
-                "                if lib is None:\n"
-                "                    lib = _moet_ctypes.CDLL(so_path)\n"
-                "                    self._moet_boundary_lib = lib\n"
-                "                if hasattr(lib, 'glm54_loop_commit_sm120'):\n"
-                "                    out = torch.empty_like(cycle_output)\n"
-                "                    rc = lib.glm54_loop_commit_sm120(\n"
-                "                        _moet_ctypes.c_void_p(cycle_input.data_ptr()),\n"
-                "                        _moet_ctypes.c_void_p(cycle_output.data_ptr()),\n"
-                "                        _moet_ctypes.c_void_p(beta.data_ptr()),\n"
-                "                        _moet_ctypes.c_void_p(out.data_ptr()),\n"
-                "                        _moet_ctypes.c_int(cycle_output.shape[0]),\n"
-                "                        _moet_ctypes.c_int(cycle_output.shape[-1]),\n"
-                "                        _moet_ctypes.c_void_p(\n"
-                "                            torch.cuda.current_stream().cuda_stream\n"
-                "                        ),\n"
-                "                    )\n"
-                "                    if rc == 0:\n"
-                "                        return out\n"
+                "            if rc == 0:\n"
+                "                return out\n"
                 "        return cycle_input + beta * (cycle_output - cycle_input)\n"
             ),
         ),
@@ -1265,6 +1858,7 @@ def _tq_idxsplit_prefill(
                     logits = q_quant.new_empty((stop - row, 0), dtype=torch.float32)
                     sub_out.fill_(-1)
                 else:
+                    row_ends = cu_ke - cu_ks
                     logits = fp8_fp4_mqa_logits(
                         (q_quant[row:stop], None),
                         (k_quant, k_scale.view(torch.float32).squeeze(-1)),
@@ -1274,11 +1868,24 @@ def _tq_idxsplit_prefill(
                         chunk.max_seqlen_k,
                     )
                     ops.top_k_per_row_prefill(
-                        logits, cu_ks, cu_ke, sub_out, logits.shape[0], logits.stride(0), logits.stride(1), topk_tokens
+                        logits,
+                        torch.zeros_like(row_ends),
+                        row_ends,
+                        sub_out,
+                        logits.shape[0],
+                        logits.stride(0),
+                        logits.stride(1),
+                        topk_tokens,
                     )
                 if dcp_world_size > 1:
                     _merge_dcp_topk_global(
-                        logits, sub_out, topk_tokens, dcp_rank, dcp_world_size, cp_kv_cache_interleave_size, row_starts=cu_ks
+                        logits,
+                        sub_out,
+                        topk_tokens,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_kv_cache_interleave_size,
+                        row_starts=None,
                     )
             done.add(id(chunk))
         if dcp_world_size > 1 and mine1 > mine0:
@@ -1372,9 +1979,161 @@ TRAP3_SPARSE_INDEXER = FilePatch(
     ),
 )
 
+TRAP3_INDEXER_TOPK = FilePatch(
+    group="idx_split",
+    rel_path="model_executor/layers/indexer_topk.py",
+    marker=f"{MARKER_PREFIX}:sm120-dsa-radix-topk2048",
+    hunks=(
+        Hunk(
+            name="inject_sm120_dsa_radix_topk2048_c_abi_loader",
+            old="RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024\n",
+            new=(
+                "RADIX_TOPK_WORKSPACE_SIZE = 1024 * 1024\n"
+                "\n"
+                "import ctypes as _moet_ctypes\n"
+                "import os as _moet_os\n"
+                "\n"
+                f"# {MARKER_PREFIX}:sm120-dsa-radix-topk2048\n"
+                "_MOET_TOPK_LIB = None\n"
+                "_MOET_TOPK_FN = None\n"
+                "_MOET_TOPK_CHECKED = False\n"
+                "_MOET_TOPK_ARGTYPES = (\n"
+                "    _moet_ctypes.c_int,     # 1. is_fp16\n"
+                "    _moet_ctypes.c_void_p,  # 2. scores\n"
+                "    _moet_ctypes.c_int64,   # 3. scores_stride\n"
+                "    _moet_ctypes.c_void_p,  # 4. seq_lens\n"
+                "    _moet_ctypes.c_void_p,  # 5. out_indices\n"
+                "    _moet_ctypes.c_int64,   # 6. out_stride\n"
+                "    _moet_ctypes.c_int,     # 7. num_queries\n"
+                "    _moet_ctypes.c_void_p,  # 8. stream\n"
+                ")\n"
+                "\n"
+                "\n"
+                "def _load_glm54_topk_lib():\n"
+                "    global _MOET_TOPK_LIB, _MOET_TOPK_FN, _MOET_TOPK_CHECKED\n"
+                "    if _MOET_TOPK_CHECKED:\n"
+                "        return _MOET_TOPK_FN\n"
+                "    _MOET_TOPK_CHECKED = True\n"
+                '    if _moet_os.environ.get("VLLM_MOET_GLM54_TOPK_FUSED", "1") == "0":\n'
+                "        return None\n"
+                "    so_path = _moet_os.environ.get(\n"
+                '        "VLLM_MOET_GLM54_TOPK_SO",\n'
+                '        "/opt/vllm-moet/glm54_sm120/lib/libglm54_dsa_indexer_topk_sm120.so",\n'
+                "    )\n"
+                "    if so_path and _moet_os.path.isfile(so_path):\n"
+                "        try:\n"
+                "            lib = _moet_ctypes.CDLL(so_path)\n"
+                "            fn = lib.glm54_launch_dsa_radix_topk2048_sm120\n"
+                "            fn.argtypes = list(_MOET_TOPK_ARGTYPES)\n"
+                "            fn.restype = _moet_ctypes.c_int\n"
+                "            _MOET_TOPK_LIB = lib\n"
+                "            _MOET_TOPK_FN = fn\n"
+                "        except (OSError, AttributeError):\n"
+                "            _MOET_TOPK_LIB = None\n"
+                "            _MOET_TOPK_FN = None\n"
+                "    return _MOET_TOPK_FN\n"
+                "\n"
+                "\n"
+                "def _try_glm54_radix_topk2048(\n"
+                "    logits: torch.Tensor,\n"
+                "    row_ends: torch.Tensor,\n"
+                "    topk_indices: torch.Tensor,\n"
+                "    topk_tokens: int,\n"
+                ") -> bool:\n"
+                "    if (\n"
+                "        topk_tokens != 2048\n"
+                "        or not logits.is_cuda\n"
+                "        or not topk_indices.is_cuda\n"
+                "        or logits.dim() != 2\n"
+                "        or logits.stride(1) != 1\n"
+                "        or logits.dtype not in (torch.float32, torch.float16)\n"
+                "        or logits.shape[1] > 1048576\n"
+                "        or topk_indices.dtype != torch.int32\n"
+                "        or topk_indices.stride(1) != 1\n"
+                "        or topk_indices.shape[1] < 2048\n"
+                "    ):\n"
+                "        return False\n"
+                "    fn = _load_glm54_topk_lib()\n"
+                "    if fn is None:\n"
+                "        return False\n"
+                "    row_ends_c = (\n"
+                "        row_ends\n"
+                "        if (row_ends.dtype == torch.int32 and row_ends.is_contiguous())\n"
+                "        else row_ends.to(torch.int32).contiguous()\n"
+                "    )\n"
+                "    rc = fn(\n"
+                "        1 if logits.dtype == torch.float16 else 0,\n"
+                "        logits.data_ptr(),\n"
+                "        int(logits.stride(0)),\n"
+                "        row_ends_c.data_ptr(),\n"
+                "        topk_indices.data_ptr(),\n"
+                "        int(topk_indices.stride(0)),\n"
+                "        int(logits.shape[0]),\n"
+                "        torch.cuda.current_stream(logits.device).cuda_stream,\n"
+                "    )\n"
+                "    return rc == 0\n"
+            ),
+        ),
+        Hunk(
+            name="dispatch_sm120_radix_topk2048_in_forward_prefill",
+            old=(
+                "        num_rows = logits.shape[0]\n"
+                "        backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)\n"
+            ),
+            new=(
+                "        num_rows = logits.shape[0]\n"
+                "        if (\n"
+                '            self._backend == "auto"\n'
+                "            and row_starts is None\n"
+                "            and not envs.VLLM_BATCH_INVARIANT\n"
+                "            and self._is_cuda\n"
+                "            and current_platform.is_device_capability_family(120)\n"
+                "            and _try_glm54_radix_topk2048(logits, row_ends, topk_indices, topk_tokens)\n"
+                "        ):\n"
+                "            logger.info_once(\n"
+                '                "Sparse indexer prefill top-k backend: glm54_radix_topk2048_sm120"\n'
+                "            )\n"
+                "            return\n"
+                "        backend = self.resolve_prefill_backend(logits, topk_tokens, row_starts)\n"
+            ),
+        ),
+        Hunk(
+            name="dispatch_sm120_radix_topk2048_in_forward_decode",
+            old=(
+                "        if envs.VLLM_BATCH_INVARIANT:\n"
+                "            self._forward_batch_invariant(\n"
+                "                logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len\n"
+                "            )\n"
+                "            return\n"
+                "        backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])\n"
+            ),
+            new=(
+                "        if envs.VLLM_BATCH_INVARIANT:\n"
+                "            self._forward_batch_invariant(\n"
+                "                logits, seq_lens, next_n, topk_indices, topk_tokens, max_seq_len\n"
+                "            )\n"
+                "            return\n"
+                "        if (\n"
+                '            self._backend == "auto"\n'
+                "            and self._is_cuda\n"
+                "            and current_platform.is_device_capability_family(120)\n"
+                "            and max_seq_len <= 1048576\n"
+                "        ):\n"
+                "            row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])\n"
+                "            if _try_glm54_radix_topk2048(logits, row_ends, topk_indices, topk_tokens):\n"
+                "                logger.info_once(\n"
+                '                    "Sparse indexer decode top-k backend: glm54_radix_topk2048_sm120"\n'
+                "                )\n"
+                "                return\n"
+                "        backend = self.resolve_backend(logits, topk_tokens, logits.shape[0])\n"
+            ),
+        ),
+    ),
+)
+
 
 # ==============================================================================
-# Trap 4: Anchored Dec-16 TQ_FAIR Scheduler (SRPT + 1/8 anti-starve + zero-copy)
+# Trap 4: Anchored Dec-16 TQ_FAIR Scheduler (SRPT + 1/8 anti-starve)
 # ==============================================================================
 
 _TQ_FAIR_MODULE_HEADER = f'''
@@ -1653,22 +2412,6 @@ TRAP4_SCHEDULER = FilePatch(
                 "        self._tq_fs_note(scheduler_output, scheduled_timestamp, _tq_fs_defer, prefill_scheduled)\n"
                 "        return scheduler_output\n"
                 + _TQ_FAIR_METHODS
-            ),
-        ),
-        Hunk(
-            name="zero_copy_prefill_reentry_cached_request_data",
-            old=(
-                "            num_computed_tokens.append(req.num_computed_tokens)\n"
-                "            num_output_tokens.append(\n"
-                "                req.num_output_tokens + req.num_output_placeholders\n"
-                "            )\n"
-            ),
-            new=(
-                "            # Zero-copy prefill re-entry: prefill chunks with num_out == 0\n"
-                "            # keep their prompt ids resident on workers without re-copying.\n"
-                "            _tq_num_out = req.num_output_tokens + req.num_output_placeholders\n"
-                "            num_computed_tokens.append(req.num_computed_tokens)\n"
-                "            num_output_tokens.append(_tq_num_out)\n"
             ),
         ),
         Hunk(
@@ -2033,33 +2776,66 @@ TRAP5_OFFLOAD_CONFIG = FilePatch(
                 "        return gids\n"
             ),
         ),
+        Hunk(
+            name="use_selected_groups_page_size_bytes_when_swa_excluded",
+            old=(
+                "    if (\n"
+                "        kv_cache_config.hisparse_host_num_blocks is None\n"
+                "        and kv_cache_config.num_blocks > 0\n"
+                "        and kv_cache_config.kv_cache_tensors\n"
+                "    ):\n"
+            ),
+            new=(
+                "    if (\n"
+                "        kv_cache_config.hisparse_host_num_blocks is None\n"
+                "        and len(selected_groups) == len(kv_cache_config.prefix_cacheable_group_ids)\n"
+                "        and kv_cache_config.num_blocks > 0\n"
+                "        and kv_cache_config.kv_cache_tensors\n"
+                "    ):\n"
+            ),
+        ),
     ),
 )
 
 
 # ==============================================================================
-# Trap 6: DFlash2 SM120 (Dynamic-K, MM decode passthrough, WIDE_MAX_ROWS guard)
+# Trap 6: DFlash2 SM120 (Config-time K override + EXL3 WIDE_MAX_ROWS guard)
 # ==============================================================================
 
-TRAP6_DFLASH_CUDAGRAPH = FilePatch(
+TRAP6_SPECULATIVE_CONFIG = FilePatch(
     group="dflash2",
-    rel_path="v1/worker/gpu/spec_decode/dflash/cudagraph.py",
-    marker=f"{MARKER_PREFIX}:dflash2-dynamic-k-cg",
+    rel_path="config/speculative.py",
+    marker=f"{MARKER_PREFIX}:dflash2-config-time-k",
     hunks=(
         Hunk(
-            name="pass_num_tokens_to_prepare_forward",
-            old="        prepare_forward: Callable[[int, dict[str, Any] | None], None],\n",
-            new=f"        prepare_forward: Callable[..., None],  # {MARKER_PREFIX}:dflash2-dynamic-k-cg\n",
-        ),
-        Hunk(
-            name="call_prepare_forward_with_num_tokens",
+            name="apply_config_time_glm54_dflash_k_override",
             old=(
-                "            def forward(cg_mode: CUDAGraphMode) -> None:\n"
-                "                prepare_forward(num_reqs, attn_metadata)\n"
+                "        config_cls.configure(self)\n"
+                "        # The draft checkpoint may have determined the speculator.\n"
+                "        config_cls = get_speculator_config_class(self)\n"
             ),
             new=(
-                "            def forward(cg_mode: CUDAGraphMode) -> None:\n"
-                "                prepare_forward(num_reqs, attn_metadata, num_tokens)\n"
+                f"        # {MARKER_PREFIX}:dflash2-config-time-k\n"
+                "        # Config-time VLLM_MOET_GLM54_DFLASH_K override so DFlashSpeculator,\n"
+                "        # DFlash2Speculator, CandidateSampler.num_steps, CUDA graphs, and\n"
+                "        # scheduler buffers all agree 100% with zero runtime slicing OOB.\n"
+                "        import os as _moet_os\n"
+                "\n"
+                '        _moet_dflash_k_raw = _moet_os.environ.get("VLLM_MOET_GLM54_DFLASH_K", "").strip()\n'
+                "        _moet_dflash_k: int | None = None\n"
+                "        if _moet_dflash_k_raw:\n"
+                "            _moet_dflash_k = int(_moet_dflash_k_raw)\n"
+                "            if _moet_dflash_k <= 0:\n"
+                "                raise ValueError(\n"
+                '                    f"VLLM_MOET_GLM54_DFLASH_K must be a positive integer, got {_moet_dflash_k_raw!r}"\n'
+                "                )\n"
+                '            if self.method == "dflash":\n'
+                "                self.num_speculative_tokens = _moet_dflash_k\n"
+                "        config_cls.configure(self)\n"
+                "        # The draft checkpoint may have determined the speculator.\n"
+                "        config_cls = get_speculator_config_class(self)\n"
+                '        if _moet_dflash_k is not None and self.method == "dflash":\n'
+                "            self.num_speculative_tokens = _moet_dflash_k\n"
             ),
         ),
     ),
@@ -2071,20 +2847,8 @@ TRAP6_DFLASH_SPECULATOR = FilePatch(
     marker=f"{MARKER_PREFIX}:dflash2-sm120",
     hunks=(
         Hunk(
-            name="add_dynamic_width_flag_to_dflash_speculator",
-            old='    _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses\n',
-            new=(
-                '    _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses\n'
-                f"    # {MARKER_PREFIX}:dflash2-sm120\n"
-                "    _dynamic_query_width = False\n"
-            ),
-        ),
-        Hunk(
-            name="enable_mm_decode_passthrough_and_wide_envelope_guard",
+            name="fail_closed_exl3_wide_max_rows_envelope_guard",
             old=(
-                "        # Multimodal inputs not currently supported.\n"
-                "        self.supports_mm_inputs = False\n"
-                "\n"
                 "        # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor\n"
                 "        # predicting the first draft token. See _prepare_dflash_inputs_kernel.\n"
                 "        speculator_config = speculative_config.speculator_config\n"
@@ -2093,209 +2857,31 @@ TRAP6_DFLASH_SPECULATOR = FilePatch(
                 "        self.num_query_per_req = speculator_config.num_query_tokens\n"
             ),
             new=(
-                "        import os as _moet_os\n"
-                "\n"
-                "        # Allow text-decode steps after screenshot/image prefill to continue\n"
-                "        # speculating with DFlash2 when VLLM_MOET_DFLASH_ALLOW_MM_DECODE=1.\n"
-                '        self._allow_mm_decode = _moet_os.environ.get("VLLM_MOET_DFLASH_ALLOW_MM_DECODE", "0") == "1"\n'
-                "        self.supports_mm_inputs = self._allow_mm_decode\n"
-                "\n"
                 "        # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor\n"
                 "        # predicting the first draft token. See _prepare_dflash_inputs_kernel.\n"
                 "        speculator_config = speculative_config.speculator_config\n"
                 "        assert isinstance(speculator_config, DFlashSpeculatorConfig)\n"
                 "        self.sample_from_anchor = speculator_config.sample_from_anchor\n"
                 "        self.num_query_per_req = speculator_config.num_query_tokens\n"
-                '        _k_override = _moet_os.environ.get("VLLM_MOET_GLM54_DFLASH_K", "").strip()\n'
-                "        self._glm54_dflash_k = (\n"
-                "            max(1, min(int(_k_override), self.num_speculative_steps))\n"
-                "            if _k_override\n"
-                "            else self.num_speculative_steps\n"
-                "        )\n"
-                "        self._num_query_per_req_step = self.num_query_per_req\n"
+                f"        # {MARKER_PREFIX}:dflash2-sm120\n"
                 "        # Fail-closed EXL3 WIDE_MAX_ROWS envelope guard:\n"
                 "        # MAX_SEQS * (1 + K) * 2 <= WIDE_MAX_ROWS.\n"
-                '        if _moet_os.environ.get("VLLM_TQ_EXL3_MOE", "").strip() or _moet_os.environ.get("VLLM_MOET_EXL3_WIDE_MAX_ROWS", "").strip():\n'
+                "        import os as _moet_os\n"
+                "\n"
+                "        if (\n"
+                '            _moet_os.environ.get("VLLM_TQ_EXL3_MOE", "").strip()\n'
+                '            or _moet_os.environ.get("VLLM_MOET_EXL3_WIDE_MAX_ROWS", "").strip()\n'
+                "        ):\n"
                 '            _wide_cap = int(_moet_os.environ.get("VLLM_MOET_EXL3_WIDE_MAX_ROWS", "256"))\n'
-                "            _need_rows = self.max_num_reqs * (1 + self._glm54_dflash_k) * 2\n"
+                "            _need_rows = self.max_num_reqs * (1 + self.num_speculative_steps) * 2\n"
                 "            if _need_rows > _wide_cap:\n"
                 "                raise ValueError(\n"
                 '                    f"DFlash2 + EXL3 WIDE_MAX_ROWS envelope exceeded: "\n'
-                '                    f"MAX_SEQS={self.max_num_reqs} * (1 + K={self._glm54_dflash_k}) * 2 "\n'
+                '                    f"MAX_SEQS={self.max_num_reqs} * (1 + K={self.num_speculative_steps}) * 2 "\n'
                 '                    f"= {_need_rows} > WIDE_MAX_ROWS={_wide_cap}. "\n'
-                '                    f"Lower --max-num-seqs <= {_wide_cap // (2 * (1 + self._glm54_dflash_k))} "\n'
+                '                    f"Lower --max-num-seqs <= {_wide_cap // (2 * (1 + self.num_speculative_steps))} "\n'
                 '                    f"or lower VLLM_MOET_GLM54_DFLASH_K."\n'
                 "                )\n"
-            ),
-        ),
-        Hunk(
-            name="capture_dynamic_query_lens_in_dflash_cudagraph",
-            old=(
-                "        self.query_cudagraph_manager = DFlashCudaGraphManager(\n"
-                "            self.vllm_config,\n"
-                "            self.device,\n"
-                "            cudagraph_mode,\n"
-                "            decode_query_lens={self.num_query_per_req: self.max_num_reqs},\n"
-                "        )\n"
-            ),
-            new=(
-                "        decode_query_lens = (\n"
-                "            self.vllm_config.get_decode_cudagraph_query_lens(self.num_query_per_req)\n"
-                "            if self._dynamic_query_width\n"
-                "            and hasattr(self.vllm_config, 'get_decode_cudagraph_query_lens')\n"
-                "            else {self.num_query_per_req: self.max_num_reqs}\n"
-                "        )\n"
-                "        self.query_cudagraph_manager = DFlashCudaGraphManager(\n"
-                "            self.vllm_config,\n"
-                "            self.device,\n"
-                "            cudagraph_mode,\n"
-                "            decode_query_lens=decode_query_lens,\n"
-                "        )\n"
-            ),
-        ),
-        Hunk(
-            name="track_per_graph_query_width_in_prepare_graph_forward",
-            old=(
-                "    def _prepare_graph_forward(\n"
-                "        self, num_reqs: int, attn_metadata: dict[str, Any] | None\n"
-                "    ) -> None:\n"
-                '        """The FULL graph\'s context step: combine the staged target hidden\n'
-                '        states, publish the context anchor and store the context K/V."""\n'
-                "        num_context = self._num_graph_context_tokens(num_reqs)\n"
-            ),
-            new=(
-                "    def _prepare_graph_forward(\n"
-                "        self,\n"
-                "        num_reqs: int,\n"
-                "        attn_metadata: dict[str, Any] | None,\n"
-                "        num_query_tokens: int | None = None,\n"
-                "    ) -> None:\n"
-                '        """The FULL graph\'s context step: combine the staged target hidden\n'
-                '        states, publish the context anchor and store the context K/V."""\n'
-                "        self._num_query_per_req_step = (\n"
-                "            num_query_tokens // num_reqs\n"
-                "            if self._dynamic_query_width and num_query_tokens\n"
-                "            else self.num_query_per_req\n"
-                "        )\n"
-                "        num_context = self._num_graph_context_tokens(num_reqs)\n"
-            ),
-        ),
-        Hunk(
-            name="apply_dynamic_k_and_mm_decode_in_propose",
-            old=(
-                "        if self.context_kv_only:\n"
-                "            num_speculative_tokens = 0\n"
-                "        num_reqs = input_batch.num_reqs\n"
-                "        if dummy_run and dp_sync_state is not None:\n"
-                "            num_reqs = min(num_reqs, dp_sync_state.num_reqs)\n"
-                "        num_target_tokens = input_batch.num_tokens\n"
-                "        num_query_tokens = num_reqs * self.num_query_per_req\n"
-            ),
-            new=(
-                "        if self.context_kv_only:\n"
-                "            num_speculative_tokens = 0\n"
-                "        elif (\n"
-                "            self._allow_mm_decode\n"
-                "            and mm_inputs is not None\n"
-                "            and len(mm_inputs[0]) > 0\n"
-                "            and bool(mm_inputs[1].any())\n"
-                "        ):\n"
-                "            # Active vision-token prefill step: sync context KV without drafting;\n"
-                "            # subsequent text-decode steps have no active MM tokens and speculate normally.\n"
-                "            num_speculative_tokens = 0\n"
-                "        num_reqs = input_batch.num_reqs\n"
-                "        if dummy_run and dp_sync_state is not None:\n"
-                "            num_reqs = min(num_reqs, dp_sync_state.num_reqs)\n"
-                "        num_target_tokens = input_batch.num_tokens\n"
-                "        _eff_steps = self._glm54_dflash_k\n"
-                "        if self._dynamic_query_width and num_speculative_tokens is not None:\n"
-                "            _eff_steps = max(0, min(num_speculative_tokens, self._glm54_dflash_k))\n"
-                "        _q_per_req = (\n"
-                "            self.num_query_per_req - (self.num_speculative_steps - _eff_steps)\n"
-                "            if self._dynamic_query_width\n"
-                "            else self.num_query_per_req\n"
-                "        )\n"
-                "        self._num_query_per_req_step = _q_per_req\n"
-                "        num_query_tokens = num_reqs * _q_per_req\n"
-            ),
-        ),
-    ),
-)
-
-TRAP6_DFLASH2_SPECULATOR = FilePatch(
-    group="dflash2",
-    rel_path="v1/worker/gpu/spec_decode/dflash2/speculator.py",
-    marker=f"{MARKER_PREFIX}:dflash2-dynamic-k",
-    hunks=(
-        Hunk(
-            name="opt_in_dflash2_dynamic_query_width",
-            old=(
-                "class DFlash2Speculator(DFlashSpeculator):\n"
-                '    _speculator_name = "DFlash2"\n'
-            ),
-            new=(
-                "class DFlash2Speculator(DFlashSpeculator):\n"
-                '    _speculator_name = "DFlash2"\n'
-                f"    _dynamic_query_width = True  # {MARKER_PREFIX}:dflash2-dynamic-k\n"
-            ),
-        ),
-        Hunk(
-            name="respect_per_step_k_in_dflash2_prepare_and_score",
-            old=(
-                "    def _prepare_candidates(self, model_output, num_reqs):\n"
-                "        num_sample = num_reqs * self.num_speculative_steps\n"
-                "        hidden_states = model_output[self.sample_indices[:num_sample]].view(\n"
-                "            num_reqs, self.num_speculative_steps, -1\n"
-                "        )\n"
-                "        candidate_ids, unary_logits = self.model.compute_candidates(\n"
-                "            hidden_states.flatten(0, 1)\n"
-                "        )\n"
-                "        candidate_ids = candidate_ids.view(\n"
-                "            num_reqs, self.num_speculative_steps, self.top_k\n"
-                "        )\n"
-                "        scores = self._score_candidates(\n"
-                "            candidate_ids, unary_logits.view_as(candidate_ids), hidden_states\n"
-                "        )\n"
-                "        return candidate_ids, scores\n"
-                "\n"
-                "    def _score_candidates(\n"
-                "        self,\n"
-                "        candidate_ids: torch.Tensor,\n"
-                "        unary_logits: torch.Tensor,\n"
-                "        hidden_states: torch.Tensor,\n"
-                "    ) -> torch.Tensor:\n"
-                "        num_reqs = candidate_ids.shape[0]\n"
-                "        anchor_token_ids = self.input_buffers.input_ids[\n"
-                "            : num_reqs * self.num_query_per_req : self.num_query_per_req\n"
-                "        ]\n"
-            ),
-            new=(
-                "    def _prepare_candidates(self, model_output, num_reqs):\n"
-                "        _steps = max(1, self._num_query_per_req_step - (0 if self.sample_from_anchor else 1))\n"
-                "        num_sample = num_reqs * _steps\n"
-                "        hidden_states = model_output[self.sample_indices[:num_sample]].view(\n"
-                "            num_reqs, _steps, -1\n"
-                "        )\n"
-                "        candidate_ids, unary_logits = self.model.compute_candidates(\n"
-                "            hidden_states.flatten(0, 1)\n"
-                "        )\n"
-                "        candidate_ids = candidate_ids.view(num_reqs, _steps, self.top_k)\n"
-                "        scores = self._score_candidates(\n"
-                "            candidate_ids, unary_logits.view_as(candidate_ids), hidden_states\n"
-                "        )\n"
-                "        return candidate_ids, scores\n"
-                "\n"
-                "    def _score_candidates(\n"
-                "        self,\n"
-                "        candidate_ids: torch.Tensor,\n"
-                "        unary_logits: torch.Tensor,\n"
-                "        hidden_states: torch.Tensor,\n"
-                "    ) -> torch.Tensor:\n"
-                "        num_reqs = candidate_ids.shape[0]\n"
-                "        _q_step = self._num_query_per_req_step\n"
-                "        anchor_token_ids = self.input_buffers.input_ids[\n"
-                "            : num_reqs * _q_step : _q_step\n"
-                "        ]\n"
             ),
         ),
     ),
@@ -2306,6 +2892,8 @@ ALL_PATCHES: tuple[FilePatch, ...] = (
     TRAP1_CONVERTOR,
     TRAP1_LINEAR_KERNELS,
     TRAP1_MOE_ORACLE,
+    TRAP1_MODELOPT_MXFP8,
+    TRAP1_GLM_LOOP_MXFP8,
     TRAP2_MODEL_CONFIG,
     TRAP2_FLASHINFER_BACKEND,
     TRAP2_FLASHINFER_SM120_IMPL,
@@ -2313,12 +2901,12 @@ ALL_PATCHES: tuple[FilePatch, ...] = (
     TRAP2_GLM_LOOP_MODEL,
     TRAP2_INDEXER,
     TRAP3_SPARSE_INDEXER,
+    TRAP3_INDEXER_TOPK,
     TRAP4_SCHEDULER,
     TRAP5_GPU_WORKER,
     TRAP5_OFFLOAD_CONFIG,
-    TRAP6_DFLASH_CUDAGRAPH,
+    TRAP6_SPECULATIVE_CONFIG,
     TRAP6_DFLASH_SPECULATOR,
-    TRAP6_DFLASH2_SPECULATOR,
 )
 
 ALL_GROUPS: tuple[str, ...] = (

@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - container /opt/exl3 path layout
 
 from tools.glm54_sm120.reentrant_pp2 import (
     GLM54_CODA_LAYERS,
+    GLM54_EFFECTIVE_LAYERS,
     GLM54_LOOP_CYCLES,
     GLM54_LOOP_LAYERS,
     GLM54_PHYSICAL_LAYERS,
@@ -173,15 +174,32 @@ def slot_l2_policy(
 
 
 def resolve_physical_layer_from_prefix(prefix: str) -> tuple[int, int, bool]:
-    """Return `(effective_slot, physical_layer, is_mtp)` from a vLLM module prefix."""
+    """Return `(effective_slot, physical_layer, is_mtp)` from a vLLM module prefix.
+
+    Effective slot 78 is Cycle-1 of physical layer 50 (`78 - 28 = 50`), NOT MTP.
+    Only prefixes tagged with `.mtp_block.` / `.mtp.` / `mtp.` or slots >=
+    `GLM54_EFFECTIVE_LAYERS` (106) resolve to MTP (`physical_layer = 78`).
+    """
     is_mtp = ".mtp_block." in prefix or ".mtp." in prefix or prefix.startswith("mtp.")
     m = _LAYER_PREFIX_RE.search(prefix)
     if m is None:
         raise ValueError(f"Cannot resolve layer index from prefix {prefix!r}")
     slot = int(m.group(1))
-    if is_mtp or slot == GLM54_PHYSICAL_LAYERS:
+    if is_mtp or slot >= GLM54_EFFECTIVE_LAYERS:
         return slot, GLM54_PHYSICAL_LAYERS, True
     return slot, effective_to_physical(slot), False
+
+
+def _import_exl3_tier_symbols() -> tuple[Any, Any, Any]:
+    """Import `(Exl3Tier, load_ext, _get_x4c_fast_lib)` from `exl3_tier`."""
+    try:
+        from tools.glm53_sm120.exl3_tier import Exl3Tier, _get_x4c_fast_lib, load_ext
+
+        return Exl3Tier, load_ext, _get_x4c_fast_lib
+    except ImportError:
+        from exl3_tier import Exl3Tier, _get_x4c_fast_lib, load_ext  # type: ignore[import-not-found]
+
+        return Exl3Tier, load_ext, _get_x4c_fast_lib
 
 
 class Exl3LoopTier:
@@ -195,9 +213,12 @@ class Exl3LoopTier:
         device: str = "cuda:0",
         tp: int = 4,
         rank: int = 0,
+        topk: int = 8,
         slab_mb: int = DEFAULT_SLAB_MB,
         wide_max_rows: int = DEFAULT_WIDE_MAX_ROWS,
+        prefill: str | None = None,
         verify_mul1: bool = True,
+        exec_tier: Any = None,
     ) -> None:
         if slab_mb < 0 or (slab_mb > 0 and (slab_mb & (slab_mb - 1)) != 0):
             raise ValueError(f"slab_mb must be 0 or a positive power of 2, got {slab_mb}")
@@ -211,7 +232,9 @@ class Exl3LoopTier:
         self.device = torch.device(device)
         self.tp = int(tp)
         self.rank = int(rank)
+        self.topk = int(topk)
         self.wide_max_rows = int(wide_max_rows)
+        self.prefill = prefill or os.environ.get("VLLM_TQ_EXL3_PREFILL", "x4c")
         self.verify_mul1 = bool(verify_mul1)
         self.arena = (
             Exl3Arena(self.device, slab_bytes=slab_mb * 1024 * 1024)
@@ -221,6 +244,7 @@ class Exl3LoopTier:
         self.stores: dict[int, Any] = {}
         self.slot_to_phys: dict[int, int] = {}
         self.slot_policies: dict[int, SlotL2Policy] = {}
+        self._exec_tier: Any = exec_tier
 
     def add_layer(self, phys_layer: int) -> Any:
         """Idempotently load physical layer `phys_layer` into the shared `Exl3Arena`."""
@@ -240,6 +264,8 @@ class Exl3LoopTier:
             verify_mul1=self.verify_mul1,
         )
         self.stores[phys] = store
+        if self._exec_tier is not None:
+            self._register_store_on_exec_tier(self._exec_tier, phys, store)
         return store
 
     def bind_slot(self, effective_slot: int, *, is_mtp: bool = False) -> tuple[Any, SlotL2Policy]:
@@ -250,6 +276,122 @@ class Exl3LoopTier:
         self.slot_to_phys[effective_slot] = pol.physical_layer
         self.slot_policies[effective_slot] = pol
         return store, pol
+
+    def attach_exec_tier(self, exec_tier: Any) -> Any:
+        """Attach a pre-initialized `Exl3Tier`-compatible execution backend."""
+        self._exec_tier = exec_tier
+        for phys, st in self.stores.items():
+            self._register_store_on_exec_tier(exec_tier, phys, st)
+        return exec_tier
+
+    def _register_store_on_exec_tier(self, exec_tier: Any, phys: int, st: Any) -> None:
+        """Share an already-loaded `Exl3LayerStore` with `exec_tier` (0 extra bytes)."""
+        stores = getattr(exec_tier, "stores", None)
+        if not isinstance(stores, dict) or phys in stores:
+            return
+        ext = getattr(exec_tier, "ext", None)
+        bits_set = getattr(st, "bits_set", (st.bits,))
+        is_mixed = bool(getattr(st, "is_mixed", False))
+        if ext is not None and hasattr(ext, "exl3_wave_wide_available"):
+            for b in bits_set:
+                if not ext.exl3_wave_wide_available(b, st.H, st.I, True):
+                    raise RuntimeError(
+                        f"EXL3 physical layer {phys}: missing guarded SM120 wide canon pair "
+                        f"for K={b} H={st.H} I={st.I} in "
+                        f"VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR="
+                        f"{os.environ.get('VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR', '')!r}"
+                    )
+        if is_mixed and ext is not None:
+            _, _, get_fast_lib = _import_exl3_tier_symbols()
+            fast_lib = get_fast_lib()
+            if fast_lib is None or not hasattr(fast_lib, "exl3_wide_layer_mixed_c"):
+                raise RuntimeError(
+                    f"EXL3 physical layer {phys}: mixed per-expert K={bits_set} requires "
+                    "VLLM_TQ_EXL3_X4C_FAST_SO built with exl3_wide_layer_mixed_c + "
+                    "exl3_x4c_layer_mixed_fast_c"
+                )
+            dev_idx = self.device.index or 0
+            for b in bits_set:
+                rc = fast_lib.exl3_wide_mixed_init_c(dev_idx, int(b), int(st.H), int(st.I))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"EXL3 physical layer {phys}: exl3_wide_mixed_init_c"
+                        f"(dev={dev_idx}, K={b}, H={st.H}, I={st.I}) failed rc={rc}"
+                    )
+        if getattr(exec_tier, "layers", None):
+            if (st.H, st.I, st.E) != (exec_tier.H, exec_tier.I, exec_tier.E):
+                raise ValueError(
+                    f"EXL3 geometry mismatch at layer {phys}: "
+                    f"{(st.H, st.I, st.E)} != {(exec_tier.H, exec_tier.I, exec_tier.E)}"
+                )
+        else:
+            exec_tier.H, exec_tier.I, exec_tier.E = st.H, st.I, st.E
+        exec_tier.layers.append(phys)
+        exec_tier.stores[phys] = st
+        exec_tier.reach[phys] = len(st.owned)
+        exec_tier.own[phys] = (
+            None if len(st.owned) == st.E else st.owned_mask().to(torch.float32)
+        )
+        exec_tier._work_dirty = True
+
+    def ensure_exec_tier(self, *, topk: int | None = None) -> Any:
+        """Lazily initialize the backing `Exl3Tier` sharing our `Exl3Arena` and stores."""
+        if self._exec_tier is not None:
+            for phys, st in self.stores.items():
+                self._register_store_on_exec_tier(self._exec_tier, phys, st)
+            return self._exec_tier
+
+        try:
+            Exl3TierCls, load_ext, _ = _import_exl3_tier_symbols()
+            ext = load_ext()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "Exl3LoopTier.forward_topk requires the compiled exllamav3_ext native "
+                "extension (flying-dutchman /opt/exl3ext or VLLM_MOE_W2_EXL3_REPO) "
+                f"and SM120 cubins in VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR: {exc}"
+            ) from exc
+
+        eff_topk = int(topk or self.topk)
+        tier = Exl3TierCls(
+            self.ckpt,
+            layers=(),
+            device=str(self.device),
+            tp=self.tp,
+            rank=self.rank,
+            topk=eff_topk,
+            max_rows=self.wide_max_rows,
+            prefill=self.prefill,
+            ext=ext,
+            verify_mul1=self.verify_mul1,
+        )
+        tier.arena = self.arena
+        for phys, st in self.stores.items():
+            self._register_store_on_exec_tier(tier, phys, st)
+        if tier.layers and hasattr(tier, "_ensure_work"):
+            tier._ensure_work()
+        self._exec_tier = tier
+        return tier
+
+    def forward_topk(
+        self,
+        phys_layer: int,
+        x: Any,
+        topk_ids: Any,
+        topk_weights: Any,
+        mask: Any = None,
+    ) -> Any:
+        """Execute routed MoE GEMM for `phys_layer` via the shared `Exl3Tier`."""
+        phys = int(phys_layer)
+        if phys not in self.stores:
+            raise RuntimeError(
+                f"EXL3 physical layer {phys} is not loaded in Exl3LoopTier; "
+                "call add_layer() / bind_slot() during process_weights_after_loading()."
+            )
+        exec_tier = self.ensure_exec_tier(topk=int(topk_ids.shape[-1]))
+        out = exec_tier.forward_topk(phys, x, topk_ids, topk_weights, mask=mask)
+        if hasattr(out, "dtype") and hasattr(x, "dtype") and out.dtype != x.dtype:
+            return out.to(x.dtype)
+        return out
 
     @property
     def num_physical_loaded(self) -> int:
@@ -303,6 +445,24 @@ class Exl3Glm54QuantConfig:
         return ["exl3_quant_config.json", "MIX.json"]
 
     @classmethod
+    def override_quantization_method(
+        cls,
+        hf_quant_cfg: dict[str, Any] | None,
+        user_quant: str | None,
+        hf_config: Any = None,
+    ) -> str | None:
+        """Allow `--quantization exl3` over MXFP8/FP8/EXL3 base checkpoints."""
+        if user_quant == "exl3":
+            qm = (
+                hf_quant_cfg.get("quant_method")
+                if isinstance(hf_quant_cfg, dict)
+                else None
+            )
+            if qm in ("mxfp8", "fp8", "modelopt_mxfp8", "exl3", None):
+                return "exl3"
+        return None
+
+    @classmethod
     def from_config(cls, config: dict[str, Any]) -> "Exl3Glm54QuantConfig":
         exl3_dir = (
             config.get("exl3_dir")
@@ -311,26 +471,39 @@ class Exl3Glm54QuantConfig:
         )
         default_bits = config.get("default_bits", 4)
         raw_allowed = config.get("allowed_bits", [3, 4, 5, 6])
+        excluded = config.get("modules_to_not_convert")
+        if excluded is None:
+            excluded = config.get("ignored_layers")
         return cls(
             exl3_dir=exl3_dir,
             default_bits=default_bits,
             allowed_bits=tuple(raw_allowed),
             non_routed_quant=config.get("non_routed_quant", "modelopt_mxfp8"),
-            slab_mb=int(config.get("slab_mb", os.environ.get("VLLM_TQ_EXL3_SLAB_MB", str(DEFAULT_SLAB_MB)))),
+            slab_mb=int(
+                config.get(
+                    "slab_mb",
+                    os.environ.get("VLLM_TQ_EXL3_SLAB_MB", str(DEFAULT_SLAB_MB)),
+                )
+            ),
             wide_max_rows=int(
                 config.get(
                     "wide_max_rows",
-                    os.environ.get("VLLM_MOET_EXL3_WIDE_MAX_ROWS", str(DEFAULT_WIDE_MAX_ROWS)),
+                    os.environ.get(
+                        "VLLM_MOET_EXL3_WIDE_MAX_ROWS", str(DEFAULT_WIDE_MAX_ROWS)
+                    ),
                 )
             ),
-            modules_to_not_convert=config.get("modules_to_not_convert"),
+            modules_to_not_convert=excluded,
         )
 
     def is_routed_moe_prefix(self, prefix: str) -> bool:
         return "mlp.experts" in prefix
 
     def is_excluded(self, prefix: str) -> bool:
-        return any(ex == prefix or prefix.endswith(ex) or ex in prefix for ex in self.modules_to_not_convert)
+        return any(
+            ex == prefix or prefix.endswith(ex) or ex in prefix
+            for ex in self.modules_to_not_convert
+        )
 
     def route_module(self, prefix: str) -> str:
         """Return which backend serves `prefix`: 'exl3_moe', 'bf16', or 'mxfp8'."""
@@ -369,11 +542,17 @@ def register_vllm_exl3_plugin() -> bool:
         def __init__(self, inner: Exl3Glm54QuantConfig):
             super().__init__()
             self.inner = inner
+            mxfp8_exclude = list(
+                dict.fromkeys(
+                    [*inner.modules_to_not_convert, "visual.", "loop_damp_gates"]
+                )
+            )
             self._mxfp8 = ModelOptMxFp8Config(
                 is_checkpoint_mxfp8_serialized=True,
-                kv_cache_quant_method=None,
-                exclude_modules=inner.modules_to_not_convert,
+                kv_cache_quant_algo=None,
+                exclude_modules=mxfp8_exclude,
             )
+            self._loop_tier: Exl3LoopTier | None = None
 
         @classmethod
         def get_name(cls) -> str:
@@ -392,8 +571,48 @@ def register_vllm_exl3_plugin() -> bool:
             return Exl3Glm54QuantConfig.get_config_filenames()
 
         @classmethod
+        def override_quantization_method(
+            cls,
+            hf_quant_cfg: dict[str, Any] | None,
+            user_quant: str | None,
+            hf_config: Any = None,
+        ) -> str | None:
+            return Exl3Glm54QuantConfig.override_quantization_method(
+                hf_quant_cfg, user_quant, hf_config
+            )
+
+        @classmethod
         def from_config(cls, config: dict[str, Any]) -> "VllmExl3Glm54Config":
             return cls(Exl3Glm54QuantConfig.from_config(config))
+
+        def apply_vllm_mapper(self, hf_to_vllm_mapper: Any) -> None:
+            self._mxfp8.apply_vllm_mapper(hf_to_vllm_mapper)
+            self.inner.modules_to_not_convert = list(self._mxfp8.exclude_modules)
+
+        def get_loop_tier(
+            self,
+            *,
+            device: str,
+            tp: int,
+            rank: int,
+            topk: int = 8,
+        ) -> Exl3LoopTier:
+            if self._loop_tier is None:
+                if not self.inner.exl3_dir or not os.path.isdir(self.inner.exl3_dir):
+                    raise RuntimeError(
+                        "Exl3Glm54QuantConfig requires a valid EXL3 checkpoint directory "
+                        f"(VLLM_TQ_EXL3_MOE / exl3_dir), got {self.inner.exl3_dir!r}"
+                    )
+                self._loop_tier = Exl3LoopTier(
+                    self.inner.exl3_dir,
+                    device=device,
+                    tp=tp,
+                    rank=rank,
+                    topk=topk,
+                    slab_mb=self.inner.slab_mb,
+                    wide_max_rows=self.inner.wide_max_rows,
+                )
+            return self._loop_tier
 
         def get_quant_method(self, layer: torch.nn.Module, prefix: str):
             route = self.inner.route_module(prefix)
@@ -401,28 +620,130 @@ def register_vllm_exl3_plugin() -> bool:
                 from vllm.model_executor.layers.fused_moe import (  # type: ignore[import-not-found]
                     FusedMoEMethodBase,
                 )
+                from vllm.model_executor.utils import (  # type: ignore[import-not-found]
+                    set_weight_attrs,
+                )
 
                 slot, phys, is_mtp = resolve_physical_layer_from_prefix(prefix)
                 pol = slot_l2_policy(slot, is_mtp=is_mtp)
+                parent_cfg = self
 
                 class _BoundExl3MoE(FusedMoEMethodBase):
                     def __init__(self, moe_config, inner_cfg: Exl3Glm54QuantConfig):
                         super().__init__(moe_config)
+                        self.parent_cfg = parent_cfg
                         self.inner_cfg = inner_cfg
+                        self.prefix = prefix
+                        self.effective_slot = slot
                         self.phys_layer = phys
+                        self.is_mtp = is_mtp
                         self.l2_policy = pol
+                        self._shape: tuple[int, int, int] | None = None
+                        self._tier: Exl3LoopTier | None = None
+                        self._store: Any = None
 
-                    def create_weights(self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra):
+                    def create_weights(
+                        self,
+                        layer,
+                        num_experts,
+                        hidden_size,
+                        intermediate_size_per_partition,
+                        params_dtype,
+                        **extra_weight_attrs,
+                    ):
                         layer.num_experts = num_experts
                         layer.params_dtype = params_dtype
+                        self._shape = (
+                            int(num_experts),
+                            int(hidden_size),
+                            int(intermediate_size_per_partition),
+                        )
+
+                        def _noop_moe_loader(*args, **kwargs):
+                            return True
+
+                        for pname in ("w13_weight", "w2_weight"):
+                            p = torch.nn.Parameter(
+                                torch.empty((0,), dtype=params_dtype),
+                                requires_grad=False,
+                            )
+                            set_weight_attrs(p, {"weight_loader": _noop_moe_loader})
+                            layer.register_parameter(pname, p)
 
                     def get_fused_moe_quant_config(self, layer):
                         return None
 
-                    def apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
-                        raise NotImplementedError("Attach Exl3LoopTier via process_weights_after_loading")
+                    @torch.no_grad()
+                    def process_weights_after_loading(self, layer) -> None:
+                        try:
+                            from vllm.distributed import (  # type: ignore[import-not-found]
+                                get_tensor_model_parallel_rank,
+                                get_tensor_model_parallel_world_size,
+                            )
+
+                            tp_size = int(get_tensor_model_parallel_world_size())
+                            tp_rank = int(get_tensor_model_parallel_rank())
+                        except Exception:  # noqa: BLE001
+                            tp_size, tp_rank = 1, 0
+
+                        dev = (
+                            f"cuda:{torch.cuda.current_device()}"
+                            if torch.cuda.is_available()
+                            else "cpu"
+                        )
+                        topk = int(
+                            getattr(layer, "top_k", None)
+                            or getattr(self.moe, "top_k", None)
+                            or 8
+                        )
+                        tier = self.parent_cfg.get_loop_tier(
+                            device=dev, tp=tp_size, rank=tp_rank, topk=topk
+                        )
+                        store, bound_pol = tier.bind_slot(
+                            self.effective_slot, is_mtp=self.is_mtp
+                        )
+                        if self._shape is not None and (
+                            store.E,
+                            store.H,
+                            store.I,
+                        ) != self._shape:
+                            raise ValueError(
+                                f"{self.prefix}: EXL3 checkpoint geometry "
+                                f"(E={store.E}, H={store.H}, I={store.I}) != model "
+                                f"{self._shape}"
+                            )
+                        self._tier = tier
+                        self._store = store
+                        self.l2_policy = bound_pol
+                        if tier.device.type == "cuda":
+                            tier.ensure_exec_tier(topk=topk)
+
+                    def apply(
+                        self,
+                        layer,
+                        x,
+                        topk_weights,
+                        topk_ids,
+                        shared_experts,
+                        shared_experts_input,
+                    ):
+                        if self._tier is None:
+                            raise RuntimeError(
+                                f"{self.prefix}: EXL3 MoE weights not initialized; "
+                                "process_weights_after_loading() must run before apply()."
+                            )
+                        return self._tier.forward_topk(
+                            self.phys_layer, x, topk_ids, topk_weights
+                        )
 
                 return _BoundExl3MoE(layer.moe_config, self.inner)
             return self._mxfp8.get_quant_method(layer, prefix)
 
     return True
+
+
+if os.environ.get("VLLM_MOET_DISABLE_AUTO_EXL3_REGISTER", "0") != "1":
+    try:
+        register_vllm_exl3_plugin()
+    except Exception:  # pragma: no cover - never disrupt Python startup via .pth
+        pass
