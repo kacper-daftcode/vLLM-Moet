@@ -21,3 +21,6 @@ bench/results/smoke/
 # test / tool caches
 .pytest_cache/
 cache-y/
+
+# GLM-5.4 SM120 kernel build artifacts
+tools/glm54_sm120/kernels/build/
