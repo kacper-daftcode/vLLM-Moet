@@ -52,8 +52,10 @@ if str(REPO_ROOT) not in sys.path:
 from tools.glm53_sm120.exl3_ckpt import MUL1, Exl3Checkpoint
 from tools.glm54_sm120 import patch_glm54_sm120 as patcher
 from tools.glm54_sm120.exl3_glm54_plugin import (
+    SM120_L2_CAPACITY_MIB,
     Exl3Glm54QuantConfig,
     Exl3LoopTier,
+    compact_weight_l2_policy,
     resolve_physical_layer_from_prefix,
     slot_l2_policy,
     validate_integer_k,
@@ -684,6 +686,9 @@ def test_real_built_so_ctypes_symbols_and_exact_argtypes(tmp_path: Path, monkeyp
     for so_name, sym_name, _ in expected:
         lib = ctypes.CDLL(str(build_dir / so_name))
         assert hasattr(lib, sym_name), f"{so_name} missing symbol {sym_name}"
+    bnd_lib = ctypes.CDLL(str(build_dir / "libglm54_loop_boundary_sm120.so"))
+    assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_sm120")
+    assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120")
 
     # 2. Verify patched Python loaders bind exact argtypes (36, 15, 8) + c_int restype
     vllm_root = tmp_path / "vllm"
@@ -1333,7 +1338,9 @@ def test_exl3_arena_loop_weight_sharing_and_dual_l2_policy(tmp_path: Path):
     assert tier.num_physical_loaded == 1
     assert tier.total_weight_bytes() == bytes_after_c0
     assert (len(tier.arena._slabs) if tier.arena is not None else 0) == slabs_after_c0
-    assert pol_c0.region == "cycle0" and pol_c0.l2_hint == "retain"
+    # Silicon-proven Dual L2 Policy (RTX PRO 6000 Exp 3A-3C): 28-layer routed MoE
+    # (1,008 MiB >> 128 MiB L2) uses evict_first on BOTH Cycle-0 and Cycle-1.
+    assert pol_c0.region == "cycle0" and pol_c0.l2_hint == "evict_first"
     assert pol_c1.region == "cycle1" and pol_c1.l2_hint == "evict_first"
 
     # Prefix resolution checks (including slot 78 = Cycle-1 L50 NOT misclassified as MTP!)
@@ -1342,7 +1349,28 @@ def test_exl3_arena_loop_weight_sharing_and_dual_l2_policy(tmp_path: Path):
     assert resolve_physical_layer_from_prefix("language_model.model.layers.82.mlp.experts") == (82, 54, False)
     assert resolve_physical_layer_from_prefix("model.layers.78.mtp_block.mlp.experts") == (78, 78, True)
     assert resolve_physical_layer_from_prefix("model.layers.106.mlp.experts") == (106, 78, True)
+    assert slot_l2_policy(0).region == "prelude" and slot_l2_policy(0).l2_hint == "evict_first"
+    assert slot_l2_policy(53).region == "cycle0" and slot_l2_policy(53).l2_hint == "evict_first"
+    assert slot_l2_policy(81).region == "cycle1" and slot_l2_policy(81).l2_hint == "evict_first"
     assert slot_l2_policy(82).region == "coda" and slot_l2_policy(82).l2_hint == "evict_first"
+    assert slot_l2_policy(106, is_mtp=True).region == "mtp" and slot_l2_policy(106, is_mtp=True).l2_hint == "evict_first"
+
+    # compact_weight_l2_policy: "retain" (l2norm) ONLY for Cycle-0 compact weights <= 128 MiB
+    assert SM120_L2_CAPACITY_MIB == 128.0
+    assert compact_weight_l2_policy("cycle0", 32.0) == "retain"
+    assert compact_weight_l2_policy("cycle0", 128.0) == "retain"
+    assert compact_weight_l2_policy("cycle0", 128.1) == "evict_first"
+    assert compact_weight_l2_policy("cycle0", 1008.0) == "evict_first"
+    assert compact_weight_l2_policy("cycle0", 0.0) == "evict_first"
+    for non_c0 in ("prelude", "cycle1", "coda", "mtp"):
+        assert compact_weight_l2_policy(non_c0, 32.0) == "evict_first"
+        assert compact_weight_l2_policy(non_c0, 128.0) == "evict_first"
+    with pytest.raises(ValueError, match="Unknown L2 policy phase"):
+        compact_weight_l2_policy("invalid_phase", 32.0)
+    with pytest.raises(ValueError, match="working_set_mib"):
+        compact_weight_l2_policy("cycle0", -1.0)
+    with pytest.raises(ValueError, match="working_set_mib"):
+        compact_weight_l2_policy("cycle0", float("nan"))
 
     # override_quantization_method + Exl3LoopTier.forward_topk via attached exec_tier
     assert Exl3Glm54QuantConfig.override_quantization_method({"quant_method": "mxfp8"}, "exl3") == "exl3"

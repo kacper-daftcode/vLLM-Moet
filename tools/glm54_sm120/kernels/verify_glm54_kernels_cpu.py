@@ -17,7 +17,7 @@ Checks performed (FAILS CLOSED on any violation):
        - REQUIRES:
            * `glm54_dsa_indexer_topk_sm120`: `ATOMS.POPC.INC.32 RZ` (native SM120 popc-inc, zero cliff)
              and `QMMA.16832`
-           * `glm54_loop_boundary_sm120`: `MUFU.TANH` (`9.91 pJ/op`) and `LDG.E.STRONG.GPU`
+           * `glm54_loop_boundary_sm120`: `MUFU.TANH` (`9.91 pJ/op`), `.SYS` PCIe IPC (`LDG.E.STRONG.SYS`, `LDG.E.128.STRONG.SYS`, `STG.E.STRONG.SYS`), and 0 `.STRONG.GPU` / `.STRONG.SM`
            * `glm54_dualbank_mla_sm120`: `HMMA.16816`, `LDSM.16`, `MUFU.EX2`, and `UTMAPF.L2.2D`
            * `exl3_sass/*_l2ef.cubin`: `0x12f00000` (`L2::evict_first`) + `HMMA.16816`
            * `exl3_sass/*_l2norm.cubin`: NO `0x12f00000` (Cycle-0 `evict_normal`) + `HMMA.16816`
@@ -66,6 +66,7 @@ REQUIRED_SO_EXPORTS: dict[str, list[str]] = {
     "glm54_loop_boundary_sm120": [
         "glm54_launch_loop_gate_commit_rmsnorm_sm120",
         "glm54_launch_pcie_ipc_allreduce_norm_sm120",
+        "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120",
     ],
     "glm54_dsa_indexer_topk_sm120": [
         "glm54_launch_dsa_radix_topk2048_sm120",
@@ -1155,7 +1156,35 @@ static void test_loop_damp_gate_and_allreduce() {
         max_ar_err = std::max(max_ar_err, std::fabs((double)o_ker - (double)o_ref));
     }
     assert(max_ar_err < 0.03);  // BF16 quantization envelope
-    std::printf("[PASS] Test 3 (FLT_EPSILON damp-gate + MUFU.TANH + TP8 AllReduceNorm): sig_err=%.2e, inv_rms_ratio=%.2fx, tp8_bf16_err=%.2e\n",
+
+    // 3d. Device-side per-CTA epoch counter wrap-safety (0 -> 1..106,000, 21-bit & 32-bit wrap!)
+    {
+        auto check_step = [](uint32_t prev_counter, uint32_t prev_peer_flag) {
+            uint32_t eff_gen = prev_counter + 1u;
+            uint32_t wave0 = (eff_gen << 11) | 0u;
+            uint32_t done  = (eff_gen << 11) | 0x7FFu;
+            // Must wait when peer is still at previous generation's flag, and pass once peer reaches wave0
+            assert(static_cast<int32_t>(prev_peer_flag - wave0) < 0);
+            assert(static_cast<int32_t>(wave0 - wave0) >= 0);
+            assert(static_cast<int32_t>(done - wave0) >= 0);
+            // Parity must strictly alternate from previous generation
+            assert(((eff_gen & 1u) ^ (prev_counter & 1u)) == 1u);
+            return eff_gen;
+        };
+        uint32_t ctr = 0u, peer_flag = 0u;
+        for (int step = 0; step < 106000; ++step) {
+            ctr = check_step(ctr, peer_flag);
+            peer_flag = (ctr << 11) | ((step % 7 == 0) ? 0x7FFu : 0u);
+        }
+        assert(ctr == 106000u);
+        // 21-bit wave_flag wrap: 0x001FFFFF -> 0x00200000 (wave0 wraps to 0x00000000)
+        check_step(0x001FFFFFu, (0x001FFFFFu << 11) | 0u);
+        check_step(0x001FFFFFu, (0x001FFFFFu << 11) | 0x7FFu);
+        // 32-bit dev_gen_counter wrap: 0xFFFFFFFF -> 0x00000000
+        check_step(0xFFFFFFFFu, (0xFFFFFFFFu << 11) | 0u);
+        check_step(0xFFFFFFFFu, (0xFFFFFFFFu << 11) | 0x7FFu);
+    }
+    std::printf("[PASS] Test 3 (FLT_EPSILON damp-gate + MUFU.TANH + TP8 AllReduceNorm + dev_gen_counter wrap): sig_err=%.2e, inv_rms_ratio=%.2fx, tp8_bf16_err=%.2e\n",
                 max_sig_err, inv_rms_flt / inv_rms_1e5, max_ar_err);
 }
 

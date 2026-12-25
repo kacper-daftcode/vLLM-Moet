@@ -18,8 +18,13 @@
 //   SM120 PCIe Gen5 replacement for upstream's NVLink-only `AllReduceNorm` (`boundary.py`):
 //     - Strictly INBOUND-PULL over CUDA IPC peer pointers (respects RD12 Front FF's
 //       One-PCIe-Aperture-Egress Law — ZERO multi-peer outbound PCIe writes!).
-//     - Double-buffered (`slot = (gen + wave_idx) & 1`) across BOTH intra-NUMA `island_data[0..3]`
-//       AND TP8 `local_numa_buf`/`cross_numa_buf` (`slot_stride_bytes`).
+//     - Double-buffered (`slot = (eff_gen + wave_idx) & 1`) across BOTH intra-NUMA
+//       `island_data[0..3]` AND TP8 `local_numa_buf`/`cross_numa_buf` (`slot_stride_bytes`).
+//     - CUDA-Graph-native device-side per-CTA epoch (`uint32_t* dev_gen_counter`, optional):
+//       when non-null (zero-initialized once at setup), CTA `cta_id` computes
+//       `eff_gen = dev_gen_counter[cta_id] + 1u` and stores `dev_gen_counter[cta_id] = eff_gen`
+//       on exit, enabling infinite back-to-back CUDA Graph replays with ZERO host barriers,
+//       ZERO flag resets, and signed wrap-safe polling (`(int32_t)(v - target) >= 0`).
 //     - Coherent `.sys`-scope PCIe IPC ordering (ZERO `CCTL.IVALL`, ZERO `.gpu` scope mismatch!):
 //       local `st.release.sys.global.u32` (`MEMBAR.ALL.SYS; STG.E.STRONG.SYS`), peer flag poll via
 //       `ld.relaxed.sys.global.u32` (`LDG.E.STRONG.SYS`), CTA acquire + `BAR.SYNC`, and peer vector
@@ -363,10 +368,12 @@ k_glm54_loop_gate_commit_rmsnorm_sm120(
 // ---------------------------------------------------------------------------
 // Strictly INBOUND-PULL over double-buffered CUDA IPC peer pointers:
 //   - Zero multi-peer outbound PCIe writes (RD12 Front FF One-PCIe-Aperture-Egress Law!)
-//   - Double-buffered (`slot = (gen + wave_idx) & 1`, stride `slot_stride_u4`) for BOTH
+//   - Double-buffered (`slot = (eff_gen + wave_idx) & 1`, stride `slot_stride_u4`) for BOTH
 //     intra-NUMA `data0..data3` AND TP8 `local_numa_buf`/`cross_numa_buf`!
+//   - Optional device-side per-CTA monotonic epoch (`dev_gen_counter[cta_id]`) for zero-host-barrier
+//     infinite CUDA Graph replays (`eff_gen = dev_gen_counter[cta_id] + 1u`)!
 //   - Coherent `.sys`-scope PCIe IPC: `st.release.sys` -> `ld.relaxed.sys` poll ->
-//     single `fence.acquire.sys;` -> `ld.relaxed.sys.global.v4.u32` peer pull (ZERO `CCTL.IVALL`!)
+//     `fence.acquire.cta` + `BAR.SYNC` -> `ld.relaxed.sys.global.v4.u32` peer pull (ZERO `CCTL.IVALL`!)
 //   - Persistent grid capped at `<= 128` CTAs with wave loop (ZERO cross-GPU CTA deadlock!)
 // Register-only struct (scalar members, zero runtime array indexing -> 0 B stack frame, 0 LDL/STL!)
 struct PcieIpcPeers {
@@ -405,7 +412,8 @@ k_glm54_pcie_ipc_allreduce_norm_sm120(
     __nv_bfloat16* normed_out,                     // [T, 6144] RMSNorm(residual_out)
     PcieIpcPeers peers,
     int32_t rank,
-    uint32_t gen,                                  // strictly monotonic generation counter >= 1
+    uint32_t gen,                                  // host generation >= 1 (ignored when dev_gen_counter != nullptr)
+    uint32_t* dev_gen_counter,                     // optional [>= grid_ctas] per-CTA device epoch counter (zero-init once)
     float rms_eps,                                 // 1e-5f
     int32_t num_tokens)
 {
@@ -419,13 +427,16 @@ k_glm54_pcie_ipc_allreduce_norm_sm120(
     const int lane = tid & 31;
     const int local_r = rank & 3;
     const bool multi_wave = (cta_id + grid_ctas) < num_tokens;
+    const uint32_t eff_gen = (dev_gen_counter != nullptr)
+        ? (dev_gen_counter[cta_id] + 1u)
+        : gen;
 
     __shared__ float s_red[kWarps];
 
     uint32_t wave_idx = 0u;
     for (int tok = cta_id; tok < num_tokens; tok += grid_ctas, ++wave_idx) {
-        const uint32_t wave_flag = (gen << 11) | wave_idx;
-        const int64_t slot_idx   = static_cast<int64_t>((gen + wave_idx) & 1u);
+        const uint32_t wave_flag = (eff_gen << 11) | wave_idx;
+        const int64_t slot_idx   = static_cast<int64_t>((eff_gen + wave_idx) & 1u);
         const int64_t ipc_u4_off = slot_idx * peers.slot_stride_u4
                                  + static_cast<int64_t>(cta_id) * (kHidden / 8);
         const int64_t tok_u4_off = static_cast<int64_t>(tok) * (kHidden / 8);
@@ -531,9 +542,9 @@ k_glm54_pcie_ipc_allreduce_norm_sm120(
         }
     }
 
-    // Drain multi-wave prefill launches before exit so subsequent decode calls can safely alternate slot=(gen&1)
+    // Drain multi-wave prefill launches before exit so subsequent decode calls can safely alternate slot=(eff_gen&1)
     if (multi_wave) {
-        const uint32_t done_flag = (gen << 11) | 0x7FFu;
+        const uint32_t done_flag = (eff_gen << 11) | 0x7FFu;
         __syncthreads();
         if (tid == 0) {
             st_release_sys_u32(pick_flag4(peers, local_r) + cta_id, done_flag);
@@ -549,6 +560,97 @@ k_glm54_pcie_ipc_allreduce_norm_sm120(
         }
         __syncthreads();
     }
+
+    // Advance device-side per-CTA monotonic epoch for back-to-back CUDA Graph replays (zero WAR race:
+    // every surviving CTA executed >= 1 wave containing multiple __syncthreads() after reading dev_gen_counter).
+    if (dev_gen_counter != nullptr && tid == 0) {
+        dev_gen_counter[cta_id] = eff_gen;
+    }
+}
+
+static cudaError_t launch_pcie_ipc_allreduce_norm_impl(
+    int tp_size,
+    const void* hidden_in,
+    const void* residual_in,
+    const void* norm_weight,
+    void* residual_out,
+    void* normed_out,
+    void* const island_data[4],
+    uint32_t* const island_flags[4],
+    void* local_numa_buf,
+    uint32_t* local_numa_flag,
+    const void* cross_numa_buf,
+    const uint32_t* cross_numa_flag,
+    int64_t slot_stride_bytes,
+    int32_t rank,
+    uint32_t gen,
+    uint32_t* dev_gen_counter,
+    int32_t max_safe_ctas,
+    float rms_eps,
+    int32_t num_tokens,
+    cudaStream_t stream)
+{
+    if (num_tokens <= 0) return cudaSuccess;
+    if (tp_size != 4 && tp_size != 8) return cudaErrorInvalidValue;
+    if (rank < 0 || rank >= tp_size) return cudaErrorInvalidValue;
+    if (dev_gen_counter == nullptr && gen == 0u) return cudaErrorInvalidValue;
+    if (max_safe_ctas > kMaxSafeCtas) return cudaErrorInvalidValue;  // Fail closed to prevent cross-GPU deadlock!
+    const int32_t eff_max_ctas = (max_safe_ctas > 0) ? max_safe_ctas : kMaxSafeCtas;
+    const int32_t grid_ctas = (num_tokens < eff_max_ctas) ? num_tokens : eff_max_ctas;
+    const int32_t num_waves = (num_tokens + grid_ctas - 1) / grid_ctas;
+    if (num_waves >= kMaxWaves) return cudaErrorInvalidValue;
+
+    const int64_t min_slot_bytes = static_cast<int64_t>(grid_ctas) * kHidden * static_cast<int64_t>(sizeof(__nv_bfloat16));
+    if (slot_stride_bytes < min_slot_bytes || (slot_stride_bytes & 15) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (hidden_in == nullptr || residual_in == nullptr || norm_weight == nullptr ||
+        residual_out == nullptr || normed_out == nullptr ||
+        island_data == nullptr || island_flags == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (island_data[i] == nullptr || island_flags[i] == nullptr) return cudaErrorInvalidValue;
+    }
+    if (tp_size == 8 &&
+        (local_numa_buf == nullptr || local_numa_flag == nullptr ||
+         cross_numa_buf == nullptr || cross_numa_flag == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+
+    PcieIpcPeers peers{};
+    peers.data0 = reinterpret_cast<__nv_bfloat16*>(island_data[0]);
+    peers.data1 = reinterpret_cast<__nv_bfloat16*>(island_data[1]);
+    peers.data2 = reinterpret_cast<__nv_bfloat16*>(island_data[2]);
+    peers.data3 = reinterpret_cast<__nv_bfloat16*>(island_data[3]);
+    peers.flag0 = island_flags[0];
+    peers.flag1 = island_flags[1];
+    peers.flag2 = island_flags[2];
+    peers.flag3 = island_flags[3];
+    peers.local_numa_buf  = reinterpret_cast<__nv_bfloat16*>(local_numa_buf);
+    peers.local_numa_flag = local_numa_flag;
+    peers.cross_numa_buf  = reinterpret_cast<const __nv_bfloat16*>(cross_numa_buf);
+    peers.cross_numa_flag = cross_numa_flag;
+    peers.slot_stride_u4  = slot_stride_bytes >> 4;
+
+    if (tp_size == 4) {
+        k_glm54_pcie_ipc_allreduce_norm_sm120<4><<<grid_ctas, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden_in),
+            reinterpret_cast<const __nv_bfloat16*>(residual_in),
+            reinterpret_cast<const __nv_bfloat16*>(norm_weight),
+            reinterpret_cast<__nv_bfloat16*>(residual_out),
+            reinterpret_cast<__nv_bfloat16*>(normed_out),
+            peers, rank, gen, dev_gen_counter, rms_eps, num_tokens);
+    } else {
+        k_glm54_pcie_ipc_allreduce_norm_sm120<8><<<grid_ctas, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden_in),
+            reinterpret_cast<const __nv_bfloat16*>(residual_in),
+            reinterpret_cast<const __nv_bfloat16*>(norm_weight),
+            reinterpret_cast<__nv_bfloat16*>(residual_out),
+            reinterpret_cast<__nv_bfloat16*>(normed_out),
+            peers, rank, gen, dev_gen_counter, rms_eps, num_tokens);
+    }
+    return cudaGetLastError();
 }
 
 }  // namespace glm54_boundary_sm120
@@ -644,67 +746,40 @@ cudaError_t glm54_launch_pcie_ipc_allreduce_norm_sm120(
     int32_t num_tokens,
     cudaStream_t stream)
 {
-    using namespace glm54_boundary_sm120;
-    if (num_tokens <= 0) return cudaSuccess;
-    if (tp_size != 4 && tp_size != 8) return cudaErrorInvalidValue;
-    if (rank < 0 || rank >= tp_size || gen == 0u) return cudaErrorInvalidValue;
-    if (max_safe_ctas > kMaxSafeCtas) return cudaErrorInvalidValue;  // Fail closed to prevent cross-GPU deadlock!
-    const int32_t eff_max_ctas = (max_safe_ctas > 0) ? max_safe_ctas : kMaxSafeCtas;
-    const int32_t grid_ctas = (num_tokens < eff_max_ctas) ? num_tokens : eff_max_ctas;
-    const int32_t num_waves = (num_tokens + grid_ctas - 1) / grid_ctas;
-    if (num_waves >= kMaxWaves) return cudaErrorInvalidValue;
+    return glm54_boundary_sm120::launch_pcie_ipc_allreduce_norm_impl(
+        tp_size, hidden_in, residual_in, norm_weight, residual_out, normed_out,
+        island_data, island_flags, local_numa_buf, local_numa_flag,
+        cross_numa_buf, cross_numa_flag, slot_stride_bytes, rank,
+        gen, /*dev_gen_counter=*/nullptr, max_safe_ctas, rms_eps, num_tokens, stream);
+}
 
-    const int64_t min_slot_bytes = static_cast<int64_t>(grid_ctas) * kHidden * static_cast<int64_t>(sizeof(__nv_bfloat16));
-    if (slot_stride_bytes < min_slot_bytes || (slot_stride_bytes & 15) != 0) {
-        return cudaErrorInvalidValue;
-    }
-    if (hidden_in == nullptr || residual_in == nullptr || norm_weight == nullptr ||
-        residual_out == nullptr || normed_out == nullptr ||
-        island_data == nullptr || island_flags == nullptr) {
-        return cudaErrorInvalidValue;
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (island_data[i] == nullptr || island_flags[i] == nullptr) return cudaErrorInvalidValue;
-    }
-    if (tp_size == 8 &&
-        (local_numa_buf == nullptr || local_numa_flag == nullptr ||
-         cross_numa_buf == nullptr || cross_numa_flag == nullptr)) {
-        return cudaErrorInvalidValue;
-    }
-
-    PcieIpcPeers peers{};
-    peers.data0 = reinterpret_cast<__nv_bfloat16*>(island_data[0]);
-    peers.data1 = reinterpret_cast<__nv_bfloat16*>(island_data[1]);
-    peers.data2 = reinterpret_cast<__nv_bfloat16*>(island_data[2]);
-    peers.data3 = reinterpret_cast<__nv_bfloat16*>(island_data[3]);
-    peers.flag0 = island_flags[0];
-    peers.flag1 = island_flags[1];
-    peers.flag2 = island_flags[2];
-    peers.flag3 = island_flags[3];
-    peers.local_numa_buf  = reinterpret_cast<__nv_bfloat16*>(local_numa_buf);
-    peers.local_numa_flag = local_numa_flag;
-    peers.cross_numa_buf  = reinterpret_cast<const __nv_bfloat16*>(cross_numa_buf);
-    peers.cross_numa_flag = cross_numa_flag;
-    peers.slot_stride_u4  = slot_stride_bytes >> 4;
-
-    if (tp_size == 4) {
-        k_glm54_pcie_ipc_allreduce_norm_sm120<4><<<grid_ctas, kThreads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(hidden_in),
-            reinterpret_cast<const __nv_bfloat16*>(residual_in),
-            reinterpret_cast<const __nv_bfloat16*>(norm_weight),
-            reinterpret_cast<__nv_bfloat16*>(residual_out),
-            reinterpret_cast<__nv_bfloat16*>(normed_out),
-            peers, rank, gen, rms_eps, num_tokens);
-    } else {
-        k_glm54_pcie_ipc_allreduce_norm_sm120<8><<<grid_ctas, kThreads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(hidden_in),
-            reinterpret_cast<const __nv_bfloat16*>(residual_in),
-            reinterpret_cast<const __nv_bfloat16*>(norm_weight),
-            reinterpret_cast<__nv_bfloat16*>(residual_out),
-            reinterpret_cast<__nv_bfloat16*>(normed_out),
-            peers, rank, gen, rms_eps, num_tokens);
-    }
-    return cudaGetLastError();
+cudaError_t glm54_launch_pcie_ipc_allreduce_norm_graph_sm120(
+    int tp_size,  // 4 (TP4) or 8 (2-level hierarchical TP8 NUMA0/NUMA1)
+    const void* hidden_in,
+    const void* residual_in,
+    const void* norm_weight,
+    void* residual_out,
+    void* normed_out,
+    void* const island_data[4],
+    uint32_t* const island_flags[4],
+    void* local_numa_buf,
+    uint32_t* local_numa_flag,
+    const void* cross_numa_buf,
+    const uint32_t* cross_numa_flag,
+    int64_t slot_stride_bytes,
+    int32_t rank,
+    uint32_t* dev_gen_counter,  // [>= grid_ctas] per-CTA local VRAM epoch counter (zero-init once at setup)
+    int32_t max_safe_ctas,
+    float rms_eps,
+    int32_t num_tokens,
+    cudaStream_t stream)
+{
+    if (dev_gen_counter == nullptr) return cudaErrorInvalidValue;
+    return glm54_boundary_sm120::launch_pcie_ipc_allreduce_norm_impl(
+        tp_size, hidden_in, residual_in, norm_weight, residual_out, normed_out,
+        island_data, island_flags, local_numa_buf, local_numa_flag,
+        cross_numa_buf, cross_numa_flag, slot_stride_bytes, rank,
+        /*gen=*/0u, dev_gen_counter, max_safe_ctas, rms_eps, num_tokens, stream);
 }
 
 }  // extern "C"
