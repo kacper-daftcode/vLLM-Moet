@@ -29,6 +29,7 @@ SHELL ["/bin/bash", "-c"]
 
 ARG FD_ARCHIVE_URL=https://github.com/kacper-daftcode/flying-dutchman/archive
 ARG FD_REF=v1.5.0-glm53
+ARG BUILD_FD=1
 ARG TORCH_CUDA_ARCH_LIST=12.0a
 ARG MAX_JOBS=12
 ARG REQUIRE_GLM54_KERNELS=0
@@ -37,15 +38,23 @@ ARG RUN_SASSKIT_AUDIT=0
 ARG SASSKIT_ARCHIVE_URL=https://github.com/kacper-daftcode/sasskit/archive/refs/heads/main.tar.gz
 
 # 1. Fetch and build flying-dutchman exllamav3_ext (MUL1 wide/x4c launchers for sm_120a)
-RUN python3 -c "import io, os, tarfile, urllib.request; url='${FD_ARCHIVE_URL}/${FD_REF}.tar.gz'; data=urllib.request.urlopen(url, timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/fd_src'); top=os.listdir('/tmp/fd_src')[0]; os.rename(os.path.join('/tmp/fd_src', top), '/opt/fd')" \
-    && rm -rf /tmp/fd_src \
-    && mkdir -p /opt/exl3ext \
-    && cd /opt/fd \
-    && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
-       python3 setup.py build_ext --inplace \
-    && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
-    && rm -rf /opt/fd/build \
-    && PYTHONPATH=/opt/exl3ext python3 -c "import torch, exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"
+RUN mkdir -p /opt/exl3ext /opt/fd \
+    && if [ "${BUILD_FD}" = "1" ]; then \
+         set -euo pipefail \
+         && CU13_INC="$(python3 -c 'import os, site, sysconfig; cands = [os.path.join(p, "nvidia", "cu13", "include") for p in (*site.getsitepackages(), sysconfig.get_paths().get("purelib", ""), sysconfig.get_paths().get("platlib", "")) if p]; print(next((c for c in cands if os.path.isdir(c)), ""))')" \
+         && if [ -n "${CU13_INC}" ]; then export CPATH="${CU13_INC}${CPATH:+:${CPATH}}"; fi \
+         && rm -rf /opt/fd /tmp/fd_src \
+         && python3 -c "import io, os, tarfile, urllib.request; url='${FD_ARCHIVE_URL}/${FD_REF}.tar.gz'; data=urllib.request.urlopen(url, timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/fd_src'); top=os.listdir('/tmp/fd_src')[0]; os.rename(os.path.join('/tmp/fd_src', top), '/opt/fd')" \
+         && rm -rf /tmp/fd_src \
+         && cd /opt/fd \
+         && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
+            python3 setup.py build_ext --inplace \
+         && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
+         && rm -rf /opt/fd/build \
+         && PYTHONPATH=/opt/exl3ext python3 -c "import torch, exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"; \
+       else \
+         echo "[glm54-sm120] BUILD_FD=0: skipping flying-dutchman exllamav3_ext (NVFP4/MXFP8 mode)"; \
+       fi
 
 # 2. Build libexl3_x4c_fast.so (uncompressed fatbin for sasskit/cubit compatibility)
 COPY tools/glm53_sm120/exl3_x4c_fast.cu /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu
@@ -64,12 +73,13 @@ RUN mkdir -p /opt/vllm-moet/glm54_sm120/lib \
     && set -euo pipefail \
     && CU13_INC="$(python3 -c 'import os, site, sysconfig; cands = [os.path.join(p, "nvidia", "cu13", "include") for p in (*site.getsitepackages(), sysconfig.get_paths().get("purelib", ""), sysconfig.get_paths().get("platlib", "")) if p]; print(next((c for c in cands if os.path.isdir(c)), ""))')" \
     && if [ -n "${CU13_INC}" ]; then export CPATH="${CU13_INC}${CPATH:+:${CPATH}}"; fi \
-    && for kname in glm54_dualbank_mla_sm120 glm54_loop_boundary_sm120 glm54_dsa_indexer_topk_sm120; do \
+    && for kname in glm54_dualbank_mla_sm120 glm54_loop_boundary_sm120 glm54_dsa_indexer_topk_sm120 glm54_router_topk_sm120; do \
          src="/opt/vllm-moet/tools/glm54_sm120/kernels/${kname}.cu"; \
          if [ -f "$src" ]; then \
            echo "[glm54-sm120] compiling $src"; \
-           nvcc -O3 -arch=sm_120a -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++20 --use_fast_math \
-             "$src" -ldl -o "/opt/vllm-moet/glm54_sm120/lib/lib${kname}.so"; \
+           nvcc -O3 -gencode arch=compute_120a,code=sm_120a -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++20 --use_fast_math \
+             "$src" -ldl -o "/opt/vllm-moet/glm54_sm120/lib/lib${kname}.so" || exit 1; \
+           test -s "/opt/vllm-moet/glm54_sm120/lib/lib${kname}.so" || exit 1; \
          elif [ "${REQUIRE_GLM54_KERNELS}" = "1" ]; then \
            echo "ERROR: required GLM-5.4 kernel missing: $src" >&2; \
            exit 1; \
@@ -109,6 +119,16 @@ RUN set -euo pipefail \
     && echo "[glm54-sm120] discovered VLLM_ROOT=${VLLM_ROOT} SITE_PKGS=${SITE_PKGS}" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --apply --vllm-root "${VLLM_ROOT}" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m3_mla_dispatch.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m3_mla_dispatch.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m3_fp8_draft_head.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m3_fp8_draft_head.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m5_router.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m5_router.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m5_prologue.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m5_prologue.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m7_hybrid_moe.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m7_hybrid_moe.py --check --vllm-root "${VLLM_ROOT}" \
     && printf '/opt/vllm-moet\n/opt/exl3\n/opt/exl3ext\nimport tools.glm54_sm120.exl3_glm54_plugin\n' > "${SITE_PKGS}/vllm_moet_glm54_sm120.pth" \
     && python3 -c "from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS, get_quantization_config; assert 'exl3' in QUANTIZATION_METHODS, 'exl3 missing from QUANTIZATION_METHODS'; assert get_quantization_config('exl3').get_name() == 'exl3'; print('GLM54-SM120-PATCH-AND-PLUGIN-OK')"
 
@@ -132,6 +152,7 @@ ENV VLLM_TQ_EXL3_TIER_DIR=/opt/exl3 \
     VLLM_MOET_GLM54_DUALBANK_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_dualbank_mla_sm120.so \
     VLLM_MOET_GLM54_BOUNDARY_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_loop_boundary_sm120.so \
     VLLM_MOET_GLM54_TOPK_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_dsa_indexer_topk_sm120.so \
+    VLLM_MOET_GLM54_ROUTER_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_router_topk_sm120.so \
     VLLM_MOET_ENGRAM_2M_DIR=/opt/vllm-moet/dsv41_sm120/engram_2m_pte \
     VLLM_MOET_MOE_L2_DIR=/opt/vllm-moet/dsv41_sm120/moe_l2 \
     CUDA_DEVICE_MAX_CONNECTIONS=32 \

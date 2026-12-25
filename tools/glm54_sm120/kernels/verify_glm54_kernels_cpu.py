@@ -62,11 +62,17 @@ FORBIDDEN_SASS: list[tuple[str, str]] = [
 REQUIRED_SO_EXPORTS: dict[str, list[str]] = {
     "glm54_dualbank_mla_sm120": [
         "glm54_launch_dualbank_mla_sm120",
+        "glm54_launch_dualbank_mla_strided_sm120",
     ],
     "glm54_loop_boundary_sm120": [
         "glm54_launch_loop_gate_commit_rmsnorm_sm120",
         "glm54_launch_pcie_ipc_allreduce_norm_sm120",
         "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120",
+        "glm54_launch_pcie_ipc_allreduce_bf16_sm120",
+        "glm54_pcie_ipc_alloc_arena_sm120",
+        "glm54_pcie_ipc_open_peer_sm120",
+        "glm54_pcie_ipc_close_peer_sm120",
+        "glm54_pcie_ipc_free_arena_sm120",
     ],
     "glm54_dsa_indexer_topk_sm120": [
         "glm54_launch_dsa_radix_topk2048_sm120",
@@ -161,6 +167,7 @@ def audit_sass_text(sass_txt: str, label: str) -> dict[str, int]:
         ("HMMA.16816",           r"\bHMMA\.16816\b"),
         ("QMMA.16832",           r"\bQMMA\.16832\b"),
         ("LDSM.16",              r"\bLDSM\.16\b"),
+        ("LDSM.16.MT88.4",       r"\bLDSM\.16\.MT88\.4\b"),
         ("UTMAPF.L2.2D",         r"\bUTMAPF\.L2\.2D\b"),
         ("LDG.E.STRONG.GPU",     r"\bLDG\.E(?:\.[0-9A-Z]+)*\.STRONG\.GPU\b"),
         ("LDG.E.STRONG.SYS",     r"\bLDG\.E\.STRONG\.SYS\b"),
@@ -410,10 +417,25 @@ def audit_all_kernels(build_dir: Path) -> None:
                     failures.append(f"[MISSING] {tag}: failed to emit HMMA.16816!")
                 if c["LDSM.16"] == 0:
                     failures.append(f"[MISSING] {tag}: failed to emit LDSM.16!")
+                if c["LDSM.16.MT88.4"] == 0:
+                    failures.append(f"[MISSING-TP8] {tag}: failed to emit LDSM.16.MT88.4 for transposed H_LOCAL=8 PV!")
                 if c["MUFU.EX2"] == 0:
                     failures.append(f"[MISSING] {tag}: failed to emit MUFU.EX2!")
                 if c["UTMAPF.L2.2D"] == 0:
                     failures.append(f"[MISSING] {tag}: failed to emit UTMAPF.L2.2D!")
+                # Verify exact 2x HMMA.16816 reduction for TP8 (H_LOCAL=8) vs TP4 (H_LOCAL=16)
+                sass_full = sass_p.read_text(encoding="utf-8")
+                h8_hmma = h16_hmma = None
+                for fn_blk in sass_full.split("Function : ")[1:]:
+                    hdr = fn_blk.splitlines()[0]
+                    if "ILNS_8KvFormatE0ELNS_11Nvfp4LayoutE0ELi8ELb0ELb0" in hdr:
+                        h8_hmma = len(re.findall(r"\bHMMA\.16816\b", fn_blk))
+                    elif "ILNS_8KvFormatE0ELNS_11Nvfp4LayoutE0ELi16ELb0ELb0" in hdr:
+                        h16_hmma = len(re.findall(r"\bHMMA\.16816\b", fn_blk))
+                if h8_hmma is None or h16_hmma is None or h8_hmma * 2 != h16_hmma:
+                    failures.append(
+                        f"[TP8-HMMA] {tag}: expected transposed H=8 HMMA.16816 ({h8_hmma}) == 0.5 * H=16 ({h16_hmma})!"
+                    )
 
             print(
                 f"[PASS] {tag:34s} insns={c['_total_insns']:5d} | "
@@ -1080,6 +1102,157 @@ static void test_dualbank_overlap_and_nvfp4() {
     }
     std::printf("[PASS] Test 2 (Dual-Bank 2048+128 + Single-Bank W=0 + NVFP4 2^-6 LOCAL dequant + Split-K 1/2/4/8): overlap=%d, max_err=%.2e\n",
                 overlap_counted, worst_split_err);
+
+    // Test 2B: Exact warp/lane fragment simulation of TP8 (H_LOCAL=8) transposed HMMA.16816:
+    //   - S^T = K @ Q^T  (M=16 keys, N=8 heads, K=576) -> s_part[w][c0+0/1][grp/+8]
+    //   - O^T = V^T @ P^T (M=16 dims, N=8 heads, K=16 keys via ldmatrix.m8n8.x4.trans)
+    //     -> s_out_f32[(c0+0/1)*512 + warp*64 + mt*16 + grp/+8]
+    {
+        constexpr int H8 = 8;
+        std::vector<std::vector<float>> q8(H8, std::vector<float>(576));
+        for (int h = 0; h < H8; ++h)
+            for (int d = 0; d < 576; ++d) q8[h][d] = bf16_round(nd(rng) * 0.4f);
+
+        // FP64 reference across 32 keys (2 tiles, with 3 invalid keys masked)
+        constexpr int TK = 32;
+        std::vector<std::vector<float>> kv32(TK, std::vector<float>(576));
+        std::vector<bool> val32(TK, true);
+        val32[5] = val32[19] = val32[31] = false;
+        for (int k = 0; k < TK; ++k)
+            for (int d = 0; d < 576; ++d) kv32[k][d] = val32[k] ? bf16_round(nd(rng) * 0.3f) : 0.0f;
+
+        std::vector<std::vector<double>> ref_o8(H8, std::vector<double>(512, 0.0));
+        for (int h = 0; h < H8; ++h) {
+            double mx = -1e30;
+            std::vector<double> sc(TK, -1e30);
+            for (int k = 0; k < TK; ++k) {
+                if (!val32[k]) continue;
+                double dot = 0.0;
+                for (int d = 0; d < 576; ++d) dot += (double)q8[h][d] * kv32[k][d];
+                sc[k] = dot * sm_scale;
+                mx = std::max(mx, sc[k]);
+            }
+            double den = 0.0;
+            for (int k = 0; k < TK; ++k) {
+                if (!val32[k]) continue;
+                double p = std::exp(sc[k] - mx);
+                den += p;
+                for (int d = 0; d < 512; ++d) ref_o8[h][d] += p * kv32[k][d];
+            }
+            for (int d = 0; d < 512; ++d) ref_o8[h][d] /= den;
+        }
+
+        // Exact CTA warp/lane simulation of transposed H_LOCAL=8 path
+        float m_st[H8], l_st[H8], a_st[H8];
+        for (int h = 0; h < H8; ++h) { m_st[h] = -1e30f; l_st[h] = 0.0f; a_st[h] = 0.0f; }
+        // Per-thread o_acc[warp][lane][mt][4]
+        float o_acc[8][32][4][4] = {};
+        for (int tile = 0; tile < TK / 16; ++tile) {
+            float s_part[4][8][16] = {};
+            for (int warp = 0; warp < 8; ++warp) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    int grp = lane >> 2;
+                    int c0  = (lane & 3) * 2;
+                    float st[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    // 4 latent slices: dims [warp*64 .. warp*64+63]
+                    for (int ks = 0; ks < 4; ++ks) {
+                        int d_base = warp * 64 + ks * 16;
+                        for (int kk = 0; kk < 16; ++kk) {
+                            st[0] = std::fma(kv32[tile * 16 + grp][d_base + kk],     q8[c0 + 0][d_base + kk], st[0]);
+                            st[1] = std::fma(kv32[tile * 16 + grp][d_base + kk],     q8[c0 + 1][d_base + kk], st[1]);
+                            st[2] = std::fma(kv32[tile * 16 + grp + 8][d_base + kk], q8[c0 + 0][d_base + kk], st[2]);
+                            st[3] = std::fma(kv32[tile * 16 + grp + 8][d_base + kk], q8[c0 + 1][d_base + kk], st[3]);
+                        }
+                    }
+                    // RoPE slice for warps 0..3: dims [512 + warp*16 .. +15]
+                    if (warp < 4) {
+                        int d_base = 512 + warp * 16;
+                        for (int kk = 0; kk < 16; ++kk) {
+                            st[0] = std::fma(kv32[tile * 16 + grp][d_base + kk],     q8[c0 + 0][d_base + kk], st[0]);
+                            st[1] = std::fma(kv32[tile * 16 + grp][d_base + kk],     q8[c0 + 1][d_base + kk], st[1]);
+                            st[2] = std::fma(kv32[tile * 16 + grp + 8][d_base + kk], q8[c0 + 0][d_base + kk], st[2]);
+                            st[3] = std::fma(kv32[tile * 16 + grp + 8][d_base + kk], q8[c0 + 1][d_base + kk], st[3]);
+                        }
+                    }
+                    int slot = (warp < 4) ? warp : (warp - 4);
+                    s_part[slot][c0 + 0][grp]     += st[0];
+                    s_part[slot][c0 + 1][grp]     += st[1];
+                    s_part[slot][c0 + 0][grp + 8] += st[2];
+                    s_part[slot][c0 + 1][grp + 8] += st[3];
+                }
+            }
+            // Online softmax (tid < 128 -> H8 heads x 16 keys)
+            float s_p[H8][16] = {};
+            for (int h = 0; h < H8; ++h) {
+                float tmax = -1e30f;
+                float slog[16];
+                for (int k = 0; k < 16; ++k) {
+                    float raw_s = (s_part[0][h][k] + s_part[1][h][k]) + (s_part[2][h][k] + s_part[3][h][k]);
+                    slog[k] = val32[tile * 16 + k] ? (raw_s * sm_scale * kLog2E) : -1e30f;
+                    tmax = std::max(tmax, slog[k]);
+                }
+                bool has_v = (tmax > -0.5e30f);
+                float m_new = has_v ? std::max(m_st[h], tmax) : m_st[h];
+                float alpha = (l_st[h] > 0.0f && has_v) ? ex2_ftz_cpu(m_st[h] - m_new)
+                            : ((l_st[h] > 0.0f) ? 1.0f : 0.0f);
+                float tsum = 0.0f;
+                for (int k = 0; k < 16; ++k) {
+                    float p = ex2_ftz_cpu(val32[tile * 16 + k] ? (slog[k] - m_new) : -128.0f);
+                    tsum += p;
+                    s_p[h][k] = bf16_round(p);
+                }
+                m_st[h] = m_new;
+                l_st[h] = l_st[h] * alpha + tsum;
+                a_st[h] = alpha;
+            }
+            // Transposed O^T = V^T @ P^T (4 M=16 tiles/warp)
+            for (int warp = 0; warp < 8; ++warp) {
+                for (int lane = 0; lane < 32; ++lane) {
+                    int grp = lane >> 2;
+                    int c0  = (lane & 3) * 2;
+                    float ah0 = a_st[c0 + 0], ah1 = a_st[c0 + 1];
+                    for (int mt = 0; mt < 4; ++mt) {
+                        o_acc[warp][lane][mt][0] *= ah0;
+                        o_acc[warp][lane][mt][1] *= ah1;
+                        o_acc[warp][lane][mt][2] *= ah0;
+                        o_acc[warp][lane][mt][3] *= ah1;
+                        int d0 = warp * 64 + mt * 16 + grp;
+                        int d1 = d0 + 8;
+                        for (int k = 0; k < 16; ++k) {
+                            o_acc[warp][lane][mt][0] = std::fma(kv32[tile * 16 + k][d0], s_p[c0 + 0][k], o_acc[warp][lane][mt][0]);
+                            o_acc[warp][lane][mt][1] = std::fma(kv32[tile * 16 + k][d0], s_p[c0 + 1][k], o_acc[warp][lane][mt][1]);
+                            o_acc[warp][lane][mt][2] = std::fma(kv32[tile * 16 + k][d1], s_p[c0 + 0][k], o_acc[warp][lane][mt][2]);
+                            o_acc[warp][lane][mt][3] = std::fma(kv32[tile * 16 + k][d1], s_p[c0 + 1][k], o_acc[warp][lane][mt][3]);
+                        }
+                    }
+                }
+            }
+        }
+        // Epilogue scatter into s_out_f32[H8][512]
+        float s_out[H8][512] = {};
+        for (int warp = 0; warp < 8; ++warp) {
+            for (int lane = 0; lane < 32; ++lane) {
+                int grp = lane >> 2;
+                int c0  = (lane & 3) * 2;
+                float inv0 = 1.0f / l_st[c0 + 0], inv1 = 1.0f / l_st[c0 + 1];
+                for (int mt = 0; mt < 4; ++mt) {
+                    int d0 = warp * 64 + mt * 16 + grp;
+                    int d1 = d0 + 8;
+                    s_out[c0 + 0][d0] = o_acc[warp][lane][mt][0] * inv0;
+                    s_out[c0 + 1][d0] = o_acc[warp][lane][mt][1] * inv1;
+                    s_out[c0 + 0][d1] = o_acc[warp][lane][mt][2] * inv0;
+                    s_out[c0 + 1][d1] = o_acc[warp][lane][mt][3] * inv1;
+                }
+            }
+        }
+        double max_tp8_err = 0.0;
+        for (int h = 0; h < H8; ++h)
+            for (int d = 0; d < 512; ++d)
+                max_tp8_err = std::max(max_tp8_err, std::fabs((double)s_out[h][d] - ref_o8[h][d]));
+        assert(max_tp8_err < 1e-3);  // BF16 P quantization envelope
+        std::printf("[PASS] Test 2B (TP8 H_LOCAL=8 transposed S^T=K@Q^T & O^T=V^T@P^T lane-exact): max_err=%.2e\n",
+                    max_tp8_err);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,7 +1364,63 @@ static void test_loop_damp_gate_and_allreduce() {
         check_step(0xFFFFFFFFu, (0xFFFFFFFFu << 11) | 0u);
         check_step(0xFFFFFFFFu, (0xFFFFFFFFu << 11) | 0x7FFu);
     }
-    std::printf("[PASS] Test 3 (FLT_EPSILON damp-gate + MUFU.TANH + TP8 AllReduceNorm + dev_gen_counter wrap): sig_err=%.2e, inv_rms_ratio=%.2fx, tp8_bf16_err=%.2e\n",
+    // 3e. General-purpose arbitrary numel (numel % 8 == 0) TP4/TP8 chunked AllReduce
+    //     + dynamic multi-T CTA interleaving per-CTA dev_gen_counter lockstep proof!
+    {
+        const int64_t test_numels[] = {1000, 1536, 6144, 7680, 129 * 6144, 256 * 6144};
+        uint32_t dev_gen[8][128] = {};
+        uint32_t last_flag[8][128] = {};
+        uint32_t last_slot[8][128] = {};
+        for (int s = 0; s < 6; ++s) {
+            int64_t numel = test_numels[s];
+            assert((numel & 7) == 0);
+            int64_t total_u4 = numel >> 3;
+            int32_t num_chunks = (int32_t)((total_u4 + 767) / 768);
+            int32_t grid_ctas = (num_chunks < 128) ? num_chunks : 128;
+            // Verify every active CTA on all 8 ranks advances identically and never collides on slot
+            for (int cta = 0; cta < grid_ctas; ++cta) {
+                bool multi_wave = (cta + grid_ctas) < num_chunks;
+                for (int r = 0; r < 8; ++r) {
+                    uint32_t eff_gen = dev_gen[r][cta] + 1u;
+                    uint32_t wave0 = (eff_gen << 11) | 0u;
+                    assert(static_cast<int32_t>(last_flag[r][cta] - wave0) < 0);
+                    uint32_t slot0 = (eff_gen + 0u) & 1u;
+                    // If previous launch was single-wave, slot0 MUST differ from previous slot;
+                    // if previous launch was multi-wave, done_flag drained it!
+                    if (dev_gen[r][cta] > 0 && (last_flag[r][cta] & 0x7FFu) != 0x7FFu) {
+                        assert(slot0 != last_slot[r][cta]);
+                    }
+                    uint32_t last_w = 0u;
+                    for (int ch = cta; ch < num_chunks; ch += grid_ctas, ++last_w) {
+                        last_slot[r][cta] = (eff_gen + last_w) & 1u;
+                    }
+                    last_flag[r][cta] = multi_wave ? ((eff_gen << 11) | 0x7FFu) : ((eff_gen << 11) | (last_w - 1u));
+                    dev_gen[r][cta] = eff_gen;
+                }
+                for (int r = 1; r < 8; ++r) {
+                    assert(dev_gen[r][cta] == dev_gen[0][cta]);
+                    assert(last_flag[r][cta] == last_flag[0][cta]);
+                }
+            }
+        }
+        // Check exact numerical reduction on non-multiple-of-6144 shape (numel=7680 = 6144 + 1536)
+        constexpr int N7680 = 7680;
+        std::vector<std::vector<float>> p8(8, std::vector<float>(N7680));
+        for (int i = 0; i < N7680; ++i)
+            for (int r = 0; r < 8; ++r) p8[r][i] = bf16_round(nd(rng) * 0.25f);
+        double max_tp4_err = 0.0, max_tp8_err = 0.0;
+        for (int i = 0; i < N7680; ++i) {
+            float n0 = bf16_round((p8[0][i] + p8[1][i]) + (p8[2][i] + p8[3][i]));
+            float n1 = bf16_round((p8[4][i] + p8[5][i]) + (p8[6][i] + p8[7][i]));
+            float out8 = bf16_round(n0 + n1);
+            double ref4 = (double)p8[0][i] + p8[1][i] + p8[2][i] + p8[3][i];
+            double ref8 = ref4 + p8[4][i] + p8[5][i] + p8[6][i] + p8[7][i];
+            max_tp4_err = std::max(max_tp4_err, std::fabs((double)n0 - ref4));
+            max_tp8_err = std::max(max_tp8_err, std::fabs((double)out8 - ref8));
+        }
+        assert(max_tp4_err < 0.02 && max_tp8_err < 0.03);
+    }
+    std::printf("[PASS] Test 3 (FLT_EPSILON damp-gate + MUFU.TANH + TP4/TP8 AllReduce & AllReduceNorm + dev_gen_counter wrap): sig_err=%.2e, inv_rms_ratio=%.2fx, tp8_bf16_err=%.2e\n",
                 max_sig_err, inv_rms_flt / inv_rms_1e5, max_ar_err);
 }
 

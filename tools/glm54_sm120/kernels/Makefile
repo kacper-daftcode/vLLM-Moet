@@ -30,7 +30,8 @@ NVCC_FLAGS   := -std=c++20 \
 
 MODULES      := glm54_dualbank_mla_sm120 \
                 glm54_loop_boundary_sm120 \
-                glm54_dsa_indexer_topk_sm120
+                glm54_dsa_indexer_topk_sm120 \
+                glm54_router_topk_sm120
 
 CUBINS       := $(addprefix $(BUILD_DIR)/,$(addsuffix .cubin,$(MODULES)))
 FATBINS      := $(addprefix $(BUILD_DIR)/,$(addsuffix .fatbin,$(MODULES)))

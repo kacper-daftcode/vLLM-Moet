@@ -338,6 +338,28 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
             "        self.supports_mm_inputs = False\n"
             + patcher.TRAP6_DFLASH_SPECULATOR.hunks[0].old
         ),
+        "distributed/device_communicators/cuda_communicator.py": (
+            "class CudaCommunicator:\n"
+            "    def __init__(self, unique_name, world_size, device_group, cpu_group, device):\n"
+            "        self.use_flashinfer_pcie_ipc_allreduce = False\n"
+            "        self.world_size = world_size\n"
+            "        self.device_group = device_group\n"
+            "        self.cpu_group = cpu_group\n"
+            "        self.device = device\n"
+            "        self.fi_pcie_ipc_ar_comm = None\n"
+            "        self.fi_ar_comm = None\n"
+            "        self.pynccl_comm = None\n"
+            "        self.all2all_manager = None\n"
+            + patcher.TRAP7_CUDA_COMMUNICATOR.hunks[0].old
+            + "    def _log_all_reduce_backend_selection(self):\n"
+            + patcher.TRAP7_CUDA_COMMUNICATOR.hunks[1].old
+            + "        return enabled_ar_backends\n"
+            + patcher.TRAP7_CUDA_COMMUNICATOR.hunks[2].old
+            + "        return self.pynccl_comm.all_reduce(input_)\n"
+            + "    def destroy(self):\n"
+            + patcher.TRAP7_CUDA_COMMUNICATOR.hunks[3].old
+            + "            self.all2all_manager.destroy()\n"
+        ),
     }
 
     assert set(modules.keys()) == {fp.rel_path for fp in patcher.ALL_PATCHES}
@@ -352,12 +374,12 @@ def _build_verbatim_f7cfc345b9_fixture_tree(root: Path) -> None:
 # 1. Patcher Anchor & Idempotency Tests (upstream PR #77220 + all 18 files)
 # ==============================================================================
 
-def test_patcher_all_18_files_check_apply_idempotent(tmp_path: Path):
+def test_patcher_all_19_files_check_apply_idempotent(tmp_path: Path):
     vllm_root = tmp_path / "vllm"
     _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
 
     res_check = patcher.run_patcher(vllm_root, apply=False)
-    assert len(res_check) == 18
+    assert len(res_check) == 19
     assert all(v == "would-patch" for v in res_check.values())
 
     res_apply = patcher.run_patcher(vllm_root, apply=True)
@@ -690,6 +712,22 @@ def test_real_built_so_ctypes_symbols_and_exact_argtypes(tmp_path: Path, monkeyp
     bnd_lib = ctypes.CDLL(str(build_dir / "libglm54_loop_boundary_sm120.so"))
     assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_sm120")
     assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120")
+    assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_bf16_sm120")
+    assert hasattr(bnd_lib, "glm54_pcie_ipc_alloc_arena_sm120")
+    assert hasattr(bnd_lib, "glm54_pcie_ipc_open_peer_sm120")
+    assert hasattr(bnd_lib, "glm54_pcie_ipc_close_peer_sm120")
+    assert hasattr(bnd_lib, "glm54_pcie_ipc_free_arena_sm120")
+
+    from tools.glm54_sm120.pcie_ipc_ar_sm120 import load_boundary_ipc_lib
+
+    bound_ipc = load_boundary_ipc_lib(build_dir / "libglm54_loop_boundary_sm120.so")
+    assert bound_ipc is not None
+    assert len(bound_ipc.launch_bf16.argtypes) == 16
+    assert len(bound_ipc.alloc_arena.argtypes) == 4
+    assert len(bound_ipc.open_peer.argtypes) == 4
+    assert len(bound_ipc.close_peer.argtypes) == 2
+    assert len(bound_ipc.free_arena.argtypes) == 2
+    assert bound_ipc.launch_bf16.restype is ctypes.c_int
 
     # 2. Verify patched Python loaders bind exact argtypes (36, 15, 8) + c_int restype
     vllm_root = tmp_path / "vllm"
@@ -832,7 +870,7 @@ def test_patched_sm120_mla_36arg_dualbank_singlebank_and_dcp_guard(tmp_path: Pat
     assert c[0] == 0            # kv_format = 0 (nvfp4_ds_mla)
     assert c[2] == -1.0         # nvfp4_latent_global_scale = -1.0
     assert c[3] == 16           # h_local = 16
-    assert c[4] == 4            # num_splits = 4 for num_tokens=4
+    assert c[4] == 32           # wave-aligned num_splits = min(32, 376 // 4) = 32 for num_tokens=4
     assert c[19] == seq_pos_1d.data_ptr()  # seq_pos_1d
     assert c[20] == 128         # window_size = 128
     assert c[30] != 0 and c[31] != 0       # cached partial_o, partial_lse
@@ -1327,7 +1365,8 @@ def _write_mini_safetensors_exl3(
     (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}))
 
 
-def test_exl3_arena_loop_weight_sharing_and_dual_l2_policy(tmp_path: Path):
+def test_exl3_arena_loop_weight_sharing_and_dual_l2_policy(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR", raising=False)
     ckpt_dir = tmp_path / "mini_exl3"
     # Physical layer 26 with mixed integer K=3 and K=4 experts
     _write_mini_safetensors_exl3(ckpt_dir, {26: [3, 4, 3, 4]}, H=128, I=128)
@@ -1844,3 +1883,324 @@ def test_launcher_fail_closed_guards():
 
     # 8. Non-power-of-2 EXL3_SLAB_MB refusal
     assert _run_launcher({"GPUS": "0,1,2,3", "EXL3_SLAB_MB": "100"}).returncode != 0
+
+
+# ==============================================================================
+# 8. SM120 PCIe Gen5 CUDA IPC AllReduce (TP4 & Hierarchical TP8)
+# ==============================================================================
+
+def test_pcie_ipc_ar_layout_and_peer_topology():
+    from tools.glm54_sm120.pcie_ipc_ar_sm120 import (
+        DEFAULT_MAX_BYTES,
+        compute_ipc_arena_layout,
+        is_pcie_ipc_ar_enabled,
+        parse_max_ipc_bytes,
+        parse_max_safe_ctas,
+        required_peer_ranks,
+    )
+
+    assert is_pcie_ipc_ar_enabled({}) is False
+    assert is_pcie_ipc_ar_enabled({"VLLM_MOET_GLM54_PCIE_IPC_AR": "1"}) is True
+    assert parse_max_ipc_bytes({}) == DEFAULT_MAX_BYTES == 3 * 1024 * 1024
+    assert parse_max_safe_ctas({}) == 128
+
+    l4 = compute_ipc_arena_layout(4, 128)
+    assert l4.slot_stride_bytes == 128 * 6144 * 2 == 1_572_864
+    assert l4.intra_data_off == 0
+    assert l4.intra_flag_off == 2 * l4.slot_stride_bytes
+    assert l4.numa_data_off is None and l4.numa_flag_off is None
+    assert l4.total_bytes == 3_153_920  # ~3.01 MiB/GPU
+
+    l8 = compute_ipc_arena_layout(8, 128)
+    assert l8.slot_stride_bytes == 1_572_864
+    assert l8.numa_data_off == l8.intra_flag_off + 4096
+    assert l8.numa_flag_off == l8.numa_data_off + 2 * l8.slot_stride_bytes
+    assert l8.dev_gen_off == l8.numa_flag_off + 4096
+    assert l8.total_bytes == 6_303_744  # ~6.01 MiB/GPU
+
+    # TP4: 3 peers/GPU; TP8: ONLY 4 peers/GPU (3 intra-NUMA + rank ^ 4)!
+    for r in range(4):
+        island, intra, cross, all_p = required_peer_ranks(r, 4)
+        assert island == (0, 1, 2, 3)
+        assert len(intra) == 3 and r not in intra
+        assert cross is None and all_p == intra
+
+    for r in range(8):
+        island, intra, cross, all_p = required_peer_ranks(r, 8)
+        assert island == ((0, 1, 2, 3) if r < 4 else (4, 5, 6, 7))
+        assert len(intra) == 3 and r not in intra
+        assert cross == (r ^ 4)
+        assert len(all_p) == 4 and set(all_p) == set(intra) | {r ^ 4}
+
+    for bad_tp in (1, 2, 6, 16):
+        with pytest.raises(ValueError):
+            compute_ipc_arena_layout(bad_tp)
+    with pytest.raises(ValueError):
+        compute_ipc_arena_layout(8, 129)
+    with pytest.raises(ValueError):
+        parse_max_ipc_bytes({"VLLM_MOET_GLM54_PCIE_IPC_MAX_BYTES": "8"})
+    with pytest.raises(ValueError):
+        parse_max_safe_ctas({"VLLM_MOET_GLM54_PCIE_IPC_MAX_CTAS": "256"})
+
+
+def _run_simulated_collective_init(
+    world_size: int,
+    *,
+    fail_open_on_rank: int | None = None,
+    max_bytes: int | None = None,
+):
+    """Run real `Sm120PcieIpcAllReduce.__init__` across `world_size` threads in-process."""
+    import threading
+    from tools.glm54_sm120.pcie_ipc_ar_sm120 import (
+        BoundBoundaryIpcLib,
+        Sm120PcieIpcAllReduce,
+    )
+
+    barrier = threading.Barrier(world_size)
+    lock = threading.Lock()
+    shared_slots: list[object] = [None] * world_size
+
+    class _SimDist:
+        def __init__(self, r: int):
+            self._r = r
+
+        def get_world_size(self, group):
+            return world_size
+
+        def get_rank(self, group):
+            return self._r
+
+        def all_gather_object(self, out_list, obj, group=None):
+            shared_slots[self._r] = obj
+            barrier.wait()
+            snap = list(shared_slots)
+            barrier.wait()
+            for i in range(world_size):
+                out_list[i] = snap[i]
+
+    events: dict[int, dict[str, list]] = {
+        r: {"alloc": [], "open": [], "close": [], "free": [], "launch": []}
+        for r in range(world_size)
+    }
+
+    def _make_fake_lib(r: int) -> BoundBoundaryIpcLib:
+        def alloc_arena(dev_id, total_bytes, out_ptr, out_handle):
+            base = 0x1000_0000 * (r + 1)
+            out_ptr._obj.value = base
+            for i in range(64):
+                out_handle[i] = (r * 17 + i) & 0xFF
+            with lock:
+                events[r]["alloc"].append((dev_id, total_bytes, base))
+            return 0
+
+        def open_peer(local_dev, peer_dev, handle_arr, out_ptr):
+            with lock:
+                events[r]["open"].append((local_dev, peer_dev, bytes(handle_arr)))
+            if fail_open_on_rank is not None and r == fail_open_on_rank:
+                return 217  # cudaErrorPeerAccessUnsupported
+            # Map peer device back to deterministic synthetic remote pointer
+            peer_base = 0x2000_0000 * (peer_dev + 1) + 0x1000 * r
+            out_ptr._obj.value = peer_base
+            return 0
+
+        def close_peer(local_dev, peer_ptr):
+            with lock:
+                events[r]["close"].append((local_dev, int(peer_ptr)))
+            return 0
+
+        def free_arena(local_dev, dev_ptr):
+            with lock:
+                events[r]["free"].append((local_dev, int(dev_ptr)))
+            return 0
+
+        def launch_bf16(*args):
+            with lock:
+                events[r]["launch"].append(args)
+            return 0
+
+        return BoundBoundaryIpcLib(
+            path="<fake-ipc-so>",
+            cdll=None,
+            launch_bf16=launch_bf16,
+            alloc_arena=alloc_arena,
+            open_peer=open_peer,
+            close_peer=close_peer,
+            free_arena=free_arena,
+        )
+
+    comms: list[Sm120PcieIpcAllReduce | None] = [None] * world_size
+    errors: list[BaseException] = []
+
+    def _worker(r: int):
+        try:
+            comms[r] = Sm120PcieIpcAllReduce(
+                group=object(),
+                device=torch.device("cpu"),
+                max_bytes=max_bytes,
+                _lib_override=_make_fake_lib(r),
+                _dist_module=_SimDist(r),
+                _allow_non_cuda_for_test=True,
+            )
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert not errors, errors
+    return comms, events
+
+
+@pytest.mark.parametrize("world_size,expected_peers", [(4, 3), (8, 4)])
+def test_pcie_ipc_ar_collective_init_and_dispatch(world_size: int, expected_peers: int):
+    comms, events = _run_simulated_collective_init(world_size)
+    for r, comm in enumerate(comms):
+        assert comm is not None and comm.disabled is False
+        assert len(events[r]["alloc"]) == 1
+        assert len(events[r]["open"]) == expected_peers
+        opened_peer_devs = {peer_dev for _, peer_dev, _ in events[r]["open"]}
+        island_base = (r // 4) * 4
+        expected_set = {island_base + j for j in range(4) if (island_base + j) != r}
+        if world_size == 8:
+            expected_set.add(r ^ 4)
+        assert opened_peer_devs == expected_set
+        assert comm._dev_gen_ptr == comm._local_arena_ptr + comm.layout.dev_gen_off
+        if world_size == 8:
+            assert comm._local_numa_buf == comm._local_arena_ptr + comm.layout.numa_data_off
+            assert comm._cross_numa_buf != 0 and comm._cross_numa_flag != 0
+        else:
+            assert comm._local_numa_buf == 0 and comm._cross_numa_buf == 0
+
+    # Verify deterministic should_use() gates + out-of-place all_reduce() dispatch on rank 0
+    c0 = comms[0]
+    assert c0 is not None
+    x_ok = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    x_max = torch.zeros((256, 6144), dtype=torch.bfloat16)
+    x_over = torch.zeros((257, 6144), dtype=torch.bfloat16)
+    x_arb = torch.zeros((1, 1000), dtype=torch.bfloat16)
+    x_odd = torch.zeros((1, 1002), dtype=torch.bfloat16)
+    x_fp16 = torch.zeros((16, 6144), dtype=torch.float16)
+    x_noncontig = torch.zeros((6144, 16), dtype=torch.bfloat16).t()
+
+    assert c0.should_use(x_ok) is True
+    assert c0.should_use(x_max) is True
+    assert c0.should_use(x_arb) is True
+    assert c0.should_use(x_over) is False
+    assert c0.should_use(x_odd) is False
+    assert c0.should_use(x_fp16) is False
+    assert c0.should_use(x_noncontig) is False
+    assert c0.should_use(torch.empty((0, 6144), dtype=torch.bfloat16)) is False
+
+    out = c0.all_reduce(x_ok)
+    assert out.shape == x_ok.shape and out.dtype == torch.bfloat16
+    assert out.data_ptr() != x_ok.data_ptr()
+    assert len(events[0]["launch"]) == 1
+    call_args = events[0]["launch"][0]
+    assert len(call_args) == 16
+    assert call_args[0] == world_size
+    assert call_args[1] == x_ok.data_ptr()
+    assert call_args[2] == out.data_ptr()
+    assert call_args[9] == c0.layout.slot_stride_bytes
+    assert call_args[10] == 0
+    assert call_args[11] == 0
+    assert call_args[12] == c0._dev_gen_ptr
+    assert call_args[13] == 128
+    assert call_args[14] == 16 * 6144
+
+    # Destroy must close every opened peer + free arena, and be idempotent
+    for r, comm in enumerate(comms):
+        assert comm is not None
+        comm.destroy()
+        comm.destroy()
+        assert comm.disabled is True
+        assert len(events[r]["close"]) == expected_peers
+        assert len(events[r]["free"]) == 1
+
+
+def test_pcie_ipc_ar_asymmetric_p2p_failure_rolls_back_all_ranks():
+    """If ANY single rank fails P2P/IPC open, ALL 8 ranks roll back and disable symmetrically."""
+    comms, events = _run_simulated_collective_init(8, fail_open_on_rank=5)
+    for r, comm in enumerate(comms):
+        assert comm is not None and comm.disabled is True
+        assert len(events[r]["free"]) == 1
+        if r != 5:
+            assert len(events[r]["close"]) == 4
+        else:
+            assert len(events[r]["close"]) == 0
+
+
+def test_patched_cuda_communicator_ipc_ar_opt_in_and_dispatch(tmp_path: Path, monkeypatch):
+    """Verify patched cuda_communicator.py respects VLLM_MOET_GLM54_PCIE_IPC_AR opt-in,
+    logs SM120_PCIE_IPC first, routes eligible BF16 tensors, and falls through to PYNCCL."""
+    vllm_root = tmp_path / "vllm"
+    _build_verbatim_f7cfc345b9_fixture_tree(vllm_root)
+    patcher.run_patcher(vllm_root, apply=True, groups=("ipc_ar",))
+
+    src = (vllm_root / "distributed/device_communicators/cuda_communicator.py").read_text()
+    calls: list[str] = []
+
+    class _FakeIpcComm:
+        def __init__(self, group, device):
+            self.disabled = False
+            self.destroyed = False
+
+        def should_use(self, inp):
+            return inp.dtype is torch.bfloat16 and inp.numel() <= 16 * 6144
+
+        def all_reduce(self, inp):
+            calls.append("sm120_ipc")
+            return inp + 1
+
+        def destroy(self):
+            self.destroyed = True
+
+    class _FakePyNccl:
+        def all_reduce(self, inp):
+            calls.append("pynccl")
+            return inp + 2
+
+    src_exec = src.replace(
+        "from tools.glm54_sm120.pcie_ipc_ar_sm120 import (\n"
+        "                    Sm120PcieIpcAllReduce,\n"
+        "                )",
+        "Sm120PcieIpcAllReduce = _FAKE_IPC_CLS",
+    )
+    ns: dict = {
+        "_FAKE_IPC_CLS": _FakeIpcComm,
+        "current_platform": SimpleNamespace(is_cuda=lambda: True),
+        "logger": SimpleNamespace(warning_once=lambda *a, **k: None),
+        "FlashInferPcieIpcAllReduce": None,
+    }
+    exec(src_exec, ns)
+    CC = ns["CudaCommunicator"]
+
+    # 1. Default opt-out (env unset) -> sm120_pcie_ipc_ar_comm stays None, routes to PYNCCL
+    monkeypatch.delenv("VLLM_MOET_GLM54_PCIE_IPC_AR", raising=False)
+    cc_off = CC("tp:0", 8, None, None, torch.device("cpu"))
+    cc_off.pynccl_comm = _FakePyNccl()
+    assert cc_off.sm120_pcie_ipc_ar_comm is None
+    assert "SM120_PCIE_IPC" not in cc_off._log_all_reduce_backend_selection()
+    cc_off.all_reduce(torch.zeros((4, 6144), dtype=torch.bfloat16))
+    assert calls == ["pynccl"]
+
+    # 2. Opt-in VLLM_MOET_GLM54_PCIE_IPC_AR=1 -> eligible BF16 uses SM120_PCIE_IPC, large falls through
+    calls.clear()
+    monkeypatch.setenv("VLLM_MOET_GLM54_PCIE_IPC_AR", "1")
+    cc_on = CC("tp:0", 8, None, None, torch.device("cpu"))
+    cc_on.pynccl_comm = _FakePyNccl()
+    assert cc_on.sm120_pcie_ipc_ar_comm is not None
+    assert cc_on._log_all_reduce_backend_selection()[0] == "SM120_PCIE_IPC"
+    cc_on.all_reduce(torch.zeros((4, 6144), dtype=torch.bfloat16))
+    cc_on.all_reduce(torch.zeros((32, 6144), dtype=torch.bfloat16))
+    assert calls == ["sm120_ipc", "pynccl"]
+    ipc_ref = cc_on.sm120_pcie_ipc_ar_comm
+    cc_on.destroy()
+    assert ipc_ref.destroyed is True and cc_on.sm120_pcie_ipc_ar_comm is None
+
+    # 3. Non-TP group (e.g. "dp:0" or "pp:0") MUST NOT enable SM120_PCIE_IPC
+    cc_dp = CC("dp:0", 8, None, None, torch.device("cpu"))
+    assert cc_dp.sm120_pcie_ipc_ar_comm is None
+

@@ -74,6 +74,14 @@ Fixes all six verified SM120 integration traps in upstream PR #77220:
                 - `v1/worker/gpu/spec_decode/dflash/speculator.py`: fail-closed
                   `MAX_SEQS * (1 + K) * 2 <= WIDE_MAX_ROWS` envelope validation.
 
+  7. ipc_ar     SM120 PCIe Gen5 CUDA IPC Inbound-Pull BF16 AllReduce (TP4 & TP8):
+                - `distributed/device_communicators/cuda_communicator.py`: opt-in
+                  `VLLM_MOET_GLM54_PCIE_IPC_AR=1` wiring for `Sm120PcieIpcAllReduce`
+                  (`tools.glm54_sm120.pcie_ipc_ar_sm120`, 2-level hierarchical TP8
+                  opening 4 IPC handles/GPU, 3 for TP4, zero-host-barrier CUDA
+                  Graph `dev_gen_counter`, configurable `VLLM_MOET_GLM54_PCIE_IPC_MAX_BYTES`
+                  defaulting to 3 MiB = `T <= 256` at `H = 6144` BF16).
+
 Usage:
   python3 tools/glm54_sm120/patch_glm54_sm120.py --check [--vllm-root DIR]
   python3 tools/glm54_sm120/patch_glm54_sm120.py --apply [--vllm-root DIR]
@@ -587,12 +595,13 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "_MOET_DUALBANK_LIB = None\n"
                 "_MOET_DUALBANK_FN = None\n"
                 "_MOET_DUALBANK_CHECKED = False\n"
+                "_DUALBANK_SPLITK_BUFFERS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}\n"
                 "_MOET_DUALBANK_ARGTYPES = (\n"
                 "    _moet_ctypes.c_int,     # 1. kv_format (0=nvfp4_ds_mla, 1=trellis_mla)\n"
                 "    _moet_ctypes.c_int,     # 2. nvfp4_layout\n"
                 "    _moet_ctypes.c_float,   # 3. nvfp4_latent_global_scale (<=0 => auto)\n"
                 "    _moet_ctypes.c_int,     # 4. h_local (16=TP4, 8=TP8)\n"
-                "    _moet_ctypes.c_int,     # 5. num_splits (1, 2, 4, 8)\n"
+                "    _moet_ctypes.c_int,     # 5. num_splits (1..32)\n"
                 "    _moet_ctypes.c_int,     # 6. dual_half_smem (0 or 1)\n"
                 "    _moet_ctypes.c_void_p,  # 7. q_ptr\n"
                 "    _moet_ctypes.c_int64,   # 8. q_stride_tok\n"
@@ -625,10 +634,17 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "    _moet_ctypes.c_float,   # 35. sm_scale\n"
                 "    _moet_ctypes.c_void_p,  # 36. stream\n"
                 ")\n"
+                "_MOET_DUALBANK_STRIDED_ARGTYPES = (\n"
+                "    *_MOET_DUALBANK_ARGTYPES[:32],\n"
+                "    _moet_ctypes.c_int64,   # 33. prefix_block_stride_rows (BLNHC)\n"
+                "    _moet_ctypes.c_int64,   # 34. window_block_stride_rows (BLNHC)\n"
+                "    *_MOET_DUALBANK_ARGTYPES[32:],\n"
+                ")\n"
+                "_MOET_DUALBANK_STRIDED_FN = None\n"
                 "\n"
                 "\n"
                 "def _load_glm54_dualbank_lib():\n"
-                "    global _MOET_DUALBANK_LIB, _MOET_DUALBANK_FN, _MOET_DUALBANK_CHECKED\n"
+                "    global _MOET_DUALBANK_LIB, _MOET_DUALBANK_FN, _MOET_DUALBANK_STRIDED_FN, _MOET_DUALBANK_CHECKED\n"
                 "    if _MOET_DUALBANK_CHECKED:\n"
                 "        return _MOET_DUALBANK_FN\n"
                 "    _MOET_DUALBANK_CHECKED = True\n"
@@ -646,9 +662,15 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "            fn.restype = _moet_ctypes.c_int\n"
                 "            _MOET_DUALBANK_LIB = lib\n"
                 "            _MOET_DUALBANK_FN = fn\n"
+                "            sfn = getattr(lib, 'glm54_launch_dualbank_mla_strided_sm120', None)\n"
+                "            if sfn is not None:\n"
+                "                sfn.argtypes = list(_MOET_DUALBANK_STRIDED_ARGTYPES)\n"
+                "                sfn.restype = _moet_ctypes.c_int\n"
+                "                _MOET_DUALBANK_STRIDED_FN = sfn\n"
                 "        except (OSError, AttributeError):\n"
                 "            _MOET_DUALBANK_LIB = None\n"
                 "            _MOET_DUALBANK_FN = None\n"
+                "            _MOET_DUALBANK_STRIDED_FN = None\n"
                 "    return _MOET_DUALBANK_FN\n"
             ),
         ),
@@ -768,8 +790,6 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "        self.supports_quant_query_input = False\n"
                 "        self._workspace_buffer: torch.Tensor | None = None\n"
                 "        self.sliding_window = sliding_window\n"
-                "        self._dualbank_partial_o: torch.Tensor | None = None\n"
-                "        self._dualbank_partial_lse: torch.Tensor | None = None\n"
                 "        self._trellis_lut: torch.Tensor | None = None\n"
                 "\n"
                 "    def reserve_workspace(self) -> None:\n"
@@ -778,6 +798,11 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 '                "cuda", torch.accelerator.current_device_index()\n'
                 "            )\n"
                 "            self._workspace_buffer = _get_workspace_buffer(dev)\n"
+                '            if self.kv_cache_dtype in ("nvfp4_ds_mla", "trellis_mla"):\n'
+                "                # Shared module-level Split-K workspace pre-allocated ONCE per\n"
+                "                # (device, h_local) across all 106 layers (12 MiB total vs 848 MiB!)\n"
+                "                _pre_slots = 768 if self.num_heads <= 8 else 384\n"
+                "                self._ensure_dualbank_splitk_buffers(2, _pre_slots // 2, self.num_heads, dev)\n"
                 "\n"
                 "    def _get_trellis_lut(self, device: torch.device) -> torch.Tensor | None:\n"
                 "        if self._trellis_lut is not None:\n"
@@ -811,28 +836,29 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "    ) -> tuple[int, int]:\n"
                 "        if num_splits <= 1:\n"
                 "            return 0, 0\n"
-                "        need_o = num_splits * num_tokens * h_local * self.kv_lora_rank\n"
-                "        need_lse = num_splits * num_tokens * h_local\n"
-                "        if (\n"
-                "            self._dualbank_partial_o is None\n"
-                "            or self._dualbank_partial_o.device != device\n"
-                "            or self._dualbank_partial_o.numel() < need_o\n"
-                "        ):\n"
-                "            self._dualbank_partial_o = torch.empty(\n"
-                "                (need_o,), dtype=torch.float32, device=device\n"
-                "            )\n"
-                "        if (\n"
-                "            self._dualbank_partial_lse is None\n"
-                "            or self._dualbank_partial_lse.device != device\n"
-                "            or self._dualbank_partial_lse.numel() < need_lse\n"
-                "        ):\n"
-                "            self._dualbank_partial_lse = torch.empty(\n"
-                "                (need_lse,), dtype=torch.float32, device=device\n"
-                "            )\n"
-                "        return (\n"
-                "            self._dualbank_partial_o.data_ptr(),\n"
-                "            self._dualbank_partial_lse.data_ptr(),\n"
+                "        dev_idx = (\n"
+                "            device.index\n"
+                "            if device.index is not None\n"
+                '            else (-1 if device.type == "cpu" else torch.cuda.current_device())\n'
                 "        )\n"
+                "        key = (dev_idx, h_local)\n"
+                "        min_slots = 768 if h_local <= 8 else 384\n"
+                "        slots = max(num_splits * num_tokens, min_slots)\n"
+                "        need_o = slots * h_local * self.kv_lora_rank\n"
+                "        need_lse = slots * h_local\n"
+                "        entry = _DUALBANK_SPLITK_BUFFERS.get(key)\n"
+                "        if (\n"
+                "            entry is None\n"
+                "            or entry[0].device != device\n"
+                "            or entry[0].numel() < need_o\n"
+                "            or entry[1].numel() < need_lse\n"
+                "        ):\n"
+                "            po = torch.empty((need_o,), dtype=torch.float32, device=device)\n"
+                "            plse = torch.empty((need_lse,), dtype=torch.float32, device=device)\n"
+                "            _DUALBANK_SPLITK_BUFFERS[key] = (po, plse)\n"
+                "        else:\n"
+                "            po, plse = entry\n"
+                "        return po.data_ptr(), plse.data_ptr()\n"
                 "\n"
                 "    def _launch_glm54_mla_sm120(\n"
                 "        self,\n"
@@ -872,7 +898,8 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "        p_rows, p_stride_rows = flat_kv_row_view(\n"
                 "            prefix_kv_cache.view(torch.uint8), block_size\n"
                 "        )\n"
-                "        if p_stride_rows != block_size:\n"
+                "        sfn = _MOET_DUALBANK_STRIDED_FN\n"
+                "        if sfn is None and p_stride_rows != block_size:\n"
                 "            return None\n"
                 "        p_row_stride = int(p_rows.stride(0) * p_rows.element_size())\n"
                 "        q_bf16 = (\n"
@@ -891,6 +918,7 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "            req_ids = req_ids.to(torch.int32).contiguous()\n"
                 "        w_ptr = 0\n"
                 "        w_row_stride = 0\n"
+                "        w_stride_rows = 0\n"
                 "        seq_pos_ptr = 0\n"
                 "        w_bt_ptr = 0\n"
                 "        w_bt_stride = 0\n"
@@ -906,7 +934,7 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "            w_rows, w_stride_rows = flat_kv_row_view(\n"
                 "                window_kv_cache.view(torch.uint8), block_size\n"
                 "            )\n"
-                "            if w_stride_rows != block_size:\n"
+                "            if sfn is None and w_stride_rows != block_size:\n"
                 "                return None\n"
                 "            w_bt = window_metadata.block_table\n"
                 "            if w_bt.dtype != torch.int32 or w_bt.stride(-1) != 1:\n"
@@ -929,10 +957,17 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 '        splits_env = _moet_os.environ.get("VLLM_MOET_GLM54_DUALBANK_SPLITS", "").strip()\n'
                 "        if splits_env:\n"
                 "            num_splits = int(splits_env)\n"
-                "            if num_splits not in (1, 2, 4, 8):\n"
+                "            if num_splits < 1 or num_splits > 32:\n"
                 "                return None\n"
                 "        else:\n"
-                "            num_splits = 4 if num_actual <= 4 else (2 if num_actual <= 16 else 1)\n"
+                "            # Wave-aligned SM120 Split-K auto-heuristic (188 SMs):\n"
+                "            #   NVFP4 H=8 (4 CTAs/SM -> 704-752 CTAs/wave): T<=16->32, 32->22, 64->11, 128->5, 256->2, >=353->1\n"
+                "            #   NVFP4 H=16 / Trellis (2 CTAs/SM -> 376 CTAs/wave): T<=11->32, 32->11, 64->5, 128->2, >=189->1\n"
+                "            _wave_ctas = 704 if (kv_format == 0 and h_local == 8) else 376\n"
+                "            if num_actual * 2 > _wave_ctas:\n"
+                "                num_splits = 1\n"
+                "            else:\n"
+                "                num_splits = min(32, max(1, _wave_ctas // num_actual))\n"
                 '        nvfp4_layout = int(_moet_os.environ.get("VLLM_MOET_GLM54_NVFP4_LAYOUT", "0"))\n'
                 "        dual_half_smem = (\n"
                 '            1 if _moet_os.environ.get("VLLM_MOET_GLM54_DUAL_HALF_SMEM", "0") == "1" else 0\n'
@@ -948,44 +983,86 @@ TRAP2_FLASHINFER_SM120_IMPL = FilePatch(
                 "            if q_bf16.is_cuda\n"
                 "            else 0\n"
                 "        )\n"
-                "        rc = fn(\n"
-                "            kv_format,\n"
-                "            nvfp4_layout,\n"
-                "            -1.0,\n"
-                "            h_local,\n"
-                "            num_splits,\n"
-                "            dual_half_smem,\n"
-                "            q_bf16.data_ptr(),\n"
-                "            int(q_bf16.stride(0)),\n"
-                "            int(q_bf16.stride(1)),\n"
-                "            p_rows.data_ptr(),\n"
-                "            p_row_stride,\n"
-                "            p_topk.data_ptr(),\n"
-                "            int(p_topk.stride(0)),\n"
-                "            int(p_topk.shape[-1]),\n"
-                "            p_bt.data_ptr(),\n"
-                "            int(p_bt.stride(0)),\n"
-                "            int(p_bt.shape[1]),\n"
-                "            w_ptr,\n"
-                "            w_row_stride,\n"
-                "            seq_pos_ptr,\n"
-                "            int(window_size),\n"
-                "            w_bt_ptr,\n"
-                "            w_bt_stride,\n"
-                "            w_max_blocks,\n"
-                "            req_ids.data_ptr(),\n"
-                "            lut_ptr,\n"
-                "            0,\n"
-                "            out.data_ptr(),\n"
-                "            int(out.stride(0)),\n"
-                "            int(out.stride(1)),\n"
-                "            partial_o_ptr,\n"
-                "            partial_lse_ptr,\n"
-                "            num_actual,\n"
-                "            page_shift,\n"
-                "            float(self.scale),\n"
-                "            stream_ptr,\n"
-                "        )\n"
+                "        if sfn is not None:\n"
+                "            rc = sfn(\n"
+                "                kv_format,\n"
+                "                nvfp4_layout,\n"
+                "                -1.0,\n"
+                "                h_local,\n"
+                "                num_splits,\n"
+                "                dual_half_smem,\n"
+                "                q_bf16.data_ptr(),\n"
+                "                int(q_bf16.stride(0)),\n"
+                "                int(q_bf16.stride(1)),\n"
+                "                p_rows.data_ptr(),\n"
+                "                p_row_stride,\n"
+                "                p_topk.data_ptr(),\n"
+                "                int(p_topk.stride(0)),\n"
+                "                int(p_topk.shape[-1]),\n"
+                "                p_bt.data_ptr(),\n"
+                "                int(p_bt.stride(0)),\n"
+                "                int(p_bt.shape[1]),\n"
+                "                w_ptr,\n"
+                "                w_row_stride,\n"
+                "                seq_pos_ptr,\n"
+                "                int(window_size),\n"
+                "                w_bt_ptr,\n"
+                "                w_bt_stride,\n"
+                "                w_max_blocks,\n"
+                "                req_ids.data_ptr(),\n"
+                "                lut_ptr,\n"
+                "                0,\n"
+                "                out.data_ptr(),\n"
+                "                int(out.stride(0)),\n"
+                "                int(out.stride(1)),\n"
+                "                partial_o_ptr,\n"
+                "                partial_lse_ptr,\n"
+                "                int(p_stride_rows),\n"
+                "                int(w_stride_rows),\n"
+                "                num_actual,\n"
+                "                page_shift,\n"
+                "                float(self.scale),\n"
+                "                stream_ptr,\n"
+                "            )\n"
+                "        else:\n"
+                "            rc = fn(\n"
+                "                kv_format,\n"
+                "                nvfp4_layout,\n"
+                "                -1.0,\n"
+                "                h_local,\n"
+                "                num_splits,\n"
+                "                dual_half_smem,\n"
+                "                q_bf16.data_ptr(),\n"
+                "                int(q_bf16.stride(0)),\n"
+                "                int(q_bf16.stride(1)),\n"
+                "                p_rows.data_ptr(),\n"
+                "                p_row_stride,\n"
+                "                p_topk.data_ptr(),\n"
+                "                int(p_topk.stride(0)),\n"
+                "                int(p_topk.shape[-1]),\n"
+                "                p_bt.data_ptr(),\n"
+                "                int(p_bt.stride(0)),\n"
+                "                int(p_bt.shape[1]),\n"
+                "                w_ptr,\n"
+                "                w_row_stride,\n"
+                "                seq_pos_ptr,\n"
+                "                int(window_size),\n"
+                "                w_bt_ptr,\n"
+                "                w_bt_stride,\n"
+                "                w_max_blocks,\n"
+                "                req_ids.data_ptr(),\n"
+                "                lut_ptr,\n"
+                "                0,\n"
+                "                out.data_ptr(),\n"
+                "                int(out.stride(0)),\n"
+                "                int(out.stride(1)),\n"
+                "                partial_o_ptr,\n"
+                "                partial_lse_ptr,\n"
+                "                num_actual,\n"
+                "                page_shift,\n"
+                "                float(self.scale),\n"
+                "                stream_ptr,\n"
+                "            )\n"
                 "        return out if rc == 0 else None\n"
                 "\n"
                 "    def prepare_sparse_bank(self, topk_width: int) -> SparseMLABank:\n"
@@ -2888,6 +2965,161 @@ TRAP6_DFLASH_SPECULATOR = FilePatch(
 )
 
 
+TRAP7_CUDA_COMMUNICATOR = FilePatch(
+    group="ipc_ar",
+    rel_path="distributed/device_communicators/cuda_communicator.py",
+    marker=f"{MARKER_PREFIX}:ipc-ar-sm120",
+    hunks=(
+        Hunk(
+            name="init_sm120_pcie_ipc_allreduce",
+            old=(
+                "        if (\n"
+                "            self.use_flashinfer_pcie_ipc_allreduce\n"
+                "            and self.world_size > 1\n"
+                "            and self.device_group is not None\n"
+                "        ):\n"
+                "            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(\n"
+                "                group=self.device_group,\n"
+                "                tune_group=self.cpu_group,\n"
+                "                device=self.device,\n"
+                "            )\n"
+            ),
+            new=(
+                "        if (\n"
+                "            self.use_flashinfer_pcie_ipc_allreduce\n"
+                "            and self.world_size > 1\n"
+                "            and self.device_group is not None\n"
+                "        ):\n"
+                "            self.fi_pcie_ipc_ar_comm = FlashInferPcieIpcAllReduce(\n"
+                "                group=self.device_group,\n"
+                "                tune_group=self.cpu_group,\n"
+                "                device=self.device,\n"
+                "            )\n"
+                "\n"
+                f"        # {MARKER_PREFIX}:ipc-ar-sm120\n"
+                "        import os as _moet_os\n"
+                "\n"
+                "        self.sm120_pcie_ipc_ar_comm = None\n"
+                "        if (\n"
+                '            unique_name.split(":")[0] == "tp"\n'
+                "            and self.world_size in (4, 8)\n"
+                "            and current_platform.is_cuda()\n"
+                '            and _moet_os.environ.get("VLLM_MOET_GLM54_PCIE_IPC_AR", "")\n'
+                "            .strip()\n"
+                "            .lower()\n"
+                '            in ("1", "true", "yes", "on")\n'
+                "        ):\n"
+                "            try:\n"
+                "                from tools.glm54_sm120.pcie_ipc_ar_sm120 import (\n"
+                "                    Sm120PcieIpcAllReduce,\n"
+                "                )\n"
+                "\n"
+                "                self.sm120_pcie_ipc_ar_comm = Sm120PcieIpcAllReduce(\n"
+                "                    group=self.cpu_group,\n"
+                "                    device=self.device,\n"
+                "                )\n"
+                "            except Exception as _moet_ipc_exc:\n"
+                "                logger.warning_once(\n"
+                '                    "Failed to initialize SM120 PCIe IPC all-reduce; "\n'
+                '                    "falling back to PYNCCL: %s",\n'
+                "                    _moet_ipc_exc,\n"
+                "                )\n"
+                "                self.sm120_pcie_ipc_ar_comm = None\n"
+            ),
+        ),
+        Hunk(
+            name="log_sm120_pcie_ipc_backend",
+            old=(
+                "        all_potential_ar_backends = [\n"
+                '            "FLASHINFER_PCIE_IPC",\n'
+                '            "FLASHINFER",\n'
+                '            "NCCL_SYMM_MEM",\n'
+                '            "QUICK_REDUCE",\n'
+                '            "AITER_CUSTOM",\n'
+                '            "CUSTOM",\n'
+                '            "SYMM_MEM",\n'
+                '            "PYNCCL",\n'
+                "        ]\n"
+                "        enabled_ar_backends: list[str] = []\n"
+                "        if (\n"
+                "            self.fi_pcie_ipc_ar_comm is not None\n"
+                "            and not self.fi_pcie_ipc_ar_comm.disabled\n"
+                "        ):\n"
+                '            enabled_ar_backends.append("FLASHINFER_PCIE_IPC")\n'
+            ),
+            new=(
+                "        all_potential_ar_backends = [\n"
+                '            "SM120_PCIE_IPC",\n'
+                '            "FLASHINFER_PCIE_IPC",\n'
+                '            "FLASHINFER",\n'
+                '            "NCCL_SYMM_MEM",\n'
+                '            "QUICK_REDUCE",\n'
+                '            "AITER_CUSTOM",\n'
+                '            "CUSTOM",\n'
+                '            "SYMM_MEM",\n'
+                '            "PYNCCL",\n'
+                "        ]\n"
+                "        enabled_ar_backends: list[str] = []\n"
+                "        if (\n"
+                '            getattr(self, "sm120_pcie_ipc_ar_comm", None) is not None\n'
+                "            and not self.sm120_pcie_ipc_ar_comm.disabled\n"
+                "        ):\n"
+                '            enabled_ar_backends.append("SM120_PCIE_IPC")\n'
+                "        if (\n"
+                "            self.fi_pcie_ipc_ar_comm is not None\n"
+                "            and not self.fi_pcie_ipc_ar_comm.disabled\n"
+                "        ):\n"
+                '            enabled_ar_backends.append("FLASHINFER_PCIE_IPC")\n'
+            ),
+        ),
+        Hunk(
+            name="dispatch_sm120_pcie_ipc_all_reduce",
+            old=(
+                "    def all_reduce(self, input_):\n"
+                "        fi_ar_comm = self.fi_ar_comm\n"
+                "        use_fi_ar = (\n"
+                "            fi_ar_comm is not None\n"
+                "            and not fi_ar_comm.disabled\n"
+                "            and fi_ar_comm.should_use_fi_ar(input_)\n"
+                "        )\n"
+            ),
+            new=(
+                "    def all_reduce(self, input_):\n"
+                '        sm120_pcie_ipc_ar_comm = getattr(self, "sm120_pcie_ipc_ar_comm", None)\n'
+                "        if sm120_pcie_ipc_ar_comm is not None and sm120_pcie_ipc_ar_comm.should_use(\n"
+                "            input_\n"
+                "        ):\n"
+                "            return sm120_pcie_ipc_ar_comm.all_reduce(input_)\n"
+                "        fi_ar_comm = self.fi_ar_comm\n"
+                "        use_fi_ar = (\n"
+                "            fi_ar_comm is not None\n"
+                "            and not fi_ar_comm.disabled\n"
+                "            and fi_ar_comm.should_use_fi_ar(input_)\n"
+                "        )\n"
+            ),
+        ),
+        Hunk(
+            name="destroy_sm120_pcie_ipc_all_reduce",
+            old=(
+                "        if self.fi_pcie_ipc_ar_comm is not None:\n"
+                "            self.fi_pcie_ipc_ar_comm.destroy()\n"
+                "            self.fi_pcie_ipc_ar_comm = None\n"
+                "        if self.all2all_manager is not None:\n"
+            ),
+            new=(
+                "        if self.fi_pcie_ipc_ar_comm is not None:\n"
+                "            self.fi_pcie_ipc_ar_comm.destroy()\n"
+                "            self.fi_pcie_ipc_ar_comm = None\n"
+                '        if getattr(self, "sm120_pcie_ipc_ar_comm", None) is not None:\n'
+                "            self.sm120_pcie_ipc_ar_comm.destroy()\n"
+                "            self.sm120_pcie_ipc_ar_comm = None\n"
+                "        if self.all2all_manager is not None:\n"
+            ),
+        ),
+    ),
+)
+
+
 ALL_PATCHES: tuple[FilePatch, ...] = (
     TRAP1_CONVERTOR,
     TRAP1_LINEAR_KERNELS,
@@ -2907,6 +3139,7 @@ ALL_PATCHES: tuple[FilePatch, ...] = (
     TRAP5_OFFLOAD_CONFIG,
     TRAP6_SPECULATIVE_CONFIG,
     TRAP6_DFLASH_SPECULATOR,
+    TRAP7_CUDA_COMMUNICATOR,
 )
 
 ALL_GROUPS: tuple[str, ...] = (
@@ -2916,6 +3149,7 @@ ALL_GROUPS: tuple[str, ...] = (
     "tq_fair",
     "kv_offload",
     "dflash2",
+    "ipc_ar",
 )
 
 

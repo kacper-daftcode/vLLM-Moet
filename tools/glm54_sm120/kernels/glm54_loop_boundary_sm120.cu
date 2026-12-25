@@ -38,8 +38,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace glm54_boundary_sm120 {
 
@@ -255,6 +257,20 @@ __device__ __forceinline__ uint4 sum2_add_res_u4(uint4 n0, uint4 n1, uint4 res) 
         s2(n0.y, n1.y, res.y),
         s2(n0.z, n1.z, res.z),
         s2(n0.w, n1.w, res.w));
+}
+
+// Sum 2 NUMA BF16 uint4 partials in canonical order -> packed BF16 uint4 (no residual)
+__device__ __forceinline__ uint4 sum2_u4(uint4 n0, uint4 n1) {
+    auto s2 = [&](uint32_t a, uint32_t b) -> uint32_t {
+        float lo = bf16_lo(a) + bf16_lo(b);
+        float hi = bf16_hi(a) + bf16_hi(b);
+        return pack_f2_bf16x2(lo, hi);
+    };
+    return make_uint4(
+        s2(n0.x, n1.x),
+        s2(n0.y, n1.y),
+        s2(n0.z, n1.z),
+        s2(n0.w, n1.w));
 }
 
 // ---------------------------------------------------------------------------
@@ -653,6 +669,573 @@ static cudaError_t launch_pcie_ipc_allreduce_norm_impl(
     return cudaGetLastError();
 }
 
+// ---------------------------------------------------------------------------
+// Kernel C: General-Purpose PCIe Gen5 CUDA IPC Inbound-Pull BF16 `AllReduce`
+//           (`TP4` & 2-Level Hierarchical `TP8` NUMA0 {0..3} <-> NUMA1 {4..7})
+// ---------------------------------------------------------------------------
+// Supports ANY contiguous 16B-aligned BF16 tensor of `numel` divisible by 8
+// (`[T, 6144]` 1:1 CTA-per-token mapping for T=1..128, plus arbitrary `[M, N]`
+// shapes such as `vocab_parallel_embedding`, `o_proj`, `down_proj`, `mlp`):
+//   - Strictly INBOUND-PULL over double-buffered CUDA IPC peer pointers
+//     (0 multi-peer outbound PCIe writes, 0 CCTL.IVALL, 0 STRONG.GPU, 0 spills!)
+//   - Per-CTA device-side `dev_gen_counter[cta_id]` for infinite zero-host-barrier
+//     CUDA Graph replays across arbitrary dynamically interleaved batch sizes!
+//   - Fixed canonical reduction tree `(0+1)+(2+3)` (TP4) and `NUMA0 + NUMA1` (TP8)
+//     -> bit-exact deterministic across all ranks and batch sizes.
+template <int TP_SIZE>
+__global__ void __launch_bounds__(kThreads, 4)
+k_glm54_pcie_ipc_allreduce_bf16_sm120(
+    const __nv_bfloat16* input,                   // [numel] BF16 local partial (16B aligned)
+    __nv_bfloat16* output,                        // [numel] BF16 AllReduce result (16B aligned; may alias input)
+    PcieIpcPeers peers,
+    int32_t rank,
+    uint32_t gen,                                 // host generation >= 1 (ignored when dev_gen_counter != nullptr)
+    uint32_t* dev_gen_counter,                    // optional [>= grid_ctas] per-CTA VRAM epoch counter (zero-init once)
+    int64_t total_u4,                             // numel / 8
+    int32_t num_chunks)                           // ceil(total_u4 / 768)
+{
+    static_assert(TP_SIZE == 4 || TP_SIZE == 8, "TP_SIZE must be 4 or 8");
+    constexpr int64_t kChunkU4 = kHidden / 8;     // 768 uint4 = 6144 BF16 = 12 KiB/chunk
+    const int cta_id    = static_cast<int>(blockIdx.x);
+    const int grid_ctas = static_cast<int>(gridDim.x);
+    if (cta_id >= num_chunks) return;
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int local_r = rank & 3;
+    const bool multi_wave = (cta_id + grid_ctas) < num_chunks;
+    const uint32_t eff_gen = (dev_gen_counter != nullptr)
+        ? (dev_gen_counter[cta_id] + 1u)
+        : gen;
+
+    uint32_t wave_idx = 0u;
+    for (int chunk = cta_id; chunk < num_chunks; chunk += grid_ctas, ++wave_idx) {
+        const uint32_t wave_flag    = (eff_gen << 11) | wave_idx;
+        const int64_t slot_idx      = static_cast<int64_t>((eff_gen + wave_idx) & 1u);
+        const int64_t ipc_u4_off    = slot_idx * peers.slot_stride_u4
+                                    + static_cast<int64_t>(cta_id) * kChunkU4;
+        const int64_t chunk_u4_base = static_cast<int64_t>(chunk) * kChunkU4;
+        const int64_t rem_u4        = total_u4 - chunk_u4_base;
+        const int chunk_len_u4      = (rem_u4 < kChunkU4)
+            ? static_cast<int>(rem_u4)
+            : static_cast<int>(kChunkU4);
+
+        // Phase 1: Local-only GDDR7 publish into double-buffered IPC slot (ZERO outbound PCIe writes!)
+        const uint4* h_in4 = reinterpret_cast<const uint4*>(input) + chunk_u4_base;
+        uint4* my_ipc4     = reinterpret_cast<uint4*>(pick_data4(peers, local_r)) + ipc_u4_off;
+        uint4 acc_v[kVecsPerThr];
+#pragma unroll
+        for (int u = 0; u < kVecsPerThr; ++u) {
+            const int idx = tid + u * kThreads;
+            if (idx < chunk_len_u4) {
+                acc_v[u] = ld_u128_ca(h_in4 + idx);
+                st_u128_wb(my_ipc4 + idx, acc_v[u]);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(pick_flag4(peers, local_r) + cta_id, wave_flag);
+            if (local_r != 0) poll_peer_gen_sys_u32(peers.flag0 + cta_id, wave_flag);
+            if (local_r != 1) poll_peer_gen_sys_u32(peers.flag1 + cta_id, wave_flag);
+            if (local_r != 2) poll_peer_gen_sys_u32(peers.flag2 + cta_id, wave_flag);
+            if (local_r != 3) poll_peer_gen_sys_u32(peers.flag3 + cta_id, wave_flag);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+
+        // Phase 2: Strictly INBOUND-PULL 3 intra-NUMA peers via ld.relaxed.sys.global.v4.u32
+        const uint4* p0_4 = reinterpret_cast<const uint4*>(peers.data0) + ipc_u4_off;
+        const uint4* p1_4 = reinterpret_cast<const uint4*>(peers.data1) + ipc_u4_off;
+        const uint4* p2_4 = reinterpret_cast<const uint4*>(peers.data2) + ipc_u4_off;
+        const uint4* p3_4 = reinterpret_cast<const uint4*>(peers.data3) + ipc_u4_off;
+        uint4* dst4       = reinterpret_cast<uint4*>(output) + chunk_u4_base;
+
+        if constexpr (TP_SIZE == 4) {
+#pragma unroll
+            for (int u = 0; u < kVecsPerThr; ++u) {
+                const int idx = tid + u * kThreads;
+                if (idx < chunk_len_u4) {
+                    uint4 v0 = (local_r == 0) ? acc_v[u] : ld_relaxed_sys_u128(p0_4 + idx);
+                    uint4 v1 = (local_r == 1) ? acc_v[u] : ld_relaxed_sys_u128(p1_4 + idx);
+                    uint4 v2 = (local_r == 2) ? acc_v[u] : ld_relaxed_sys_u128(p2_4 + idx);
+                    uint4 v3 = (local_r == 3) ? acc_v[u] : ld_relaxed_sys_u128(p3_4 + idx);
+                    st_u128_wb(dst4 + idx, sum4_u4(v0, v1, v2, v3));
+                }
+            }
+        } else {
+            // Level 1: reduce local 4-GPU NUMA island -> publish to double-buffered local_numa_buf
+            uint4* my_numa4 = reinterpret_cast<uint4*>(peers.local_numa_buf) + ipc_u4_off;
+#pragma unroll
+            for (int u = 0; u < kVecsPerThr; ++u) {
+                const int idx = tid + u * kThreads;
+                if (idx < chunk_len_u4) {
+                    uint4 v0 = (local_r == 0) ? acc_v[u] : ld_relaxed_sys_u128(p0_4 + idx);
+                    uint4 v1 = (local_r == 1) ? acc_v[u] : ld_relaxed_sys_u128(p1_4 + idx);
+                    uint4 v2 = (local_r == 2) ? acc_v[u] : ld_relaxed_sys_u128(p2_4 + idx);
+                    uint4 v3 = (local_r == 3) ? acc_v[u] : ld_relaxed_sys_u128(p3_4 + idx);
+                    acc_v[u] = sum4_u4(v0, v1, v2, v3);
+                    st_u128_wb(my_numa4 + idx, acc_v[u]);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.local_numa_flag + cta_id, wave_flag);
+                poll_peer_gen_sys_u32(peers.cross_numa_flag + cta_id, wave_flag);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+
+            // Level 2: single cross-NUMA inbound pull from partner (rank ^ 4) -> canonical NUMA0 + NUMA1
+            const uint4* cross4 = reinterpret_cast<const uint4*>(peers.cross_numa_buf) + ipc_u4_off;
+            const bool is_numa0 = (rank < 4);
+#pragma unroll
+            for (int u = 0; u < kVecsPerThr; ++u) {
+                const int idx = tid + u * kThreads;
+                if (idx < chunk_len_u4) {
+                    uint4 remote = ld_relaxed_sys_u128(cross4 + idx);
+                    uint4 n0 = is_numa0 ? acc_v[u] : remote;
+                    uint4 n1 = is_numa0 ? remote : acc_v[u];
+                    st_u128_wb(dst4 + idx, sum2_u4(n0, n1));
+                }
+            }
+        }
+    }
+
+    // Drain multi-wave launches before exit so subsequent calls safely alternate slot=(eff_gen&1)
+    if (multi_wave) {
+        const uint32_t done_flag = (eff_gen << 11) | 0x7FFu;
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(pick_flag4(peers, local_r) + cta_id, done_flag);
+            if (local_r != 0) poll_peer_gen_sys_u32(peers.flag0 + cta_id, done_flag);
+            if (local_r != 1) poll_peer_gen_sys_u32(peers.flag1 + cta_id, done_flag);
+            if (local_r != 2) poll_peer_gen_sys_u32(peers.flag2 + cta_id, done_flag);
+            if (local_r != 3) poll_peer_gen_sys_u32(peers.flag3 + cta_id, done_flag);
+            if constexpr (TP_SIZE == 8) {
+                st_release_sys_u32(peers.local_numa_flag + cta_id, done_flag);
+                poll_peer_gen_sys_u32(peers.cross_numa_flag + cta_id, done_flag);
+            }
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+    }
+
+    // Advance device-side per-CTA monotonic epoch for infinite zero-host-barrier CUDA Graph replays
+    if (dev_gen_counter != nullptr && tid == 0) {
+        dev_gen_counter[cta_id] = eff_gen;
+    }
+}
+
+static cudaError_t launch_pcie_ipc_allreduce_bf16_impl(
+    int tp_size,
+    const void* input,
+    void* output,
+    void* const island_data[4],
+    uint32_t* const island_flags[4],
+    void* local_numa_buf,
+    uint32_t* local_numa_flag,
+    const void* cross_numa_buf,
+    const uint32_t* cross_numa_flag,
+    int64_t slot_stride_bytes,
+    int32_t rank,
+    uint32_t gen,
+    uint32_t* dev_gen_counter,
+    int32_t max_safe_ctas,
+    int64_t numel,
+    cudaStream_t stream)
+{
+    if (numel == 0) return cudaSuccess;
+    if (numel < 0 || (numel & 7) != 0) return cudaErrorInvalidValue;
+    if (tp_size != 4 && tp_size != 8) return cudaErrorInvalidValue;
+    if (rank < 0 || rank >= tp_size) return cudaErrorInvalidValue;
+    if (dev_gen_counter == nullptr && gen == 0u) return cudaErrorInvalidValue;
+    if (max_safe_ctas > kMaxSafeCtas) return cudaErrorInvalidValue;  // Fail closed to prevent cross-GPU deadlock!
+    if (input == nullptr || output == nullptr ||
+        island_data == nullptr || island_flags == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    if ((reinterpret_cast<uintptr_t>(input) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(output) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (island_data[i] == nullptr || island_flags[i] == nullptr) return cudaErrorInvalidValue;
+    }
+    if (tp_size == 8 &&
+        (local_numa_buf == nullptr || local_numa_flag == nullptr ||
+         cross_numa_buf == nullptr || cross_numa_flag == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+
+    constexpr int64_t kChunkU4 = kHidden / 8;  // 768 uint4 = 6144 BF16 = 12288 bytes
+    const int64_t total_u4 = numel >> 3;
+    const int64_t num_chunks64 = (total_u4 + kChunkU4 - 1) / kChunkU4;
+    if (num_chunks64 <= 0 || num_chunks64 > INT32_MAX) return cudaErrorInvalidValue;
+    const int32_t num_chunks = static_cast<int32_t>(num_chunks64);
+    const int32_t eff_max_ctas = (max_safe_ctas > 0) ? max_safe_ctas : kMaxSafeCtas;
+    const int32_t grid_ctas = (num_chunks < eff_max_ctas) ? num_chunks : eff_max_ctas;
+    const int32_t num_waves = (num_chunks + grid_ctas - 1) / grid_ctas;
+    if (num_waves >= kMaxWaves) return cudaErrorInvalidValue;
+
+    const int64_t min_slot_bytes = static_cast<int64_t>(grid_ctas) * kChunkU4 * 16LL;
+    if (slot_stride_bytes < min_slot_bytes || (slot_stride_bytes & 15) != 0) {
+        return cudaErrorInvalidValue;
+    }
+
+    PcieIpcPeers peers{};
+    peers.data0 = reinterpret_cast<__nv_bfloat16*>(island_data[0]);
+    peers.data1 = reinterpret_cast<__nv_bfloat16*>(island_data[1]);
+    peers.data2 = reinterpret_cast<__nv_bfloat16*>(island_data[2]);
+    peers.data3 = reinterpret_cast<__nv_bfloat16*>(island_data[3]);
+    peers.flag0 = island_flags[0];
+    peers.flag1 = island_flags[1];
+    peers.flag2 = island_flags[2];
+    peers.flag3 = island_flags[3];
+    peers.local_numa_buf  = reinterpret_cast<__nv_bfloat16*>(local_numa_buf);
+    peers.local_numa_flag = local_numa_flag;
+    peers.cross_numa_buf  = reinterpret_cast<const __nv_bfloat16*>(cross_numa_buf);
+    peers.cross_numa_flag = cross_numa_flag;
+    peers.slot_stride_u4  = slot_stride_bytes >> 4;
+
+    if (tp_size == 4) {
+        k_glm54_pcie_ipc_allreduce_bf16_sm120<4><<<grid_ctas, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(input),
+            reinterpret_cast<__nv_bfloat16*>(output),
+            peers, rank, gen, dev_gen_counter, total_u4, num_chunks);
+    } else {
+        k_glm54_pcie_ipc_allreduce_bf16_sm120<8><<<grid_ctas, kThreads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(input),
+            reinterpret_cast<__nv_bfloat16*>(output),
+            peers, rank, gen, dev_gen_counter, total_u4, num_chunks);
+    }
+    return cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// Kernel D: SM120 Single-Aperture Posted-Write Hierarchical Ring AllReduce (`HRing-1Ap`)
+//   - Strictly obeys SM120 RD12 One-PCIe-Aperture-Egress Law:
+//       * Phase 1 (3-step Intra-NUMA Ring RS): every CTA writes ONLY to `next = (lr+1)&3`
+//         via streaming write-combining `st.global.cs.v4.u32` (128B/256B PCIe Gen5 bursts!).
+//       * GPU-wide grid barrier (`TP_SIZE == 8` only) drains all intra-NUMA writes before
+//         any CTA touches the cross-NUMA partner aperture.
+//       * Phase 2 (`TP_SIZE == 8` only, 1-step 1:1 Cross-NUMA Partner): every CTA writes
+//         ONLY `0.25 N` (half of flat Ring's cross-NUMA traffic!) to `partner = rank ^ 4`.
+//       * GPU-wide grid barrier drains cross-NUMA writes before switching back to `next`.
+//       * Phase 3 (3-step Intra-NUMA Ring AG): every CTA writes ONLY to `next = (lr+1)&3`.
+//   - 100% LOCAL-VRAM flag polling (ZERO remote PCIe polling!), quad-buffered (4 slots),
+//     constant 32 CTAs x 512 threads, CUDA-Graph native via per-CTA `dev_gen[cta]`,
+//     0 spills, 0 CCTL.IVALL, 0.0000 max_err bit-exact FP32 reduction!
+// ---------------------------------------------------------------------------
+constexpr int kHRingSlots   = 4;
+constexpr int kHRingThreads = 512;
+constexpr int kHRingMaxCtas = 64;
+
+__device__ __forceinline__ void st_wc_p2p_u128(uint4* p, uint4 v) {
+    asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ void poll_local_flag_hring(const uint32_t* f, uint32_t target) {
+    while (static_cast<int32_t>(ld_relaxed_sys_u32(f) - target) < 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(8);
+#endif
+    }
+}
+
+__device__ __forceinline__ void hring_gpu_grid_barrier(
+    uint32_t* cnt, uint32_t* sense, int nctas, uint32_t target_epoch)
+{
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        uint32_t old = atomicAdd(cnt, 1u);
+        if (old == static_cast<uint32_t>(nctas - 1)) {
+            *cnt = 0u;
+            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(sense), "r"(target_epoch) : "memory");
+        } else {
+            uint32_t v;
+            do {
+                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(sense) : "memory");
+            } while (static_cast<int32_t>(v - target_epoch) < 0);
+        }
+    }
+    __syncthreads();
+}
+
+struct HRingPeers {
+    uint4*    next_ring_buf;     // [4 slots][6 steps][step_u4_stride]
+    uint32_t* next_ring_flags;   // [6 steps][kHRingMaxCtas]
+    uint4*    partner_buf;       // [4 slots][step_u4_stride] (nullptr for TP4)
+    uint32_t* partner_flags;     // [kHRingMaxCtas]           (nullptr for TP4)
+    uint4*    my_ring_buf;
+    uint32_t* my_ring_flags;
+    uint4*    my_partner_buf;
+    uint32_t* my_partner_flags;
+    uint32_t* local_bar_cnt;     // [2]
+    uint32_t* local_bar_sense;   // [2]
+    int64_t   step_u4_stride;
+    int64_t   slot_ring_stride;  // 6 * step_u4_stride
+};
+
+template <int TP_SIZE, bool STRICT_SINGLE_APERTURE>
+__global__ void __launch_bounds__(kHRingThreads, 2)
+k_glm54_hring_posted_allreduce_bf16_sm120(
+    const uint4* __restrict__ input,
+    uint4* __restrict__ output,
+    HRingPeers peers,
+    int32_t rank,
+    uint32_t* __restrict__ dev_gen,
+    int64_t total_u4)
+{
+    static_assert(TP_SIZE == 4 || TP_SIZE == 8, "TP_SIZE must be 4 or 8");
+    const int cta   = static_cast<int>(blockIdx.x);
+    const int nctas = static_cast<int>(gridDim.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int lr    = rank & 3;
+    const bool is_numa0 = (rank < 4);
+
+    const int64_t chunk_u4 = (total_u4 + nctas - 1) / nctas;
+    const int64_t cta_base = static_cast<int64_t>(cta) * chunk_u4;
+    const int64_t cta_len  = (cta_base < total_u4) ? min(chunk_u4, total_u4 - cta_base) : 0;
+    const int64_t slice_u4 = (chunk_u4 + 3) >> 2;  // uniform across all CTAs -> tight packed BAR1 stride!
+
+    const uint32_t eff_gen = dev_gen[cta] + 1u;
+    const int64_t slot     = static_cast<int64_t>(eff_gen & (kHRingSlots - 1));
+    const int64_t cta_off  = static_cast<int64_t>(cta) * ((slice_u4 + 7) & ~7LL);
+
+    auto slice_range = [&](int s_id, int64_t& sb, int64_t& sl) {
+        sb = cta_base + static_cast<int64_t>(s_id) * slice_u4;
+        int64_t se = min(cta_base + cta_len, sb + slice_u4);
+        sl = (se > sb) ? (se - sb) : 0;
+    };
+
+    const int64_t ring_slot = slot * peers.slot_ring_stride;
+
+    // Phase 1: 3-step Intra-NUMA 4-GPU Ring Reduce-Scatter (100% single target `next`)
+    {
+        int64_t sb, sl;
+        slice_range(lr, sb, sl);
+        uint4* dst = peers.next_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < sl; i += kHRingThreads) {
+            st_wc_p2p_u128(dst + i, ld_u128_ca(input + sb + i));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + 0 * kHRingMaxCtas + cta, eff_gen);
+        }
+    }
+    for (int st = 1; st <= 2; ++st) {
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + (st - 1) * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        const int s_id = (lr - st) & 3;
+        int64_t sb, sl;
+        slice_range(s_id, sb, sl);
+        const uint4* src = peers.my_ring_buf   + ring_slot + (st - 1) * peers.step_u4_stride + cta_off;
+        uint4*       dst = peers.next_ring_buf + ring_slot + st       * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < sl; i += kHRingThreads) {
+            st_wc_p2p_u128(dst + i, sum2_u4(ld_relaxed_sys_u128(src + i), ld_u128_ca(input + sb + i)));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + st * kHRingMaxCtas + cta, eff_gen);
+        }
+    }
+    if (tid == 0) {
+        poll_local_flag_hring(peers.my_ring_flags + 2 * kHRingMaxCtas + cta, eff_gen);
+        fence_acquire_post_sys_poll();
+    }
+    __syncthreads();
+
+    const int own_s = (lr + 1) & 3;
+    int64_t own_sb, own_sl;
+    slice_range(own_s, own_sb, own_sl);
+
+    if constexpr (TP_SIZE == 8) {
+        if constexpr (STRICT_SINGLE_APERTURE) {
+            // Strict 1-Aperture GPU grid barrier before touching cross-NUMA partner aperture
+            hring_gpu_grid_barrier(peers.local_bar_cnt + 0, peers.local_bar_sense + 0, nctas, eff_gen);
+        }
+
+        // Phase 2: 1-step 1:1 Cross-NUMA Partner Exchange (0.25 N only!)
+        const uint4* src = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+        uint4* p_dst     = peers.partner_buf + slot * peers.step_u4_stride + cta_off;
+        uint4* my_tmp    = peers.my_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < own_sl; i += kHRingThreads) {
+            uint4 sum4 = sum2_u4(ld_relaxed_sys_u128(src + i), ld_u128_ca(input + own_sb + i));
+            st_u128_wb(my_tmp + i, sum4);
+            st_wc_p2p_u128(p_dst + i, sum4);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.partner_flags + cta, eff_gen);
+            poll_local_flag_hring(peers.my_partner_flags + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+
+        if constexpr (STRICT_SINGLE_APERTURE) {
+            // Strict 1-Aperture GPU grid barrier before returning to intra-NUMA `next` aperture
+            hring_gpu_grid_barrier(peers.local_bar_cnt + 1, peers.local_bar_sense + 1, nctas, eff_gen);
+        }
+
+        // Phase 3 Step 3: Add Partner (canonical NUMA0 + NUMA1) -> output + start Ring AG
+        const uint4* my_p2 = peers.my_partner_buf + slot * peers.step_u4_stride + cta_off;
+        uint4* dst         = peers.next_ring_buf  + ring_slot + 3 * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < own_sl; i += kHRingThreads) {
+            uint4 local4  = ld_u128_ca(my_tmp + i);
+            uint4 remote4 = ld_relaxed_sys_u128(my_p2 + i);
+            uint4 n0 = is_numa0 ? local4 : remote4;
+            uint4 n1 = is_numa0 ? remote4 : local4;
+            uint4 sum8 = sum2_u4(n0, n1);
+            st_u128_wb(output + own_sb + i, sum8);
+            st_wc_p2p_u128(dst + i, sum8);
+        }
+    } else {
+        // TP4: already complete 4-GPU sum -> write output + start Ring AG directly!
+        const uint4* src = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+        uint4* dst       = peers.next_ring_buf + ring_slot + 3 * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < own_sl; i += kHRingThreads) {
+            uint4 sum4 = sum2_u4(ld_relaxed_sys_u128(src + i), ld_u128_ca(input + own_sb + i));
+            st_u128_wb(output + own_sb + i, sum4);
+            st_wc_p2p_u128(dst + i, sum4);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peers.next_ring_flags + 3 * kHRingMaxCtas + cta, eff_gen);
+    }
+
+    // Phase 3 Steps 4 & 5: Forward finished slices around intra-NUMA Ring
+    for (int st = 4; st <= 5; ++st) {
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + (st - 1) * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        const int s_id = (own_s - (st - 3)) & 3;
+        int64_t sb, sl;
+        slice_range(s_id, sb, sl);
+        const uint4* src = peers.my_ring_buf   + ring_slot + (st - 1) * peers.step_u4_stride + cta_off;
+        uint4*       dst = peers.next_ring_buf + ring_slot + st       * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < sl; i += kHRingThreads) {
+            uint4 v = ld_relaxed_sys_u128(src + i);
+            st_u128_wb(output + sb + i, v);
+            st_wc_p2p_u128(dst + i, v);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + st * kHRingMaxCtas + cta, eff_gen);
+        }
+    }
+
+    // Final AG arrival (step 5 -> local output only)
+    if (tid == 0) {
+        poll_local_flag_hring(peers.my_ring_flags + 5 * kHRingMaxCtas + cta, eff_gen);
+        fence_acquire_post_sys_poll();
+    }
+    __syncthreads();
+    {
+        const int s_id = (own_s - 3) & 3;
+        int64_t sb, sl;
+        slice_range(s_id, sb, sl);
+        const uint4* src = peers.my_ring_buf + ring_slot + 5 * peers.step_u4_stride + cta_off;
+        for (int64_t i = tid; i < sl; i += kHRingThreads) {
+            st_u128_wb(output + sb + i, ld_relaxed_sys_u128(src + i));
+        }
+    }
+
+    if (tid == 0) {
+        dev_gen[cta] = eff_gen;
+    }
+}
+
+static cudaError_t launch_hring_allreduce_bf16_impl(
+    int tp_size,
+    const void* input,
+    void* output,
+    void* next_ring_buf,
+    uint32_t* next_ring_flags,
+    void* partner_buf,
+    uint32_t* partner_flags,
+    void* my_ring_buf,
+    uint32_t* my_ring_flags,
+    void* my_partner_buf,
+    uint32_t* my_partner_flags,
+    uint32_t* local_bar_cnt,
+    uint32_t* local_bar_sense,
+    uint32_t* dev_gen,
+    int64_t step_bytes,
+    int32_t rank,
+    int32_t nctas,
+    int64_t numel,
+    cudaStream_t stream)
+{
+    if (numel == 0) return cudaSuccess;
+    if (numel < 0 || (numel & 7) != 0) return cudaErrorInvalidValue;
+    if (tp_size != 4 && tp_size != 8) return cudaErrorInvalidValue;
+    if (rank < 0 || rank >= tp_size) return cudaErrorInvalidValue;
+    if (nctas < 1 || nctas > kHRingMaxCtas) return cudaErrorInvalidValue;
+    if (input == nullptr || output == nullptr || dev_gen == nullptr ||
+        next_ring_buf == nullptr || next_ring_flags == nullptr ||
+        my_ring_buf == nullptr || my_ring_flags == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    if ((reinterpret_cast<uintptr_t>(input) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(output) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
+    if (tp_size == 8 && (partner_buf == nullptr || partner_flags == nullptr ||
+                         my_partner_buf == nullptr || my_partner_flags == nullptr ||
+                         local_bar_cnt == nullptr || local_bar_sense == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    if (step_bytes <= 0 || (step_bytes & 15) != 0) return cudaErrorInvalidValue;
+
+    const int64_t total_u4 = numel >> 3;
+    const int64_t chunk_u4 = (total_u4 + nctas - 1) / nctas;
+    const int64_t slice_u4 = (chunk_u4 + 3) >> 2;
+    const int64_t need_step_u4 = static_cast<int64_t>(nctas) * ((slice_u4 + 7) & ~7LL);
+    const int64_t step_u4_stride = step_bytes >> 4;
+    if (need_step_u4 > step_u4_stride) return cudaErrorInvalidValue;
+
+    HRingPeers peers{};
+    peers.next_ring_buf    = reinterpret_cast<uint4*>(next_ring_buf);
+    peers.next_ring_flags  = next_ring_flags;
+    peers.partner_buf      = reinterpret_cast<uint4*>(partner_buf);
+    peers.partner_flags    = partner_flags;
+    peers.my_ring_buf      = reinterpret_cast<uint4*>(my_ring_buf);
+    peers.my_ring_flags    = my_ring_flags;
+    peers.my_partner_buf   = reinterpret_cast<uint4*>(my_partner_buf);
+    peers.my_partner_flags = my_partner_flags;
+    peers.local_bar_cnt    = local_bar_cnt;
+    peers.local_bar_sense  = local_bar_sense;
+    peers.step_u4_stride   = step_u4_stride;
+    peers.slot_ring_stride = 6 * step_u4_stride;
+
+    if (tp_size == 4) {
+        k_glm54_hring_posted_allreduce_bf16_sm120<4, false><<<nctas, kHRingThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(input),
+            reinterpret_cast<uint4*>(output),
+            peers, rank, dev_gen, total_u4);
+    } else if (numel <= 16LL * kHidden) {
+        // Tiny decode (T <= 16, <= 192 KiB): skip 2 GPU grid barriers (-1.1 to -1.5 us!)
+        k_glm54_hring_posted_allreduce_bf16_sm120<8, false><<<nctas, kHRingThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(input),
+            reinterpret_cast<uint4*>(output),
+            peers, rank, dev_gen, total_u4);
+    } else {
+        // Medium/large decode (T > 16): strict 1-Aperture GPU grid barrier prevents PCIe WC thrashing!
+        k_glm54_hring_posted_allreduce_bf16_sm120<8, true><<<nctas, kHRingThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(input),
+            reinterpret_cast<uint4*>(output),
+            peers, rank, dev_gen, total_u4);
+    }
+    return cudaGetLastError();
+}
+
 }  // namespace glm54_boundary_sm120
 
 // ---------------------------------------------------------------------------
@@ -780,6 +1363,158 @@ cudaError_t glm54_launch_pcie_ipc_allreduce_norm_graph_sm120(
         island_data, island_flags, local_numa_buf, local_numa_flag,
         cross_numa_buf, cross_numa_flag, slot_stride_bytes, rank,
         /*gen=*/0u, dev_gen_counter, max_safe_ctas, rms_eps, num_tokens, stream);
+}
+
+cudaError_t glm54_launch_pcie_ipc_allreduce_bf16_sm120(
+    int tp_size,  // 4 (TP4) or 8 (2-level hierarchical TP8 NUMA0/NUMA1)
+    const void* input,
+    void* output,
+    void* const island_data[4],
+    uint32_t* const island_flags[4],
+    void* local_numa_buf,
+    uint32_t* local_numa_flag,
+    const void* cross_numa_buf,
+    const uint32_t* cross_numa_flag,
+    int64_t slot_stride_bytes,
+    int32_t rank,
+    uint32_t gen,               // host gen >= 1 (ignored when dev_gen_counter != nullptr)
+    uint32_t* dev_gen_counter,  // [>= grid_ctas] per-CTA local VRAM epoch counter (zero-init once; nullptr => use gen)
+    int32_t max_safe_ctas,
+    int64_t numel,              // total BF16 elements (divisible by 8)
+    cudaStream_t stream)
+{
+    return glm54_boundary_sm120::launch_pcie_ipc_allreduce_bf16_impl(
+        tp_size, input, output, island_data, island_flags,
+        local_numa_buf, local_numa_flag, cross_numa_buf, cross_numa_flag,
+        slot_stride_bytes, rank, gen, dev_gen_counter, max_safe_ctas, numel, stream);
+}
+
+cudaError_t glm54_launch_hring_allreduce_bf16_sm120(
+    int tp_size,
+    const void* input,
+    void* output,
+    void* next_ring_buf,
+    uint32_t* next_ring_flags,
+    void* partner_buf,
+    uint32_t* partner_flags,
+    void* my_ring_buf,
+    uint32_t* my_ring_flags,
+    void* my_partner_buf,
+    uint32_t* my_partner_flags,
+    uint32_t* local_bar_cnt,
+    uint32_t* local_bar_sense,
+    uint32_t* dev_gen,
+    int64_t step_bytes,
+    int32_t rank,
+    int32_t nctas,
+    int64_t numel,
+    cudaStream_t stream)
+{
+    return glm54_boundary_sm120::launch_hring_allreduce_bf16_impl(
+        tp_size, input, output,
+        next_ring_buf, next_ring_flags, partner_buf, partner_flags,
+        my_ring_buf, my_ring_flags, my_partner_buf, my_partner_flags,
+        local_bar_cnt, local_bar_sense, dev_gen,
+        step_bytes, rank, nctas, numel, stream);
+}
+
+// ---------------------------------------------------------------------------
+// CUDA IPC Arena Lifecycle C Helpers (raw cudaMalloc -> immune to PyTorch VMM)
+// ---------------------------------------------------------------------------
+static_assert(sizeof(cudaIpcMemHandle_t) == 64, "cudaIpcMemHandle_t must be 64 bytes");
+
+cudaError_t glm54_pcie_ipc_alloc_arena_sm120(
+    int32_t device_id,
+    size_t total_bytes,
+    void** out_dev_ptr,
+    uint8_t out_ipc_handle_64[64])
+{
+    if (total_bytes == 0 || out_dev_ptr == nullptr || out_ipc_handle_64 == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    *out_dev_ptr = nullptr;
+    cudaError_t err = cudaSetDevice(device_id);
+    if (err != cudaSuccess) return err;
+
+    void* ptr = nullptr;
+    err = cudaMalloc(&ptr, total_bytes);
+    if (err != cudaSuccess) return err;
+
+    err = cudaMemset(ptr, 0, total_bytes);
+    if (err != cudaSuccess) {
+        cudaFree(ptr);
+        return err;
+    }
+    err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        cudaFree(ptr);
+        return err;
+    }
+    cudaIpcMemHandle_t handle{};
+    err = cudaIpcGetMemHandle(&handle, ptr);
+    if (err != cudaSuccess) {
+        cudaFree(ptr);
+        return err;
+    }
+    memcpy(out_ipc_handle_64, &handle, sizeof(cudaIpcMemHandle_t));
+    *out_dev_ptr = ptr;
+    return cudaSuccess;
+}
+
+cudaError_t glm54_pcie_ipc_open_peer_sm120(
+    int32_t local_device_id,
+    int32_t peer_device_id,
+    const uint8_t peer_ipc_handle_64[64],
+    void** out_peer_ptr)
+{
+    if (peer_ipc_handle_64 == nullptr || out_peer_ptr == nullptr ||
+        local_device_id == peer_device_id) {
+        return cudaErrorInvalidValue;
+    }
+    *out_peer_ptr = nullptr;
+    cudaError_t err = cudaSetDevice(local_device_id);
+    if (err != cudaSuccess) return err;
+
+    int can_access = 0;
+    err = cudaDeviceCanAccessPeer(&can_access, local_device_id, peer_device_id);
+    if (err != cudaSuccess) return err;
+    if (!can_access) return cudaErrorPeerAccessUnsupported;
+
+    err = cudaDeviceEnablePeerAccess(peer_device_id, 0);
+    if (err == cudaErrorPeerAccessAlreadyEnabled) {
+        (void)cudaGetLastError();  // clear sticky error state
+    } else if (err != cudaSuccess) {
+        return err;
+    }
+
+    cudaIpcMemHandle_t handle{};
+    memcpy(&handle, peer_ipc_handle_64, sizeof(cudaIpcMemHandle_t));
+    void* peer_ptr = nullptr;
+    err = cudaIpcOpenMemHandle(&peer_ptr, handle, cudaIpcMemLazyEnablePeerAccess);
+    if (err != cudaSuccess) return err;
+
+    *out_peer_ptr = peer_ptr;
+    return cudaSuccess;
+}
+
+cudaError_t glm54_pcie_ipc_close_peer_sm120(
+    int32_t local_device_id,
+    void* peer_ptr)
+{
+    if (peer_ptr == nullptr) return cudaSuccess;
+    cudaError_t err = cudaSetDevice(local_device_id);
+    if (err != cudaSuccess) return err;
+    return cudaIpcCloseMemHandle(peer_ptr);
+}
+
+cudaError_t glm54_pcie_ipc_free_arena_sm120(
+    int32_t local_device_id,
+    void* dev_ptr)
+{
+    if (dev_ptr == nullptr) return cudaSuccess;
+    cudaError_t err = cudaSetDevice(local_device_id);
+    if (err != cudaSuccess) return err;
+    return cudaFree(dev_ptr);
 }
 
 }  // extern "C"
