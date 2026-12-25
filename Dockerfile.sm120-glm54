@@ -1,0 +1,131 @@
+# vLLM-Moet: GLM-5.4 (753B physical / 106-slot looped MoE, VL + DFlash2 / MTP3)
+# on 4x or 8x RTX PRO 6000 Blackwell (sm_120).
+# Reference doc: docs/glm54-sm120.md | Tools index: tools/glm54_sm120/README.md
+#
+# Base:    vllm/vllm-openai:glm54 (upstream PR #77220 / f7cfc345b9)
+# Step 1:  flying-dutchman exllamav3_ext compiled for sm_120a into /opt/fd + /opt/exl3ext.
+# Step 2:  libexl3_x4c_fast.so compiled with -Xfatbin=--compress-mode=none into /opt/x4c-fast.
+# Step 3:  GLM-5.4 SM120 CUDA kernels (glm54_dualbank_mla_sm120.cu,
+#          glm54_loop_boundary_sm120.cu, glm54_dsa_indexer_topk_sm120.cu) compiled for
+#          sm_120a with -Xfatbin=--compress-mode=none into /opt/vllm-moet/glm54_sm120/lib.
+# Step 4:  SM120 hardware levers (vmm_comp_alloc_sm120 + host_2m_pte_sm120).
+# Step 5:  Exl3Arena + verified SM120 EXL3 cubins (exl3-ws8-v3 + exl3-m8-l2ef) +
+#          optional gen_glm54_exl3_sass.py K5/L2-retain cubin generation.
+# Step 6:  Anchored PR #77220 SM120 patcher (patch_glm54_sm120.py --apply + --check)
+#          and `@register_quantization_config("exl3")` plugin wired via site-packages .pth.
+# Step 7:  Optional sasskit RD10-RD13 SM120 certification audit (RUN_SASSKIT_AUDIT=1).
+#
+# Build (repo root):
+#   DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm54 -t vllm-moet-sm120:glm54 .
+# Serve (8x RTX PRO 6000 Re-entrant PP2 cut=42, DFlash2, NVFP4 KV):
+#   GPUS=0,1,2,3,4,5,6,7 MODE=pp2_reent WEIGHT_FORMAT=exl3_mixed KV_DTYPE=nvfp4_ds_mla \
+#     SPEC=dflash2 MODEL_DIR=/srv/models/GLM-5.4-EXL3-4.50bpw \
+#     IMAGE=vllm-moet-sm120:glm54 docker/sm120/run-glm54-sm120.sh
+
+ARG BASE_IMAGE=vllm/vllm-openai:glm54
+FROM ${BASE_IMAGE}
+
+ARG FD_ARCHIVE_URL=https://github.com/kacper-daftcode/flying-dutchman/archive
+ARG FD_REF=v1.5.0-glm53
+ARG TORCH_CUDA_ARCH_LIST=12.0a
+ARG MAX_JOBS=12
+ARG REQUIRE_GLM54_KERNELS=0
+ARG GEN_GLM54_EXL3_CUBINS=0
+ARG RUN_SASSKIT_AUDIT=0
+ARG SASSKIT_ARCHIVE_URL=https://github.com/kacper-daftcode/sasskit/archive/refs/heads/main.tar.gz
+
+# 1. Fetch and build flying-dutchman exllamav3_ext (MUL1 wide/x4c launchers for sm_120a)
+RUN python3 -c "import io, os, tarfile, urllib.request; url='${FD_ARCHIVE_URL}/${FD_REF}.tar.gz'; data=urllib.request.urlopen(url, timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/fd_src'); top=os.listdir('/tmp/fd_src')[0]; os.rename(os.path.join('/tmp/fd_src', top), '/opt/fd')" \
+    && rm -rf /tmp/fd_src \
+    && mkdir -p /opt/exl3ext \
+    && cd /opt/fd \
+    && TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" MAX_JOBS="${MAX_JOBS}" \
+       python3 setup.py build_ext --inplace \
+    && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
+    && rm -rf /opt/fd/build \
+    && PYTHONPATH=/opt/exl3ext python3 -c "import torch, exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"
+
+# 2. Build libexl3_x4c_fast.so (uncompressed fatbin for sasskit/cubit compatibility)
+COPY tools/glm53_sm120/exl3_x4c_fast.cu /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu
+RUN mkdir -p /opt/x4c-fast \
+    && nvcc -O3 -arch=sm_120 -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++17 \
+       /opt/vllm-moet/glm53_sm120/exl3_x4c_fast.cu -ldl \
+       -o /opt/x4c-fast/libexl3_x4c_fast.so \
+    && ls -lh /opt/x4c-fast/libexl3_x4c_fast.so
+
+# 3. Build GLM-5.4 SM120 CUDA kernels (dualbank MLA, loop damp boundary, DSA indexer Top-K)
+COPY tools/glm54_sm120/ /opt/vllm-moet/tools/glm54_sm120/
+RUN mkdir -p /opt/vllm-moet/glm54_sm120/lib \
+    && set -euo pipefail \
+    && for kname in glm54_dualbank_mla_sm120 glm54_loop_boundary_sm120 glm54_dsa_indexer_topk_sm120; do \
+         src="/opt/vllm-moet/tools/glm54_sm120/kernels/${kname}.cu"; \
+         if [ -f "$src" ]; then \
+           echo "[glm54-sm120] compiling $src"; \
+           nvcc -O3 -arch=sm_120a -Xfatbin=--compress-mode=none --shared -Xcompiler -fPIC -std=c++17 \
+             "$src" -ldl -o "/opt/vllm-moet/glm54_sm120/lib/lib${kname}.so"; \
+         elif [ "${REQUIRE_GLM54_KERNELS}" = "1" ]; then \
+           echo "ERROR: required GLM-5.4 kernel missing: $src" >&2; \
+           exit 1; \
+         else \
+           echo "[glm54-sm120] kernel source not yet present, skipping: $src"; \
+         fi; \
+       done \
+    && ls -la /opt/vllm-moet/glm54_sm120/lib
+
+# 4. Build SM120 hardware levers (GDDR7 VMM compression + 2 MiB host PTE VMM)
+COPY tools/dsv41_sm120/moe_l2/ /opt/vllm-moet/dsv41_sm120/moe_l2/
+COPY tools/dsv41_sm120/engram_2m_pte/ /opt/vllm-moet/dsv41_sm120/engram_2m_pte/
+RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC \
+      /opt/vllm-moet/dsv41_sm120/moe_l2/vmm_comp_alloc_sm120.c \
+      -ldl -o /opt/vllm-moet/dsv41_sm120/moe_l2/libvmm_comp_alloc_sm120.so \
+    && gcc -O2 -Wall -Wextra -Werror -shared -fPIC \
+      /opt/vllm-moet/dsv41_sm120/engram_2m_pte/host_2m_pte_sm120.c \
+      -ldl -pthread -o /opt/vllm-moet/dsv41_sm120/engram_2m_pte/libhost_2m_pte_sm120.so
+
+# 5. Install Exl3Arena tier + verified SM120 EXL3 SASS cubins (+ optional GLM-5.4 K5/L2-retain cubins)
+RUN mkdir -p /opt/exl3/cubins /opt/vllm-moet/tools/glm53_sm120
+COPY tools/glm53_sm120/exl3_ckpt.py tools/glm53_sm120/exl3_tier.py /opt/exl3/
+COPY tools/glm53_sm120/exl3_ckpt.py tools/glm53_sm120/exl3_tier.py /opt/vllm-moet/tools/glm53_sm120/
+COPY kernels/cubins-sm120/exl3-ws8-v3/*.cubin /opt/exl3/cubins/
+COPY kernels/cubins-sm120/exl3-m8-l2ef/*.cubin /opt/exl3/cubins/
+RUN if [ "${GEN_GLM54_EXL3_CUBINS}" = "1" ] && [ -f /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py ]; then \
+      python3 /opt/vllm-moet/tools/glm54_sm120/kernels/gen_glm54_exl3_sass.py --out-dir /opt/exl3/cubins; \
+    fi
+
+# 6. Dynamic site-packages discovery + anchored PR #77220 SM120 patcher (--apply + --check)
+RUN set -euo pipefail \
+    && VLLM_ROOT="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent)')" \
+    && SITE_PKGS="$(dirname "$VLLM_ROOT")" \
+    && echo "[glm54-sm120] discovered VLLM_ROOT=${VLLM_ROOT} SITE_PKGS=${SITE_PKGS}" \
+    && printf '/opt/vllm-moet\n/opt/exl3\n/opt/exl3ext\n' > "${SITE_PKGS}/vllm_moet_glm54_sm120.pth" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_glm54_sm120.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 -c "from tools.glm54_sm120.exl3_glm54_plugin import register_vllm_exl3_plugin; assert register_vllm_exl3_plugin(), 'exl3 plugin failed'; print('GLM54-SM120-PATCH-AND-PLUGIN-OK')"
+
+# 7. Optional sasskit SM120 RD10-RD13 certification step
+RUN if [ "${RUN_SASSKIT_AUDIT}" = "1" ]; then \
+      python3 -c "import io, os, tarfile, urllib.request; data=urllib.request.urlopen('${SASSKIT_ARCHIVE_URL}', timeout=120).read(); tf=tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); tf.extractall('/tmp/sasskit_src'); top=os.listdir('/tmp/sasskit_src')[0]; os.rename(os.path.join('/tmp/sasskit_src', top), '/opt/sasskit')" \
+      && pip install --no-cache-dir --no-build-isolation /opt/sasskit \
+      && sasskit audit --arch sm_120 /opt/x4c-fast/libexl3_x4c_fast.so /opt/exl3/cubins/*.cubin /opt/vllm-moet/glm54_sm120/lib/*.so \
+      && rm -rf /tmp/sasskit_src; \
+    fi
+
+ENV VLLM_TQ_EXL3_TIER_DIR=/opt/exl3 \
+    VLLM_MOE_W2_EXL3_REPO=/opt/fd \
+    VLLM_MOE_W2_EXL3_WAVE_WIDE_CUBIN_DIR=/opt/exl3/cubins \
+    VLLM_TQ_EXL3_X4C_FAST_SO=/opt/x4c-fast/libexl3_x4c_fast.so \
+    VLLM_MOET_GLM54_DUALBANK_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_dualbank_mla_sm120.so \
+    VLLM_MOET_GLM54_BOUNDARY_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_loop_boundary_sm120.so \
+    VLLM_MOET_GLM54_TOPK_SO=/opt/vllm-moet/glm54_sm120/lib/libglm54_dsa_indexer_topk_sm120.so \
+    VLLM_MOET_ENGRAM_2M_DIR=/opt/vllm-moet/dsv41_sm120/engram_2m_pte \
+    VLLM_MOET_MOE_L2_DIR=/opt/vllm-moet/dsv41_sm120/moe_l2 \
+    CUDA_DEVICE_MAX_CONNECTIONS=32 \
+    PYTHONPATH=/opt/vllm-moet:/opt/exl3ext:/opt/exl3
+
+LABEL org.opencontainers.image.source="https://github.com/kacper-daftcode/vLLM-Moet" \
+      org.opencontainers.image.title="vLLM-Moet GLM-5.4 SM120" \
+      org.opencontainers.image.description="GLM-5.4 SM120 stack: native MXFP8 QMMA.SF.16832, dual-bank sparse MLA, EXL3 loop weight sharing, Re-entrant PP2 cut=42, IDX_SPLIT 21/21, TQ_FAIR SRPT, NUMA single-mmap KV offload, DFlash2" \
+      com.vllm-moet.glm54.baked="1" \
+      com.vllm-moet.glm54.base="${BASE_IMAGE}" \
+      com.vllm-moet.glm54.fd-ref="${FD_REF}" \
+      com.vllm-moet.glm54.rd13="1"
