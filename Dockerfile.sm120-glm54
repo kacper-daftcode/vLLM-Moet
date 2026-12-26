@@ -28,9 +28,10 @@ FROM ${BASE_IMAGE}
 SHELL ["/bin/bash", "-c"]
 
 ARG FD_ARCHIVE_URL=https://github.com/kacper-daftcode/flying-dutchman/archive
-ARG FD_REF=v1.5.0-glm53
+ARG FD_REF=50a9365345b4786526c1169b15d57711e16c6630
 ARG BUILD_FD=1
 ARG TORCH_CUDA_ARCH_LIST=12.0a
+ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}
 ARG MAX_JOBS=12
 ARG REQUIRE_GLM54_KERNELS=0
 ARG GEN_GLM54_EXL3_CUBINS=0
@@ -51,6 +52,7 @@ RUN mkdir -p /opt/exl3ext /opt/fd \
             python3 setup.py build_ext --inplace \
          && cp -v /opt/fd/exllamav3_ext*.so /opt/exl3ext/exllamav3_ext.so \
          && rm -rf /opt/fd/build \
+         && python3 -c "import subprocess; out = subprocess.check_output(['cuobjdump', '--list-elf', '/opt/exl3ext/exllamav3_ext.so'], text=True); assert 'sm_120a' in out, 'missing native sm_120a ELF'; print('exllamav3_ext ELF sm_120a count:', out.count('sm_120a'))" \
          && PYTHONPATH=/opt/exl3ext python3 -c "import torch, exllamav3_ext as e; assert hasattr(e, 'exl3_decode_wave_wide_topk'), 'missing exl3_decode_wave_wide_topk'; print('exllamav3_ext OK')"; \
        else \
          echo "[glm54-sm120] BUILD_FD=0: skipping flying-dutchman exllamav3_ext (NVFP4/MXFP8 mode)"; \

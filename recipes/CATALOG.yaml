@@ -147,6 +147,52 @@ recipes:
       decode or `MODE=pp2_reent` for 2.11M pure-VRAM KV & 6.54K prefill), and pass the post-deploy
       verification gate.
 
+  - id: glm54-exl3-4xpro6000
+    name: GLM-5.4 (753B / 106-slot, EXL3 3.08 bpw + Vision)
+    model: thepiratelab/GLM-5.4-EXL3-3.08bpw
+    hardware: 4× or 8× RTX PRO 6000 (96 GB)
+    arch: sm_120
+    status: active
+    blog_url: https://thepiratelab.com/recipes/glm54-exl3-4xpro6000
+    recipe_doc: recipes/glm54-exl3-4xpro6000.md
+    reference_doc: docs/glm54-sm120.md
+    latest_benchmark: docs/benchmarks/glm54-exl3-sm120-2026-12-26.md
+    docker:
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1
+      local_tag: vllm-moet-sm120:glm54-exl3-r1
+      dockerfile: Dockerfile.sm120-glm54
+      launcher: docker/sm120/run-glm54-sm120.sh
+    hf_models:
+      - repo: thepiratelab/GLM-5.4-EXL3-3.08bpw
+        role: unified_exl3_pack
+        size_gb: 292
+        unified_layout: "base/ (30.5 GiB MXFP8 + lossless BF16 Vision) + exl3/ (260.8 GiB 75 per-layer K3/K4 routed shards)"
+      - repo: Inferact/GLM-5.4-DFlash2
+        role: drafter
+        size_gb: 4
+    host_requirements:
+      gpus: 4
+      vram_gb_per_gpu: 96
+      min_ram_gb: 64
+      recommended_ram_gb: 256
+      disk_gb: 340
+      p2p_required: true
+      driver_min: "610.43.02 tested"
+    headline:
+      decode_c1: "92.6–117.8 tok/s on 4c (22.5 ms/step, K=3) · 101.6–122.1 on 8c M9 PP2 (19.9 ms/step)"
+      decode_multi: "392–436 @ C=32 (4c; 727 EN) · 787–865 @ C=64 (DP2×TP4, 2.00× NUMA) · 513–585 @ C=32 (8c M9 PP2)"
+      prefill: "2.74K (4c) · 5.47K (DP2×TP4 2×32K) · 4.19K (8c M9 PP2)"
+      kv_context: "335K pure-VRAM KV on 4c (211K w/ Vision) · 670K DP2×TP4 · 3,080,674 pure-VRAM KV (2.94× 1M) on 8c M9 PP2"
+      quality_gate: "6/6 parity PASS (32K & 131K needles, 12/12 DP2×TP4) + 2/2 live BF16 Vision PASS (shapes + OCR math)"
+      short_summary: "**93–122** C=1 (`19.9–22.5 ms/step`) · **787–865** `DP2×TP4` · **3.08M pure VRAM** (8c PP2) · **BF16 Vision**"
+    agent_prompt: >-
+      Deploy GLM-5.4 EXL3 3.08 bpw (753B / 106-slot looped MoE + lossless BF16 Vision) on my 4× or
+      8× RTX PRO 6000 using `recipes/glm54-exl3-4xpro6000.md` from
+      https://github.com/kacper-daftcode/vLLM-Moet. Verify free 96 GB GPUs with PCIe P2P, pull
+      `ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1`, download `thepiratelab/GLM-5.4-EXL3-3.08bpw`
+      and `Inferact/GLM-5.4-DFlash2`, launch `docker/sm120/run-glm54-sm120.sh` (`MODE=dp2_tp4` on 4c
+      or 2×4c, or `MODE=pp2_reent` on 8c for 3.08M pure-VRAM KV), and pass the verification gate.
+
   - id: glm53-exl3-4xpro6000
     name: GLM-5.3 (753B, EXL3 3.08 bpw)
     model: thepiratelab/GLM-5.3-EXL3-3.08bpw

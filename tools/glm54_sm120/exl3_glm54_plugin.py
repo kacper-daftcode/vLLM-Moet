@@ -784,16 +784,18 @@ class Exl3Glm54QuantConfig:
         return self.non_routed_quant
 
 
-def register_vllm_exl3_plugin() -> bool:
-    """Register `@register_quantization_config("exl3")` inside a vLLM runtime.
+VllmExl3Glm54Config: Any = None
+_BoundExl3MoE: Any = None
 
-    Returns True when registered with vLLM, False when imported outside vLLM
-    (e.g. CPU-only unit tests).
-    """
+
+def _ensure_vllm_classes() -> bool:
+    """Define module-top-level pickleable vLLM plugin classes once vLLM is importable."""
+    global VllmExl3Glm54Config, _BoundExl3MoE
+    if VllmExl3Glm54Config is not None:
+        return True
     try:
-        from vllm.model_executor.layers.quantization import (  # type: ignore[import-not-found]
-            QUANTIZATION_METHODS,
-            register_quantization_config,
+        from vllm.model_executor.layers.fused_moe import (  # type: ignore[import-not-found]
+            FusedMoEMethodBase,
         )
         from vllm.model_executor.layers.quantization.base_config import (  # type: ignore[import-not-found]
             QuantizationConfig,
@@ -801,14 +803,136 @@ def register_vllm_exl3_plugin() -> bool:
         from vllm.model_executor.layers.quantization.modelopt import (  # type: ignore[import-not-found]
             ModelOptMxFp8Config,
         )
+        from vllm.model_executor.utils import (  # type: ignore[import-not-found]
+            set_weight_attrs,
+        )
     except ImportError:
         return False
 
-    if "exl3" in QUANTIZATION_METHODS:
-        return True
+    class _TopLevelBoundExl3MoE(FusedMoEMethodBase):
+        def __init__(
+            self,
+            moe_config,
+            parent_cfg: Any,
+            inner_cfg: Exl3Glm54QuantConfig,
+            prefix: str,
+            slot: int,
+            phys: int,
+            is_mtp: bool,
+            pol: SlotL2Policy,
+        ):
+            super().__init__(moe_config)
+            self.parent_cfg = parent_cfg
+            self.inner_cfg = inner_cfg
+            self.prefix = prefix
+            self.effective_slot = slot
+            self.phys_layer = phys
+            self.is_mtp = is_mtp
+            self.l2_policy = pol
+            self._shape: tuple[int, int, int] | None = None
+            self._tier: Exl3LoopTier | None = None
+            self._store: Any = None
 
-    @register_quantization_config("exl3")
-    class VllmExl3Glm54Config(QuantizationConfig):
+        def create_weights(
+            self,
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        ):
+            layer.num_experts = num_experts
+            layer.params_dtype = params_dtype
+            self._shape = (
+                int(num_experts),
+                int(hidden_size),
+                int(intermediate_size_per_partition),
+            )
+
+            def _noop_moe_loader(*args, **kwargs):
+                return True
+
+            for pname in ("w13_weight", "w2_weight"):
+                p = torch.nn.Parameter(
+                    torch.empty((0,), dtype=params_dtype),
+                    requires_grad=False,
+                )
+                set_weight_attrs(p, {"weight_loader": _noop_moe_loader})
+                layer.register_parameter(pname, p)
+
+        def get_fused_moe_quant_config(self, layer):
+            return None
+
+        @torch.no_grad()
+        def process_weights_after_loading(self, layer) -> None:
+            try:
+                from vllm.distributed import (  # type: ignore[import-not-found]
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                tp_size = int(get_tensor_model_parallel_world_size())
+                tp_rank = int(get_tensor_model_parallel_rank())
+            except Exception:  # noqa: BLE001
+                tp_size, tp_rank = 1, 0
+
+            dev = (
+                f"cuda:{torch.cuda.current_device()}"
+                if torch.cuda.is_available()
+                else "cpu"
+            )
+            topk = int(
+                getattr(layer, "top_k", None)
+                or getattr(self.moe, "top_k", None)
+                or 8
+            )
+            tier = self.parent_cfg.get_loop_tier(
+                device=dev, tp=tp_size, rank=tp_rank, topk=topk
+            )
+            store, bound_pol = tier.bind_slot(
+                self.effective_slot, is_mtp=self.is_mtp
+            )
+            if self._shape is not None and (
+                store.E,
+                store.H,
+                store.I,
+            ) != self._shape:
+                raise ValueError(
+                    f"{self.prefix}: EXL3 checkpoint geometry "
+                    f"(E={store.E}, H={store.H}, I={store.I}) != model "
+                    f"{self._shape}"
+                )
+            self._tier = tier
+            self._store = store
+            self.l2_policy = bound_pol
+            if tier.device.type == "cuda":
+                tier.ensure_exec_tier(topk=topk)
+
+        def apply(
+            self,
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            shared_experts,
+            shared_experts_input,
+        ):
+            if self._tier is None:
+                raise RuntimeError(
+                    f"{self.prefix}: EXL3 MoE weights not initialized; "
+                    "process_weights_after_loading() must run before apply()."
+                )
+            return self._tier.forward_topk(
+                self.phys_layer, x, topk_ids, topk_weights
+            )
+
+    _TopLevelBoundExl3MoE.__name__ = "_BoundExl3MoE"
+    _TopLevelBoundExl3MoE.__qualname__ = "_BoundExl3MoE"
+    _TopLevelBoundExl3MoE.__module__ = __name__
+    _BoundExl3MoE = _TopLevelBoundExl3MoE
+
+    class _TopLevelVllmExl3Glm54Config(QuantizationConfig):
         def __init__(self, inner: Exl3Glm54QuantConfig):
             super().__init__()
             self.inner = inner
@@ -823,6 +947,15 @@ def register_vllm_exl3_plugin() -> bool:
                 exclude_modules=mxfp8_exclude,
             )
             self._loop_tier: Exl3LoopTier | None = None
+
+        def __getstate__(self) -> dict[str, Any]:
+            st = dict(self.__dict__)
+            st["_loop_tier"] = None
+            return st
+
+        def __setstate__(self, st: dict[str, Any]) -> None:
+            self.__dict__.update(st)
+            self._loop_tier = None
 
         @classmethod
         def get_name(cls) -> str:
@@ -852,7 +985,7 @@ def register_vllm_exl3_plugin() -> bool:
             )
 
         @classmethod
-        def from_config(cls, config: dict[str, Any]) -> "VllmExl3Glm54Config":
+        def from_config(cls, config: dict[str, Any]) -> Any:
             return cls(Exl3Glm54QuantConfig.from_config(config))
 
         def apply_vllm_mapper(self, hf_to_vllm_mapper: Any) -> None:
@@ -892,13 +1025,6 @@ def register_vllm_exl3_plugin() -> bool:
             )
             route = self.inner.route_module(prefix, ckpt_layers=ckpt_layers)
             if route == "exl3_moe":
-                from vllm.model_executor.layers.fused_moe import (  # type: ignore[import-not-found]
-                    FusedMoEMethodBase,
-                )
-                from vllm.model_executor.utils import (  # type: ignore[import-not-found]
-                    set_weight_attrs,
-                )
-
                 slot, phys, is_mtp = resolve_physical_layer_from_prefix(prefix)
                 if (
                     (is_mtp or phys == GLM54_PHYSICAL_LAYERS)
@@ -907,119 +1033,39 @@ def register_vllm_exl3_plugin() -> bool:
                 ):
                     return self._mxfp8.get_quant_method(layer, prefix)
                 pol = slot_l2_policy(slot, is_mtp=is_mtp)
-                parent_cfg = self
-
-                class _BoundExl3MoE(FusedMoEMethodBase):
-                    def __init__(self, moe_config, inner_cfg: Exl3Glm54QuantConfig):
-                        super().__init__(moe_config)
-                        self.parent_cfg = parent_cfg
-                        self.inner_cfg = inner_cfg
-                        self.prefix = prefix
-                        self.effective_slot = slot
-                        self.phys_layer = phys
-                        self.is_mtp = is_mtp
-                        self.l2_policy = pol
-                        self._shape: tuple[int, int, int] | None = None
-                        self._tier: Exl3LoopTier | None = None
-                        self._store: Any = None
-
-                    def create_weights(
-                        self,
-                        layer,
-                        num_experts,
-                        hidden_size,
-                        intermediate_size_per_partition,
-                        params_dtype,
-                        **extra_weight_attrs,
-                    ):
-                        layer.num_experts = num_experts
-                        layer.params_dtype = params_dtype
-                        self._shape = (
-                            int(num_experts),
-                            int(hidden_size),
-                            int(intermediate_size_per_partition),
-                        )
-
-                        def _noop_moe_loader(*args, **kwargs):
-                            return True
-
-                        for pname in ("w13_weight", "w2_weight"):
-                            p = torch.nn.Parameter(
-                                torch.empty((0,), dtype=params_dtype),
-                                requires_grad=False,
-                            )
-                            set_weight_attrs(p, {"weight_loader": _noop_moe_loader})
-                            layer.register_parameter(pname, p)
-
-                    def get_fused_moe_quant_config(self, layer):
-                        return None
-
-                    @torch.no_grad()
-                    def process_weights_after_loading(self, layer) -> None:
-                        try:
-                            from vllm.distributed import (  # type: ignore[import-not-found]
-                                get_tensor_model_parallel_rank,
-                                get_tensor_model_parallel_world_size,
-                            )
-
-                            tp_size = int(get_tensor_model_parallel_world_size())
-                            tp_rank = int(get_tensor_model_parallel_rank())
-                        except Exception:  # noqa: BLE001
-                            tp_size, tp_rank = 1, 0
-
-                        dev = (
-                            f"cuda:{torch.cuda.current_device()}"
-                            if torch.cuda.is_available()
-                            else "cpu"
-                        )
-                        topk = int(
-                            getattr(layer, "top_k", None)
-                            or getattr(self.moe, "top_k", None)
-                            or 8
-                        )
-                        tier = self.parent_cfg.get_loop_tier(
-                            device=dev, tp=tp_size, rank=tp_rank, topk=topk
-                        )
-                        store, bound_pol = tier.bind_slot(
-                            self.effective_slot, is_mtp=self.is_mtp
-                        )
-                        if self._shape is not None and (
-                            store.E,
-                            store.H,
-                            store.I,
-                        ) != self._shape:
-                            raise ValueError(
-                                f"{self.prefix}: EXL3 checkpoint geometry "
-                                f"(E={store.E}, H={store.H}, I={store.I}) != model "
-                                f"{self._shape}"
-                            )
-                        self._tier = tier
-                        self._store = store
-                        self.l2_policy = bound_pol
-                        if tier.device.type == "cuda":
-                            tier.ensure_exec_tier(topk=topk)
-
-                    def apply(
-                        self,
-                        layer,
-                        x,
-                        topk_weights,
-                        topk_ids,
-                        shared_experts,
-                        shared_experts_input,
-                    ):
-                        if self._tier is None:
-                            raise RuntimeError(
-                                f"{self.prefix}: EXL3 MoE weights not initialized; "
-                                "process_weights_after_loading() must run before apply()."
-                            )
-                        return self._tier.forward_topk(
-                            self.phys_layer, x, topk_ids, topk_weights
-                        )
-
-                return _BoundExl3MoE(layer.moe_config, self.inner)
+                return _BoundExl3MoE(
+                    layer.moe_config, self, self.inner, prefix, slot, phys, is_mtp, pol
+                )
             return self._mxfp8.get_quant_method(layer, prefix)
 
+    _TopLevelVllmExl3Glm54Config.__name__ = "VllmExl3Glm54Config"
+    _TopLevelVllmExl3Glm54Config.__qualname__ = "VllmExl3Glm54Config"
+    _TopLevelVllmExl3Glm54Config.__module__ = __name__
+    VllmExl3Glm54Config = _TopLevelVllmExl3Glm54Config
+    return True
+
+
+def register_vllm_exl3_plugin() -> bool:
+    """Register `@register_quantization_config("exl3")` inside a vLLM runtime.
+
+    Returns True when registered with vLLM, False when imported outside vLLM
+    (e.g. CPU-only unit tests).
+    """
+    try:
+        from vllm.model_executor.layers.quantization import (  # type: ignore[import-not-found]
+            QUANTIZATION_METHODS,
+            register_quantization_config,
+        )
+    except ImportError:
+        return False
+
+    if not _ensure_vllm_classes():
+        return False
+
+    if "exl3" in QUANTIZATION_METHODS:
+        return True
+
+    register_quantization_config("exl3")(VllmExl3Glm54Config)
     return True
 
 
