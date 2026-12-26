@@ -351,11 +351,20 @@ class TestSassAuditSm103a(unittest.TestCase):
         self.assertTrue(any(f.law_id == "SCALAR_FP32_OR_SHFL_MAX" for f in kr.findings))
 
     def test_cuobjdump_multiline_parser_and_ctrl_word_decoding(self) -> None:
-        # Upper word with stall=8 (0x8 << 41 -> nibble10=0, nibble11=1? Check bit math directly!)
+        # Upper word with stall=8 (0x8 << 41), bit109=1 (no-yield), sched_mark=0;
+        # and stall=2, bit109=0 (Y=0 yield), sched_mark=EXEMPT (0b101 << 58) / START (0b001 << 58).
         hi_s08_noy = (8 << 41) | (1 << 45)
         hi_s02_y = (2 << 41)
-        self.assertEqual(sa.decode_blackwell_ctrl_word(hi_s08_noy), (8, False))
-        self.assertEqual(sa.decode_blackwell_ctrl_word(hi_s02_y), (2, True))
+        hi_s06_y_exempt = (6 << 41) | (sa.SCHED_MARK_EXEMPT << 58)
+        hi_s04_y_start = (4 << 41) | (sa.SCHED_MARK_START << 58)
+        self.assertEqual(sa.decode_blackwell_ctrl_word(hi_s08_noy), (8, False, 0))
+        self.assertEqual(sa.decode_blackwell_ctrl_word(hi_s02_y), (2, True, 0))
+        self.assertEqual(
+            sa.decode_blackwell_ctrl_word(hi_s06_y_exempt), (6, True, sa.SCHED_MARK_EXEMPT)
+        )
+        self.assertEqual(
+            sa.decode_blackwell_ctrl_word(hi_s04_y_start), (4, True, sa.SCHED_MARK_START)
+        )
 
         cuobj = "\n".join([
             "Fatbin elf code:",
@@ -1578,6 +1587,267 @@ class TestSassAuditSm103a(unittest.TestCase):
             ".endentry",
         ])
         self.assertEqual(len(sa.audit_sass_text(ok_rel).kernels[0].findings), 0)
+
+    def test_rd14_sched_marks_sb_first_n_sust_carry_imad_udp_and_dfma(self) -> None:
+        # 1. BAR_DEFER_ARM_D6: cumulative d >= 6 across ALU spacers (S=1+sp=4 [d=5] FAILS; d=6 & [S00, Y=0] PASS)
+        bad_d5 = "\n".join([
+            ".entry bar_defer_d5_spacer_bad",
+            "    [B------:R-:W-:-:S01] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W-:-:S04] IADD3 R4, R4, 0x1, RZ ;",
+            "    [B------:R-:W0:-:S02] LDS R6, [R8] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_d5 = sa.audit_sass_text(bad_d5).kernels[0]
+        self.assertEqual(kr_d5.bar_defer_arm_d6_hazards, 1)
+        self.assertEqual(kr_d5.findings[0].law_id, "BAR_DEFER_ARM_D6")
+        self.assertEqual(kr_d5.findings[0].severity, "error")
+
+        ok_d6 = bad_d5.replace("S04", "S05")  # 1 + 5 = 6 -> clean!
+        self.assertEqual(len(sa.audit_sass_text(ok_d6).kernels[0].findings), 0)
+
+        ok_hard_drain = "\n".join([
+            ".entry bar_defer_s00_y0_hard_drain_ok",
+            "    [B------:R-:W-:-:S00] BAR.SYNC.DEFER_BLOCKING 0x0 ;",
+            "    [B------:R-:W0:-:S02] LDS R6, [R8] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_hard_drain).kernels[0].findings), 0)
+
+        # 2. BAR_EXEMPT_PENDING_CLOBBER (both cuobjdump hi_word & frozen SASS; SYNCS.ARRIVE [EX] safe!)
+        hi_s06_ex = (6 << 41) | (sa.SCHED_MARK_EXEMPT << 58)
+        hi_s02_ok = (2 << 41)
+        cuobj_bar_ex = "\n".join([
+            "        Function : _Z10bar_ex_badv",
+            "        /*0000*/ BAR.ARV 0x1, 0x40 ; /* 0x0000004000007b1d */",
+            f"                                     /* 0x{hi_s06_ex:016x} */",
+            "        /*0010*/ SYNCS.ARRIVE.TRANS64.A1T0 [UR4] ; /* 0x000000000000791a */",
+            f"                                                   /* 0x{hi_s06_ex:016x} */",
+            "        /*0020*/ EXIT ; /* 0x000000000000794d */",
+            f"                        /* 0x{hi_s02_ok:016x} */",
+        ])
+        kr_bex = sa.audit_sass_text(cuobj_bar_ex).kernels[0]
+        self.assertEqual(kr_bex.bar_exempt_clobber_hazards, 1)
+        self.assertEqual(len(kr_bex.findings), 1)
+        self.assertEqual(kr_bex.findings[0].law_id, "BAR_EXEMPT_PENDING_CLOBBER")
+        self.assertEqual(kr_bex.findings[0].severity, "error")
+
+        # 3. ASYNC_PROXY_DUAL_EXEMPT: FENCE.VIEW.ASYNC.S [EX] + UBLKCP [EX] lacking MEMBAR.ALL.CTA
+        bad_dual_ex = "\n".join([
+            ".entry async_dual_ex_bad",
+            "    [B------:R-:W-:-:S02:EX] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W0:-:S02:EX] UBLKCP.G.S [UR4], [UR6] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_dex = sa.audit_sass_text(bad_dual_ex).kernels[0]
+        self.assertEqual(kr_dex.async_proxy_dual_exempt_hazards, 1)
+        self.assertEqual(kr_dex.findings[0].law_id, "ASYNC_PROXY_DUAL_EXEMPT")
+        self.assertEqual(kr_dex.findings[0].severity, "error")
+
+        ok_dual_ex_membar = "\n".join([
+            ".entry async_dual_ex_membar_ok",
+            "    [B------:R-:W-:-:S02:EX] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W-:-:S02:EX] MEMBAR.ALL.CTA ;",
+            "    [B------:R-:W0:-:S02:EX] UBLKCP.G.S [UR4], [UR6] ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_dual_ex_membar).kernels[0].findings), 0)
+
+        # Single-EXEMPT (f0_uEX or fEX_u0) is 0/444 safe; frozen BAR.SYNC [EX] fails!
+        ok_single_ex = "\n".join([
+            ".entry async_single_ex_ok",
+            "    [B------:R-:W-:-:S02:EX] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W0:-:S02] UBLKCP.G.S [UR4], [UR6] ;",
+            "    [B0-----:R-:W-:-:S02] FENCE.VIEW.ASYNC.S ;",
+            "    [B------:R-:W1:-:S02:EX] UBLKCP.G.S [UR4], [UR6] ;",
+            "    [B-1----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_single_ex).kernels[0].findings), 0)
+
+        bad_bar_frozen_ex = "\n".join([
+            ".entry bar_frozen_ex_bad",
+            "    [B------:R-:W-:-:S06] BAR.SYNC 0x1 [EX] ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(sa.audit_sass_text(bad_bar_frozen_ex).kernels[0].bar_exempt_clobber_hazards, 1)
+
+        # 4. Unified LDG+TLD/TLD4/SULD SBx & FIRST_N 53 -> 54 cross-barrier freeze
+        sb55_tmu_bad = (
+            [".entry sb55_tmu_bad"]
+            + [f"    [B------:R-:W5:-:S02] TLD4.B.LZ.P R8, R4, 0x0, 0x0 ;" for _ in range(30)]
+            + [f"    [B------:R-:W5:-:S02] SULD.D.BA.2D.STRONG.SM.IGN R12, [R14], 0x0 ;" for _ in range(25)]
+            + ["    [B-----5:R-:W-:-:S05] EXIT ;", ".endentry"]
+        )
+        kr_55t = sa.audit_sass_text("\n".join(sb55_tmu_bad)).kernels[0]
+        self.assertEqual(kr_55t.sb_overflow_54_hazards, 1)
+        self.assertEqual(kr_55t.findings[0].law_id, "SB_CAPACITY_OVERFLOW_54")
+        sb_first54_bad = (
+            [".entry sb_first54_cross_bad"]
+            + [f"    [B------:R-:W5:-:S02] LDG.E.64 R4, [R2.64+0x{i*8:x}] ;" for i in range(27)]
+            + [f"    [B------:R-:W5:-:S02] TLD.LZ.P R8, R4, 0x0, 0x0 ;" for _ in range(27)]
+            + [
+                "    [B------:R-:W4:-:S02] SULD.D.BA.2D.STRONG.SM.IGN R12, [R14], 0x0 ;",
+                "    [B----45:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ]
+        )
+        kr_fn = sa.audit_sass_text("\n".join(sb_first54_bad)).kernels[0]
+        self.assertEqual(kr_fn.sb_first_n_53_freezes, 1)
+        self.assertEqual(kr_fn.findings[0].law_id, "SB_FIRST_N_53_CROSS_BARRIER_FREEZE")
+        self.assertEqual(kr_fn.findings[0].severity, "error")
+
+        sb_first53_ok = (
+            [".entry sb_first53_cross_ok"]
+            + [f"    [B------:R-:W5:-:S02] LDG.E.64 R4, [R2.64+0x{i*8:x}] ;" for i in range(27)]
+            + [f"    [B------:R-:W5:-:S02] TLD.LZ.P R8, R4, 0x0, 0x0 ;" for _ in range(26)]
+            + [
+                "    [B------:R-:W4:-:S02] SULD.D.BA.2D.STRONG.SM.IGN R12, [R14], 0x0 ;",
+                "    [B----45:R-:W-:-:S05] EXIT ;",
+                ".endentry",
+            ]
+        )
+        self.assertEqual(len(sa.audit_sass_text("\n".join(sb_first53_ok)).kernels[0].findings), 0)
+
+        # 5. SUST_TO_TLD_STALE_L1 (CCTL.IVALL-immune; SULD clean!)
+        bad_sust = "\n".join([
+            ".entry sust_to_tld_stale_bad",
+            "    [B------:R0:W-:-:S02] SUST.D.BA.2D.STRONG.SM.IGN [R4], R6, 0x0 ;",
+            "    [B------:R-:W-:-:S04] MEMBAR.SC.GPU ;",
+            "    [B------:R-:W-:-:S04] CCTL.IVALL ;",
+            "    [B------:R-:W1:-:S02] TLD.LZ.P R8, R4, 0x0, 0x0 ;",
+            "    [B-1----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_st = sa.audit_sass_text(bad_sust).kernels[0]
+        self.assertEqual(kr_st.sust_to_tld_stale_l1_hazards, 1)
+        self.assertEqual(kr_st.findings[0].law_id, "SUST_TO_TLD_STALE_L1")
+        self.assertEqual(kr_st.findings[0].severity, "error")
+        self.assertIn("CCTL.IVALL", kr_st.findings[0].message)
+
+        ok_sust_suld = bad_sust.replace(
+            "TLD.LZ.P R8, R4, 0x0, 0x0", "SULD.D.BA.2D.STRONG.SM.IGN R8, [R4], 0x0"
+        )
+        self.assertEqual(len(sa.audit_sass_text(ok_sust_suld).kernels[0].findings), 0)
+
+        ok_sust_kernel_boundary = "\n".join([
+            ".entry sust_writer_kernel",
+            "    [B------:R0:W-:-:S02] SUST.D.BA.2D.STRONG.SM.IGN [R4], R6, 0x0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+            ".entry tld_reader_kernel",
+            "    [B------:R-:W1:-:S02] TLD.LZ.P R8, R4, 0x0, 0x0 ;",
+            "    [B-1----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(sa.audit_sass_text(ok_sust_kernel_boundary).total_findings, 0)
+
+        # 6. P0_CARRY_IADD3_IMAD_X_S05: IADD3 -> IMAD.X < 5 FAILS at S04; IADD3 -> IADD3.X < 4 FAILS at S03
+        bad_imad_x = "\n".join([
+            ".entry carry_iadd3_imad_x_s04_bad",
+            "    [B------:R-:W-:-:S04] IADD3 R4, P0, R2, R3, RZ ;",
+            "    [B------:R-:W-:-:S02] IMAD.X R6, R5, 0x1, R7, P0 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_cx = sa.audit_sass_text(bad_imad_x).kernels[0]
+        self.assertEqual(kr_cx.p0_carry_stall_hazards, 1)
+        self.assertEqual(kr_cx.findings[0].law_id, "P0_CARRY_IADD3_IMAD_X_S05")
+        self.assertEqual(kr_cx.findings[0].severity, "error")
+
+        self.assertEqual(len(sa.audit_sass_text(bad_imad_x.replace("S04", "S05")).kernels[0].findings), 0)
+
+        bad_iadd3_x = "\n".join([
+            ".entry carry_iadd3_x_s03_bad",
+            "    [B------:R-:W-:-:S03] IADD3.X R4, P0, R2, R3, RZ, P1, !PT ;",
+            "    [B------:R-:W-:-:S02] IADD3.X R6, R5, R7, RZ, P0, !PT ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_ix = sa.audit_sass_text(bad_iadd3_x).kernels[0]
+        self.assertEqual(kr_ix.p0_carry_stall_hazards, 1)
+        self.assertEqual(kr_ix.findings[0].law_id, "P0_CARRY_IADD3_IMAD_X_S05")
+        self.assertEqual(len(sa.audit_sass_text(bad_iadd3_x.replace("S03", "S04")).kernels[0].findings), 0)
+
+        # 7. IMAD_HI_ODD_RC_TRAP715 & IMAD_WIDE_RDHI_S04
+        bad_imad_hi = "\n".join([
+            ".entry imad_hi_odd_rc_bad",
+            "    [B------:R-:W-:-:S04] IMAD.HI.U32 R4, R2, R3, R7 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_hi = sa.audit_sass_text(bad_imad_hi).kernels[0]
+        self.assertEqual(kr_hi.imad_hi_odd_rc_traps, 1)
+        self.assertEqual(kr_hi.findings[0].law_id, "IMAD_HI_ODD_RC_TRAP715")
+        self.assertEqual(kr_hi.findings[0].severity, "error")
+
+        for good_rc in ("R6", "RZ"):
+            self.assertEqual(
+                len(sa.audit_sass_text(bad_imad_hi.replace("R7", good_rc)).kernels[0].findings), 0
+            )
+
+        bad_wide_rdhi = "\n".join([
+            ".entry imad_wide_rdhi_s03_bad",
+            "    [B------:R-:W-:-:S03] IMAD.WIDE.U32 R8, R2, R3, R4 ;",
+            "    [B------:R-:W-:-:S04] IMAD.WIDE.U32 R12, R9, R2, R10 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_wh = sa.audit_sass_text(bad_wide_rdhi).kernels[0]
+        self.assertEqual(kr_wh.imad_wide_rdhi_s04_hazards, 1)
+        self.assertEqual(kr_wh.findings[0].law_id, "IMAD_WIDE_RDHI_S04")
+        self.assertEqual(kr_wh.findings[0].severity, "error")
+
+        bad_wide_rdhi_rb = bad_wide_rdhi.replace("R12, R9, R2, R10", "R12, R2, R9, R10")
+        self.assertEqual(sa.audit_sass_text(bad_wide_rdhi_rb).kernels[0].imad_wide_rdhi_s04_hazards, 1)
+
+        # S04 passes; Rd->Rc (S01) and Rd_lo->Ra (S01) pass!
+        self.assertEqual(
+            len(sa.audit_sass_text(bad_wide_rdhi.replace("S03", "S04")).kernels[0].findings), 0
+        )
+        ok_wide_acc_and_lo = "\n".join([
+            ".entry imad_wide_acc_lo_s01_ok",
+            "    [B------:R-:W-:-:S01] IMAD.WIDE.U32 R8, R2, R3, R8 ;",
+            "    [B------:R-:W-:-:S01] IMAD.WIDE.U32 R12, R8, R3, R10 ;",
+            "    [B------:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        self.assertEqual(len(sa.audit_sass_text(ok_wide_acc_and_lo).kernels[0].findings), 0)
+
+        # 8. P1 advisories: UDP_BITOPS_OFFLOAD_ADVISORY & DFMA_PADDED_STATIC_NOP_ADVISORY
+        adv_sfu_dfma = "\n".join([
+            ".entry rd14_p1_advisories",
+            "    [B------:R-:W0:-:S04] POPC R4, R2 ;",
+            "    [B0-----:R-:W1:-:S04] DFMA R6, R8, R10, R12 ;",
+            "    [B------:R-:W-:-:S15] NOP ;",
+            "    [B------:R-:W-:-:S15] NOP ;",
+            "    [B------:R-:W-:-:S15] NOP ;",
+            "    [B------:R-:W-:-:S15] NOP ;",
+            "    [B-1----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_adv = sa.audit_sass_text(adv_sfu_dfma).kernels[0]
+        adv_laws = {f.law_id: f.severity for f in kr_adv.findings}
+        self.assertEqual(kr_adv.sfu_bitops_ops, 1)
+        self.assertEqual(kr_adv.dfma_padded_ops, 1)
+        self.assertEqual(adv_laws.get("UDP_BITOPS_OFFLOAD_ADVISORY"), "info")
+        self.assertEqual(adv_laws.get("DFMA_PADDED_STATIC_NOP_ADVISORY"), "info")
+
+        clean_udp_dfma = "\n".join([
+            ".entry rd14_clean_udp_unpadded_dfma",
+            "    [B------:R-:W-:-:S04] UPOPC UR4, UR2 ;",
+            "    [B------:R-:W0:-:S02] DFMA R6, R8, R10, R12 ;",
+            "    [B0-----:R-:W-:-:S05] EXIT ;",
+            ".endentry",
+        ])
+        kr_cln = sa.audit_sass_text(clean_udp_dfma).kernels[0]
+        self.assertEqual(kr_cln.udp_bitops_ops, 1)
+        self.assertEqual(kr_cln.dfma_padded_ops, 0)
+        self.assertEqual(len(kr_cln.findings), 0)
 
 
 class TestTcgen05Formats(unittest.TestCase):

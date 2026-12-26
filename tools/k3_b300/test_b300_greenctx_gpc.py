@@ -382,6 +382,115 @@ class TestB300GreenCtxAndL2Policy(unittest.TestCase):
             bg.compute_b300_w128_footprint(64, w_halo=0, compute_capability=(12, 0))
         self.assertIn("715", str(ctx_w128_sm120.exception))
 
+    def test_rd14_memcpy_batch_lazy_cublas_fp4_portability_and_tmu_notes(self) -> None:
+        # Verify __all__ exports
+        for sym in (
+            "CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE",
+            "B300_MIN_SAFE_CUBLAS_VERSION",
+            "recommend_memcpy_batch_policy",
+            "validate_lazy_module_loading_for_memop",
+            "validate_b300_cublas_version",
+            "describe_fp4_mma_portability",
+        ):
+            self.assertIn(sym, bg.__all__)
+
+        # 1. recommend_memcpy_batch_policy (NN-1..NN-4, NN-S2, NN-S3)
+        p_small = bg.recommend_memcpy_batch_policy(24_576, 1024, arch="sm_103a")
+        self.assertEqual(p_small.channel_without_flags, "COMPUTE_INLINE")
+        self.assertTrue(p_small.require_prefer_overlap_flag)
+        self.assertEqual(p_small.memcpy_flags, bg.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE)
+        self.assertFalse(p_small.allow_event_disable_timing_fallback)
+        self.assertIn("cudaEventDisableTiming", p_small.fallback_recipe)
+        self.assertEqual(p_small.h2d_loop_regime, "two_slot_spill_1025_to_24576b")
+        self.assertEqual(p_small.recommended_batch_cap, 64)
+
+        p_1024 = bg.recommend_memcpy_batch_policy(1_024, 32, arch="sm_103a")
+        self.assertEqual(p_1024.h2d_loop_regime, "unlimited_inline_le_1024b")
+        p_1025 = bg.recommend_memcpy_batch_policy(1_025, 32, arch="sm_103a")
+        self.assertEqual(p_1025.h2d_loop_regime, "two_slot_spill_1025_to_24576b")
+
+        p_large_sm120 = bg.recommend_memcpy_batch_policy(117_216, 4096, arch="sm_120a")
+        self.assertEqual(p_large_sm120.channel_without_flags, "ASYNC_MEMCPY")
+        self.assertFalse(p_large_sm120.require_prefer_overlap_flag)
+        self.assertEqual(p_large_sm120.memcpy_flags, 0x0)
+        self.assertEqual(p_large_sm120.recommended_cap_range, (64, 128))
+        self.assertEqual(p_large_sm120.recommended_batch_cap, 128)
+        self.assertEqual(p_large_sm120.h2d_loop_regime, "async_memcpy_ge_24577b")
+
+        p_d2h = bg.recommend_memcpy_batch_policy(4_096, 1024, arch="sm_103a", direction="d2h")
+        self.assertEqual(p_d2h.channel_without_flags, "ASYNC_MEMCPY")
+        self.assertFalse(p_d2h.require_prefer_overlap_flag)
+        self.assertEqual(p_d2h.h2d_loop_regime, "d2h_100pct_async_memcpy")
+
+        # 2. validate_lazy_module_loading_for_memop (NN-5, NN-S4)
+        with self.assertRaises(ValueError) as ctx_lazy:
+            bg.validate_lazy_module_loading_for_memop(env={}, prewarmed_all_kernels=False)
+        self.assertIn("cudaStreamNonBlocking", str(ctx_lazy.exception))
+        self.assertIn("cudaFuncGetAttributes", str(ctx_lazy.exception))
+
+        with self.assertRaises(ValueError) as ctx_nb:
+            bg.validate_lazy_module_loading_for_memop(
+                env={"CUDA_MODULE_LOADING": "LAZY"},
+                prewarmed_all_kernels=False,
+                uses_nonblocking_streams=True,
+            )
+        self.assertIn("cudaStreamNonBlocking", str(ctx_nb.exception))
+
+        v_eager = bg.validate_lazy_module_loading_for_memop(env={"CUDA_MODULE_LOADING": "EAGER"})
+        self.assertTrue(v_eager.safe)
+        self.assertEqual(v_eager.cure, "CUDA_MODULE_LOADING=EAGER")
+
+        v_warm = bg.validate_lazy_module_loading_for_memop(
+            env={"CUDA_MODULE_LOADING": "LAZY"}, prewarmed_all_kernels=True
+        )
+        self.assertTrue(v_warm.safe)
+
+        v_fga = bg.validate_lazy_module_loading_for_memop(
+            env={"CUDA_MODULE_LOADING": "LAZY"}, preloaded_via_func_get_attributes=True
+        )
+        self.assertTrue(v_fga.safe)
+        self.assertIn("cudaFuncGetAttributes", v_fga.cure)
+
+        # 3. validate_b300_cublas_version (NN-9, NN-10, NN-S1)
+        for bad_ver in (130101, 130401, 130600, 130801):
+            with self.assertRaises(ValueError) as ctx_cb:
+                bg.validate_b300_cublas_version(bad_ver, arch="sm_103a")
+            msg = str(ctx_cb.exception)
+            self.assertIn("ALGO_ID=66", msg)
+            self.assertIn("1,784", msg)
+            self.assertIn("272", msg)
+
+        v_b300_ok = bg.validate_b300_cublas_version(130802, arch="sm_103a")
+        self.assertTrue(v_b300_ok.safe)
+        self.assertFalse(v_b300_ok.sm120_arch_immune)
+        self.assertTrue(v_b300_ok.sm_count_target_safe)
+
+        v_sm120_ok = bg.validate_b300_cublas_version(130101, arch="sm_120a")
+        self.assertTrue(v_sm120_ok.safe)
+        self.assertTrue(v_sm120_ok.sm120_arch_immune)
+        self.assertIn("ARCH_MISMATCH", v_sm120_ok.guidance)
+        self.assertIn("8", v_sm120_ok.guidance)
+
+        # 4. describe_fp4_mma_portability (Blackwell Gen-2 FP4 MMA Law)
+        fp4 = bg.describe_fp4_mma_portability()
+        self.assertIn("SM120 (OMMA.SF) == B300 (UTCOMMA) != B200", fp4.equivalence)
+        self.assertEqual(fp4.q_formula, "q = max(S, raw_exp(C)) - 35")
+        self.assertEqual(fp4.merge_group_k, 16)
+        self.assertEqual(fp4.max_r_minus_s, 12)
+        self.assertEqual(fp4.accumulator_span_bits, 48)
+        self.assertEqual(fp4.sm120_vs_b300_diffs, 0)
+        self.assertEqual(fp4.sm120_vs_b300_checked, 38_426)
+        self.assertEqual(fp4.b200_identical_divergences, 206)
+        self.assertEqual(fp4.cta_group_2_vs_1_diffs, 0)
+        self.assertEqual(fp4.cta_group_2_vs_1_checked, 250_839_040)
+        self.assertTrue(fp4.mxf4_k96_2cta_supported)
+
+        # 5. Updated recommend_ldg_l2_hint TMU/SUST metadata
+        g_b300_tmu = bg.recommend_ldg_l2_hint(64, access_pattern="sparse", compute_capability=(10, 3))
+        self.assertIn("128 B", g_b300_tmu.tmu_l2_note)
+        self.assertIn("SUST", g_b300_tmu.tmu_l2_note)
+        self.assertIn("CCTL.IVALL-immune", g_b300_tmu.tmu_l2_note)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

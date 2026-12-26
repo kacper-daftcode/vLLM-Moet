@@ -43,6 +43,21 @@ The connector's save-before-evict invariant (offloading/scheduler.py, kept uncha
   * A store reads the GPU KV only after the compute stream's work that wrote it (`stream.wait_stream(compute)`); a
     load's destination blocks are written only after pending writes / zeroing to them on the compute stream
     (the load waits for an event recorded on the compute stream at submission).
+
+RD14 certified Copy Engine & cuBLAS policies (`NN-1`, `NN-2`, `NN-S1`, `NN-S2`, `NN-S3`; B300 R580 & SM120 R610):
+  * Uniform `117,216 B` `/dev/shm` `cuMemcpyBatchAsync` swaps (`ORDER_ANY` load, `ORDER_STREAM` store) and 8-stream
+    `4 KiB` stress are 100% bit-exact (`0` errors, `0` Xids). For large uniform H2D lists (`117,216 B` pieces),
+    chunking batch calls to `cap = 64..128` boosts end-to-end throughput by `+12.4%..+13.1%` (`+12.7%` B300 /
+    `+13.1%` SM120 mixed wall BW; `cap=128` slightly edges out `cap=64` on SM120 solo H2D) by overlapping `~1.18 ms`
+    of host descriptor construction with GPU DMA instead of stalling on a single uncapped batch.
+  * H2D `cuMemcpyBatchAsync` with pieces `<= 24,576 B` (24 KiB) on an idle stream suffers a real `2.37-3.04x` B300 /
+    `1.74-2.30x` SM120 CPU-inline `COMPUTE` pushbuffer cliff (`>= 24,577 B` and all D2H route 100% to `ASYNC_MEMCPY`):
+    always pass `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (`0x1`) on `<= 24 KiB` H2D batches (`+3.6%..+16.5%`
+    over `cudaEventRecord`, zero single-call scope pitfall), or fall back to recording a timing-enabled
+    `cudaEventRecord(ev, stream)` immediately before *each* batch call (NEVER `cudaEventDisableTiming`).
+  * `ds41-flash` SM120 (`sm_120a`) running cuBLAS `13.1.1.3` is architecturally immune to B300's `ALGO_ID=66` split-K
+    tail-loss bug (`AlgoCheck(id=66) = 8 [ARCH_MISMATCH]`, `0 / 172,261` errors across `13.1.1.3`/`13.4.1.3`/`13.8.2.12`);
+    B300 (`sm_103a`) requires `cuBLAS >= 13.8.2.12` (`130802`).
 """
 from __future__ import annotations
 
@@ -323,7 +338,17 @@ class StoreDrain(_Worker):
 
 
 class LoadFeeder(_Worker):
-    """memmove the pageable region -> pinned staging, then issue staging -> GPU on the transfer stream (in order)."""
+    """memmove the pageable region -> pinned staging, then issue staging -> GPU on the transfer stream (in order).
+
+    RD14 (`NN-1`/`NN-2`/`NN-S2`/`NN-S3`) H2D `cuMemcpyBatchAsync` notes:
+      - `117,216 B` KV pieces sit well above the `24,576 B` inline `COMPUTE` cliff (`>= 24,577 B` routes 100%
+        to `ASYNC_MEMCPY`), and chunking large uniform H2D lists to `cap = 64..128` pieces per batch overlaps
+        host descriptor construction with DMA for `+12.4%..+13.1%` end-to-end BW.
+      - Any future H2D batch caller issuing pieces `<= 24,576 B` MUST set
+        `CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (`0x1`) (or record a timing-enabled `cudaEventRecord`
+        immediately before each individual batch call; never `cudaEventDisableTiming`, and note single-call
+        scope on `chunk.start_event.record(stream)` when multiple chunks are issued back-to-back).
+    """
 
     def _process(self, chunk: _Chunk) -> None:
         t0 = time.monotonic()
@@ -339,6 +364,9 @@ class LoadFeeder(_Worker):
             stg_t = torch.from_numpy(chunk.stg_ptrs.view(np.int64))
             sizes_t = torch.from_numpy(chunk.sizes)
             assert chunk.swap_fn is not None and chunk.dev_ptrs is not None
+            # RD14 NN-1/NN-2/NN-S2/NN-S3: `117,216 B` H2D batches (>= 24,577 B) execute 100% on ASYNC_MEMCPY;
+            # keep `cap = 64..128` for large uniform lists, and set CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE (0x1)
+            # (or per-call timing-enabled cudaEventRecord, never cudaEventDisableTiming) if piece_bytes <= 24,576 B.
             chunk.swap_fn(stg_t, chunk.dev_ptrs, sizes_t, is_src_access_order_any=True)
             if chunk.last:
                 chunk.end_event.record(stream)

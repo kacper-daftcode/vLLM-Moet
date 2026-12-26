@@ -125,6 +125,15 @@ SM120_FORBIDDEN_MPS_PCTS: frozenset[int] = frozenset({25, 74})
 SM120_PARETO_MPS_PAIR: tuple[int, int] = (26, 75)  # 26% -> 48 SMs, 75% -> 140 SMs
 CUDA_DEVICE_MAX_CONNECTIONS_RECOMMENDED = 32
 
+# RD14 Front NN certified Copy Engine, LAZY module-loading & cuBLAS split-K constants
+CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE = 0x1
+BLACKWELL_H2D_BATCH_INLINE_CLIFF_BYTES = 24_576      # <= 24,576 B inline COMPUTE; >= 24,577 B ASYNC_MEMCPY
+BLACKWELL_H2D_LOOP_SPILL_THRESHOLD_BYTES = 1_024     # <= 1,024 B unlimited inline; 1,025..24,576 B 2-slot spill
+BLACKWELL_MEMCPY_BATCH_CAP_RANGE: tuple[int, int] = (64, 128)
+B300_MIN_SAFE_CUBLAS_VERSION = 130802                # cuBLAS >= 13.8.2.12 fixes ALGO_ID=66 & TF32/sm=16 losses
+B300_CUBLAS_SPLITK_BROKEN_ALGO_ID = 66
+B300_CUBLAS_SPLITK_TILE_BYTES = 128                  # B = 128 / sizeof(dtype) (FP16/BF16=64, FP8=128, TF32=32)
+
 # ---------------------------------------------------------------------------
 # L2 cache-policy descriptors, 16-way L2 persistence & TMA L2_PROMOTION constants
 # ---------------------------------------------------------------------------
@@ -268,6 +277,70 @@ class L2GatherPolicy:
     desc_ur_hi: int | None
     ptx_recipe: str
     expected_benefit: str
+    tmu_l2_note: str = ""
+
+
+@dataclass(frozen=True)
+class MemcpyBatchPolicy:
+    """Certified RD14 (`NN-1..NN-4`, `NN-S2`, `NN-S3`) `cuMemcpyBatchAsync` channel & batching policy."""
+
+    arch: str
+    piece_bytes: int
+    total_pieces: int
+    direction: str
+    channel_without_flags: str
+    require_prefer_overlap_flag: bool
+    memcpy_flags: int
+    allow_event_disable_timing_fallback: bool
+    fallback_recipe: str
+    recommended_batch_cap: int | None
+    recommended_cap_range: tuple[int, int]
+    h2d_loop_regime: str
+    guidance: str
+
+
+@dataclass(frozen=True)
+class LazyModuleLoadingVerdict:
+    """Certified RD14 (`NN-5`, `NN-S4`) `CUDA_MODULE_LOADING=LAZY` + `cuStreamWaitValue*` safety verdict."""
+
+    module_loading_mode: str
+    safe: bool
+    cure: str
+    nonblocking_stream_is_unsafe: bool
+    guidance: str
+
+
+@dataclass(frozen=True)
+class CublasVersionVerdict:
+    """Certified RD14 (`NN-9`, `NN-10`, `NN-S1`) cuBLAS `ALGO_ID=66` split-K version & arch verdict."""
+
+    arch: str
+    cublas_version: int
+    min_safe_version: int
+    safe: bool
+    sm120_arch_immune: bool
+    sm_count_target_safe: bool
+    guidance: str
+
+
+@dataclass(frozen=True)
+class Fp4MmaPortability:
+    """Certified RD14 (`MM-1..MM-3` + GPU 6 `threeway_audit`) Blackwell Gen-2 FP4 MMA portability law."""
+
+    law_name: str
+    equivalence: str
+    q_formula: str
+    merge_group_k: int
+    max_r_minus_s: int
+    accumulator_span_bits: int
+    sm120_vs_b300_diffs: int
+    sm120_vs_b300_checked: int
+    b200_identical_divergences: int
+    cta_group_2_vs_1_diffs: int
+    cta_group_2_vs_1_checked: int
+    mxf4_k96_2cta_supported: bool
+    sm120_188sm_determinism_checked: int
+    summary: str
 
 
 @dataclass(frozen=True)
@@ -779,7 +852,7 @@ def recommend_ldg_l2_hint(
 ) -> L2GatherPolicy:
     """Recommend exact PTX L2 promotion hint and optional `createpolicy` `desc[UR]` rescue.
 
-    Encodes Note #021:
+    Encodes Note #021 & RD14 Front LL (`LL-2`, `LL-5`, `LL-6`, `LL-7`, `LL-8`):
       - On B300 (`sm_103a`), bare `L2::NONE` silently promotes every miss to `128 B`. Explicit
         `L2::64B` (`LDG.E.LTC64B`) on `<= 64 B` sparse gathers saves `112.6-153.6 W` GPU
         (`59.1-79.0 W` HBM3e) with `+2.0%` real EmbeddingBag BW and `0.0%` penalty.
@@ -787,6 +860,15 @@ def recommend_ldg_l2_hint(
       - When `bypass_l1=True` (`L1::no_allocate`) and `reuse_in_l2=True`, attach explicit
         `createpolicy.fractional.L2::evict_normal.b64` (`desc[0x16f00000_00000000]`) so bare
         `LDG.E.NA.128` does not silently collapse to `1/16`-way `.EF`!
+      - B300 TMU (`TLD`/`TLD4`/`TEX`/`SULD`) enforces a mandatory `128 B` L2 fill (`-42.1%`
+        open-row penalty vs `LDG L2::64B`: `57.32` vs `99.03 Greq/s`, `+185.5 W`, `+21.0% pJ/B`;
+        at matched 2-lines/`1 KiB`-row locality `L2::64B` crushes `GOBcorner` `TLD4` `+75%` rate /
+        `-40.5% pJ/B`) with 3 mutually non-aliasing L1 tag domains (`LDG != TLD != SULD`).
+      - B300 `SUST` beats ALL 5 `STG` modes (`WB`, `NA`, `cs/EF`, `cg`, `wt`) on L2 scatter stores
+        (`+60.5%..+69.0%` 1-SM L2, `+19.5%..+34.5%` 148-SM L2, `-11.35% pJ/B` on `37 MiB` L2 `div`;
+        matches `4 B` DRAM WA cliff).
+      - P0 `SUST -> TLD 2D` silent stale-L1 hazard (`16/16 OLD`): `CCTL.IVALL` wipes ONLY `LDG` L1
+        (leaving `TLD 2D` and `SULD` resident in L1); cured ONLY by `SULD` or a kernel boundary!
     """
     if row_bytes <= 0:
         raise ValueError(f"row_bytes must be positive, got {row_bytes}")
@@ -853,6 +935,22 @@ def recommend_ldg_l2_hint(
     else:
         recipe = f'asm volatile("ld.global.ca{hint_qual}.v4.b32 {{%0,%1,%2,%3}}, [%4];" ...);'
 
+    if is_b300:
+        tmu_note = (
+            "RD14 B300 TMU/SUST (LL-2/5/7/8): TLD/TLD4/TEX/SULD enforce mandatory 128 B L2 fill "
+            "(-42.1% open-row penalty vs LDG L2::64B, +185.5 W, +21.0% pJ/B; matched 2-line/row "
+            "L2::64B beats GOBcorner TLD4 +75% / -40.5% pJ/B) across 3 non-aliasing L1 domains "
+            "(LDG != TLD != SULD); SUST beats all 5 STG modes (WB/NA/cs/cg/wt) +19.5..+34.5% 148-SM "
+            "L2 (-11.35% pJ/B); P0 SUST -> TLD 2D is CCTL.IVALL-immune (CCTL.IVALL wipes ONLY LDG "
+            "L1 — cure via SULD or kernel boundary)."
+        )
+    else:
+        tmu_note = (
+            "RD14 SM120 TMU/SUST (SM120 Explorer-measured LL-S2/S4/S5): TLD/TEX/SULD promote 32 B "
+            "in L2; STG_NA leaks 59.4% GDDR7 MemUtil at 188-SM L2_div (696 vs 621 pJ/B); P0 "
+            "SUST -> TLD 2D stale-L1 is likewise CCTL.IVALL-immune (cure via SULD or kernel boundary)."
+        )
+
     return L2GatherPolicy(
         compute_capability=compute_capability,
         row_bytes=int(row_bytes),
@@ -863,6 +961,7 @@ def recommend_ldg_l2_hint(
         desc_ur_hi=desc_hi,
         ptx_recipe=recipe,
         expected_benefit=benefit,
+        tmu_l2_note=tmu_note,
     )
 
 
@@ -1250,12 +1349,305 @@ def recommend_sm120_nccl_pcie_env(workload: str = "moe_a2a") -> dict[str, str]:
     return env
 
 
+def _normalize_blackwell_arch(arch: str) -> str:
+    norm = arch.strip().lower().replace("-", "_")
+    if norm in ("sm_103a", "sm103a", "sm_103", "sm103", "b300", "10.3", "103"):
+        return "sm_103a"
+    if norm in ("sm_120a", "sm120a", "sm_120", "sm120", "rtx_pro_6000", "12.0", "120"):
+        return "sm_120a"
+    raise ValueError(
+        f"Unsupported Blackwell arch {arch!r} (expected 'sm_103a' / 'b300' or 'sm_120a' / 'sm120')"
+    )
+
+
+def recommend_memcpy_batch_policy(
+    piece_bytes: int,
+    total_pieces: int,
+    arch: str = "sm_103a",
+    *,
+    direction: str = "h2d",
+) -> MemcpyBatchPolicy:
+    """Return certified RD14 (`NN-1..NN-4`, `NN-S2`, `NN-S3`) `cuMemcpyBatchAsync` policy.
+
+    Blind-certified on BOTH B300 (`sm_103a`, R580 `580.126.09`) and SM120 (`sm_120a`, R610 `610.43.02`):
+      - **H2D `<= 24,576 B` inline `COMPUTE` cliff:** without attributes or a pending timing event,
+        `cuMemcpyBatchAsync` takes the slow CPU-inline `COMPUTE` pushbuffer path (`2.37-3.04x` B300
+        cliff: `9.1-14.6 -> 34.7 GB/s`; `1.74-2.30x` SM120 cliff). Mandate
+        **`CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE` (`0x1`)** (native cure, `+3.6%..+16.5%` faster
+        than `cudaEventRecord` with zero single-call scope pitfall!). If constrained to an older API
+        wrapper lacking attribute flags, fallback to recording a timing-enabled `cudaEventRecord(ev, s)`
+        immediately before *every* batch call (**NEVER** `cudaEventDisableTiming`, which still pays
+        the `2.28x` B300 / `1.86x` SM120 cliff!).
+      - **Large uniform H2D batches (e.g. `117,216 B` KV offload):** chunk to **`cap = 64..128`**
+        (`+12.7%` B300 / `+12.4%..+13.1%` SM120 end-to-end BW by overlapping `~1.18 ms` CPU descriptor
+        construction with DMA; `cap=128` slightly edges out `cap=64` on SM120 solo H2D).
+      - **H2D `loop` (`cudaMemcpyAsync`) 3-regime thresholds:** `<= 1,024 B` unlimited inline,
+        `1,025..24,576 B` strict 2-slot inline spill (`2 COMPUTE + N-2 ASYNC_MEMCPY`), `>= 24,577 B`
+        `100% ASYNC_MEMCPY`. **D2H:** `100% ASYNC_MEMCPY` across all sizes.
+    """
+    if piece_bytes <= 0:
+        raise ValueError(f"piece_bytes must be positive, got {piece_bytes}")
+    if total_pieces <= 0:
+        raise ValueError(f"total_pieces must be positive, got {total_pieces}")
+    arch_norm = _normalize_blackwell_arch(arch)
+    dir_norm = direction.strip().lower()
+    if dir_norm not in ("h2d", "d2h"):
+        raise ValueError(f"direction must be 'h2d' or 'd2h', got {direction!r}")
+
+    if dir_norm == "d2h":
+        loop_regime = "d2h_100pct_async_memcpy"
+        channel_default = "ASYNC_MEMCPY"
+        need_flag = False
+        flags = 0x0
+        fallback = "None needed: D2H is 100% ASYNC_MEMCPY across 1 KiB..1 MiB."
+    else:
+        if piece_bytes <= BLACKWELL_H2D_LOOP_SPILL_THRESHOLD_BYTES:
+            loop_regime = "unlimited_inline_le_1024b"
+        elif piece_bytes <= BLACKWELL_H2D_BATCH_INLINE_CLIFF_BYTES:
+            loop_regime = "two_slot_spill_1025_to_24576b"
+        else:
+            loop_regime = "async_memcpy_ge_24577b"
+
+        if piece_bytes <= BLACKWELL_H2D_BATCH_INLINE_CLIFF_BYTES:
+            channel_default = "COMPUTE_INLINE"
+            need_flag = True
+            flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE
+            fallback = (
+                "Fallback only when CUmemcpyAttributes flags are unavailable: call timing-enabled "
+                "cudaEventRecord(ev, stream) immediately before EVERY cuMemcpyBatchAsync call "
+                "(single-call scope only; NEVER use cudaEventDisableTiming — still suffers 2.28x "
+                "B300 / 1.86x SM120 cliff!)."
+            )
+        else:
+            channel_default = "ASYNC_MEMCPY"
+            need_flag = False
+            flags = 0x0
+            fallback = "None needed: H2D >= 24,577 B routes 100% to ASYNC_MEMCPY natively."
+
+    rec_cap: int | None = None
+    if total_pieces > BLACKWELL_MEMCPY_BATCH_CAP_RANGE[0]:
+        rec_cap = 128 if arch_norm == "sm_120a" else 64
+
+    parts: list[str] = []
+    if dir_norm == "d2h":
+        parts.append(
+            f"RD14 ({arch_norm}) D2H {piece_bytes} B x {total_pieces}: 100% ASYNC_MEMCPY (no inline cliff)."
+        )
+    elif need_flag:
+        cliff_mult = "2.37-3.04x" if arch_norm == "sm_103a" else "1.74-2.30x"
+        parts.append(
+            f"RD14 ({arch_norm}) H2D {piece_bytes} B <= 24,576 B hits the real {cliff_mult} inline "
+            "COMPUTE pushbuffer cliff (9.1-14.6 -> 34.7 GB/s B300): mandate "
+            "CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE (0x1) (+3.6%..+16.5% over cudaEventRecord, "
+            "zero single-call scope pitfall; fallback: per-call timing-enabled cudaEventRecord, "
+            "NEVER cudaEventDisableTiming)."
+        )
+    else:
+        parts.append(
+            f"RD14 ({arch_norm}) H2D {piece_bytes} B >= 24,577 B runs natively on 100% ASYNC_MEMCPY."
+        )
+
+    if rec_cap is not None:
+        parts.append(
+            f"Chunk total_pieces={total_pieces} with cap=64..128 (recommended cap={rec_cap}) for "
+            "+12.4%..+13.1% end-to-end BW by overlapping ~1.18 ms host descriptor build with DMA."
+        )
+    parts.append(
+        "H2D loop thresholds: <=1,024 B unlimited inline, 1,025..24,576 B 2-slot spill, "
+        ">=24,577 B 100% ASYNC_MEMCPY; D2H 100% ASYNC_MEMCPY."
+    )
+
+    return MemcpyBatchPolicy(
+        arch=arch_norm,
+        piece_bytes=int(piece_bytes),
+        total_pieces=int(total_pieces),
+        direction=dir_norm,
+        channel_without_flags=channel_default,
+        require_prefer_overlap_flag=need_flag,
+        memcpy_flags=flags,
+        allow_event_disable_timing_fallback=False,
+        fallback_recipe=fallback,
+        recommended_batch_cap=rec_cap,
+        recommended_cap_range=BLACKWELL_MEMCPY_BATCH_CAP_RANGE,
+        h2d_loop_regime=loop_regime,
+        guidance=" ".join(parts),
+    )
+
+
+def validate_lazy_module_loading_for_memop(
+    env: Mapping[str, str] | None = None,
+    prewarmed_all_kernels: bool = False,
+    *,
+    preloaded_via_func_get_attributes: bool = False,
+    uses_nonblocking_streams: bool = False,
+) -> LazyModuleLoadingVerdict:
+    """Fail-closed RD14 (`NN-5`, `NN-S4`) guard for `CUDA_MODULE_LOADING=LAZY` + `cuStreamWaitValue*`.
+
+    Blind-certified on BOTH R580 (`580.126.09`, B300) and R610 (`610.43.02`, SM120):
+      - Under `CUDA_MODULE_LOADING=LAZY` (CUDA 12/13 default when unset), lazy per-function module
+        loading synchronizes the ENTIRE CUDA context across blocking AND non-blocking streams alike.
+      - **`cudaStreamNonBlocking` STILL 100% deadlocks** (`T03/T04/T08/T10` on both R580 & R610!),
+        and partial prewarming (warming only trigger OR only answer kernels) STILL 100% deadlocks!
+      - Certified cures: (1) `CUDA_MODULE_LOADING=EAGER`, (2) prewarm EVERY kernel (both trigger and
+        parked-stream answer kernels) prior to parking any stream, or (3) zero-launch
+        `cudaFuncGetAttributes(&fa, kernel)` on every kernel (`NN-S4` `T18`).
+    """
+    env_map = os.environ if env is None else env
+    raw_mode = str(env_map.get("CUDA_MODULE_LOADING", "")).strip().upper()
+    mode = raw_mode if raw_mode else "LAZY"
+
+    if mode == "EAGER":
+        return LazyModuleLoadingVerdict(
+            module_loading_mode="EAGER",
+            safe=True,
+            cure="CUDA_MODULE_LOADING=EAGER",
+            nonblocking_stream_is_unsafe=True,
+            guidance=(
+                "Safe: CUDA_MODULE_LOADING=EAGER prevents context-wide lazy-load deadlocks under "
+                "cuStreamWaitValue32/64 on both R580 (B300) and R610 (SM120)."
+            ),
+        )
+
+    if prewarmed_all_kernels or preloaded_via_func_get_attributes:
+        cure = (
+            "cudaFuncGetAttributes_zero_launch"
+            if preloaded_via_func_get_attributes
+            else "full_prewarm_all_kernels"
+        )
+        return LazyModuleLoadingVerdict(
+            module_loading_mode=mode,
+            safe=True,
+            cure=cure,
+            nonblocking_stream_is_unsafe=True,
+            guidance=(
+                f"Safe under CUDA_MODULE_LOADING={mode} ONLY because EVERY kernel (both trigger and "
+                f"parked-stream answer kernels) is preloaded via {cure} before parking any stream "
+                "(note: partial prewarm or relying on cudaStreamNonBlocking STILL 100% deadlocks "
+                "on R580 & R610!)."
+            ),
+        )
+
+    nb_note = (
+        " NOTE: uses_nonblocking_streams=True (cudaStreamNonBlocking) does NOT cure this — "
+        if uses_nonblocking_streams
+        else " WARNING: cudaStreamNonBlocking STILL 100% deadlocks on BOTH R580 (580.126.09) "
+        "and R610 (610.43.02) — "
+    )
+    raise ValueError(
+        f"RD14 P0 (NN-5/NN-S4) context-wide deadlock rejected: CUDA_MODULE_LOADING={mode} "
+        "without full kernel prewarming deadlocks cuStreamWaitValue32/64 (10/10 B300 R580, "
+        f"11/11 SM120 R610, incl. host CPU thread HANG_AT_launch_ack and partial prewarm).{nb_note}"
+        "Set CUDA_MODULE_LOADING=EAGER, prewarm EVERY kernel (trigger + parked-stream answer), "
+        "or call zero-launch cudaFuncGetAttributes(&fa, kernel) on every kernel before parking."
+    )
+
+
+def validate_b300_cublas_version(
+    cublas_version: int,
+    arch: str = "sm_103a",
+) -> CublasVersionVerdict:
+    """Fail-closed RD14 (`NN-9`, `NN-10`, `NN-S1`) cuBLAS `ALGO_ID=66` split-K version guard.
+
+    - **B300 (`sm_103a`):** REQUIRES **`cublas_version >= 130802` (`13.8.2.12`)**! Earlier cuBLAS
+      (`13.1.1.3`, `13.4.1.3`, and stock CUDA 13.3 `13.6.0.2`) silently drops the final K-tail under
+      `ALGO_ID=66` (`B = 128 / sizeof(dtype)`: FP16/BF16 `B=64`, FP8 `B=128` up to `K=131,072`, both
+      `cuBLASLt` and `cublasGemmEx`), `13.6.0.2` adds a `1,784`-shape **`TF32` (`B=32`, `K>=2,404`)**
+      regression, and **`SM_COUNT_TARGET=16`** injects **`272` newly broken shapes** (`492` total)!
+    - **SM120 (`sm_120a`, e.g. `ds41-flash` `13.1.1.3`):** architecturally immune
+      (`AlgoCheck(id=66) = 8 [ARCH_MISMATCH]`, `0 / 172,261` errors across `13.1.1.3`, `13.4.1.3`,
+      `13.8.2.12`).
+    """
+    if not isinstance(cublas_version, int) or isinstance(cublas_version, bool) or cublas_version <= 0:
+        raise ValueError(
+            f"cublas_version must be a positive integer (e.g. 130802 for 13.8.2.12), got {cublas_version!r}"
+        )
+    arch_norm = _normalize_blackwell_arch(arch)
+
+    if arch_norm == "sm_120a":
+        return CublasVersionVerdict(
+            arch="sm_120a",
+            cublas_version=cublas_version,
+            min_safe_version=cublas_version,
+            safe=True,
+            sm120_arch_immune=True,
+            sm_count_target_safe=True,
+            guidance=(
+                f"SM120 (sm_120a, cuBLAS {cublas_version}) is architecturally IMMUNE to B300's "
+                "ALGO_ID=66 split-K tail-loss bug: AlgoCheck(id=66) = 8 (ARCH_MISMATCH), verified "
+                "0 / 172,261 executed GEMM errors across 13.1.1.3 (ds41-flash), 13.4.1.3, and 13.8.2.12."
+            ),
+        )
+
+    if cublas_version < B300_MIN_SAFE_CUBLAS_VERSION:
+        raise ValueError(
+            f"RD14 P0 (NN-9/NN-10) B300 (sm_103a) cuBLAS {cublas_version} < {B300_MIN_SAFE_CUBLAS_VERSION} "
+            "(13.8.2.12) REJECTED: suffers silent split-K ALGO_ID=66 128-Byte K-tile tail-loss "
+            "(B = 128 / sizeof(dtype): FP16/BF16 B=64, FP8 B=128 up to K=131,072 across cuBLASLt & "
+            "cublasGemmEx), 13.6.0.2 TF32 B=32 1,784-shape regression (K >= 2,404), and "
+            "SM_COUNT_TARGET=16 injecting 272 newly broken shapes (492 total)! Upgrade to "
+            "libcublas{,Lt}.so.13 >= 13.8.2.12 (130802)."
+        )
+
+    return CublasVersionVerdict(
+        arch="sm_103a",
+        cublas_version=cublas_version,
+        min_safe_version=B300_MIN_SAFE_CUBLAS_VERSION,
+        safe=True,
+        sm120_arch_immune=False,
+        sm_count_target_safe=True,
+        guidance=(
+            f"B300 (sm_103a) cuBLAS {cublas_version} >= 130802 (13.8.2.12) CERTIFIED SAFE: "
+            "0 / 816 sm=16 critical ALGO_ID=66 losses, 0 / 4,490 TF32 losses, 0 / 137 high-entropy "
+            "random-vs-FP64 losses across cuBLASLt & cublasGemmEx."
+        ),
+    )
+
+
+def describe_fp4_mma_portability() -> Fp4MmaPortability:
+    """Return the certified RD14 Blackwell Gen-2 FP4 MMA Law (`MM-1..MM-3` + GPU 6 `threeway_audit`).
+
+    Live silicon-to-silicon proof establishes **`SM120 (OMMA.SF) == B300 (UTCOMMA) != B200 (sm_100a)`**:
+      - `0 / 38,426` bit diffs between live SM120 GPU 6 `OMMA.SF` and live B300 `UTCOMMA` (`206 / 206`
+        identical divergences vs Gen-1 B200 `sm_100a`).
+      - Exact shared accumulator law: `q = max(S, raw_exp(C)) - 35`, `K = 16` merge groups, verified
+        to physical max `R - S <= 12` (`48`-bit span), `2^-174` per-`K=16` floor, subnormal `C`
+        `raw_exp = -126`.
+      - B300 `cta_group::2 == cta_group::1` across all 5 formats including `mxf4_k96` (`0 / 250,839,040`
+        bit diffs across 148 SMs / 74 pairs); SM120 `188/188`-SM determinism `0 / 15,400,960` diffs.
+    """
+    return Fp4MmaPortability(
+        law_name="Blackwell Gen-2 FP4 MMA Law",
+        equivalence="SM120 (OMMA.SF) == B300 (UTCOMMA) != B200 (sm_100a)",
+        q_formula="q = max(S, raw_exp(C)) - 35",
+        merge_group_k=16,
+        max_r_minus_s=12,
+        accumulator_span_bits=48,
+        sm120_vs_b300_diffs=0,
+        sm120_vs_b300_checked=38_426,
+        b200_identical_divergences=206,
+        cta_group_2_vs_1_diffs=0,
+        cta_group_2_vs_1_checked=250_839_040,
+        mxf4_k96_2cta_supported=True,
+        sm120_188sm_determinism_checked=15_400_960,
+        summary=(
+            "Blackwell Gen-2 FP4 MMA Law (RD14 MM-1..MM-3 + GPU 6 threeway_audit): live SM120 "
+            "OMMA.SF == B300 UTCOMMA != B200 (sm_100a) with 0 / 38,426 bit diffs (206 / 206 "
+            "identical divergences vs B200). Both chips obey q = max(S, raw_exp(C)) - 35, "
+            "K = 16 merge groups, R - S <= 12 (48-bit span), 2^-174 per-K=16 floor, and "
+            "subnormal C raw_exp = -126. B300 cta_group::2 == cta_group::1 across all 5 formats "
+            "including mxf4_k96 (0 / 250,839,040 diffs); SM120 188-SM determinism = 0 / 15,400,960."
+        ),
+    )
+
+
 __all__ = [
     "B300_BASE_CLOCK_MHZ",
     "B300_CLUSTER16_MAX_WAVE1_CTAS",
     "B300_CLUSTER4_MAX_WAVE1_CTAS",
     "B300_CLUSTER8_MAX_WAVE1_CTAS",
     "B300_CLUSTER_DOMAINS",
+    "B300_CUBLAS_SPLITK_BROKEN_ALGO_ID",
+    "B300_CUBLAS_SPLITK_TILE_BYTES",
     "B300_DYN_MPS_MAX_SUM_PCT",
     "B300_GPC_DOMAINS",
     "B300_L2_HALF_CLIFF_BYTES",
@@ -1267,6 +1659,7 @@ __all__ = [
     "B300_L2_WAYS",
     "B300_L2_WAY_BYTES",
     "B300_MAX_CLUSTER_GPC_ORDER",
+    "B300_MIN_SAFE_CUBLAS_VERSION",
     "B300_SINGLE_DIE_MAX_CLUSTER_SPLITS",
     "B300_SM_COSCHED_ALIGNMENT",
     "B300_SM_COUNT",
@@ -1282,26 +1675,34 @@ __all__ = [
     "B300_ZERO_LEAK_MAGIC_SPLITS",
     "B300ClusterGridVerdict",
     "BLACKWELL_3WG_CTAPOOL_MAX_REG_SUM",
+    "BLACKWELL_H2D_BATCH_INLINE_CLIFF_BYTES",
+    "BLACKWELL_H2D_LOOP_SPILL_THRESHOLD_BYTES",
     "BLACKWELL_MBAR_EXPECT_TX_LIMIT",
     "BLACKWELL_MBAR_EXPECT_TX_MAX_BYTES",
+    "BLACKWELL_MEMCPY_BATCH_CAP_RANGE",
     "CUDA_DEVICE_MAX_CONNECTIONS_RECOMMENDED",
     "CU_DEV_SM_RESOURCE_SPLIT_DEFAULT",
     "CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING",
     "CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE",
+    "CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE",
     "CU_TENSOR_MAP_L2_PROMOTION_L2_128B",
     "CU_TENSOR_MAP_L2_PROMOTION_L2_256B",
     "CU_TENSOR_MAP_L2_PROMOTION_L2_64B",
     "CU_TENSOR_MAP_L2_PROMOTION_NONE",
     "CeL2Impact",
+    "CublasVersionVerdict",
     "DESC_UR_HI_EVICT_FIRST",
     "DESC_UR_HI_EVICT_LAST",
     "DESC_UR_HI_EVICT_NORMAL",
     "DESC_UR_HI_EVICT_UNCHANGED",
     "ENV_B300_GREENCTX_SPLIT",
+    "Fp4MmaPortability",
     "GREENCTX_TWO_LAYER_ESCAPE_GUARDRAIL",
     "GreenCtxSplitPlan",
     "L2GatherPolicy",
     "L2PersistQuantization",
+    "LazyModuleLoadingVerdict",
+    "MemcpyBatchPolicy",
     "SM120_CLUSTER_DOMAINS",
     "SM120_FORBIDDEN_MPS_PCTS",
     "SM120_PARETO_MPS_PAIR",
@@ -1323,15 +1724,19 @@ __all__ = [
     "b300_w128_halo_source_w",
     "classify_ce_l2_impact",
     "compute_b300_w128_footprint",
+    "describe_fp4_mma_portability",
     "max_active_clusters_for_domains",
     "quantize_b300_l2_persist_ways",
     "recommend_ldg_l2_hint",
+    "recommend_memcpy_batch_policy",
     "recommend_sm120_mps_pct",
     "recommend_sm120_nccl_pcie_env",
     "recommend_tma_l2_promotion",
     "select_b300_zero_leak_split",
     "validate_b300_cluster_grid",
+    "validate_b300_cublas_version",
     "validate_b300_greenctx_split",
+    "validate_lazy_module_loading_for_memop",
     "validate_mbar_expect_tx",
     "validate_sm120_mps_pct",
     "validate_sm120_nccl_pcie_env",
