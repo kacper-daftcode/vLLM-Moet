@@ -1785,8 +1785,8 @@ def _run_launcher(extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]
     [
         ("dp2_tp4", "0,1,2,3", "exl3_mixed", "nvfp4_ds_mla", "dflash2", {}),
         ("dp2_tp4", "4,5,6,7", "exl3_mixed", "trellis_mla", "mtp3", {"ALLOW_EXPERIMENTAL_TRELLIS_MLA": "1"}),
-        ("pp2_reent", "0,1,2,3,4,5,6,7", "exl3_mixed", "nvfp4_ds_mla", "dflash2", {"ALLOW_EXPERIMENTAL_REENTRANT_PP2": "1"}),
-        ("pp2_reent", "0,1,2,3,4,5,6,7", "nvfp4", "fp8_ds_mla", "dflash2", {"ALLOW_EXPERIMENTAL_REENTRANT_PP2": "1"}),
+        ("pp2_reent", "0,1,2,3,4,5,6,7", "exl3_mixed", "nvfp4_ds_mla", "dflash2", {}),
+        ("pp2_reent", "0,1,2,3,4,5,6,7", "nvfp4", "fp8_ds_mla", "dflash2", {}),
         ("pp2_stock", "0,1,2,3,4,5,6,7", "mxfp4", "nvfp4_ds_mla", "mtp3", {}),
         ("tp8", "0,1,2,3,4,5,6,7", "nvfp4", "trellis_mla", "none", {"ALLOW_EXPERIMENTAL_TRELLIS_MLA": "1"}),
     ],
@@ -1830,13 +1830,13 @@ def test_launcher_dry_matrix(mode, gpus, wf, kv, spec, extra):
 
 
 def test_launcher_fail_closed_guards():
-    # 0. 8-card auto default is MODE=tp8 (not experimental pp2_reent)
+    # 0. 8-card auto default is MODE=tp8; MODE=pp2_reent is live-ready on 8 cards
     r_auto8 = _run_launcher({"GPUS": "0,1,2,3,4,5,6,7"})
     assert r_auto8.returncode == 0 and "mode=tp8" in r_auto8.stdout.splitlines()[0]
 
-    # 1. Experimental pp2_reent and trellis_mla fail closed without opt-in flags
+    # 1. MODE=pp2_reent runs directly on 8 cards; experimental trellis_mla still fails closed
     r_reent = _run_launcher({"MODE": "pp2_reent", "GPUS": "0,1,2,3,4,5,6,7"})
-    assert r_reent.returncode != 0 and "REFUSED" in r_reent.stderr
+    assert r_reent.returncode == 0 and "reent_pp2=1(cut=42)" in r_reent.stdout.splitlines()[0]
     r_trellis = _run_launcher({"GPUS": "0,1,2,3", "KV_DTYPE": "trellis_mla"})
     assert r_trellis.returncode != 0 and "REFUSED" in r_trellis.stderr
 
@@ -2379,5 +2379,333 @@ def test_patch_m8_hring_fused_norm_check_apply_idempotent(tmp_path: Path):
     assert m8.MARKER in p_mod.read_text(encoding="utf-8")
     assert m8.main(["--check", "--vllm-root", str(root)]) == 0
     assert m8.main(["--apply", "--vllm-root", str(root)]) == 0
+
+
+def test_patch_m9_reentrant_pp2_check_apply_idempotent(tmp_path: Path):
+    """Verify patch_m9_reentrant_pp2.py applies cleanly across all 4 target files and is idempotent."""
+    from tools.glm54_sm120 import patch_m9_reentrant_pp2 as m9
+
+    root = tmp_path / "vllm"
+    p_mod = root / "models/glm_loop/nvidia/model.py"
+    p_run = root / "v1/worker/gpu/model_runner.py"
+    p_cg = root / "v1/worker/gpu/cudagraph_utils.py"
+    p_wrk = root / "v1/worker/gpu_worker.py"
+    for p in (p_mod, p_run, p_cg, p_wrk):
+        p.parent.mkdir(parents=True, exist_ok=True)
+
+    p_mod.write_text(
+        m9.PATCH_GLM_LOOP_MODEL.hunks[0].old
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[1].old
+        + "    def __init__(self):\n"
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[2].old
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[3].old
+        + "    def _bind_next_norms(self):\n"
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[4].old
+        + "    def _enter_region(self, slot):\n"
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[5].old
+        + "class GlmLoopForCausalLM:\n"
+        + "    def set_aux_hidden_state_layers(self, layers):\n"
+        + m9.PATCH_GLM_LOOP_MODEL.hunks[6].old,
+        encoding="utf-8",
+    )
+    p_run.write_text(
+        "class GPUModelRunner:\n"
+        + "    def __init__(self):\n"
+        + m9.PATCH_MODEL_RUNNER.hunks[0].old
+        + "    def load_model(self):\n"
+        + m9.PATCH_MODEL_RUNNER.hunks[1].old
+        + "    def init_cg(self):\n"
+        + m9.PATCH_MODEL_RUNNER.hunks[2].old
+        + "    def _dummy_run(self):\n"
+        + m9.PATCH_MODEL_RUNNER.hunks[3].old
+        + "    def execute_model(self):\n"
+        + m9.PATCH_MODEL_RUNNER.hunks[4].old
+        + "            return None\n",
+        encoding="utf-8",
+    )
+    p_cg.write_text(
+        "class CudaGraphManager:\n"
+        + "    def release_graphs(self):\n"
+        + m9.PATCH_CUDAGRAPH_UTILS.hunks[0].old
+        + m9.PATCH_CUDAGRAPH_UTILS.hunks[1].old
+        + "class ModelCudaGraphManager(CudaGraphManager):\n"
+        + "    def __init__(self):\n"
+        + m9.PATCH_CUDAGRAPH_UTILS.hunks[2].old
+        + "        pass\n",
+        encoding="utf-8",
+    )
+    p_wrk.write_text(
+        "class GPUWorker:\n"
+        + "    def load_model(self):\n"
+        + m9.PATCH_GPU_WORKER.hunks[0].old
+        + "    def execute_model(self):\n"
+        + m9.PATCH_GPU_WORKER.hunks[1].old
+        + "            pass\n",
+        encoding="utf-8",
+    )
+
+    assert m9.main(["--check", "--vllm-root", str(root)]) == 0
+    assert m9.main(["--apply", "--vllm-root", str(root)]) == 0
+    for p in (p_mod, p_run, p_cg, p_wrk):
+        assert m9.MARKER in p.read_text(encoding="utf-8")
+    assert m9.main(["--check", "--vllm-root", str(root)]) == 0
+    assert m9.main(["--apply", "--vllm-root", str(root)]) == 0
+
+
+def test_reentrant_pp2_runtime_two_rank_bit_exact():
+    """Run Stage 0 and Stage 1 concurrently via ReentrantPP2Runner over a 2-rank
+    queue transport on a 106-slot looped PyTorch model (78 physical layers, 2 damp
+    gates, 5 DFlash2 aux taps [82, 88, 94, 100, 106]) and verify bit-exact parity
+    against single-stage sequential 106-slot execution (padded & unpadded + MRoPE)."""
+    import contextlib
+    import queue
+    import sys
+    import threading
+    import types
+
+    from tools.glm54_sm120.reentrant_pp2 import (
+        GLM54_DFLASH2_TAPS,
+        GLM54_EFFECTIVE_LAYERS,
+        GLM54_LOOP_LAYERS,
+        GLM54_PHYSICAL_LAYERS,
+        GLM54_PRELUDE_LAYERS,
+        effective_to_physical,
+        plan_reentrant_pp2,
+    )
+    from tools.glm54_sm120.reentrant_pp2_runtime import ReentrantPP2Runner
+
+    torch.manual_seed(2026)
+    H = 64
+    T = 5
+    N_PAD = 8
+    plan = plan_reentrant_pp2(cut=42)
+
+    phys_w = [torch.randn(H, H, dtype=torch.bfloat16) * 0.03 for _ in range(GLM54_PHYSICAL_LAYERS)]
+    phys_b = [torch.randn(H, dtype=torch.bfloat16) * 0.01 for _ in range(GLM54_PHYSICAL_LAYERS)]
+    gate_w = [torch.randn(1, H, dtype=torch.bfloat16) * 0.05 for _ in range(2)]
+    gate_b = [torch.randn(1, dtype=torch.bfloat16) * 0.1 for _ in range(2)]
+    final_w = torch.randn(H, dtype=torch.bfloat16) * 0.1 + 1.0
+    embed_w = torch.randn(32, H, dtype=torch.bfloat16) * 0.2
+
+    def _run_layer(slot: int, h: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        p = effective_to_physical(slot)
+        pos_scale = (positions[0].to(torch.bfloat16).unsqueeze(-1) * 1e-3 + 1.0)
+        return h + ((h * pos_scale) @ phys_w[p] + phys_b[p])
+
+    def _run_gate(cycle: int, x: torch.Tensor) -> torch.Tensor:
+        xn = torch.nn.functional.rms_norm(x, (x.size(-1),))
+        return torch.sigmoid(torch.nn.functional.linear(xn, gate_w[cycle], gate_b[cycle]))
+
+    input_ids_full = torch.randint(0, 32, (N_PAD,), dtype=torch.int64)
+    pos_s0 = torch.arange(N_PAD, dtype=torch.int64).repeat(3, 1)
+    pos_s1 = torch.zeros_like(pos_s0)
+
+    h_seq = embed_w[input_ids_full[:T]]
+    aux_seq: dict[int, torch.Tensor] = {}
+    c_in = None
+    beta = None
+    c1_start = GLM54_PRELUDE_LAYERS + GLM54_LOOP_LAYERS
+    coda_start = c1_start + GLM54_LOOP_LAYERS
+    for slot in range(GLM54_EFFECTIVE_LAYERS):
+        if slot == GLM54_PRELUDE_LAYERS:
+            c_in = h_seq
+            beta = _run_gate(0, h_seq)
+            h_seq = h_seq.clone()
+        elif slot == c1_start:
+            assert c_in is not None and beta is not None
+            h_seq = c_in + beta * (h_seq - c_in)
+            c_in = h_seq
+            beta = _run_gate(1, h_seq)
+            h_seq = h_seq.clone()
+        elif slot == coda_start:
+            assert c_in is not None and beta is not None
+            h_seq = c_in + beta * (h_seq - c_in)
+        if slot in GLM54_DFLASH2_TAPS:
+            aux_seq[slot] = h_seq.clone()
+        h_seq = _run_layer(slot, h_seq, pos_s0[:, :T])
+    aux_seq[GLM54_EFFECTIVE_LAYERS] = h_seq.clone()
+    out_seq = torch.nn.functional.rms_norm(h_seq, (H,), final_w, eps=1e-5)
+
+    q_0to1: queue.Queue = queue.Queue()
+    q_1to0: queue.Queue = queue.Queue()
+
+    class _MockTransport:
+        def __init__(self, rank: int):
+            self.rank = rank
+
+        def hop1_send(self, h, c0, b0, positions=None):
+            q_0to1.put((h.clone(), c0.clone(), b0.clone(), None if positions is None else positions.clone()))
+
+        def hop1_recv(self, h_buf, c0_buf, b0_buf, positions_buf=None):
+            h, c0, b0, pos = q_0to1.get(timeout=5.0)
+            h_buf.copy_(h)
+            c0_buf.copy_(c0)
+            b0_buf.copy_(b0)
+            if positions_buf is not None:
+                assert pos is not None
+                positions_buf.copy_(pos)
+
+        def hop2_send(self, h):
+            q_1to0.put(h.clone())
+
+        def hop2_recv(self, h_buf):
+            h_buf.copy_(q_1to0.get(timeout=5.0))
+
+        def hop3_send(self, h):
+            q_0to1.put(h.clone())
+
+        def hop3_recv(self, h_buf):
+            h_buf.copy_(q_0to1.get(timeout=5.0))
+
+    class _MockDecoder:
+        def __init__(self, pp_rank: int):
+            self._reentrant_pp2 = True
+            self._pp2_cut = 42
+            self.pp_first = pp_rank == 0
+            self.pp_last = pp_rank == 1
+            self.config = types.SimpleNamespace(hidden_size=H)
+            self._pp2_phase_a_slots = plan.phases[0].slots if self.pp_first else plan.phases[1].slots
+            self._pp2_phase_b_slots = plan.phases[2].slots if self.pp_first else plan.phases[3].slots
+            self.resets = 0
+
+        def reset_step_cache(self):
+            self.resets += 1
+
+        def forward_phase_a(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+            if self.pp_first:
+                h = embed_w[input_ids]
+                c0 = None
+                b0 = None
+                for slot in self._pp2_phase_a_slots:
+                    if slot == GLM54_PRELUDE_LAYERS:
+                        c0 = h
+                        b0 = _run_gate(0, h)
+                        h = h.clone()
+                    h = _run_layer(slot, h, positions)
+                return h, c0, b0
+            h = intermediate_tensors["hidden_states"].clone()
+            c0 = intermediate_tensors["cycle0_input"]
+            b0 = intermediate_tensors["beta0"]
+            for slot in self._pp2_phase_a_slots:
+                h = _run_layer(slot, h, positions)
+            h = c0 + b0 * (h - c0)
+            b1 = _run_gate(1, h)
+            return h, b1
+
+        def forward_phase_b(self, positions, intermediate_tensors):
+            h = intermediate_tensors["hidden_states"].clone()
+            if self.pp_first:
+                for slot in self._pp2_phase_b_slots:
+                    h = _run_layer(slot, h, positions)
+                return h
+            c1 = intermediate_tensors["cycle1_input"]
+            b1 = intermediate_tensors["beta1"]
+            aux = []
+            for slot in self._pp2_phase_b_slots:
+                if slot == coda_start:
+                    h = c1 + b1 * (h - c1)
+                if slot in GLM54_DFLASH2_TAPS:
+                    aux.append(h.clone())
+                h = _run_layer(slot, h, positions)
+            aux.append(h.clone())
+            out = torch.nn.functional.rms_norm(h, (H,), final_w, eps=1e-5)
+            return out, aux
+
+    dummy_cg_mod = types.ModuleType("vllm.config.compilation")
+    dummy_cg_mod.CUDAGraphMode = types.SimpleNamespace(NONE=0, PIECEWISE=1, FULL=2)  # type: ignore[attr-defined]
+    dummy_fc_mod = types.ModuleType("vllm.forward_context")
+    dummy_fc_mod.BatchDescriptor = lambda **kw: kw  # type: ignore[attr-defined]
+    dummy_fc_mod.set_forward_context = lambda *a, **kw: contextlib.nullcontext()  # type: ignore[attr-defined]
+    saved_mods = {
+        k: sys.modules.get(k)
+        for k in ("vllm", "vllm.config", "vllm.config.compilation", "vllm.forward_context")
+    }
+    try:
+        for pkg in ("vllm", "vllm.config"):
+            if pkg not in sys.modules:
+                sys.modules[pkg] = types.ModuleType(pkg)
+        sys.modules["vllm.config.compilation"] = dummy_cg_mod
+        sys.modules["vllm.forward_context"] = dummy_fc_mod
+
+        dec0, dec1 = _MockDecoder(0), _MockDecoder(1)
+        r0 = ReentrantPP2Runner(
+            decoder=dec0,
+            vllm_config=None,
+            max_num_tokens=16,
+            dtype=torch.bfloat16,
+            device="cpu",
+            relay_positions=True,
+            mrope_num_dims=3,
+            pp_group=types.SimpleNamespace(rank_in_group=0, world_size=2),
+            transport=_MockTransport(0),
+        )
+        r1 = ReentrantPP2Runner(
+            decoder=dec1,
+            vllm_config=None,
+            max_num_tokens=16,
+            dtype=torch.bfloat16,
+            device="cpu",
+            relay_positions=True,
+            mrope_num_dims=3,
+            pp_group=types.SimpleNamespace(rank_in_group=1, world_size=2),
+            transport=_MockTransport(1),
+        )
+        batch_desc = types.SimpleNamespace(cg_mode=0, num_active_loras=0)
+        input_batch = types.SimpleNamespace(
+            num_tokens=T, num_tokens_after_padding=N_PAD, is_padding=None
+        )
+        kv_conn = types.SimpleNamespace(pre_forward=lambda *a, **kw: None)
+        results: dict[int, object] = {}
+        errors: list[BaseException] = []
+
+        def _run_stage(rank: int, runner: ReentrantPP2Runner, pos: torch.Tensor):
+            try:
+                results[rank] = runner.execute(
+                    cg_mgr=None,
+                    batch_desc=batch_desc,
+                    model_inputs={
+                        "input_ids": input_ids_full if rank == 0 else None,
+                        "positions": pos,
+                        "inputs_embeds": None,
+                    },
+                    input_batch=input_batch,
+                    scheduler_output=None,
+                    attn_metadata=None,
+                    slot_mappings_by_layer=None,
+                    dp_sync_state=None,
+                    ubatch_slices=None,
+                    skip_compiled=False,
+                    kv_connector=kv_conn,
+                    generic_kvp=None,
+                    batch_req_state=None,
+                    req_states=None,
+                    dummy_run=False,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        t0 = threading.Thread(target=_run_stage, args=(0, r0, pos_s0))
+        t1 = threading.Thread(target=_run_stage, args=(1, r1, pos_s1))
+        t0.start()
+        t1.start()
+        t0.join(timeout=10.0)
+        t1.join(timeout=10.0)
+        assert not errors, errors
+        assert results[0] is None
+        out_pp2, aux_pp2 = results[1]  # type: ignore[misc]
+        assert torch.equal(pos_s1[:, :T], pos_s0[:, :T]), "MRoPE positions relay mismatch"
+        assert torch.equal(out_pp2[:T], out_seq), (
+            f"Final hidden mismatch: max diff {(out_pp2[:T] - out_seq).abs().max().item()}"
+        )
+        assert len(aux_pp2) == len(GLM54_DFLASH2_TAPS)
+        for i, tap in enumerate(GLM54_DFLASH2_TAPS):
+            assert torch.equal(aux_pp2[i][:T], aux_seq[tap]), f"Aux tap {tap} mismatch"
+        assert dec0.resets == 1 and dec1.resets == 1
+    finally:
+        for k, v in saved_mods.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
 
 

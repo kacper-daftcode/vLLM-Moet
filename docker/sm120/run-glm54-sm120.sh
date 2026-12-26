@@ -8,8 +8,9 @@
 #   pp2_stock  (8 cards): Upstream PR #77220 PP2 (VLLM_PP_LAYER_PARTITION=54,52), TP=4, PP=2, DCP=1
 #   dp2_tp4    (4 cards per replica; run 2 isolated instances on an 8-card host):
 #              TP=4, PP=1, DCP=1 (SM120 backend requires DCP=1), IPC=private, FAIR_CHUNK=512, X4C_CHUNK=128
-#   pp2_reent  (8 cards, experimental — fail-closed unless ALLOW_EXPERIMENTAL_REENTRANT_PP2=1):
-#              Re-entrant Loop-PP2 (cut=42) planner/spec awaiting vLLM V1 cyclic PP runner hook
+#   pp2_reent  (8 cards): Re-entrant Loop-PP2 (cut=42), TP=4 (intra-NUMA), PP=2, DCP=1,
+#              0 duplicated physical layers (S0: L0..41, S1: L42..77), 0 duplicated Cycle-0 KV,
+#              0 Top-K relays, 0 DFlash2 aux relays (~2.07M pure-VRAM KV on NVFP4)
 #
 # Required:
 #   MODEL_DIR        model directory (for WEIGHT_FORMAT=exl3_mixed: unified dir with base/+exl3/
@@ -81,14 +82,10 @@ case "$MODE" in
     ;;
   pp2_reent)
     [[ "$CARDS" == "8" ]] || { echo "MODE=pp2_reent requires exactly 8 cards, got $CARDS ($GPUS)" >&2; exit 1; }
-    if [[ "$ALLOW_EXPERIMENTAL_REENTRANT_PP2" != "1" ]]; then
-      echo "REFUSED (fail-closed): MODE=pp2_reent requires the vLLM V1 cyclic PP runner hook (tools/glm54_sm120/reentrant_pp2.py is the verified planner/spec awaiting V1 cyclic PP runner integration). Use MODE=tp8 (default, zero duplication) or MODE=pp2_stock (54,52), or set ALLOW_EXPERIMENTAL_REENTRANT_PP2=1 to override." >&2
-      exit 1
-    fi
     TP=4; PP=2; DCP="${DCP:-1}"; PART=""; REENT_PP2=1; PP2_CUT="${PP2_CUT:-42}"
-    D_NAME="glm54-sm120-pp2-reent"; D_UTIL="0.94"; D_MML="1048576"
+    D_NAME="glm54-sm120-pp2-reent"; D_UTIL="0.965"; D_MML="1048576"
     D_BATCHED="4096"; D_X4C_CHUNK="188"; D_FAIR_CHUNK="1024"
-    D_IPC="host"; D_SHM="32g"
+    D_IPC="host"; D_SHM="64g"
     ;;
   pp2_stock)
     [[ "$CARDS" == "8" ]] || { echo "MODE=pp2_stock requires exactly 8 cards, got $CARDS ($GPUS)" >&2; exit 1; }

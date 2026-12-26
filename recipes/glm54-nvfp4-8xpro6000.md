@@ -2,8 +2,8 @@
 id: glm54-nvfp4-8xpro6000
 model: Inferact/GLM-5.4-NVFP4
 hardware: 8x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2
-local_tag: vllm-moet-sm120:glm54-nvfp4-r2
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r3
+local_tag: vllm-moet-sm120:glm54-nvfp4-r3
 dockerfile: Dockerfile.sm120-glm54
 launcher: docker/sm120/run-glm54-sm120.sh
 hf_models:
@@ -48,19 +48,19 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (pre-built self-contained GHCR image with all 4 SM120 `.so` kernels, 29 patches including
-fused `HRing + ResidualAdd + RMSNorm`, and Gate-3-certified `sasskit l2ef`
-`mxfp8_gemm_cutlass_sm120.so` baked in):
+Primary (pre-built self-contained GHCR image with all 4 SM120 `.so` kernels, 33 patches across
+M1–M9 including fused `HRing + ResidualAdd + RMSNorm` and Re-entrant Loop-PP2 `cut=42`, and
+Gate-3-certified `sasskit l2ef` `mxfp8_gemm_cutlass_sm120.so` baked in):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r3
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source):
 
 ```bash
-export IMAGE=vllm-moet-sm120:glm54-nvfp4-r2
+export IMAGE=vllm-moet-sm120:glm54-nvfp4-r3
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm54 --build-arg BUILD_FD=0 --build-arg REQUIRE_GLM54_KERNELS=1 -t "$IMAGE" .
 ```
 
@@ -73,7 +73,9 @@ hf download Inferact/GLM-5.4-NVFP4 --local-dir "$MODEL_DIR"
 hf download Inferact/GLM-5.4-DFlash2 --local-dir "$DRAFT_DIR"
 ```
 
-## 4. Launch (8× RTX PRO 6000, Full 1M Pure VRAM, Zero-Copy Hybrid MoE)
+## 4. Launch (8× RTX PRO 6000)
+
+**Mode A — `TP=8` (peak decode latency & throughput: `18.62 ms/step`, `947–1,010 tok/s`, `1.08M` pure-VRAM KV):**
 
 ```bash
 GPUS=0,1,2,3,4,5,6,7 PORT=8000 MODE=tp8 WEIGHT_FORMAT=nvfp4 KV_DTYPE=nvfp4_ds_mla \
@@ -83,6 +85,15 @@ GPUS=0,1,2,3,4,5,6,7 PORT=8000 MODE=tp8 WEIGHT_FORMAT=nvfp4 KV_DTYPE=nvfp4_ds_ml
 ```
 
 *(Pass `DFLASH_K=7` instead of `3` for peak single-stream 9K coding throughput `171.4 tok/s`.)*
+
+**Mode B — Re-entrant Loop-PP2 (`cut=42`, `TP=4` intra-NUMA × `PP=2`: `2.11M` pure-VRAM KV / 2× concurrent >1M contexts + `6,540 tok/s` peak prefill, 0 duplicated layers):**
+
+```bash
+GPUS=0,1,2,3,4,5,6,7 PORT=8000 MODE=pp2_reent WEIGHT_FORMAT=nvfp4 KV_DTYPE=nvfp4_ds_mla \
+  SPEC=dflash2 DFLASH_MODEL="$DRAFT_DIR" DFLASH_K=3 KV_OFFLOAD_GB=0 \
+  GPU_UTIL=0.965 MAX_MODEL_LEN=1048576 IMAGE="$IMAGE" MODEL_DIR="$MODEL_DIR" \
+  docker/sm120/run-glm54-sm120.sh
+```
 
 ## 5. Post-Deploy Verification Gate
 
