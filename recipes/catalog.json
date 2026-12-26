@@ -148,10 +148,59 @@
       "agent_prompt": "Deploy GLM-5.4 (753B / 106-slot looped MoE, NVFP4 + DFlash2, 1M–2.1M pure-VRAM KV) on my 8× RTX PRO 6000 using `recipes/glm54-nvfp4-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Verify 8 free 96 GB GPUs with PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r3`, download `Inferact/GLM-5.4-NVFP4` and `Inferact/GLM-5.4-DFlash2`, launch `docker/sm120/run-glm54-sm120.sh` (`MODE=tp8` for peak decode or `MODE=pp2_reent` for 2.11M pure-VRAM KV & 6.54K prefill), and pass the post-deploy verification gate."
     },
     {
+      "id": "glm54-exl3-8xpro6000",
+      "name": "GLM-5.4 (753B / 106-slot, EXL3 3.08 bpw + Vision)",
+      "model": "thepiratelab/GLM-5.4-EXL3-3.08bpw",
+      "hardware": "8× RTX PRO 6000 (96 GB)",
+      "arch": "sm_120",
+      "status": "active",
+      "blog_url": "https://thepiratelab.com/recipes/glm54-exl3-8xpro6000",
+      "recipe_doc": "recipes/glm54-exl3-8xpro6000.md",
+      "reference_doc": "docs/glm54-sm120.md",
+      "latest_benchmark": "docs/benchmarks/glm54-exl3-sm120-2026-12-26.md",
+      "docker": {
+        "ghcr_image": "ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1",
+        "local_tag": "vllm-moet-sm120:glm54-exl3-r1",
+        "dockerfile": "Dockerfile.sm120-glm54",
+        "launcher": "docker/sm120/run-glm54-sm120.sh"
+      },
+      "hf_models": [
+        {
+          "repo": "thepiratelab/GLM-5.4-EXL3-3.08bpw",
+          "role": "unified_exl3_pack",
+          "size_gb": 292,
+          "unified_layout": "base/ (30.5 GiB MXFP8 + lossless BF16 Vision) + exl3/ (260.8 GiB 75 per-layer K3/K4 routed shards)"
+        },
+        {
+          "repo": "Inferact/GLM-5.4-DFlash2",
+          "role": "drafter",
+          "size_gb": 4
+        }
+      ],
+      "host_requirements": {
+        "gpus": 8,
+        "vram_gb_per_gpu": 96,
+        "min_ram_gb": 128,
+        "recommended_ram_gb": 256,
+        "disk_gb": 340,
+        "p2p_required": true,
+        "driver_min": "610.43.02 tested"
+      },
+      "headline": {
+        "decode_c1": "101.6–122.1 tok/s (19.9 ms/step, M9 PP2 cut=42) · 177–231 tok/s @ C=2 (DP2×TP4)",
+        "decode_multi": "787–865 @ C=64 (DP2×TP4, 2.00× NUMA; ~1,454 EN) · 513–585 @ C=32 (M9 PP2, +5–27% vs NVFP4 PP2)",
+        "prefill": "5.47K @ 2×32K · 5.39K @ 2×131K · 5.23K @ 2×262K (DP2×TP4) · 4.19K (M9 PP2)",
+        "kv_context": "1M ctx · 3,080,674 pure-VRAM KV (2.94× 1M, M9 PP2 cut=42, 0 dup layers) · 669,506 KV (DP2×TP4)",
+        "quality_gate": "6/6 parity PASS (M9 PP2) + 12/12 parity PASS (DP2×TP4, 32K & 131K needles) + 2/2 live BF16 Vision PASS",
+        "short_summary": "**102–122** C=1 (`19.9 ms/step`) · **787–865** `DP2×TP4` (64 streams) · **5.47K** PF · **3.08M pure VRAM** (M9 PP2)"
+      },
+      "agent_prompt": "Deploy GLM-5.4 EXL3 3.08 bpw (753B / 106-slot looped MoE + lossless BF16 Vision) on my 8× RTX PRO 6000 using `recipes/glm54-exl3-8xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Pull `ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1`, download `thepiratelab/GLM-5.4-EXL3-3.08bpw` and `Inferact/GLM-5.4-DFlash2`, launch `MODE=pp2_reent` (3.08M pure-VRAM KV) or two isolated `MODE=dp2_tp4` replicas on NUMA 0+1 (865 tok/s @ 64 streams), and pass the verification gate."
+    },
+    {
       "id": "glm54-exl3-4xpro6000",
       "name": "GLM-5.4 (753B / 106-slot, EXL3 3.08 bpw + Vision)",
       "model": "thepiratelab/GLM-5.4-EXL3-3.08bpw",
-      "hardware": "4× or 8× RTX PRO 6000 (96 GB)",
+      "hardware": "4× RTX PRO 6000 (96 GB)",
       "arch": "sm_120",
       "status": "active",
       "blog_url": "https://thepiratelab.com/recipes/glm54-exl3-4xpro6000",
@@ -187,14 +236,14 @@
         "driver_min": "610.43.02 tested"
       },
       "headline": {
-        "decode_c1": "92.6–117.8 tok/s on 4c (22.5 ms/step, K=3) · 101.6–122.1 on 8c M9 PP2 (19.9 ms/step)",
-        "decode_multi": "392–436 @ C=32 (4c; 727 EN) · 787–865 @ C=64 (DP2×TP4, 2.00× NUMA) · 513–585 @ C=32 (8c M9 PP2)",
-        "prefill": "2.74K (4c) · 5.47K (DP2×TP4 2×32K) · 4.19K (8c M9 PP2)",
-        "kv_context": "335K pure-VRAM KV on 4c (211K w/ Vision) · 670K DP2×TP4 · 3,080,674 pure-VRAM KV (2.94× 1M) on 8c M9 PP2",
-        "quality_gate": "6/6 parity PASS (32K & 131K needles, 12/12 DP2×TP4) + 2/2 live BF16 Vision PASS (shapes + OCR math)",
-        "short_summary": "**93–122** C=1 (`19.9–22.5 ms/step`) · **787–865** `DP2×TP4` · **3.08M pure VRAM** (8c PP2) · **BF16 Vision**"
+        "decode_c1": "92.6–117.8 tok/s (22.5 ms/step, K=3, 24.9 ms ITL p95)",
+        "decode_multi": "214–240 @ C=8 · 300–334 @ C=16 · 392–436 @ C=32 (727 EN prose)",
+        "prefill": "2.74K @ 32K · 2.70K @ 131K · 2.62K @ 262K",
+        "kv_context": "294K ctx · 334,753 pure-VRAM KV (211,059 with lossless BF16 Vision)",
+        "quality_gate": "6/6 parity PASS (32K & 131K needles) + 2/2 live BF16 Vision PASS (shapes + OCR math)",
+        "short_summary": "**93–118** C=1 (`22.5 ms/step`) · **392–436** C=32 (`727` EN) · **2.74K** PF · **335K pure VRAM** · **BF16 Vision**"
       },
-      "agent_prompt": "Deploy GLM-5.4 EXL3 3.08 bpw (753B / 106-slot looped MoE + lossless BF16 Vision) on my 4× or 8× RTX PRO 6000 using `recipes/glm54-exl3-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Verify free 96 GB GPUs with PCIe P2P, pull `ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1`, download `thepiratelab/GLM-5.4-EXL3-3.08bpw` and `Inferact/GLM-5.4-DFlash2`, launch `docker/sm120/run-glm54-sm120.sh` (`MODE=dp2_tp4` on 4c or 2×4c, or `MODE=pp2_reent` on 8c for 3.08M pure-VRAM KV), and pass the verification gate."
+      "agent_prompt": "Deploy GLM-5.4 EXL3 3.08 bpw (753B / 106-slot looped MoE + lossless BF16 Vision) on my 4× RTX PRO 6000 using `recipes/glm54-exl3-4xpro6000.md` from https://github.com/kacper-daftcode/vLLM-Moet. Pull `ghcr.io/kacper-daftcode/vllm-moet:glm54-exl3-r1`, download `thepiratelab/GLM-5.4-EXL3-3.08bpw` and `Inferact/GLM-5.4-DFlash2`, launch `docker/sm120/run-glm54-sm120.sh` (`MODE=dp2_tp4`, `MAX_MODEL_LEN=294912`), and pass the post-deploy verification gate."
     },
     {
       "id": "glm53-exl3-4xpro6000",
