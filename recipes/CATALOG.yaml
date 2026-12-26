@@ -112,8 +112,8 @@ recipes:
     reference_doc: docs/glm54-sm120.md
     latest_benchmark: docs/benchmarks/glm54-nvfp4-sm120-2026-12-25.md
     docker:
-      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r1
-      local_tag: vllm-moet-sm120:glm54-nvfp4-r1
+      ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2
+      local_tag: vllm-moet-sm120:glm54-nvfp4-r2
       dockerfile: Dockerfile.sm120-glm54
       launcher: docker/sm120/run-glm54-sm120.sh
     hf_models:
@@ -132,17 +132,17 @@ recipes:
       p2p_required: true
       driver_min: "610.43.02 tested"
     headline:
-      decode_c1: "104.2 prose / 138.0 coding (18.9 ms/step, K=3; 171.4 tok/s coding @ K=7)"
-      decode_multi: "509 @ C=8 · 725 @ C=16 · 932 decode / 1,017 tok/s 9K coding @ C=32 (3.06× vs stock)"
-      prefill: "5.75K @ 32K–131K · 5.57K @ 262K (1.97× vs stock) · 4.63K @ 984K pure VRAM"
-      kv_context: "1M ctx · 1,051,100 pure-VRAM GPU KV tokens (NVFP4 KV, 0 CPU offload)"
-      quality_gate: "6/6 parity PASS + 3/3 needle @ 984,102 tok pure VRAM (212.8 s) + 0-bit-diff sasskit l2ef"
-      short_summary: "**104–171** C=1 (`18.9 ms/step`) · **932–1,017** C=32 (`3.06×`) · **5.75K** PF · **1M pure VRAM**"
+      decode_c1: "110.9 prose / 150.0 coding (18.6 ms/step, K=3; 171.4 tok/s coding @ K=7)"
+      decode_multi: "422–509 @ C=8 · 653–747 @ C=16 · 947 decode / 1,010–1,017 tok/s 9K coding @ C=32 (3.13× vs stock, 74.1 ms ITL p95)"
+      prefill: "5.81K @ 32K · 5.78K @ 131K · 5.61K @ 262K (1.99× vs stock) · 4.63K @ 984K pure VRAM"
+      kv_context: "1M ctx · 1,076,302 pure-VRAM GPU KV tokens (NVFP4 KV, 0 CPU offload)"
+      quality_gate: "6/6 parity PASS + 3/3 needle @ 984,102 tok pure VRAM (212.8 s) + 0-bit-diff sasskit l2ef + bit-exact fused HRingNorm"
+      short_summary: "**111–171** C=1 (`18.6 ms/step`) · **947–1,010** C=32 (`3.13×`) · **5.81K** PF · **1.08M pure VRAM**"
     agent_prompt: >-
       Deploy GLM-5.4 (753B / 106-slot looped MoE, NVFP4 + DFlash2, 1M pure-VRAM context) on my
       8× RTX PRO 6000 using `recipes/glm54-nvfp4-8xpro6000.md` from
       https://github.com/kacper-daftcode/vLLM-Moet. Verify 8 free 96 GB GPUs with PCIe P2P, pull
-      `ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r1`, download `Inferact/GLM-5.4-NVFP4` and
+      `ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2`, download `Inferact/GLM-5.4-NVFP4` and
       `Inferact/GLM-5.4-DFlash2`, launch `docker/sm120/run-glm54-sm120.sh` (`MODE=tp8
       WEIGHT_FORMAT=nvfp4 KV_DTYPE=nvfp4_ds_mla DFLASH_K=3 MAX_MODEL_LEN=1048576`), and pass
       the post-deploy verification gate.

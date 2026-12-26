@@ -713,6 +713,8 @@ def test_real_built_so_ctypes_symbols_and_exact_argtypes(tmp_path: Path, monkeyp
     assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_sm120")
     assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120")
     assert hasattr(bnd_lib, "glm54_launch_pcie_ipc_allreduce_bf16_sm120")
+    assert hasattr(bnd_lib, "glm54_launch_hring_allreduce_bf16_sm120")
+    assert hasattr(bnd_lib, "glm54_launch_hring_allreduce_norm_bf16_sm120")
     assert hasattr(bnd_lib, "glm54_pcie_ipc_alloc_arena_sm120")
     assert hasattr(bnd_lib, "glm54_pcie_ipc_open_peer_sm120")
     assert hasattr(bnd_lib, "glm54_pcie_ipc_close_peer_sm120")
@@ -723,6 +725,11 @@ def test_real_built_so_ctypes_symbols_and_exact_argtypes(tmp_path: Path, monkeyp
     bound_ipc = load_boundary_ipc_lib(build_dir / "libglm54_loop_boundary_sm120.so")
     assert bound_ipc is not None
     assert len(bound_ipc.launch_bf16.argtypes) == 16
+    assert bound_ipc.launch_hring_bf16 is not None
+    assert len(bound_ipc.launch_hring_bf16.argtypes) == 20
+    assert bound_ipc.launch_hring_norm_bf16 is not None
+    assert len(bound_ipc.launch_hring_norm_bf16.argtypes) == 23
+    assert bound_ipc.launch_hring_norm_bf16.restype is ctypes.c_int
     assert len(bound_ipc.alloc_arena.argtypes) == 4
     assert len(bound_ipc.open_peer.argtypes) == 4
     assert len(bound_ipc.close_peer.argtypes) == 2
@@ -2203,4 +2210,174 @@ def test_patched_cuda_communicator_ipc_ar_opt_in_and_dispatch(tmp_path: Path, mo
     # 3. Non-TP group (e.g. "dp:0" or "pp:0") MUST NOT enable SM120_PCIE_IPC
     cc_dp = CC("dp:0", 8, None, None, torch.device("cpu"))
     assert cc_dp.sm120_pcie_ipc_ar_comm is None
+
+
+def test_hring_fused_norm_gates_and_dispatch(monkeypatch):
+    """Verify HRing fused AllReduce+ResidualAdd+RMSNorm gates, 23-arg ABI, and opt-out."""
+    import threading
+    from types import SimpleNamespace
+    from tools.glm54_sm120.pcie_ipc_ar_sm120 import (
+        BoundBoundaryIpcLib,
+        Sm120PcieIpcAllReduce,
+    )
+
+    world_size = 8
+    barrier = threading.Barrier(world_size)
+    shared: list[object] = [None] * world_size
+    norm_calls: list[tuple] = []
+
+    class _SimDist:
+        def __init__(self, r: int):
+            self._r = r
+
+        def get_world_size(self, group):
+            return world_size
+
+        def get_rank(self, group):
+            return self._r
+
+        def all_gather_object(self, out_list, obj, group=None):
+            shared[self._r] = obj
+            barrier.wait()
+            snap = list(shared)
+            barrier.wait()
+            for i in range(world_size):
+                out_list[i] = snap[i]
+
+    def _make_lib(r: int) -> BoundBoundaryIpcLib:
+        def alloc_arena(dev_id, total_bytes, out_ptr, out_handle):
+            out_ptr._obj.value = 0x1000_0000 * (r + 1)
+            for i in range(64):
+                out_handle[i] = (r + i) & 0xFF
+            return 0
+
+        def open_peer(local_dev, peer_dev, handle_arr, out_ptr):
+            out_ptr._obj.value = 0x2000_0000 * (peer_dev + 1) + 0x1000 * r
+            return 0
+
+        def launch_hring_norm(*args):
+            if r == 0:
+                norm_calls.append(args)
+            return 0
+
+        return BoundBoundaryIpcLib(
+            path="<fake-hring-so>",
+            cdll=None,
+            launch_bf16=lambda *a: 0,
+            alloc_arena=alloc_arena,
+            open_peer=open_peer,
+            close_peer=lambda *a: 0,
+            free_arena=lambda *a: 0,
+            launch_hring_bf16=lambda *a: 0,
+            launch_hring_norm_bf16=launch_hring_norm,
+        )
+
+    def _init_all() -> list[Sm120PcieIpcAllReduce]:
+        comms: list[Sm120PcieIpcAllReduce | None] = [None] * world_size
+
+        def _w(r: int):
+            comms[r] = Sm120PcieIpcAllReduce(
+                group=object(),
+                device=torch.device("cpu"),
+                _lib_override=_make_lib(r),
+                _dist_module=_SimDist(r),
+                _allow_non_cuda_for_test=True,
+            )
+
+        ts = [threading.Thread(target=_w, args=(r,)) for r in range(world_size)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10.0)
+        return [c for c in comms if c is not None]
+
+    monkeypatch.setenv("VLLM_MOET_GLM54_PCIE_IPC_MODE", "hring")
+    monkeypatch.delenv("VLLM_MOET_GLM54_HRING_FUSED_NORM", raising=False)
+    comms = _init_all()
+    c0 = comms[0]
+    assert c0.disabled is False and c0._use_hring is True and c0._use_hring_fused_norm is True
+    assert c0.hring_layout is not None and c0.hring_layout.nctas == 64
+
+    x = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    res = torch.zeros((16, 6144), dtype=torch.bfloat16)
+    norm_ok = SimpleNamespace(
+        weight=torch.ones((6144,), dtype=torch.bfloat16),
+        variance_epsilon=1e-5,
+        has_weight=True,
+        variance_size_override=None,
+    )
+    norm_bad_dim = SimpleNamespace(
+        weight=torch.ones((4096,), dtype=torch.bfloat16),
+        variance_epsilon=1e-5,
+    )
+    norm_no_w = SimpleNamespace(
+        weight=torch.ones((6144,), dtype=torch.bfloat16),
+        variance_epsilon=1e-5,
+        has_weight=False,
+    )
+
+    assert c0.should_use_fused_norm(x, res, norm_ok) is True
+    assert c0.should_use_fused_norm(x, None, norm_ok) is True
+    assert c0.should_use_fused_norm(torch.zeros((16, 4096), dtype=torch.bfloat16), None, norm_bad_dim) is False
+    assert c0.should_use_fused_norm(x, res, norm_no_w) is False
+    assert c0.should_use_fused_norm(torch.zeros((257, 6144), dtype=torch.bfloat16), None, norm_ok) is False
+
+    normed, res_out = c0.all_reduce_rms_norm(x, res, norm_ok)
+    assert normed.shape == x.shape and res_out.shape == x.shape
+    assert normed.data_ptr() != res_out.data_ptr() and res_out.data_ptr() != res.data_ptr()
+    assert len(norm_calls) == 1 and len(norm_calls[0]) == 23
+    assert norm_calls[0][0] == 8
+    assert norm_calls[0][1] == x.data_ptr()
+    assert norm_calls[0][2] == res.data_ptr()
+    assert norm_calls[0][3] == norm_ok.weight.data_ptr()
+    assert norm_calls[0][19] == 64
+    assert norm_calls[0][21] == 16
+
+    # residual=None passes residual_in=0
+    c0.all_reduce_rms_norm(x, None, norm_ok)
+    assert norm_calls[1][2] == 0
+
+    for c in comms:
+        c.destroy()
+
+    # Opt-out via VLLM_MOET_GLM54_HRING_FUSED_NORM=0
+    monkeypatch.setenv("VLLM_MOET_GLM54_HRING_FUSED_NORM", "0")
+    comms_off = _init_all()
+    assert comms_off[0]._use_hring is True
+    assert comms_off[0]._use_hring_fused_norm is False
+    assert comms_off[0].should_use_fused_norm(x, res, norm_ok) is False
+    for c in comms_off:
+        c.destroy()
+
+
+def test_patch_m8_hring_fused_norm_check_apply_idempotent(tmp_path: Path):
+    """Verify patch_m8_hring_fused_norm.py applies cleanly and is idempotent."""
+    from tools.glm54_sm120 import patch_m8_hring_fused_norm as m8
+
+    root = tmp_path / "vllm"
+    p_ar = root / "models/common/ops/fused_allreduce_rms_norm.py"
+    p_mod = root / "models/glm_loop/nvidia/model.py"
+    p_ar.parent.mkdir(parents=True, exist_ok=True)
+    p_mod.parent.mkdir(parents=True, exist_ok=True)
+    p_ar.write_text(
+        "def fused_allreduce_rms_norm(hidden_states, residual, norm):\n"
+        + m8.PATCH_FUSED_AR_NORM.hunks[0].old
+        + "        pass\n",
+        encoding="utf-8",
+    )
+    p_mod.write_text(
+        "class M:\n"
+        "    def forward(self):\n"
+        "        for slot in range(1):\n"
+        + m8.PATCH_GLM_LOOP_TAP_DEDUP.hunks[0].old
+        + m8.PATCH_GLM_LOOP_TAP_DEDUP.hunks[1].old,
+        encoding="utf-8",
+    )
+    assert m8.main(["--check", "--vllm-root", str(root)]) == 0
+    assert m8.main(["--apply", "--vllm-root", str(root)]) == 0
+    assert m8.MARKER in p_ar.read_text(encoding="utf-8")
+    assert m8.MARKER in p_mod.read_text(encoding="utf-8")
+    assert m8.main(["--check", "--vllm-root", str(root)]) == 0
+    assert m8.main(["--apply", "--vllm-root", str(root)]) == 0
+
 

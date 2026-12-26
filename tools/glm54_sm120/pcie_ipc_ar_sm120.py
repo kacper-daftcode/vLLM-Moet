@@ -35,6 +35,7 @@ ENV_MAX_BYTES = "VLLM_MOET_GLM54_PCIE_IPC_MAX_BYTES"
 ENV_MAX_CTAS = "VLLM_MOET_GLM54_PCIE_IPC_MAX_CTAS"
 ENV_MODE = "VLLM_MOET_GLM54_PCIE_IPC_MODE"
 ENV_HRING_CTAS = "VLLM_MOET_GLM54_PCIE_IPC_HRING_CTAS"
+ENV_FUSED_NORM = "VLLM_MOET_GLM54_HRING_FUSED_NORM"
 ENV_BOUNDARY_SO = "VLLM_MOET_GLM54_BOUNDARY_SO"
 
 SUPPORTED_WORLD_SIZES: tuple[int, ...] = (4, 8)
@@ -43,11 +44,12 @@ CHUNK_BYTES: int = CHUNK_ELEMS * 2  # 12,288 bytes (4 KiB-aligned)
 ALIGN_BYTES: int = 4096
 MAX_SAFE_CTAS_CAP: int = 128
 HRING_MAX_CTAS_CAP: int = 64
-DEFAULT_HRING_CTAS: int = 32
+DEFAULT_HRING_CTAS: int = 64
 DEFAULT_MAX_BYTES: int = 3 * 1024 * 1024  # 3,145,728 bytes (256 * 6144 BF16)
 IPC_HANDLE_BYTES: int = 64
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
 
 LAUNCH_ARGTYPES: tuple[Any, ...] = (
     ctypes.c_int,                    # tp_size
@@ -87,6 +89,32 @@ LAUNCH_HRING_ARGTYPES: tuple[Any, ...] = (
     ctypes.c_int32,   # rank
     ctypes.c_int32,   # nctas
     ctypes.c_int64,   # numel
+    ctypes.c_void_p,  # stream
+)
+
+LAUNCH_HRING_NORM_ARGTYPES: tuple[Any, ...] = (
+    ctypes.c_int,     # tp_size
+    ctypes.c_void_p,  # input
+    ctypes.c_void_p,  # residual_in (nullable)
+    ctypes.c_void_p,  # norm_weight
+    ctypes.c_void_p,  # residual_out
+    ctypes.c_void_p,  # normed_out
+    ctypes.c_void_p,  # next_ring_buf
+    ctypes.c_void_p,  # next_ring_flags
+    ctypes.c_void_p,  # partner_buf
+    ctypes.c_void_p,  # partner_flags
+    ctypes.c_void_p,  # my_ring_buf
+    ctypes.c_void_p,  # my_ring_flags
+    ctypes.c_void_p,  # my_partner_buf
+    ctypes.c_void_p,  # my_partner_flags
+    ctypes.c_void_p,  # local_bar_cnt
+    ctypes.c_void_p,  # local_bar_sense
+    ctypes.c_void_p,  # dev_gen
+    ctypes.c_int64,   # step_bytes
+    ctypes.c_int32,   # rank
+    ctypes.c_int32,   # max_nctas
+    ctypes.c_float,   # rms_eps
+    ctypes.c_int32,   # num_tokens
     ctypes.c_void_p,  # stream
 )
 
@@ -306,6 +334,7 @@ class BoundBoundaryIpcLib:
     close_peer: Any
     free_arena: Any
     launch_hring_bf16: Any = None
+    launch_hring_norm_bf16: Any = None
 
 
 def _candidate_so_paths(explicit: str | Path | None = None) -> list[Path]:
@@ -357,6 +386,12 @@ def load_boundary_ipc_lib(
         if launch_hring_bf16 is not None:
             launch_hring_bf16.argtypes = list(LAUNCH_HRING_ARGTYPES)
             launch_hring_bf16.restype = ctypes.c_int
+        launch_hring_norm_bf16 = getattr(
+            lib, "glm54_launch_hring_allreduce_norm_bf16_sm120", None
+        )
+        if launch_hring_norm_bf16 is not None:
+            launch_hring_norm_bf16.argtypes = list(LAUNCH_HRING_NORM_ARGTYPES)
+            launch_hring_norm_bf16.restype = ctypes.c_int
         alloc_arena.argtypes = list(ALLOC_ARENA_ARGTYPES)
         alloc_arena.restype = ctypes.c_int
         open_peer.argtypes = list(OPEN_PEER_ARGTYPES)
@@ -374,6 +409,7 @@ def load_boundary_ipc_lib(
             close_peer=close_peer,
             free_arena=free_arena,
             launch_hring_bf16=launch_hring_bf16,
+            launch_hring_norm_bf16=launch_hring_norm_bf16,
         )
     return None
 
@@ -459,7 +495,9 @@ class Sm120PcieIpcAllReduce:
         self.layout: IpcArenaLayout | None = None
         self.hring_layout: HRingArenaLayout | None = None
         self._use_hring: bool = False
+        self._use_hring_fused_norm: bool = False
         self._launch_hring_fn: Any = None
+        self._launch_hring_norm_fn: Any = None
         self._hring_next_buf: int = 0
         self._hring_next_flags: int = 0
         self._hring_part_buf: int = 0
@@ -663,18 +701,27 @@ class Sm120PcieIpcAllReduce:
                 self._hring_my_part_buf = self._local_arena_ptr + hl.part_buf_off
                 self._hring_my_part_flags = self._local_arena_ptr + hl.part_flag_off
             self._launch_hring_fn = self._lib.launch_hring_bf16
+            self._launch_hring_norm_fn = getattr(
+                self._lib, "launch_hring_norm_bf16", None
+            )
+            fused_norm_env = os.environ.get(ENV_FUSED_NORM, "1").strip().lower()
+            self._use_hring_fused_norm = (
+                self._launch_hring_norm_fn is not None
+                and fused_norm_env not in _FALSY
+            )
             self._launch_fn = self._lib.launch_bf16
             self.disabled = False
             if self.rank == 0:
                 logger.info(
                     "Initialized SM120 PCIe IPC HRing-1Ap AllReduce: TP%d (%d peers/GPU, "
-                    "arena=%.2f MiB/GPU, max_bytes=%d, max_numel=%d, nctas=%d, lib=%s)",
+                    "arena=%.2f MiB/GPU, max_bytes=%d, max_numel=%d, nctas=%d, fused_norm=%s, lib=%s)",
                     self.world_size,
                     len(all_peers),
                     hl.total_bytes / (1024.0 * 1024.0),
                     self.max_bytes,
                     self.max_numel,
                     hl.nctas,
+                    self._use_hring_fused_norm,
                     self._lib.path,
                 )
             return
@@ -735,6 +782,110 @@ class Sm120PcieIpcAllReduce:
         if (input_.data_ptr() & 15) != 0:
             return False
         return True
+
+    def should_use_fused_norm(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        norm: Any,
+    ) -> bool:
+        """Deterministic predicate for fused HRing + ResidualAdd + RMSNorm (H=6144 BF16)."""
+        if (
+            self.disabled
+            or not self._use_hring
+            or not self._use_hring_fused_norm
+            or self._launch_hring_norm_fn is None
+            or self.hring_layout is None
+        ):
+            return False
+        if hidden_states.dim() != 2 or hidden_states.shape[1] != CHUNK_ELEMS:
+            return False
+        if not self.should_use(hidden_states):
+            return False
+        if not getattr(norm, "has_weight", True):
+            return False
+        if getattr(norm, "variance_size_override", None) is not None:
+            return False
+        weight = getattr(norm, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.dtype is not torch.bfloat16
+            or weight.shape != (CHUNK_ELEMS,)
+            or not weight.is_contiguous()
+            or (weight.data_ptr() & 15) != 0
+        ):
+            return False
+        if not self._allow_non_cuda_for_test:
+            if not weight.is_cuda or weight.device != self.device:
+                return False
+        if getattr(norm, "variance_epsilon", None) is None:
+            return False
+        if residual is not None:
+            if (
+                residual.shape != hidden_states.shape
+                or residual.dtype is not torch.bfloat16
+                or not residual.is_contiguous()
+                or (residual.data_ptr() & 15) != 0
+            ):
+                return False
+            if not self._allow_non_cuda_for_test:
+                if not residual.is_cuda or residual.device != self.device:
+                    return False
+        return True
+
+    def all_reduce_rms_norm(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        norm: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Launch fused SM120 HRing + ResidualAdd + RMSNorm out-of-place (CUDA Graph safe)."""
+        assert (
+            not self.disabled
+            and self._use_hring
+            and self._launch_hring_norm_fn is not None
+            and self.hring_layout is not None
+        )
+        hl = self.hring_layout
+        residual_out = torch.empty_like(hidden_states)
+        normed_out = torch.empty_like(hidden_states)
+        stream_ptr = (
+            0
+            if self._allow_non_cuda_for_test
+            else int(torch.cuda.current_stream(hidden_states.device).cuda_stream)
+        )
+        err = int(
+            self._launch_hring_norm_fn(
+                self.world_size,
+                int(hidden_states.data_ptr()),
+                int(residual.data_ptr()) if residual is not None else 0,
+                int(norm.weight.data_ptr()),
+                int(residual_out.data_ptr()),
+                int(normed_out.data_ptr()),
+                self._hring_next_buf,
+                self._hring_next_flags,
+                self._hring_part_buf,
+                self._hring_part_flags,
+                self._hring_my_buf,
+                self._hring_my_flags,
+                self._hring_my_part_buf,
+                self._hring_my_part_flags,
+                self._hring_bar_cnt,
+                self._hring_bar_sense,
+                self._dev_gen_ptr,
+                hl.step_bytes,
+                self.rank,
+                hl.nctas,
+                float(norm.variance_epsilon),
+                int(hidden_states.shape[0]),
+                stream_ptr,
+            )
+        )
+        if err != 0:
+            raise RuntimeError(
+                f"glm54_launch_hring_allreduce_norm_bf16_sm120 failed with cudaError_t={err}"
+            )
+        return normed_out, residual_out
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """Launch SM120 PCIe IPC BF16 AllReduce out-of-place (CUDA Graph & eager safe)."""

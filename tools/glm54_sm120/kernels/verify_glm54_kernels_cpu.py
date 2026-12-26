@@ -69,6 +69,8 @@ REQUIRED_SO_EXPORTS: dict[str, list[str]] = {
         "glm54_launch_pcie_ipc_allreduce_norm_sm120",
         "glm54_launch_pcie_ipc_allreduce_norm_graph_sm120",
         "glm54_launch_pcie_ipc_allreduce_bf16_sm120",
+        "glm54_launch_hring_allreduce_bf16_sm120",
+        "glm54_launch_hring_allreduce_norm_bf16_sm120",
         "glm54_pcie_ipc_alloc_arena_sm120",
         "glm54_pcie_ipc_open_peer_sm120",
         "glm54_pcie_ipc_close_peer_sm120",

@@ -2,8 +2,8 @@
 id: glm54-nvfp4-8xpro6000
 model: Inferact/GLM-5.4-NVFP4
 hardware: 8x RTX PRO 6000 Blackwell (96 GB, sm_120)
-ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r1
-local_tag: vllm-moet-sm120:glm54-nvfp4-r1
+ghcr_image: ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2
+local_tag: vllm-moet-sm120:glm54-nvfp4-r2
 dockerfile: Dockerfile.sm120-glm54
 launcher: docker/sm120/run-glm54-sm120.sh
 hf_models:
@@ -16,21 +16,23 @@ blog_url: https://thepiratelab.com/recipes/glm54-nvfp4-8xpro6000
 
 Full-speed 8-card PCIe Gen5 serving stack (`TP=8`, `PP=1`, `DCP=1`, `--language-model-only`) for
 753B GLM-5.4 (`GlmLoopForConditionalGeneration`, 78 physical layers unrolled to **106 executed
-slots**) with **1,051,100 pure-VRAM KV tokens (full 1M context, zero CPU offload)**, end-to-end
-FP16 NVFP4 Dual-Bank MLA (`8.67 us`), Adaptive Single-Aperture Posted-Write `HRing-Free/1Ap` IPC
-AllReduce (`14.4 us` @ `T=8`), Zero-Copy Hybrid `B12X+CUTLASS` MoE (`T<=512` decode / `T>512`
+slots**) with **1,076,302 pure-VRAM KV tokens (full 1M context, zero CPU offload)**, end-to-end
+FP16 NVFP4 Dual-Bank MLA (`8.67 us`), **Fused `HRing + ResidualAdd + RMSNorm`** (`11.08 us` live
+@ `T=4`, 0 separate `fused_add_rms_norm` calls across all 106 layers, 0 `CCTL.IVALL`, plus 4/step
+DFlash2 aux-tap AllReduce dedup), Zero-Copy Hybrid `B12X+CUTLASS` MoE (`T<=512` decode / `T>512`
 prefill), Early-PDL Fused MoE Router (`4.82 us`), online FP8 DFlash2 + `lm_head`, side-stream
 `_mxfp8_prologue`, `sasskit l2ef` binary-patched `mxfp8_gemm_cutlass_sm120.so`, `IDX_SPLIT` 21/21
 + `glm54_radix_topk2048_sm120`, and `TQ_FAIR` SRPT scheduling.
 
-- **Measured record (8× RTX PRO 6000, stock clocks/power, DFlash2 `K=3`):** `18.90 ms/step`
-  (`104.2 tok/s` prose / `138.0` 9K coding; `171.4 tok/s` 9K coding with `K=7`), `28.10 ms/step`
-  @ `C=4`, `38.57 ms/step` (`423.5 tok/s` decode / `509.4` coding) @ `C=8`, `49.42 ms/step`
-  (`641.5` decode / `725.1` coding) @ `C=16`, **`69.50 ms/step` (`932.0 tok/s` decode — `3.06×`
-  vs Baseline-1; `1,016.8 tok/s` 9K multi-session coding)** @ `C=32`, cold prefill **`5,751 tok/s`
-  (32K) / `5,743 tok/s` (131K) / `5,566 tok/s` (262K — `1.97×` vs Baseline-1)**, fairness **`0.12 s`
-  new-request TTFT (`324×` vs Baseline-1)** with **`49.0 tok/s/sess`** active decoders during 131K
-  prefill, and **live 984,102-token (~1M) pure-VRAM 3/3 needle retrieval at `4,625 tok/s`**.
+- **Measured record (8× RTX PRO 6000, DFlash2 `K=3`, M8 Fused HRingNorm):** `18.62 ms/step`
+  (`110.9 tok/s` prose / `150.0` 9K coding; `171.4 tok/s` 9K coding with `K=7`), `27.77 ms/step`
+  (`305.4 tok/s`) @ `C=4`, `37.91 ms/step` (`422.1 tok/s` decode) @ `C=8`, `49.28 ms/step`
+  (`652.6` decode / `747.1` coding) @ `C=16`, **`68.01 ms/step` (`946.8 tok/s` decode — `3.13×`
+  vs Baseline-1; `1,010.2 tok/s` 9K multi-session coding with `74.1 ms` ITL p95)** @ `C=32`, cold
+  prefill **`5,807 tok/s` (32K) / `5,781 tok/s` (131K) / `5,606 tok/s` (262K — `1.99×` vs
+  Baseline-1)**, fairness **`0.12 s` new-request TTFT (`324×` vs Baseline-1)** with **`49.3
+  tok/s/sess`** active decoders during 131K prefill, and **live 984,102-token (~1M) pure-VRAM 3/3
+  needle retrieval at `4,625 tok/s`**.
 - **Deep dive:** [`docs/glm54-sm120.md`](../docs/glm54-sm120.md),
   [`docs/benchmarks/glm54-nvfp4-sm120-2026-12-25.md`](../docs/benchmarks/glm54-nvfp4-sm120-2026-12-25.md).
 
@@ -46,18 +48,19 @@ free -g && df -h /srv
 
 ## 2. Get the Image
 
-Primary (pre-built self-contained GHCR image with all 4 SM120 `.so` kernels, 27 patches, and
-Gate-3-certified `sasskit l2ef` `mxfp8_gemm_cutlass_sm120.so` baked in):
+Primary (pre-built self-contained GHCR image with all 4 SM120 `.so` kernels, 29 patches including
+fused `HRing + ResidualAdd + RMSNorm`, and Gate-3-certified `sasskit l2ef`
+`mxfp8_gemm_cutlass_sm120.so` baked in):
 
 ```bash
-export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r1
+export IMAGE=ghcr.io/kacper-daftcode/vllm-moet:glm54-nvfp4-r2
 docker pull "$IMAGE"
 ```
 
 Fallback (build locally from source):
 
 ```bash
-export IMAGE=vllm-moet-sm120:glm54-nvfp4-r1
+export IMAGE=vllm-moet-sm120:glm54-nvfp4-r2
 DOCKER_BUILDKIT=1 docker build -f Dockerfile.sm120-glm54 --build-arg BUILD_FD=0 --build-arg REQUIRE_GLM54_KERNELS=1 -t "$IMAGE" .
 ```
 
@@ -92,8 +95,8 @@ curl -sf http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application
 }' | python3 -c "import sys,json; r=json.load(sys.stdin); print(r['usage'], r['choices'][0]['message']['content'])"
 ```
 
-Expected: `GPU KV cache size: ~1,051,100 tokens` (`1.00× @ 1,048,576`), `1060` prime-sum answer,
-`~18.9 ms/step` single-stream, `~69.5 ms/step` (`932 tok/s`) at 32 streams.
+Expected: `GPU KV cache size: ~1,076,302 tokens` (`1.03× @ 1,048,576`), `1060` prime-sum answer,
+`~18.6 ms/step` single-stream, `~68.0 ms/step` (`947 tok/s`) at 32 streams.
 
 ## 6. Known Gotchas
 

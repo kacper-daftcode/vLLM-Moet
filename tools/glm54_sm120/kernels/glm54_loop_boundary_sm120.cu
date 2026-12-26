@@ -925,9 +925,33 @@ static cudaError_t launch_pcie_ipc_allreduce_bf16_impl(
 //     constant 32 CTAs x 512 threads, CUDA-Graph native via per-CTA `dev_gen[cta]`,
 //     0 spills, 0 CCTL.IVALL, 0.0000 max_err bit-exact FP32 reduction!
 // ---------------------------------------------------------------------------
-constexpr int kHRingSlots   = 4;
-constexpr int kHRingThreads = 512;
-constexpr int kHRingMaxCtas = 64;
+constexpr int kHRingSlots       = 4;
+constexpr int kHRingThreads     = 512;
+constexpr int kHRingNormThreads = 192;            // 6 warps = exact kHidden / (8 * 4) uint4 per ring slice!
+constexpr int kHRingNormWarps   = kHRingNormThreads / 32;  // 6
+constexpr int kSliceU4          = kHidden / (8 * 4);       // 192 uint4 = 1536 BF16 per quarter slice
+constexpr int kHRingMaxCtas     = 64;
+
+static_assert(kHRingNormThreads == kSliceU4, "192 threads must match 192 uint4 per slice");
+
+// Deterministic 6-warp (192-thread) block reduction -> broadcast to all threads (WAR-race free!)
+__device__ __forceinline__ float block_sum_192(float v, float* s_w, int warp, int lane) {
+    float wsum = warp_sum_bfly(v);
+    if (lane == 0) s_w[warp] = wsum;
+    __syncthreads();
+    if (warp == 0) {
+        float acc = (lane < kHRingNormWarps) ? s_w[lane] : 0.0f;
+#pragma unroll
+        for (int sh = 4; sh >= 1; sh >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, sh);
+        }
+        if (lane == 0) s_w[0] = acc;
+    }
+    __syncthreads();
+    float res = s_w[0];
+    __syncthreads();
+    return res;
+}
 
 __device__ __forceinline__ void st_wc_p2p_u128(uint4* p, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
@@ -942,21 +966,29 @@ __device__ __forceinline__ void poll_local_flag_hring(const uint32_t* f, uint32_
     }
 }
 
+// Zero-CCTL.IVALL, zero-STRONG.GPU, dynamic-nctas-safe GPU-wide grid barrier:
+// Every CTA reads `*sense` strictly BEFORE `atom.release.sys.global.add.u32` on `*cnt`,
+// so no CTA can advance `*sense` until all `nctas` CTAs have already read the prior epoch.
+// Emits 0 CCTL.IVALL and 0 LDG.E.STRONG.GPU on sm_120a (RD7 #025 / P0-9 compliant!).
 __device__ __forceinline__ void hring_gpu_grid_barrier(
-    uint32_t* cnt, uint32_t* sense, int nctas, uint32_t target_epoch)
+    uint32_t* cnt, uint32_t* sense, int nctas)
 {
     __syncthreads();
     if (threadIdx.x == 0) {
-        asm volatile("fence.acq_rel.gpu;" ::: "memory");
-        uint32_t old = atomicAdd(cnt, 1u);
+        const uint32_t target = ld_relaxed_sys_u32(sense) + 1u;
+        uint32_t old;
+        asm volatile("atom.release.sys.global.add.u32 %0, [%1], 1;"
+                     : "=r"(old) : "l"(cnt) : "memory");
         if (old == static_cast<uint32_t>(nctas - 1)) {
-            *cnt = 0u;
-            asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(sense), "r"(target_epoch) : "memory");
+            asm volatile("st.relaxed.sys.global.u32 [%0], 0;" :: "l"(cnt) : "memory");
+            st_release_sys_u32(sense, target);
         } else {
-            uint32_t v;
-            do {
-                asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(sense) : "memory");
-            } while (static_cast<int32_t>(v - target_epoch) < 0);
+            while (static_cast<int32_t>(ld_relaxed_sys_u32(sense) - target) < 0) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                __nanosleep(8);
+#endif
+            }
+            fence_acquire_post_sys_poll();
         }
     }
     __syncthreads();
@@ -975,6 +1007,7 @@ struct HRingPeers {
     uint32_t* local_bar_sense;   // [2]
     int64_t   step_u4_stride;
     int64_t   slot_ring_stride;  // 6 * step_u4_stride
+    int64_t   cta_u4_stride;     // fixed disjoint per-CTA stride (step_u4_stride / arena_nctas & ~7)
 };
 
 template <int TP_SIZE, bool STRICT_SINGLE_APERTURE>
@@ -997,11 +1030,11 @@ k_glm54_hring_posted_allreduce_bf16_sm120(
     const int64_t chunk_u4 = (total_u4 + nctas - 1) / nctas;
     const int64_t cta_base = static_cast<int64_t>(cta) * chunk_u4;
     const int64_t cta_len  = (cta_base < total_u4) ? min(chunk_u4, total_u4 - cta_base) : 0;
-    const int64_t slice_u4 = (chunk_u4 + 3) >> 2;  // uniform across all CTAs -> tight packed BAR1 stride!
+    const int64_t slice_u4 = (chunk_u4 + 3) >> 2;  // uniform across all CTAs
 
     const uint32_t eff_gen = dev_gen[cta] + 1u;
     const int64_t slot     = static_cast<int64_t>(eff_gen & (kHRingSlots - 1));
-    const int64_t cta_off  = static_cast<int64_t>(cta) * ((slice_u4 + 7) & ~7LL);
+    const int64_t cta_off  = static_cast<int64_t>(cta) * peers.cta_u4_stride;
 
     auto slice_range = [&](int s_id, int64_t& sb, int64_t& sl) {
         sb = cta_base + static_cast<int64_t>(s_id) * slice_u4;
@@ -1056,7 +1089,7 @@ k_glm54_hring_posted_allreduce_bf16_sm120(
     if constexpr (TP_SIZE == 8) {
         if constexpr (STRICT_SINGLE_APERTURE) {
             // Strict 1-Aperture GPU grid barrier before touching cross-NUMA partner aperture
-            hring_gpu_grid_barrier(peers.local_bar_cnt + 0, peers.local_bar_sense + 0, nctas, eff_gen);
+            hring_gpu_grid_barrier(peers.local_bar_cnt + 0, peers.local_bar_sense + 0, nctas);
         }
 
         // Phase 2: 1-step 1:1 Cross-NUMA Partner Exchange (0.25 N only!)
@@ -1078,7 +1111,7 @@ k_glm54_hring_posted_allreduce_bf16_sm120(
 
         if constexpr (STRICT_SINGLE_APERTURE) {
             // Strict 1-Aperture GPU grid barrier before returning to intra-NUMA `next` aperture
-            hring_gpu_grid_barrier(peers.local_bar_cnt + 1, peers.local_bar_sense + 1, nctas, eff_gen);
+            hring_gpu_grid_barrier(peers.local_bar_cnt + 1, peers.local_bar_sense + 1, nctas);
         }
 
         // Phase 3 Step 3: Add Partner (canonical NUMA0 + NUMA1) -> output + start Ring AG
@@ -1200,6 +1233,8 @@ static cudaError_t launch_hring_allreduce_bf16_impl(
     const int64_t need_step_u4 = static_cast<int64_t>(nctas) * ((slice_u4 + 7) & ~7LL);
     const int64_t step_u4_stride = step_bytes >> 4;
     if (need_step_u4 > step_u4_stride) return cudaErrorInvalidValue;
+    const int64_t cta_u4_stride = (step_u4_stride / nctas) & ~7LL;
+    if (slice_u4 > cta_u4_stride) return cudaErrorInvalidValue;
 
     HRingPeers peers{};
     peers.next_ring_buf    = reinterpret_cast<uint4*>(next_ring_buf);
@@ -1214,24 +1249,522 @@ static cudaError_t launch_hring_allreduce_bf16_impl(
     peers.local_bar_sense  = local_bar_sense;
     peers.step_u4_stride   = step_u4_stride;
     peers.slot_ring_stride = 6 * step_u4_stride;
+    peers.cta_u4_stride    = cta_u4_stride;
 
     if (tp_size == 4) {
         k_glm54_hring_posted_allreduce_bf16_sm120<4, false><<<nctas, kHRingThreads, 0, stream>>>(
             reinterpret_cast<const uint4*>(input),
             reinterpret_cast<uint4*>(output),
             peers, rank, dev_gen, total_u4);
-    } else if (numel <= 16LL * kHidden) {
-        // Tiny decode (T <= 16, <= 192 KiB): skip 2 GPU grid barriers (-1.1 to -1.5 us!)
+    } else if (numel <= 8LL * kHidden) {
+        // Tiny decode (T <= 8, <= 96 KiB): skip 2 GPU grid barriers (-1.1 to -1.5 us!)
         k_glm54_hring_posted_allreduce_bf16_sm120<8, false><<<nctas, kHRingThreads, 0, stream>>>(
             reinterpret_cast<const uint4*>(input),
             reinterpret_cast<uint4*>(output),
             peers, rank, dev_gen, total_u4);
     } else {
-        // Medium/large decode (T > 16): strict 1-Aperture GPU grid barrier prevents PCIe WC thrashing!
+        // Medium/large decode (T > 8): strict 1-Aperture GPU grid barrier prevents PCIe WC thrashing under vLLM skew!
         k_glm54_hring_posted_allreduce_bf16_sm120<8, true><<<nctas, kHRingThreads, 0, stream>>>(
             reinterpret_cast<const uint4*>(input),
             reinterpret_cast<uint4*>(output),
             peers, rank, dev_gen, total_u4);
+    }
+    return cudaGetLastError();
+}
+
+// ---------------------------------------------------------------------------
+// Kernel E: Fused SM120 Single-Aperture Posted-Write `HRing + ResidualAdd + RMSNorm`
+//           for GLM-5.4 (`H = 6144` BF16 = 4 quarter slices x 192 uint4, 192 threads = 6 warps)
+//   - Whole-token-per-CTA mapping (`grid_ctas = min(T, max_nctas)`):
+//       * `SINGLE_TOK == true` (`T <= max_nctas`, covering 100% of C=1..8 decode):
+//         1 CTA/token, 1 thread = 1 uint4/slice. Keeps all 4 slices of `residual_out`
+//         in 16 scalar registers (0 stack, 0 spills), releases each AG ring flag BEFORE
+//         computing `residual_add + sum_of_squares` so 75% of ResidualAdd/RMSNorm math
+//         overlaps PCIe hop transit latency for FREE, and emits `normed_out` directly
+//         from registers with ZERO VRAM re-read!
+//       * `SINGLE_TOK == false` (`T > max_nctas`, e.g. T=64..256):
+//         Balanced whole-token ownership per CTA (`tok_begin..tok_end`), fused ResidualAdd
+//         during AG -> `residual_out`, followed by L1/L2-hot scalar-register RMSNorm epilogue
+//         (eliminating the separate AllReduce output buffer and `fused_add_rms_norm` launch!).
+//   - Supports both `residual_in != nullptr` (standard add+norm) and `residual_in == nullptr`
+//     (pure AllReduce + RMSNorm, writing reduced stream to `residual_out`).
+//   - Shares the exact same HRing IPC arena with Kernel D via disjoint `peers.cta_u4_stride`.
+// ---------------------------------------------------------------------------
+template <int TP_SIZE, bool STRICT_SINGLE_APERTURE, bool SINGLE_TOK>
+__global__ void __launch_bounds__(kHRingNormThreads, 5)
+k_glm54_hring_allreduce_norm_bf16_sm120(
+    const uint4* __restrict__ input,        // [T, 768] BF16 local partial
+    const uint4* __restrict__ residual_in,  // [T, 768] BF16 residual (may be nullptr or alias residual_out)
+    const uint4* __restrict__ norm_weight,  // [768] BF16 RMSNorm gamma
+    uint4* __restrict__ residual_out,       // [T, 768] BF16 updated residual (AllReduce + residual_in)
+    uint4* __restrict__ normed_out,         // [T, 768] BF16 RMSNorm(residual_out)
+    HRingPeers peers,
+    int32_t rank,
+    uint32_t* __restrict__ dev_gen,
+    float rms_eps,
+    int32_t num_tokens)
+{
+    static_assert(TP_SIZE == 4 || TP_SIZE == 8, "TP_SIZE must be 4 or 8");
+    const int cta   = static_cast<int>(blockIdx.x);
+    const int nctas = static_cast<int>(gridDim.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int lr    = rank & 3;
+    const bool is_numa0 = (rank < 4);
+    const bool has_res  = (residual_in != nullptr);
+
+    const uint32_t eff_gen  = dev_gen[cta] + 1u;
+    const int64_t slot      = static_cast<int64_t>(eff_gen & (kHRingSlots - 1));
+    const int64_t cta_off   = static_cast<int64_t>(cta) * peers.cta_u4_stride;
+    const int64_t ring_slot = slot * peers.slot_ring_stride;
+
+    const int own_s = (lr + 1) & 3;
+    const int s1    = lr;
+    const int s2    = (lr - 1) & 3;
+    const int s3    = (lr - 2) & 3;
+
+    __shared__ float s_red[kHRingNormWarps];
+
+    if constexpr (SINGLE_TOK) {
+        const int64_t tok_u4 = static_cast<int64_t>(cta) * (kHidden / 8);
+
+        // Phase 1: 3-step Intra-NUMA 4-GPU Ring Reduce-Scatter (1 uint4/thread, 0 branches!)
+        {
+            uint4* dst0 = peers.next_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+            st_wc_p2p_u128(dst0 + tid, ld_u128_ca(input + tok_u4 + static_cast<int64_t>(lr) * kSliceU4 + tid));
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 0 * kHRingMaxCtas + cta, eff_gen);
+            }
+        }
+        {
+            if (tid == 0) {
+                poll_local_flag_hring(peers.my_ring_flags + 0 * kHRingMaxCtas + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            const uint4* src0 = peers.my_ring_buf   + ring_slot + 0 * peers.step_u4_stride + cta_off;
+            uint4*       dst1 = peers.next_ring_buf + ring_slot + 1 * peers.step_u4_stride + cta_off;
+            st_wc_p2p_u128(dst1 + tid, sum2_u4(ld_relaxed_sys_u128(src0 + tid),
+                                               ld_u128_ca(input + tok_u4 + static_cast<int64_t>(s2) * kSliceU4 + tid)));
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 1 * kHRingMaxCtas + cta, eff_gen);
+            }
+        }
+        {
+            if (tid == 0) {
+                poll_local_flag_hring(peers.my_ring_flags + 1 * kHRingMaxCtas + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            const uint4* src1 = peers.my_ring_buf   + ring_slot + 1 * peers.step_u4_stride + cta_off;
+            uint4*       dst2 = peers.next_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+            st_wc_p2p_u128(dst2 + tid, sum2_u4(ld_relaxed_sys_u128(src1 + tid),
+                                               ld_u128_ca(input + tok_u4 + static_cast<int64_t>(s3) * kSliceU4 + tid)));
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 2 * kHRingMaxCtas + cta, eff_gen);
+            }
+        }
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 2 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+
+        // Phase 2 (TP8 Partner) + Phase 3 Step 3 (`own_s`)
+        uint4 sum_own;
+        if constexpr (TP_SIZE == 8) {
+            if constexpr (STRICT_SINGLE_APERTURE) {
+                hring_gpu_grid_barrier(peers.local_bar_cnt + 0, peers.local_bar_sense + 0, nctas);
+            }
+            const uint4* src2 = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+            uint4* p_dst      = peers.partner_buf + slot * peers.step_u4_stride + cta_off;
+            uint4 sum4 = sum2_u4(ld_relaxed_sys_u128(src2 + tid),
+                                 ld_u128_ca(input + tok_u4 + static_cast<int64_t>(own_s) * kSliceU4 + tid));
+            st_wc_p2p_u128(p_dst + tid, sum4);
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.partner_flags + cta, eff_gen);
+                poll_local_flag_hring(peers.my_partner_flags + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            if constexpr (STRICT_SINGLE_APERTURE) {
+                hring_gpu_grid_barrier(peers.local_bar_cnt + 1, peers.local_bar_sense + 1, nctas);
+            }
+            const uint4* my_p2 = peers.my_partner_buf + slot * peers.step_u4_stride + cta_off;
+            uint4 remote4 = ld_relaxed_sys_u128(my_p2 + tid);
+            uint4 n0 = is_numa0 ? sum4 : remote4;
+            uint4 n1 = is_numa0 ? remote4 : sum4;
+            sum_own = sum2_u4(n0, n1);
+        } else {
+            const uint4* src2 = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+            sum_own = sum2_u4(ld_relaxed_sys_u128(src2 + tid),
+                              ld_u128_ca(input + tok_u4 + static_cast<int64_t>(own_s) * kSliceU4 + tid));
+        }
+
+        // Immediately publish AG Step 3 to `next`, THEN overlap ResidualAdd + Sq with PCIe transit!
+        st_wc_p2p_u128(peers.next_ring_buf + ring_slot + 3 * peers.step_u4_stride + cta_off + tid, sum_own);
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + 3 * kHRingMaxCtas + cta, eff_gen);
+        }
+        const int64_t off_own = tok_u4 + static_cast<int64_t>(own_s) * kSliceU4 + tid;
+        uint4 x_own = has_res ? sum2_u4(sum_own, ld_u128_ca(residual_in + off_own)) : sum_own;
+        st_u128_wb(residual_out + off_own, x_own);
+        float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+        accum_sq_u4(x_own, sq0, sq1, sq2, sq3);
+
+        // AG Step 4 (`s1`): receive -> immediately forward -> overlap ResidualAdd + Sq!
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 3 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        uint4 v1 = ld_relaxed_sys_u128(peers.my_ring_buf + ring_slot + 3 * peers.step_u4_stride + cta_off + tid);
+        st_wc_p2p_u128(peers.next_ring_buf + ring_slot + 4 * peers.step_u4_stride + cta_off + tid, v1);
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + 4 * kHRingMaxCtas + cta, eff_gen);
+        }
+        const int64_t off_s1 = tok_u4 + static_cast<int64_t>(s1) * kSliceU4 + tid;
+        uint4 x_s1 = has_res ? sum2_u4(v1, ld_u128_ca(residual_in + off_s1)) : v1;
+        st_u128_wb(residual_out + off_s1, x_s1);
+        accum_sq_u4(x_s1, sq0, sq1, sq2, sq3);
+
+        // AG Step 5 (`s2`): receive -> immediately forward -> overlap ResidualAdd + Sq!
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 4 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        uint4 v2 = ld_relaxed_sys_u128(peers.my_ring_buf + ring_slot + 4 * peers.step_u4_stride + cta_off + tid);
+        st_wc_p2p_u128(peers.next_ring_buf + ring_slot + 5 * peers.step_u4_stride + cta_off + tid, v2);
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(peers.next_ring_flags + 5 * kHRingMaxCtas + cta, eff_gen);
+        }
+        const int64_t off_s2 = tok_u4 + static_cast<int64_t>(s2) * kSliceU4 + tid;
+        uint4 x_s2 = has_res ? sum2_u4(v2, ld_u128_ca(residual_in + off_s2)) : v2;
+        st_u128_wb(residual_out + off_s2, x_s2);
+        accum_sq_u4(x_s2, sq0, sq1, sq2, sq3);
+
+        // Final AG arrival (`s3`): receive -> ResidualAdd + Sq -> Epilogue directly from registers!
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 5 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        uint4 v3 = ld_relaxed_sys_u128(peers.my_ring_buf + ring_slot + 5 * peers.step_u4_stride + cta_off + tid);
+        const int64_t off_s3 = tok_u4 + static_cast<int64_t>(s3) * kSliceU4 + tid;
+        uint4 x_s3 = has_res ? sum2_u4(v3, ld_u128_ca(residual_in + off_s3)) : v3;
+        st_u128_wb(residual_out + off_s3, x_s3);
+        accum_sq_u4(x_s3, sq0, sq1, sq2, sq3);
+
+        // Epilogue: 6-warp SHFL.BFLY reduction -> RMSNorm straight out of registers (0 VRAM re-read!)
+        const float tot_sq = block_sum_192((sq0 + sq1) + (sq2 + sq3), s_red, warp, lane);
+        const float inv_rms = rsqrtf(tot_sq * kInvHidden + rms_eps);
+
+        st_u128_wb(normed_out + off_own, apply_rmsnorm_u4(x_own, ld_u128_ca(norm_weight + static_cast<int64_t>(own_s) * kSliceU4 + tid), inv_rms));
+        st_u128_wb(normed_out + off_s1,  apply_rmsnorm_u4(x_s1,  ld_u128_ca(norm_weight + static_cast<int64_t>(s1)    * kSliceU4 + tid), inv_rms));
+        st_u128_wb(normed_out + off_s2,  apply_rmsnorm_u4(x_s2,  ld_u128_ca(norm_weight + static_cast<int64_t>(s2)    * kSliceU4 + tid), inv_rms));
+        st_u128_wb(normed_out + off_s3,  apply_rmsnorm_u4(x_s3,  ld_u128_ca(norm_weight + static_cast<int64_t>(s3)    * kSliceU4 + tid), inv_rms));
+    } else {
+        // Multi-token per CTA (`T > max_nctas`): balanced contiguous whole-token slice `[tok_begin, tok_end)`
+        const int tok_begin = (cta * num_tokens) / nctas;
+        const int tok_end   = ((cta + 1) * num_tokens) / nctas;
+        const int tok_count = tok_end - tok_begin;
+
+        // Phase 1: 3-step Intra-NUMA Ring Reduce-Scatter
+        {
+            uint4* dst = peers.next_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t t_u4 = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                   + static_cast<int64_t>(lr) * kSliceU4 + tid;
+                st_wc_p2p_u128(dst + static_cast<int64_t>(lt) * kSliceU4 + tid, ld_u128_ca(input + t_u4));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 0 * kHRingMaxCtas + cta, eff_gen);
+            }
+        }
+        for (int st = 1; st <= 2; ++st) {
+            if (tid == 0) {
+                poll_local_flag_hring(peers.my_ring_flags + (st - 1) * kHRingMaxCtas + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            const int s_id = (lr - st) & 3;
+            const uint4* src = peers.my_ring_buf   + ring_slot + (st - 1) * peers.step_u4_stride + cta_off;
+            uint4*       dst = peers.next_ring_buf + ring_slot + st       * peers.step_u4_stride + cta_off;
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(s_id) * kSliceU4 + tid;
+                st_wc_p2p_u128(dst + r_off, sum2_u4(ld_relaxed_sys_u128(src + r_off), ld_u128_ca(input + t_u4)));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + st * kHRingMaxCtas + cta, eff_gen);
+            }
+        }
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 2 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+
+        // Phase 2 + Phase 3 Step 3 (`own_s`): fused ResidualAdd -> `residual_out`
+        if constexpr (TP_SIZE == 8) {
+            if constexpr (STRICT_SINGLE_APERTURE) {
+                hring_gpu_grid_barrier(peers.local_bar_cnt + 0, peers.local_bar_sense + 0, nctas);
+            }
+            const uint4* src = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+            uint4* p_dst     = peers.partner_buf + slot * peers.step_u4_stride + cta_off;
+            uint4* my_tmp    = peers.my_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(own_s) * kSliceU4 + tid;
+                uint4 sum4 = sum2_u4(ld_relaxed_sys_u128(src + r_off), ld_u128_ca(input + t_u4));
+                st_u128_wb(my_tmp + r_off, sum4);
+                st_wc_p2p_u128(p_dst + r_off, sum4);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.partner_flags + cta, eff_gen);
+                poll_local_flag_hring(peers.my_partner_flags + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            if constexpr (STRICT_SINGLE_APERTURE) {
+                hring_gpu_grid_barrier(peers.local_bar_cnt + 1, peers.local_bar_sense + 1, nctas);
+            }
+            const uint4* my_p2 = peers.my_partner_buf + slot * peers.step_u4_stride + cta_off;
+            uint4* dst         = peers.next_ring_buf  + ring_slot + 3 * peers.step_u4_stride + cta_off;
+            // 1) Publish AG Step 3 to `next` FIRST so PCIe ring advances with zero delay!
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                uint4 local4  = ld_u128_ca(my_tmp + r_off);
+                uint4 remote4 = ld_relaxed_sys_u128(my_p2 + r_off);
+                uint4 n0 = is_numa0 ? local4 : remote4;
+                uint4 n1 = is_numa0 ? remote4 : local4;
+                uint4 sum8 = sum2_u4(n0, n1);
+                st_wc_p2p_u128(dst + r_off, sum8);
+                st_u128_wb(my_tmp + r_off, sum8);  // keep L1/L2-hot for overlapped ResidualAdd
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 3 * kHRingMaxCtas + cta, eff_gen);
+            }
+            // 2) Overlap ResidualAdd -> `residual_out` behind PCIe Step 4 transit!
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(own_s) * kSliceU4 + tid;
+                uint4 sum8 = ld_u128_ca(my_tmp + r_off);
+                uint4 xr = has_res ? sum2_u4(sum8, ld_u128_ca(residual_in + t_u4)) : sum8;
+                st_u128_wb(residual_out + t_u4, xr);
+            }
+        } else {
+            const uint4* src = peers.my_ring_buf + ring_slot + 2 * peers.step_u4_stride + cta_off;
+            uint4* dst       = peers.next_ring_buf + ring_slot + 3 * peers.step_u4_stride + cta_off;
+            uint4* my_tmp    = peers.my_ring_buf + ring_slot + 0 * peers.step_u4_stride + cta_off;
+#pragma unroll 1
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(own_s) * kSliceU4 + tid;
+                uint4 sum4 = sum2_u4(ld_relaxed_sys_u128(src + r_off), ld_u128_ca(input + t_u4));
+                st_wc_p2p_u128(dst + r_off, sum4);
+                st_u128_wb(my_tmp + r_off, sum4);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + 3 * kHRingMaxCtas + cta, eff_gen);
+            }
+#pragma unroll 1
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(own_s) * kSliceU4 + tid;
+                uint4 sum4 = ld_u128_ca(my_tmp + r_off);
+                uint4 xr = has_res ? sum2_u4(sum4, ld_u128_ca(residual_in + t_u4)) : sum4;
+                st_u128_wb(residual_out + t_u4, xr);
+            }
+        }
+
+        // Phase 3 Steps 4 & 5: forward finished slices FIRST -> release flag -> overlap ResidualAdd!
+#pragma unroll 1
+        for (int st = 4; st <= 5; ++st) {
+            if (tid == 0) {
+                poll_local_flag_hring(peers.my_ring_flags + (st - 1) * kHRingMaxCtas + cta, eff_gen);
+                fence_acquire_post_sys_poll();
+            }
+            __syncthreads();
+            const uint4* src = peers.my_ring_buf   + ring_slot + (st - 1) * peers.step_u4_stride + cta_off;
+            uint4*       dst = peers.next_ring_buf + ring_slot + st       * peers.step_u4_stride + cta_off;
+#pragma unroll 1
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                st_wc_p2p_u128(dst + r_off, ld_relaxed_sys_u128(src + r_off));
+            }
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(peers.next_ring_flags + st * kHRingMaxCtas + cta, eff_gen);
+            }
+            const int s_id = (own_s - (st - 3)) & 3;
+#pragma unroll 1
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(s_id) * kSliceU4 + tid;
+                uint4 v = ld_u128_ca(src + r_off);
+                uint4 xr = has_res ? sum2_u4(v, ld_u128_ca(residual_in + t_u4)) : v;
+                st_u128_wb(residual_out + t_u4, xr);
+            }
+        }
+
+        // Final AG arrival (step 5) -> fused ResidualAdd -> `residual_out`
+        if (tid == 0) {
+            poll_local_flag_hring(peers.my_ring_flags + 5 * kHRingMaxCtas + cta, eff_gen);
+            fence_acquire_post_sys_poll();
+        }
+        __syncthreads();
+        {
+            const uint4* src = peers.my_ring_buf + ring_slot + 5 * peers.step_u4_stride + cta_off;
+            for (int lt = 0; lt < tok_count; ++lt) {
+                const int64_t r_off = static_cast<int64_t>(lt) * kSliceU4 + tid;
+                const int64_t t_u4  = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8)
+                                    + static_cast<int64_t>(s3) * kSliceU4 + tid;
+                uint4 v = ld_relaxed_sys_u128(src + r_off);
+                uint4 xr = has_res ? sum2_u4(v, ld_u128_ca(residual_in + t_u4)) : v;
+                st_u128_wb(residual_out + t_u4, xr);
+            }
+        }
+
+        // L1/L2-hot scalar-register RMSNorm epilogue (0 stack, 0 spills, 0 separate kernel launch!)
+        for (int lt = 0; lt < tok_count; ++lt) {
+            const int64_t tok_u4 = static_cast<int64_t>(tok_begin + lt) * (kHidden / 8);
+            uint4 x0 = ld_u128_ca(residual_out + tok_u4 + 0 * kSliceU4 + tid);
+            uint4 x1 = ld_u128_ca(residual_out + tok_u4 + 1 * kSliceU4 + tid);
+            uint4 x2 = ld_u128_ca(residual_out + tok_u4 + 2 * kSliceU4 + tid);
+            uint4 x3 = ld_u128_ca(residual_out + tok_u4 + 3 * kSliceU4 + tid);
+            float sq0 = 0.0f, sq1 = 0.0f, sq2 = 0.0f, sq3 = 0.0f;
+            accum_sq_u4(x0, sq0, sq1, sq2, sq3);
+            accum_sq_u4(x1, sq0, sq1, sq2, sq3);
+            accum_sq_u4(x2, sq0, sq1, sq2, sq3);
+            accum_sq_u4(x3, sq0, sq1, sq2, sq3);
+            const float tot_sq = block_sum_192((sq0 + sq1) + (sq2 + sq3), s_red, warp, lane);
+            const float inv_rms = rsqrtf(tot_sq * kInvHidden + rms_eps);
+            st_u128_wb(normed_out + tok_u4 + 0 * kSliceU4 + tid, apply_rmsnorm_u4(x0, ld_u128_ca(norm_weight + 0 * kSliceU4 + tid), inv_rms));
+            st_u128_wb(normed_out + tok_u4 + 1 * kSliceU4 + tid, apply_rmsnorm_u4(x1, ld_u128_ca(norm_weight + 1 * kSliceU4 + tid), inv_rms));
+            st_u128_wb(normed_out + tok_u4 + 2 * kSliceU4 + tid, apply_rmsnorm_u4(x2, ld_u128_ca(norm_weight + 2 * kSliceU4 + tid), inv_rms));
+            st_u128_wb(normed_out + tok_u4 + 3 * kSliceU4 + tid, apply_rmsnorm_u4(x3, ld_u128_ca(norm_weight + 3 * kSliceU4 + tid), inv_rms));
+        }
+    }
+
+    if (tid == 0) {
+        dev_gen[cta] = eff_gen;
+    }
+}
+
+static cudaError_t launch_hring_allreduce_norm_bf16_impl(
+    int tp_size,
+    const void* input,
+    const void* residual_in,
+    const void* norm_weight,
+    void* residual_out,
+    void* normed_out,
+    void* next_ring_buf,
+    uint32_t* next_ring_flags,
+    void* partner_buf,
+    uint32_t* partner_flags,
+    void* my_ring_buf,
+    uint32_t* my_ring_flags,
+    void* my_partner_buf,
+    uint32_t* my_partner_flags,
+    uint32_t* local_bar_cnt,
+    uint32_t* local_bar_sense,
+    uint32_t* dev_gen,
+    int64_t step_bytes,
+    int32_t rank,
+    int32_t max_nctas,
+    float rms_eps,
+    int32_t num_tokens,
+    cudaStream_t stream)
+{
+    if (num_tokens == 0) return cudaSuccess;
+    if (num_tokens < 0) return cudaErrorInvalidValue;
+    if (tp_size != 4 && tp_size != 8) return cudaErrorInvalidValue;
+    if (rank < 0 || rank >= tp_size) return cudaErrorInvalidValue;
+    if (max_nctas < 1 || max_nctas > kHRingMaxCtas) return cudaErrorInvalidValue;
+    if (input == nullptr || norm_weight == nullptr ||
+        residual_out == nullptr || normed_out == nullptr || dev_gen == nullptr ||
+        next_ring_buf == nullptr || next_ring_flags == nullptr ||
+        my_ring_buf == nullptr || my_ring_flags == nullptr) {
+        return cudaErrorInvalidValue;
+    }
+    if ((reinterpret_cast<uintptr_t>(input) & 15u) != 0u ||
+        (residual_in != nullptr && (reinterpret_cast<uintptr_t>(residual_in) & 15u) != 0u) ||
+        (reinterpret_cast<uintptr_t>(norm_weight) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(residual_out) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(normed_out) & 15u) != 0u) {
+        return cudaErrorInvalidValue;
+    }
+    if (tp_size == 8 && (partner_buf == nullptr || partner_flags == nullptr ||
+                         my_partner_buf == nullptr || my_partner_flags == nullptr ||
+                         local_bar_cnt == nullptr || local_bar_sense == nullptr)) {
+        return cudaErrorInvalidValue;
+    }
+    if (step_bytes <= 0 || (step_bytes & 15) != 0) return cudaErrorInvalidValue;
+
+    const int32_t grid_ctas = (num_tokens < max_nctas) ? num_tokens : max_nctas;
+    const int64_t step_u4_stride = step_bytes >> 4;
+    const int64_t cta_u4_stride  = (step_u4_stride / max_nctas) & ~7LL;
+    const int64_t max_toks_per_cta = (static_cast<int64_t>(num_tokens) + grid_ctas - 1) / grid_ctas;
+    if (max_toks_per_cta * kSliceU4 > cta_u4_stride) return cudaErrorInvalidValue;
+    if (static_cast<int64_t>(grid_ctas) * cta_u4_stride > step_u4_stride) return cudaErrorInvalidValue;
+
+    HRingPeers peers{};
+    peers.next_ring_buf    = reinterpret_cast<uint4*>(next_ring_buf);
+    peers.next_ring_flags  = next_ring_flags;
+    peers.partner_buf      = reinterpret_cast<uint4*>(partner_buf);
+    peers.partner_flags    = partner_flags;
+    peers.my_ring_buf      = reinterpret_cast<uint4*>(my_ring_buf);
+    peers.my_ring_flags    = my_ring_flags;
+    peers.my_partner_buf   = reinterpret_cast<uint4*>(my_partner_buf);
+    peers.my_partner_flags = my_partner_flags;
+    peers.local_bar_cnt    = local_bar_cnt;
+    peers.local_bar_sense  = local_bar_sense;
+    peers.step_u4_stride   = step_u4_stride;
+    peers.slot_ring_stride = 6 * step_u4_stride;
+    peers.cta_u4_stride    = cta_u4_stride;
+
+    auto launch = [&]<int TP, bool STRICT, bool SINGLE>() {
+        k_glm54_hring_allreduce_norm_bf16_sm120<TP, STRICT, SINGLE>
+            <<<grid_ctas, kHRingNormThreads, 0, stream>>>(
+                reinterpret_cast<const uint4*>(input),
+                reinterpret_cast<const uint4*>(residual_in),
+                reinterpret_cast<const uint4*>(norm_weight),
+                reinterpret_cast<uint4*>(residual_out),
+                reinterpret_cast<uint4*>(normed_out),
+                peers, rank, dev_gen, rms_eps, num_tokens);
+    };
+
+    const bool single_tok = (num_tokens <= max_nctas);
+    if (tp_size == 4) {
+        if (single_tok) launch.template operator()<4, false, true>();
+        else            launch.template operator()<4, false, false>();
+    } else if (num_tokens <= 8) {
+        if (single_tok) launch.template operator()<8, false, true>();
+        else            launch.template operator()<8, false, false>();
+    } else {
+        if (single_tok) launch.template operator()<8, true, true>();
+        else            launch.template operator()<8, true, false>();
     }
     return cudaGetLastError();
 }
@@ -1416,6 +1949,39 @@ cudaError_t glm54_launch_hring_allreduce_bf16_sm120(
         my_ring_buf, my_ring_flags, my_partner_buf, my_partner_flags,
         local_bar_cnt, local_bar_sense, dev_gen,
         step_bytes, rank, nctas, numel, stream);
+}
+
+cudaError_t glm54_launch_hring_allreduce_norm_bf16_sm120(
+    int tp_size,
+    const void* input,
+    const void* residual_in,
+    const void* norm_weight,
+    void* residual_out,
+    void* normed_out,
+    void* next_ring_buf,
+    uint32_t* next_ring_flags,
+    void* partner_buf,
+    uint32_t* partner_flags,
+    void* my_ring_buf,
+    uint32_t* my_ring_flags,
+    void* my_partner_buf,
+    uint32_t* my_partner_flags,
+    uint32_t* local_bar_cnt,
+    uint32_t* local_bar_sense,
+    uint32_t* dev_gen,
+    int64_t step_bytes,
+    int32_t rank,
+    int32_t max_nctas,
+    float rms_eps,
+    int32_t num_tokens,
+    cudaStream_t stream)
+{
+    return glm54_boundary_sm120::launch_hring_allreduce_norm_bf16_impl(
+        tp_size, input, residual_in, norm_weight, residual_out, normed_out,
+        next_ring_buf, next_ring_flags, partner_buf, partner_flags,
+        my_ring_buf, my_ring_flags, my_partner_buf, my_partner_flags,
+        local_bar_cnt, local_bar_sense, dev_gen,
+        step_bytes, rank, max_nctas, rms_eps, num_tokens, stream);
 }
 
 // ---------------------------------------------------------------------------

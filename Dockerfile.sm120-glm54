@@ -129,6 +129,8 @@ RUN set -euo pipefail \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m5_prologue.py --check --vllm-root "${VLLM_ROOT}" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m7_hybrid_moe.py --apply --vllm-root "${VLLM_ROOT}" \
     && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m7_hybrid_moe.py --check --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m8_hring_fused_norm.py --apply --vllm-root "${VLLM_ROOT}" \
+    && python3 /opt/vllm-moet/tools/glm54_sm120/patch_m8_hring_fused_norm.py --check --vllm-root "${VLLM_ROOT}" \
     && printf '/opt/vllm-moet\n/opt/exl3\n/opt/exl3ext\nimport tools.glm54_sm120.exl3_glm54_plugin\n' > "${SITE_PKGS}/vllm_moet_glm54_sm120.pth" \
     && python3 -c "from vllm.model_executor.layers.quantization import QUANTIZATION_METHODS, get_quantization_config; assert 'exl3' in QUANTIZATION_METHODS, 'exl3 missing from QUANTIZATION_METHODS'; assert get_quantization_config('exl3').get_name() == 'exl3'; print('GLM54-SM120-PATCH-AND-PLUGIN-OK')"
 
