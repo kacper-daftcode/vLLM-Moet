@@ -433,8 +433,8 @@ static void dispatcher_main(Tier* T) {
         {
             void (*fn)(void*) = T->poll_fn.load(std::memory_order_acquire);
             if (fn) {
-                T->polling.store(true, std::memory_order_release);
-                if (T->poll_fn.load(std::memory_order_acquire) == fn) fn(T->poll_arg.load(std::memory_order_relaxed));
+                T->polling.store(true, std::memory_order_seq_cst);
+                if (T->poll_fn.load(std::memory_order_seq_cst) == fn) fn(T->poll_arg.load(std::memory_order_acquire));
                 T->polling.store(false, std::memory_order_release);
             }
         }
@@ -867,10 +867,13 @@ int64_t cpu_tier_store_load(const char* dir, int rank, int n_layers, int n_exper
 int cpu_tier_set_poll_hook(void* tier, void (*fn)(void*), void* arg) {
     Tier* T = (Tier*)tier;
     if (!T) return -1;
-    T->poll_fn.store(fn, std::memory_order_release);
-    T->poll_arg.store(arg, std::memory_order_release);
-    if (!fn) {   // a call in progress returns before the caller frees `arg`
-        while (T->polling.load(std::memory_order_acquire)) _mm_pause();
+    if (fn) {
+        T->poll_arg.store(arg, std::memory_order_release);
+        T->poll_fn.store(fn, std::memory_order_seq_cst);
+    } else {
+        T->poll_fn.store(nullptr, std::memory_order_seq_cst);
+        while (T->polling.load(std::memory_order_seq_cst)) _mm_pause();
+        T->poll_arg.store(nullptr, std::memory_order_release);
     }
     return 0;
 }
